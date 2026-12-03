@@ -80,7 +80,7 @@ def get_stock_data(
     Args:
         symbol: 股票代码，如 "000001.SZ"(A股)、"AAPL"(美股)、"00700.HK"(港股)
         market_type: 市场类型: "cn"(A股)、"us"(美股)、"hk"(港股)，默认自动推断
-        start_date: 开始日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认基准日 1 个月前
+        start_date: 开始日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认基准日 120 个自然日前
         end_date: 结束日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认基准日
         current_date: 分析基准日（注入 trade_date）；窗口锚定并截止到该日，防止历史分析前视
 
@@ -107,10 +107,13 @@ def get_stock_data(
                 market_key = "CN"
 
         if not start_date:
+            # 默认窗口按「自然日」计：30 天只折算约 15 个交易日，不足以计算
+            # MA60 / 60 日新高新低等中期指标（市场分析师只能标注"数据不足60日"）。
+            # 120 自然日 ≈ 79 个交易日，可覆盖 MA60。
             if current_date:
-                start_date = (datetime.strptime(_d8(current_date), "%Y-%m-%d") - timedelta(days=30)).strftime("%Y-%m-%d")
+                start_date = (datetime.strptime(_d8(current_date), "%Y-%m-%d") - timedelta(days=120)).strftime("%Y-%m-%d")
             else:
-                start_date = (now_utc() - timedelta(days=30)).strftime("%Y-%m-%d")
+                start_date = (now_utc() - timedelta(days=120)).strftime("%Y-%m-%d")
         if not end_date:
             end_date = current_date or get_current_date()
         elif current_date and _d8(end_date) > _d8(current_date):
