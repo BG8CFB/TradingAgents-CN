@@ -114,9 +114,9 @@ class MCPManager:
             try:  # 旧 SDK：直接收 headers
                 transport = await stack.enter_async_context(_open(headers=cfg.headers))
             except TypeError:  # 新 SDK：headers 经 http_client 传入
-                import httpx2
+                import httpx
 
-                http_client = await stack.enter_async_context(httpx2.AsyncClient(headers=cfg.headers))
+                http_client = await stack.enter_async_context(httpx.AsyncClient(headers=cfg.headers))
                 transport = await stack.enter_async_context(_open(http_client=http_client))
         else:
             transport = await stack.enter_async_context(_open())
