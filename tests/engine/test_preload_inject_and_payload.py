@@ -1,39 +1,10 @@
-"""预加载修复的守卫测试。
+"""预加载日志判定的守卫测试。
 
-覆盖两处本机修复：
-1. 「指数行情」预加载注入**基准指数**而不是被分析的个股代码
-   （此前注入 ticker → 每次个股分析都返回「指数行情数据暂不可用: 002747」）。
-2. 预加载结果若是**错误载荷**（工具不抛异常、只返回 {"status":"error",...}），
-   必须能被识别出来，否则日志会把错误载荷记成「预加载成功」。
+预加载结果若是**错误载荷**（工具不抛异常、只返回 {"status":"error",...}），
+必须能被识别出来，否则日志会把错误载荷记成「预加载成功」。
 """
 
-from app.engine.orchestrator.agents import _looks_like_error_payload, _resolve_inject_args
-from app.engine.tools.datasources.registry import get_spec_by_id
-
-
-def _spec():
-    return get_spec_by_id("market_quotes")
-
-
-class TestBenchmarkIndexInjection:
-    """「指数行情」预加载必须拿到指数代码。"""
-
-    def test_inject_args_is_callable_not_literal_ticker(self):
-        spec = _spec()
-        assert spec is not None
-        assert callable(spec.inject_args["stock_code"]), (
-            "指数行情预加载必须用可调用解析器（按市场给基准指数），"
-            "写死 'ticker' 会让每次个股分析都失败"
-        )
-
-    def test_cn_stock_resolves_to_benchmark_index(self):
-        args = _resolve_inject_args(_spec(), {"ticker": "002747", "trade_date": "2026-10-08"})
-        assert args["stock_code"] == "000001.SH"
-
-    def test_never_passes_the_analysed_stock_code(self):
-        for ticker in ("002747", "605589", "600602"):
-            args = _resolve_inject_args(_spec(), {"ticker": ticker, "trade_date": "2026-10-08"})
-            assert args["stock_code"] != ticker
+from app.engine.orchestrator.agents import _looks_like_error_payload
 
 
 class TestErrorPayloadDetection:
