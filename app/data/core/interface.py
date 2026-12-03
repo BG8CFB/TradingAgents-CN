@@ -369,12 +369,16 @@ class DataInterface:
         domains: Optional[List[str]] = None,
         force: bool = False,
         timeout: int = 30,
+        history_days: Optional[int] = None,
     ) -> RefreshResult:
-        """按需刷新指定股票数据（symbol 容忍多种写法，自动归一）。"""
+        """按需刷新指定股票数据（symbol 容忍多种写法，自动归一）。
+
+        history_days: 显式要求的历史深度（天）；None=纯增量（旧行为）。
+        """
         market = _normalize_market(market)
         symbol = normalize_symbol(symbol, market)
         return await self.refresh_service.refresh(
-            market, symbol, domains, force, timeout
+            market, symbol, domains, force, timeout, history_days
         )
 
     # ── 同步管理 ──
