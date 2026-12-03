@@ -7,14 +7,19 @@
 
 使用方：
 - app/data/scripts/init_collections.py（手动/CI 初始化，三市场）
-- app/core/database.py（启动时自动建索引，三市场）
+- app/main.py（启动时经 ensure_all_market_indexes 自动建索引，三市场）
 - app/data/storage/mongo/repositories/key_spec.py（域主键注册表，Phase 3）
 - tests/data/test_index_definitions.py（一致性断言）
 
 禁止在别处内联定义业务集合索引。
 """
 
+import logging
 from typing import Dict, List, Tuple
+
+from app.data.storage.mongo.collections import get_all_collections
+
+logger = logging.getLogger(__name__)
 
 # 索引定义: {domain → [(索引字段列表, 是否唯一), ...]}
 # 必须覆盖 app/data/storage/mongo/collections.py 中 _BUSINESS_COLLECTIONS 全部 21 个 domain
@@ -27,29 +32,41 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     "trade_calendar": [
         ([("exchange", 1), ("cal_date", 1)], True),
         ([("cal_date", 1)], False),
+        ([("updated_at", -1)], False),
     ],
     "daily_quotes": [
         # 单版本覆盖：同 symbol 同交易日同周期只保留一份（当前生效源）
         ([("symbol", 1), ("trade_date", -1), ("period", 1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "index_quotes": [
+        # 指数日线：同 symbol 同交易日只保留一份（固定基准宇宙，无 period 维度）
+        ([("symbol", 1), ("trade_date", -1)], True),
+        ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "daily_indicators": [
         ([("symbol", 1), ("trade_date", -1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "adj_factors": [
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "corporate_actions": [
         # 同一 symbol 同一除权日同一行动类型唯一
         ([("symbol", 1), ("ex_date", -1), ("action_type", 1)], True),
         ([("ex_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "financial_data": [
         # 财务数据：按报告期+报表类型唯一
         ([("symbol", 1), ("report_period", -1), ("statement_type", 1)], True),
         ([("symbol", 1), ("announce_date", -1)], False),
         ([("report_period", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "market_quotes": [
         ([("symbol", 1)], True),
@@ -58,37 +75,45 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     "news": [
         ([("content_hash", 1)], True),
         ([("symbol", 1), ("pub_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "connect_status": [
         # 互联互通持股：按 symbol + 日期唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "southbound_holding": [
         # 南向持股：按 symbol + 日期唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "pre_post_market": [
         # 盘前盘后：按 symbol + trade_date + session_type 唯一
         ([("symbol", 1), ("trade_date", -1), ("session_type", 1)], True),
+        ([("updated_at", -1)], False),
     ],
     "intraday_quotes": [
         # 分钟线：按 symbol + datetime + freq 唯一
         ([("symbol", 1), ("datetime", -1), ("freq", 1)], True),
         ([("datetime", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "money_flow": [
         # 资金流向：按 symbol + 日期唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "margin_trading": [
         # 融资融券：按 symbol + 日期唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "dragon_tiger": [
         # 龙虎榜：同一 symbol 同一交易日可能有多个上榜理由（reason 不同），
         # 唯一索引必须包含 reason 才不会丢数据
         ([("symbol", 1), ("trade_date", -1), ("reason", 1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "block_trade": [
         # 大宗交易：同一 symbol 同一交易日同一买卖方唯一
@@ -96,26 +121,31 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         #  不用浮点 price 做唯一键，避免精度风险）
         ([("symbol", 1), ("trade_date", -1), ("buyer", 1), ("seller", 1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "tushare_universe": [
         # Tushare 指数成分：按 symbol + trade_date 唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("updated_at", -1)], False),
     ],
     "factor_scores": [
         # L0 因子日频快照：每股每日一行（计算产物，单版本）
         ([("symbol", 1), ("trade_date", -1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "screening_recommendations": [
         # 每日推荐：每策略每日一条（job 覆盖写入）
         ([("strategy_id", 1), ("trade_date", -1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     "screening_insights": [
         # 手动 L1 研判审计日志：append-only；(user_id, created_at) 为准代理唯一键
         # （created_at 每次调用生成、微秒精度），兼防同用户重复提交
         ([("user_id", 1), ("created_at", -1)], True),
         ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
     ],
     # === 元数据集合（无市场后缀，三市场共用，market 字段区分） ===
     "sync_checkpoints": [
@@ -204,3 +234,52 @@ def get_unique_key(domain: str) -> List[str]:
         if unique:
             return [k for k, _ in fields]
     raise KeyError(f"domain {domain} 未定义唯一索引")
+
+
+async def ensure_all_market_indexes(db) -> None:
+    """启动期业务集合索引保障（三市场 + 旧索引清理 + basic_info 筛选辅助索引）。
+
+    由应用层启动流程在数据库连接就绪后调用（main lifespan）；核心层
+    core.database 不再 import 数据模块（依赖方向：应用层 → 数据模块）。
+    """
+    legacy_index_names = get_legacy_index_names()
+
+    for market in ("CN", "HK", "US"):
+        try:
+            collection_map = get_all_collections(market)
+        except Exception as e:
+            logger.warning(f"获取 {market} 市场集合映射失败: {e}")
+            continue
+
+        for data_type, collection_name in collection_map.items():
+            collection = db[collection_name]
+
+            # 清理旧版索引：废弃字段名（code/source）与含 data_source 的旧唯一键
+            legacy_names = ["code_1_source_1", "code_1"]
+            legacy_names.extend(legacy_index_names.get(data_type, []))
+            for idx_name in legacy_names:
+                try:
+                    await collection.drop_index(idx_name)
+                    logger.info(f"已删除旧索引 {collection_name}.{idx_name}")
+                except Exception:
+                    pass  # 索引不存在时跳过
+
+            for fields, unique in INDEX_DEFINITIONS.get(data_type, []):
+                try:
+                    await collection.create_index(fields, unique=unique)
+                except Exception as e:
+                    logger.warning(
+                        f"索引 {collection_name}.{default_index_name(fields)} "
+                        f"创建失败（可能存在重复数据，请运行去重迁移脚本）: {e}"
+                    )
+        logger.info(f"✅ {market} 市场业务集合索引创建完成")
+
+    # 筛选辅助索引（basic_info 投影字段排序用，非唯一键）
+    try:
+        basic_info = db["stock_basic_info"]
+        await basic_info.create_index([("industry", 1)])
+        await basic_info.create_index([("total_mv", -1)])
+        await basic_info.create_index([("pe", 1)])
+        await basic_info.create_index([("pb", 1)])
+    except Exception as e:
+        logger.warning(f"创建 stock_basic_info 辅助索引失败: {e}")

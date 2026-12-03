@@ -17,6 +17,7 @@ from app.data.processor.validator import Validator
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.monitoring.source_health import SourceHealthMonitor
+from app.data.sources.base.error_codes import DataErrorCode
 from app.data.sources.base.exceptions import DataSourceError
 from app.data.sources.base.provider import BaseProvider
 
@@ -31,8 +32,8 @@ _instance_lock = threading.Lock()
 def _ensure_singleton() -> "FallbackRouter":
     """获取进程级 FallbackRouter 单例。
 
-    所有调用方（refresh_service / sync_job / multi_source_basics_sync /
-    domain_sync）共享同一份 circuit_breaker + rate_limiter 状态。
+    所有调用方（refresh_service / sync_job / multi_source_basics_sync）
+    共享同一份 circuit_breaker + rate_limiter 状态。
     """
     global _instance
     if _instance is None:
@@ -103,8 +104,8 @@ class FallbackRouter:
     def get_instance(cls) -> "FallbackRouter":
         """获取进程级单例（首次调用时构造，后续复用）。
 
-        保证 sync_job、refresh_service、multi_source_basics_sync、
-        domain_sync 等所有调用方共享同一份熔断器 + 限流器状态。
+        保证 sync_job、refresh_service、multi_source_basics_sync
+        等所有调用方共享同一份熔断器 + 限流器状态。
         """
         return _ensure_singleton()
 
@@ -159,13 +160,9 @@ class FallbackRouter:
 
         读取失败返回空 dict，调用方回退到构造参数的全局默认值。
         """
-        import yaml
-        from pathlib import Path
-
-        config_path = Path(__file__).parent.parent / "config" / "source_limits.yaml"
         try:
-            with open(config_path, "r", encoding="utf-8") as f:
-                limits_config = yaml.safe_load(f) or {}
+            from app.data.config import load_yaml
+            limits_config = load_yaml("source_limits.yaml")
         except Exception as e:
             logger.warning(f"加载重试配置失败，使用全局默认: {e}")
             return {}
@@ -251,10 +248,9 @@ class FallbackRouter:
     ):
         """单数据源尝试：熔断检查 → 限流 → 重试获取 → 标准化 → 校验。
 
-        从 fetch() 的循环体抽取，供两类调用方复用同一套四件套语义：
-        1. fetch() 内部（标准 symbol 维度获取）
-        2. worker 侧 BaseMarketDomainSync（自定义 provider 方法 + kwargs 的
-           批量域同步，如 HK/US market_quotes 全市场快照）
+        从 fetch() 的循环体抽取，供 fetch() 内部（标准 symbol 维度获取）与
+        批量域同步调用方（如 HK/US market_quotes 全市场快照，现位于
+        app/data/sync）复用同一套四件套语义
 
         Args:
             raw_fetch: ``async (provider) -> raw``，返回原始数据；
@@ -310,7 +306,15 @@ class FallbackRouter:
                 return "skip", [], None
 
             if raw_data is None or (hasattr(raw_data, "empty") and raw_data.empty):
-                self._circuit.record_failure(source_name, domain=domain, market=market)
+                # 空结果 = 业务性无数据（该标的本就无此域数据），显式标成 EMPTY_RESULT，
+                # 交由熔断器按 _NON_FAILURE_CODES 豁免 —— 否则逐标的遍历时，
+                # 连续几个空结果就会打开熔断，把同域后续标的整体短路。
+                self._circuit.record_failure(
+                    source_name,
+                    domain=domain,
+                    market=market,
+                    error_code=DataErrorCode.EMPTY_RESULT,
+                )
                 self._health_monitor.record_call(
                     market,
                     source_name,
@@ -427,15 +431,16 @@ class FallbackRouter:
             "basic_info": lambda: provider.get_stock_list(market=market),
             "trade_calendar": lambda: provider.get_trade_calendar(exchange, start, end),
             "daily_quotes": lambda: self._fetch_daily_quotes(provider, symbol, start, end),
+            "index_quotes": lambda: provider.get_index_quotes(symbol, start, end),
             "daily_indicators": lambda: self._fetch_daily_indicators(provider, symbol, start, end),
             "financial_data": lambda: self._fetch_financial_batch(provider, symbol, start, end),
-            "adj_factors": lambda: provider.get_adj_factors(symbol, start, end),
+            "adj_factors": lambda: self._fetch_adj_factors_batch(provider, symbol, start, end),
             "corporate_actions": lambda: provider.get_corporate_actions(symbol, start, end),
             "news": lambda: provider.get_news(None if symbol == "__all__" else symbol, start, end),
             "market_quotes": lambda: provider.get_market_quotes([symbol]),
             "intraday_quotes": lambda: provider.get_intraday_quotes(symbol, start, end),
             "money_flow": lambda: self._fetch_money_flow_batch(provider, symbol, start, end),
-            "margin_trading": lambda: provider.get_margin_trading(symbol, start, end),
+            "margin_trading": lambda: self._fetch_margin_trading_batch(provider, symbol, start, end),
             "dragon_tiger": lambda: provider.get_dragon_tiger(symbol, start, end),
             "block_trade": lambda: provider.get_block_trade(symbol, start, end),
         }
@@ -537,6 +542,76 @@ class FallbackRouter:
         if type(provider).get_financial_data_batch is base_method:
             return self._BATCH_NOT_SUPPORTED
         return await provider.get_financial_data_batch()
+
+    async def _fetch_adj_factors_batch(self, provider, symbol: str, start: str, end: str):
+        """获取复权因子：per-symbol 模式或按交易日批量模式。
+
+        批量拉最近 6 个交易日（与 daily_quotes 同窗口）：复权因子随行情
+        每日发布，窗口式重拉可自愈单日缺失；单日无数据（停市/未发布）
+        跳过不阻塞其他日。BaseProvider 未定义批量基方法（改动范围受限），
+        能力探测用 getattr——仅覆写了该方法的源（CN tushare）进入批量分支，
+        其余源返回 _BATCH_NOT_SUPPORTED 静默跳过，不误记熔断。
+        """
+        if symbol != "__all__":
+            return await provider.get_adj_factors(symbol, start, end)
+        batch_method = getattr(provider, "get_adj_factors_batch", None)
+        if not callable(batch_method):
+            return self._BATCH_NOT_SUPPORTED
+
+        from app.data.sources.base.exceptions import DataNotFoundError
+
+        dates = await self._recent_sync_trade_dates(provider.market, 6)
+        if not dates:
+            return self._BATCH_NOT_SUPPORTED  # 无可用交易日，skip 不误记熔断
+
+        import pandas as pd
+
+        frames = []
+        for d in dates:
+            try:
+                df = await batch_method(d)
+            except DataNotFoundError:
+                logger.debug(f"{provider.name} adj_factors {d} 无数据，跳过")
+                continue
+            if df is not None and not df.empty:
+                frames.append(df)
+        if not frames:
+            return pd.DataFrame()
+        return pd.concat(frames, ignore_index=True)
+
+    async def _fetch_margin_trading_batch(self, provider, symbol: str, start: str, end: str):
+        """获取融资融券明细：per-symbol 模式或按交易日批量模式。
+
+        批量拉最近 6 个交易日（两融明细每日盘后更新上一交易日数据，
+        窗口式重拉可自愈延迟发布）；单日无数据跳过不阻塞其他日。
+        能力探测同 _fetch_adj_factors_batch（getattr，见其注释）。
+        """
+        if symbol != "__all__":
+            return await provider.get_margin_trading(symbol, start, end)
+        batch_method = getattr(provider, "get_margin_trading_batch", None)
+        if not callable(batch_method):
+            return self._BATCH_NOT_SUPPORTED
+
+        from app.data.sources.base.exceptions import DataNotFoundError
+
+        dates = await self._recent_sync_trade_dates(provider.market, 6)
+        if not dates:
+            return self._BATCH_NOT_SUPPORTED  # 无可用交易日，skip 不误记熔断
+
+        import pandas as pd
+
+        frames = []
+        for d in dates:
+            try:
+                df = await batch_method(d)
+            except DataNotFoundError:
+                logger.debug(f"{provider.name} margin_trading {d} 无数据，跳过")
+                continue
+            if df is not None and not df.empty:
+                frames.append(df)
+        if not frames:
+            return pd.DataFrame()
+        return pd.concat(frames, ignore_index=True)
 
     async def _fetch_money_flow_batch(self, provider, symbol: str, start: str, end: str):
         """获取资金流向：per-symbol 模式或按交易日批量模式。

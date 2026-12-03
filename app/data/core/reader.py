@@ -34,6 +34,27 @@ def _strip_nan(value: Any) -> Any:
     return value
 
 
+def _apply_projection(domain: str, data: Any) -> None:
+    """读取出口的字段方言投影（就地修改）——消费方不再做双字段兼容。
+
+    - news：保证 content 非空（缺失时回填 summary）
+    - basic_info：保证 name 键存在（name → name_zh → name_en 兜底链）
+    """
+    if domain == "news" and isinstance(data, list):
+        for doc in data:
+            if isinstance(doc, dict) and not doc.get("content"):
+                summary = doc.get("summary")
+                if summary:
+                    doc["content"] = summary
+    elif domain == "basic_info":
+        docs = data if isinstance(data, list) else [data]
+        for doc in docs:
+            if isinstance(doc, dict) and not doc.get("name"):
+                fallback = doc.get("name_zh") or doc.get("name_en")
+                if fallback:
+                    doc["name"] = fallback
+
+
 class Reader:
     """统一读取层。消费方通过 Reader 获取标准数据，不直接访问 MongoDB。"""
 
@@ -64,13 +85,14 @@ class Reader:
                 DragonTigerRepo, BlockTradeRepo,
                 ConnectStatusRepo, SouthboundHoldingRepo, PrePostMarketRepo,
                 FactorScoresRepo, ScreeningRecommendationsRepo,
-                ScreeningInsightsRepo,
+                ScreeningInsightsRepo, IndexQuotesRepo,
             )
 
             repo_map = {
                 "basic_info": BasicInfoRepo,
                 "trade_calendar": TradeCalendarRepo,
                 "daily_quotes": DailyQuotesRepo,
+                "index_quotes": IndexQuotesRepo,
                 "daily_indicators": DailyIndicatorsRepo,
                 "adj_factors": AdjFactorsRepo,
                 "corporate_actions": CorporateActionsRepo,
@@ -96,6 +118,10 @@ class Reader:
                 self._repo_cache[domain] = repo
                 return repo
             return None
+
+    def supports_domain(self, domain: str) -> bool:
+        """domain 是否有对应仓储（DataInterface 读取域校验用）。"""
+        return self._get_repo(domain) is not None
 
     async def get_data(
         self, market: str, domain: str, symbol: Optional[str] = None,
@@ -132,7 +158,7 @@ class Reader:
             data = await repo.get_range(exchange, market,
                                         start_date or "1970-01-01", end_date or "2099-12-31")
 
-        elif domain in ("daily_quotes", "daily_indicators", "adj_factors",
+        elif domain in ("daily_quotes", "index_quotes", "daily_indicators", "adj_factors",
                         "corporate_actions", "factor_scores"):
             if symbol:
                 period_filter = filters.get("period") if filters else None
@@ -148,7 +174,24 @@ class Reader:
         elif domain == "financial_data":
             if symbol:
                 statement_type = filters.get("statement_type")
-                data = await repo.get_by_symbol(symbol, market, statement_type=statement_type)
+                # limit 一并透传（此前静默丢弃）；repo 暂无 report_period 范围参数，
+                # start/end 就地过滤兜底，避免区间条件被静默忽略
+                limit = filters.get("limit", 20)
+                data = await repo.get_by_symbol(
+                    symbol, market, statement_type=statement_type, limit=limit
+                )
+                if data and (start_date or end_date):
+                    def _in_range(doc: Dict) -> bool:
+                        rp = str(doc.get("report_period") or "")
+                        if not rp:
+                            return True  # 无报告期的记录不因缺字段被过滤
+                        if start_date and rp < str(start_date):
+                            return False
+                        if end_date and rp > str(end_date):
+                            return False
+                        return True
+
+                    data = [d for d in data if _in_range(d)]
 
         elif domain == "market_quotes":
             if symbol:
@@ -158,7 +201,14 @@ class Reader:
                 data = await repo.get_all(market, limit=limit)
 
         elif domain == "news":
-            if symbol:
+            if symbol and (start_date or end_date):
+                limit = filters.get("limit", 100)
+                data = await repo.get_by_symbol_and_range(
+                    symbol, market,
+                    start_date or "1970-01-01", end_date or "9999-12-31",
+                    limit=limit,
+                )
+            elif symbol:
                 limit = filters.get("limit", 20)
                 data = await repo.get_by_symbol(symbol, market, limit=limit)
             else:
@@ -239,6 +289,9 @@ class Reader:
         if not data:
             return None, FreshnessState.UNKNOWN
 
+        # 出口投影：消除数据源字段方言（消费方不再做字段兼容）
+        _apply_projection(domain, data)
+
         # 新鲜度判定
         freshness = await self.check_freshness(market, symbol or "", domain, data)
 
@@ -255,6 +308,7 @@ class Reader:
     _LATEST_SORT_FIELDS: Dict[str, str] = {
         "trade_calendar": "cal_date",
         "daily_quotes": "trade_date",
+        "index_quotes": "trade_date",
         "daily_indicators": "trade_date",
         "adj_factors": "trade_date",
         "corporate_actions": "trade_date",
@@ -345,6 +399,11 @@ class Reader:
         ]
         proj = self._normalize_projection(projection)
         if proj != {"_id": 0}:
+            # `symbol` 是下方组装返回值用的字典键（doc.get("symbol")）。投影若把它裁掉，
+            # 该键恒为 None，所有文档会被静默丢弃 → 函数恒返回 {}（实测：调用方传
+            # {close, pct_chg, trade_date} 时，自选页价格/涨跌幅永远为空）。
+            if proj.get("symbol") != 0:
+                proj = {**proj, "symbol": 1}
             pipeline.append({"$project": proj})
 
         coll = self._get_coll(market, domain)
@@ -523,11 +582,17 @@ class Reader:
                     except Exception:
                         pass  # 日历不可用时走下方时间兜底
                 # 时间兜底：age 在阈值内 → fresh；超过阈值但未跨自然日预算
-                # （收盘后数据跨周末属正常，72h 预算对齐 data_health 语义）
+                # （收盘后数据跨周末属正常；预算取 data_health.yaml 单一真相源
+                #   ——HK/US 96h/默认 72h，此前硬编码 72 与域健康判定口径相左）
                 age_minutes = (now - updated).total_seconds() / 60
                 if age_minutes < threshold_minutes:
                     return FreshnessState.FRESH
-                max_hours = domain_rule.get("max_stale_hours", 72)
+                from app.data.config import load_yaml
+                from app.data.core.health import trading_day_budget_hours
+
+                max_hours = trading_day_budget_hours(
+                    load_yaml("data_health.yaml"), market
+                )
                 return (
                     FreshnessState.FRESH
                     if age_minutes < max_hours * 60

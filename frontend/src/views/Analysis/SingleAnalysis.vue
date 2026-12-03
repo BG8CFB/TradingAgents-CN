@@ -109,6 +109,21 @@
                     :disabled-date="disabledDate"
                   />
                 </el-form-item>
+                <el-form-item label="投资期限">
+                  <el-radio-group v-model="analysisForm.horizon" @change="onHorizonChange">
+                    <el-radio-button
+                      v-for="opt in HORIZON_OPTIONS"
+                      :key="opt.value"
+                      :value="opt.value"
+                    >
+                      {{ opt.label }}
+                    </el-radio-button>
+                  </el-radio-group>
+                  <div class="help-message">
+                    <el-icon><InfoFilled /></el-icon>
+                    买卖建议、止盈止损与结算阅卷均按所选期限的交易日窗口执行
+                  </div>
+                </el-form-item>
                 <el-form-item label="工作流">
                   <WorkflowSelector v-model="workflowSlug" />
                 </el-form-item>
@@ -291,7 +306,7 @@
 <script setup lang="ts">
 import { ref, reactive, onMounted, computed, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Document,
   TrendCharts,
@@ -339,6 +354,7 @@ interface AnalysisForm {
   market: MarketType
   analysisDate: Date
   selectedAnalysts: string[]
+  horizon: 'short' | 'mid' | 'long'
   mcpTools: string[]
   language: 'zh-CN' | 'en-US'
   prefetchData: boolean
@@ -361,6 +377,16 @@ const goToRunningTask = () => {
 // 动态分析师列表
 const analysts = ref<Analyst[]>([])
 const loadingAnalysts = ref(false)
+
+// 投资期限选项（short=7/mid=20/long=60 交易日，与后端 app/core/horizons.py 对齐）
+const HORIZON_OPTIONS = [
+  { value: 'short', label: '短线·7日', text: '短线' },
+  { value: 'mid', label: '中线·20日', text: '中线' },
+  { value: 'long', label: '长线·60日', text: '长线' },
+] as const
+
+// 各期限档位推荐分析师池（后端 agent-configs phase=1 下发；null=后端未提供，切档不联动）
+const horizonDefaults = ref<Record<string, string[]> | null>(null)
 
 // 分析师图标映射
 const getAnalystIcon = (slug: string) => {
@@ -398,6 +424,7 @@ const fetchAnalysts = async () => {
     ])
     stageAgentNames.value = names
     if (res.success && res.data && res.data.customModes) {
+      horizonDefaults.value = res.data.horizon_defaults || null
       analysts.value = res.data.customModes.map(mode => ({
         id: mode.slug, // 使用 slug 作为唯一标识
         name: mode.name,
@@ -453,6 +480,7 @@ const analysisForm = reactive<AnalysisForm>({
   market: 'A股',
   analysisDate: new Date(),
   selectedAnalysts: [], // 将在 onMounted 中加载默认值
+  horizon: 'short',     // 投资期限（short=7/mid=20/long=60 交易日）
   mcpTools: [],
   language: 'zh-CN',
   prefetchData: true // 分析前先从数据源拉取最新数据到标准库
@@ -558,6 +586,36 @@ const validateRun = async () => {
 const onSelectedNodesChange = (slugs: string[]) => {
   analysisForm.selectedAnalysts = slugs
   scheduleValidateRun()
+}
+
+/** 投资期限切档：推荐池与当前选择不一致时询问是否联动（取消则保留自选，期限本身已生效） */
+const onHorizonChange = async (tier: string | number | boolean | undefined) => {
+  if (typeof tier !== 'string') return
+  const pool = horizonDefaults.value?.[tier]
+  if (!pool || !workflowSpec.value) return
+  // 只改当前工作流可裁剪的成员，非池内/不可裁剪的固定节点不动
+  const prunable = prunableSlugs(workflowSpec.value)
+  const next = pool.filter((slug) => prunable.has(slug))
+  const current = analysisForm.selectedAnalysts
+  if (next.length === current.length && next.every((s) => current.includes(s))) return
+  const nameOf = (slug: string) => analysts.value.find((a) => a.slug === slug)?.name || slug
+  const added = next.filter((s) => !current.includes(s)).map(nameOf)
+  const removed = current.filter((s) => !next.includes(s)).map(nameOf)
+  const diff = [
+    added.length ? `新增 ${added.join('、')}` : '',
+    removed.length ? `移除 ${removed.join('、')}` : '',
+  ].filter(Boolean).join('，')
+  try {
+    await ElMessageBox.confirm(
+      `是否将分析师池同步为${HORIZON_OPTIONS.find((o) => o.value === tier)?.text}期限推荐组合（${diff}）？`,
+      '切换投资期限',
+      { confirmButtonText: '同步推荐池', cancelButtonText: '保留自选', type: 'info' },
+    )
+    analysisForm.selectedAnalysts = next
+    scheduleValidateRun()
+  } catch {
+    // 用户选择保留自选
+  }
 }
 
 const onStageStatesChange = (states: Record<string, StageState>) => {
@@ -692,35 +750,46 @@ const validateStockCodeInput = () => {
   fetchStockInfo()
 }
 
+/** 应用路由 query（筛选页/仪表盘跳转入口）；路由参数优先级最高。
+ * 返回是否携带了新的股票代码（true 时调用方跳过进行中任务的缓存检查） */
+const applyRouteQuery = () => {
+  const q = route.query as any
+  const hasNewStock = !!q?.stock
+  if (hasNewStock) {
+    analysisForm.stockCode = String(q.stock)
+    // 🔥 关键修复：如果有新的股票代码，清除旧任务缓存
+    clearTaskCache()
+    console.log('🔄 检测到新股票代码，已清除旧任务缓存:', q.stock)
+
+    // 🆕 自动识别市场类型（如果URL中没有明确指定market参数）
+    if (!q?.market) {
+      const detectedMarket = getMarketByStockCode(analysisForm.stockCode)
+      analysisForm.market = detectedMarket as MarketType
+    }
+  }
+  if (q?.market) analysisForm.market = normalizeMarketForAnalysis(q.market) as MarketType
+  return hasNewStock
+}
+
 // 页面初始化
 onMounted(async () => {
-  await fetchAnalysts()
-  initializeModelSettings()
-
-  // 加载模型配置
-  try {
-    const defaultModels = await configApi.getDefaultModels()
-    modelSettings.value.analystModel = defaultModels.analyst_model
-    modelSettings.value.debateModel = defaultModels.debate_model
-
-    const llmConfigs = await configApi.getLLMConfigs()
-    availableModels.value = (llmConfigs as any).filter((config: any) => config.enabled)
-  } catch (error) {
-    console.error('加载模型配置失败:', error)
-  }
-
-  // 加载MCP工具
-  loadingMcpTools.value = true
-  try {
-    const res = await mcpApi.listTools()
-    if (res.success && res.data) {
-      mcpTools.value = res.data
+  // 挂载请求治理：分析师列表 / 模型配置（默认模型+可用列表）/ MCP 工具三个独立请求
+  // 并行发起（此前 getDefaultModels+getLLMConfigs 被 onMounted 内联块与
+  // initializeModelSettings 重复请求两次），错误处理在各函数内部
+  const loadMcpTools = async () => {
+    loadingMcpTools.value = true
+    try {
+      const res = await mcpApi.listTools()
+      if (res.success && res.data) {
+        mcpTools.value = res.data
+      }
+    } catch (error) {
+      console.error('加载MCP工具失败:', error)
+    } finally {
+      loadingMcpTools.value = false
     }
-  } catch (error) {
-    console.error('加载MCP工具失败:', error)
-  } finally {
-    loadingMcpTools.value = false
   }
+  await Promise.all([fetchAnalysts(), initializeModelSettings(), loadMcpTools()])
 
   // 🆕 从用户偏好加载默认设置
   const authStore = useAuthStore()
@@ -752,26 +821,17 @@ onMounted(async () => {
   }
 
   // 接收一次路由参数（从筛选页带入）- 路由参数优先级最高
-  const q = route.query as any
-  const hasNewStock = !!q?.stock
-  if (hasNewStock) {
-    analysisForm.stockCode = String(q.stock)
-    // 🔥 关键修复：如果有新的股票代码，清除旧任务缓存
-    clearTaskCache()
-    console.log('🔄 检测到新股票代码，已清除旧任务缓存:', q.stock)
-
-    // 🆕 自动识别市场类型（如果URL中没有明确指定market参数）
-    if (!q?.market) {
-      const detectedMarket = getMarketByStockCode(analysisForm.stockCode)
-      analysisForm.market = detectedMarket as MarketType
-    }
-  }
-  if (q?.market) analysisForm.market = normalizeMarketForAnalysis(q.market) as MarketType
+  const hasNewStock = applyRouteQuery()
 
   // 轻量检查：缓存中有进行中任务时仅显示提示条（不再原地恢复）
   if (!hasNewStock) {
     await checkRunningTaskFromCache()
   }
+})
+
+// 同路由 query 变化（App.vue 按 route.name 复用组件实例）时重新应用股票/市场
+watch(() => route.query, () => {
+  applyRouteQuery()
 })
 
 // 提交分析
@@ -823,6 +883,8 @@ const submitAnalysis = async () => {
         selected_nodes: normalizeAnalystIds(analysisForm.selectedAnalysts),
         // optional 阶段开关/轮次（优先于下方 phaseN_* 旧映射）
         stage_overrides: buildStageOverrides(),
+        // 投资期限（short/mid/long；后端 None/short=旧行为零漂移）
+        horizon: analysisForm.horizon,
         language: analysisForm.language,
         analyst_model: modelSettings.value.analystModel,
         debate_model: modelSettings.value.debateModel,
@@ -877,7 +939,7 @@ const initializeModelSettings = async () => {
 
     // 获取所有可用的模型列表
     const llmConfigs = await configApi.getLLMConfigs()
-    availableModels.value = (llmConfigs as any).filter((config: any) => config.enabled)
+    availableModels.value = (llmConfigs as any).filter((config: any) => config.enabled && config.model_type !== 'embedding')
 
     // 未设置默认模型时，回退到第一个启用的模型（不写死具体模型 ID）
     const firstModel = availableModels.value[0]?.model_name || ''
