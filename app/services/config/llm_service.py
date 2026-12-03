@@ -129,7 +129,7 @@ class LLMService:
                 return SystemConfig(**config_data)
             return None
         except Exception as e:
-            logger.error(f"❌ 获取系统配置失败: {e}")
+            logger.error(f"❌ 获取系统配置失败: {e}", exc_info=True)
             return None
 
     async def _save_system_config(self, config) -> bool:
@@ -174,7 +174,7 @@ class LLMService:
                 )
                 return True
         except Exception as e:
-            logger.error(f"保存系统配置失败: {e}")
+            logger.error(f"保存系统配置失败: {e}", exc_info=True)
             return False
 
     # ==================== LLM 配置管理 ====================
@@ -195,7 +195,7 @@ class LLMService:
 
             return await self._save_system_config(config)
         except Exception as e:
-            logger.error(f"更新LLM配置失败: {e}")
+            logger.error(f"更新LLM配置失败: {e}", exc_info=True)
             return False
 
     async def delete_llm_config(self, provider: str, model_name: str) -> bool:
@@ -210,7 +210,7 @@ class LLMService:
 
             config = await self._get_system_config()
             if not config:
-                logger.error("❌ 系统配置为空")
+                logger.warning("❌ 系统配置为空")
                 return False
 
             original_count = len(config.llm_configs)
@@ -234,13 +234,13 @@ class LLMService:
 
             save_result = await self._save_system_config(config)
             if not save_result:
-                logger.error(
+                logger.warning(
                     f"💾 保存失败: provider={provider}, model_name={model_name}"
                 )
             return save_result
 
         except Exception as e:
-            logger.error(f"❌ 删除LLM配置失败: {e}")
+            logger.error(f"❌ 删除LLM配置失败: {e}", exc_info=True)
             logger.error("删除LLM配置失败", exc_info=True)
             return False
 
@@ -263,7 +263,7 @@ class LLMService:
             return await self._save_system_config(config)
 
         except Exception as e:
-            logger.error(f"设置默认LLM失败: {e}")
+            logger.error(f"设置默认LLM失败: {e}", exc_info=True)
             return False
 
     async def test_llm_config(self, llm_config: LLMConfig) -> Dict[str, Any]:
@@ -374,7 +374,7 @@ class LLMService:
 
         except Exception as e:
             response_time = time.time() - start_time
-            logger.error(f"测试大模型配置失败: {e}")
+            logger.error(f"测试大模型配置失败: {e}", exc_info=True)
             return {
                 "success": False,
                 "message": f"连接失败: {str(e)}",
@@ -658,7 +658,7 @@ class LLMService:
             result = await providers_collection.insert_one(provider_data)
             return str(result.inserted_id)
         except Exception as e:
-            logger.error(f"添加厂家失败: {e}")
+            logger.error(f"添加厂家失败: {e}", exc_info=True)
             raise
 
     async def update_llm_provider(
@@ -693,7 +693,7 @@ class LLMService:
             # 修复：matched_count > 0 表示找到了记录（即使没有修改）
             return result.matched_count > 0
         except Exception as e:
-            logger.error(f"更新厂家失败: {e}")
+            logger.error(f"更新厂家失败: {e}", exc_info=True)
             logger.error("更新厂家失败", exc_info=True)
             return False
 
@@ -736,7 +736,7 @@ class LLMService:
             return success
 
         except Exception as e:
-            logger.error(f"❌ 删除厂家失败: {e}")
+            logger.error(f"❌ 删除厂家失败: {e}", exc_info=True)
             logger.error("删除厂家失败", exc_info=True)
             return False
 
@@ -770,7 +770,7 @@ class LLMService:
 
             return result.matched_count > 0
         except Exception as e:
-            logger.error(f"切换厂家状态失败: {e}")
+            logger.error(f"切换厂家状态失败: {e}", exc_info=True)
             return False
 
     async def init_aggregator_providers(self) -> Dict[str, Any]:
@@ -882,7 +882,7 @@ class LLMService:
             }
 
         except Exception as e:
-            logger.error(f"❌ 初始化聚合渠道失败: {e}")
+            logger.error(f"❌ 初始化聚合渠道失败: {e}", exc_info=True)
             logger.error("初始化聚合渠道失败", exc_info=True)
             return {"success": False, "error": str(e), "message": "初始化聚合渠道失败"}
 
@@ -1029,7 +1029,7 @@ class LLMService:
             }
 
         except Exception as e:
-            logger.error(f"环境变量迁移失败: {e}")
+            logger.error(f"环境变量迁移失败: {e}", exc_info=True)
             return {"success": False, "error": str(e), "message": "环境变量迁移失败"}
 
     # ==================== 厂家 API 测试 ====================
@@ -1079,7 +1079,7 @@ class LLMService:
             return test_result
 
         except Exception as e:
-            logger.error(f"测试厂家API失败: {e}")
+            logger.error(f"测试厂家API失败: {e}", exc_info=True)
             return {"success": False, "message": f"测试失败: {str(e)}"}
 
     async def _test_provider_connection(
@@ -1292,14 +1292,14 @@ class LLMService:
                                     "message": f"{display_name} API连接测试成功",
                                 }
                             else:
-                                logger.error("❌ [Google AI 测试] 文本为空")
+                                logger.warning("❌ [Google AI 测试] 文本为空")
                                 return {
                                     "success": False,
                                     "message": f"{display_name} API响应内容为空",
                                 }
                         else:
                             # content 中没有 parts，可能是因为 MAX_TOKENS 或其他原因
-                            logger.error("❌ [Google AI 测试] content 中没有 parts")
+                            logger.warning("❌ [Google AI 测试] content 中没有 parts")
                             logger.info(f"   content 的键: {list(content.keys())}")
 
                             if finish_reason == "MAX_TOKENS":
@@ -1313,14 +1313,14 @@ class LLMService:
                                     "message": f"{display_name} API响应格式异常（缺少 parts，finishReason: {finish_reason}）",
                                 }
                     else:
-                        logger.error("❌ [Google AI 测试] candidate 中缺少 'content'")
+                        logger.warning("❌ [Google AI 测试] candidate 中缺少 'content'")
                         logger.info(f"   candidate 的键: {list(candidate.keys())}")
                         return {
                             "success": False,
                             "message": f"{display_name} API响应格式异常（缺少 content）",
                         }
                 else:
-                    logger.error(
+                    logger.warning(
                         "❌ [Google AI 测试] 缺少 candidates 或 candidates 为空"
                     )
                     return {
@@ -1328,7 +1328,7 @@ class LLMService:
                         "message": f"{display_name} API无有效候选响应",
                     }
             elif response.status_code == 400:
-                logger.error(
+                logger.warning(
                     f"❌ [Google AI 测试] 400 错误，响应内容: {response.text[:500]}"
                 )
                 try:
@@ -1345,7 +1345,7 @@ class LLMService:
                         "message": f"{display_name} API请求格式错误",
                     }
             elif response.status_code == 403:
-                logger.error(
+                logger.warning(
                     f"❌ [Google AI 测试] 403 错误，响应内容: {response.text[:500]}"
                 )
                 return {
@@ -1353,7 +1353,7 @@ class LLMService:
                     "message": f"{display_name} API密钥无效或权限不足",
                 }
             elif response.status_code == 503:
-                logger.error(
+                logger.warning(
                     f"❌ [Google AI 测试] 503 错误，响应内容: {response.text[:500]}"
                 )
                 try:
@@ -1378,7 +1378,7 @@ class LLMService:
                         "message": f"{display_name} 服务暂时不可用 (HTTP 503)",
                     }
             else:
-                logger.error(
+                logger.warning(
                     f"❌ [Google AI 测试] {response.status_code} 错误，响应内容: {response.text[:500]}"
                 )
                 return {
@@ -1882,20 +1882,20 @@ class LLMService:
                     error_msg = error_detail.get("error", {}).get(
                         "message", f"HTTP {response.status_code}"
                     )
-                    logger.error(f"❌ [{display_name}] API测试失败")
-                    logger.error(f"   请求URL: {url}")
-                    logger.error(f"   状态码: {response.status_code}")
-                    logger.error(f"   错误详情: {error_detail}")
+                    logger.warning(f"❌ [{display_name}] API测试失败")
+                    logger.warning(f"   请求URL: {url}")
+                    logger.warning(f"   状态码: {response.status_code}")
+                    logger.warning(f"   错误详情: {error_detail}")
                     return {
                         "success": False,
                         "message": f"{display_name} API测试失败: {error_msg}",
                     }
                 except Exception as e:
                     logger.debug(f"解析API测试错误详情失败: {e}")
-                    logger.error(f"❌ [{display_name}] API测试失败")
-                    logger.error(f"   请求URL: {url}")
-                    logger.error(f"   状态码: {response.status_code}")
-                    logger.error(f"   响应内容: {response.text[:500]}")
+                    logger.error(f"❌ [{display_name}] API测试失败", exc_info=True)
+                    logger.error(f"   请求URL: {url}", exc_info=True)
+                    logger.error(f"   状态码: {response.status_code}", exc_info=True)
+                    logger.error(f"   响应内容: {response.text[:500]}", exc_info=True)
                     return {
                         "success": False,
                         "message": f"{display_name} API测试失败: HTTP {response.status_code}",
@@ -1995,7 +1995,7 @@ class LLMService:
             return result
 
         except Exception as e:
-            logger.error(f"获取模型列表失败: {e}")
+            logger.error(f"获取模型列表失败: {e}", exc_info=True)
             logger.error("获取模型列表失败", exc_info=True)
             return {"success": False, "message": f"获取模型列表失败: {str(e)}"}
 
@@ -2074,7 +2074,7 @@ class LLMService:
                         "message": f"成功获取 {len(formatted_models)} 个常用模型（已过滤）",
                     }
                 else:
-                    logger.error("❌ 响应格式异常，期望 'data' 字段为列表")
+                    logger.warning("❌ 响应格式异常，期望 'data' 字段为列表")
                     return {
                         "success": False,
                         "message": f"{display_name} API 响应格式异常（缺少 data 字段或格式不正确）",
@@ -2092,7 +2092,7 @@ class LLMService:
                     error_msg = error_detail.get("error", {}).get(
                         "message", f"HTTP {response.status_code}"
                     )
-                    logger.error(f"❌ API 错误: {error_msg}")
+                    logger.warning(f"❌ API 错误: {error_msg}")
                     return {
                         "success": False,
                         "message": f"{display_name} API请求失败: {error_msg}",
@@ -2105,7 +2105,7 @@ class LLMService:
                     }
 
         except Exception as e:
-            logger.error(f"❌ 异常: {e}")
+            logger.error(f"❌ 异常: {e}", exc_info=True)
             logger.error("API请求异常", exc_info=True)
             return {
                 "success": False,

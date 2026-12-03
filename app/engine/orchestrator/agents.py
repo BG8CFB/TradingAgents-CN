@@ -179,7 +179,14 @@ async def run_analyst(
             spec.name,
             spec.inject_specs,
             spec.unavailable_tool_ids,
-            {"ticker": ticker, "trade_date": trade_date, "company_name": company_name},
+            {
+                "ticker": ticker,
+                "trade_date": trade_date,
+                "company_name": company_name,
+                # 知识库注入台账键需要（引用校验按 task+agent 定位当次注入集合）
+                "task_id": task_id,
+                "agent_key": agent_key,
+            },
         )
         if data_content:
             history.append(Message(role=Role.USER, content=data_content))
@@ -273,7 +280,21 @@ async def run_analyst(
         submission = finalize_submission(submit_box, final_text=result.final_text)
         final_report = submission.content.strip()
         if not final_report:
-            final_report = "⚠️ 分析师未生成有效报告（LLM 返回空响应）。"
+            # 占位文案必须反映真实原因：此前一律写「LLM 返回空响应」，
+            # 而实际多为轮数用尽未提交，会把排查方向带偏
+            if result.stop_reason == "max_turns":
+                final_report = (
+                    f"⚠️ 分析师未生成有效报告（已达最大工具轮数 {spec.max_tool_calls}，"
+                    f"未能提交报告）。"
+                )
+            else:
+                final_report = "⚠️ 分析师未生成有效报告（LLM 返回空响应）。"
+
+        # 知识库引用校验：[序号] 必须 ∈ 当次注入的 top-K 集合，
+        # 无效引用剔除并计数落库（kb_citation_stats，记分卡「引用有效率」数据源）
+        final_report = await _validate_kb_citations(
+            final_report, task_id, agent_key, ticker, trade_date
+        )
 
         if result.stop_reason == "max_turns":
             logger.warning(f"⚠️ [{spec.name}] 达到最大轮数 {spec.max_tool_calls}，强制停止")
@@ -300,54 +321,77 @@ async def run_analyst(
         }
 
 
+async def _validate_kb_citations(
+    report: str,
+    task_id: str,
+    agent_key: str,
+    ticker: str,
+    trade_date: str,
+) -> str:
+    """知识库引用校验（无注入记录时原样返回，失败不阻断分析）。
+
+    当次分析若注入过知识库 top-K，报告中的 [序号] 引用必须命中该集合：
+    无效引用从报告剔除并计数，写入 kb_citation_stats 供记分卡消费。
+    """
+    from app.engine.tools.datasources.knowledge import (
+        make_injection_key,
+        pop_injection,
+        validate_citations,
+    )
+
+    references = pop_injection(make_injection_key(task_id, agent_key))
+    if not references:
+        return report
+    try:
+        cleaned, stats = validate_citations(report, references)
+        if stats["invalid_count"]:
+            logger.info(
+                f"📎 [{agent_key}] 剔除无效引用 {stats['invalid_count']} 处: "
+                f"{stats['invalid_citations']}（有效 {stats['cited_count']}/{stats['injected_count']}）"
+            )
+        from app.data.core.interface import DataInterface
+
+        doc = {
+            "task_id": task_id,
+            "agent_key": agent_key,
+            "symbol": ticker,
+            "analysis_date": trade_date,
+            **stats,
+        }
+        await DataInterface.get_instance().kb_record_citation(doc)
+        return cleaned
+    except Exception as e:  # noqa: BLE001 - 校验失败保留原报告
+        logger.warning(f"⚠️ [{agent_key}] 知识库引用校验失败，保留原报告: {e}")
+        return report
+
+
 async def _resolve_company(ticker: str) -> str:
-    """解析公司名称（CN/HK 走 DataInterface，US 走 yfinance 降级缓存）"""
+    """解析公司名称（CN/HK/US 主路径走 DataInterface，US miss 降级 yfinance）"""
     from app.utils.stock_utils import StockUtils
 
     market_info = StockUtils.get_market_info(ticker)
     company_name = ticker
     try:
+        from app.data.core.interface import DataInterface
+
+        di = DataInterface.get_instance()
         if market_info["is_china"]:
-            from app.data.core.interface import DataInterface
-
-            di = DataInterface.get_instance()
-            result = await di.read("CN", "basic_info", symbol=ticker)
-            data = result.get("data")
-            if data:
-                doc = data[0] if isinstance(data, list) and data else data
-                if doc.get("name"):
-                    company_name = doc["name"]
+            # basic_info+symbol 契约保证：data 恒为单 dict 或 None，name 键非空兜底
+            data = (await di.read("CN", "basic_info", symbol=ticker)).get("data")
+            if data and data.get("name"):
+                company_name = data["name"]
         elif market_info["is_hk"]:
-            from app.data.core.interface import DataInterface
-
-            clean_ticker = ticker.replace(".HK", "").replace(".hk", "").zfill(5)
-            di = DataInterface.get_instance()
-            result = await di.read("HK", "basic_info", symbol=clean_ticker)
-            data = result.get("data")
-            if data:
-                doc = data[0] if isinstance(data, list) and data else data
-                n = doc.get("name_zh") or doc.get("name_en") or doc.get("name")
-                if n:
-                    company_name = n
+            data = (await di.read("HK", "basic_info", symbol=ticker)).get("data")
+            if data and data.get("name"):
+                company_name = data["name"]
             else:
-                company_name = f"港股{clean_ticker}"
+                company_name = f"港股{ticker}"
         elif market_info["is_us"]:
             # 主路径：本地标准库 US basic_info（命中即返回）；
             # 本地缓存 miss 才降级 yfinance（网络调用放线程池）
-            from app.data.core.interface import DataInterface
-
-            us_name = None
-            di = DataInterface.get_instance()
-            for sym in (ticker, ticker.upper()):
-                result = await di.read("US", "basic_info", symbol=sym)
-                data = result.get("data")
-                if data:
-                    doc = data[0] if isinstance(data, list) and data else data
-                    us_name = doc.get("name") or doc.get("name_en") or doc.get("name_zh")
-                    if us_name:
-                        break
-            if us_name:
-                company_name = us_name
+            data = (await di.read("US", "basic_info", symbol=ticker)).get("data")
+            if data and data.get("name"):
+                company_name = data["name"]
             else:
                 company_name = await asyncio.to_thread(_get_us_company_name, ticker)
     except Exception as e:  # noqa: BLE001
@@ -386,6 +430,7 @@ async def build_analyst_specs(
     max_tool_calls: int = 12,
     mcp_tools: Optional[List[ToolDef]] = None,
     enable_subagent: bool = False,
+    horizon: Optional[str] = None,
 ) -> Dict[str, AnalystSpec]:
     """根据前端选择 + 配置文件装配分析师规格（串行执行；结构预留并行）
 
@@ -394,12 +439,17 @@ async def build_analyst_specs(
         toolkit: Toolkit 实例（enable_mcp 等开关）
         max_tool_calls: 工具调用循环上限（防循环兜底）
         mcp_tools: 已发现的新层 MCP 工具（pipeline 统一发现后传入）
+        horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
     """
     from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
+    from app.engine.prompts.horizon import build_horizon_anchor
     from app.engine.tools.builtin.registry import get_all_callable_specs, get_skill_entry_specs
     from app.engine.tools.datasources.registry import get_specs_by_ids
     from app.llm.skills.loader import SkillStore
     from app.llm.tools.wrappers import func_to_tooldef
+
+    # 期限锚点（mid/long 档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
+    horizon_anchor = build_horizon_anchor(horizon, role="analyst")
 
     specs: Dict[str, AnalystSpec] = {}
     seen: set = set()
@@ -472,11 +522,12 @@ async def build_analyst_specs(
         cache = AvailabilityCache.get_instance()
         unavailable = [s.tool_id for s in inject_specs if not cache.is_available(s.tool_id)]
 
+        # 期限锚点（mid/long 档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
         specs[internal_key] = AnalystSpec(
             internal_key=internal_key,
             name=f"{icon} {name}",
             # 硬规则追加在 roleDefinition 之后：所有衍生数值必须走确定性计算工具
-            system_prompt=agent_config.get("roleDefinition", "") + CALC_ENFORCEMENT_PROMPT,
+            system_prompt=agent_config.get("roleDefinition", "") + horizon_anchor + CALC_ENFORCEMENT_PROMPT,
             inject_specs=inject_specs,
             unavailable_tool_ids=unavailable,
             callable_tools=callable_tools,
