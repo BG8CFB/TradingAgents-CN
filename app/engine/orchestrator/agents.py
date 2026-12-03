@@ -60,26 +60,8 @@ def _looks_like_error_payload(text: str) -> bool:
 
 
 def _resolve_inject_args(spec, context: Dict[str, str]) -> Dict[str, Any]:
-    """BuiltinToolSpec.inject_args → 实际调用参数（字面量/上下文查找/自动日期）。
-
-    日期锚点用 **最近交易日**（`context["latest_trade_date"]`，由 build_tool_data 注入），
-    而不是当前日期：否则节假日/周末运行时，龙虎榜、大宗交易、涨跌停等按日接口
-    必然返回空集（实测国庆期间 trade_date 取 10-07 全空，换最近交易日 09-30 有数据）。
-    """
-    from datetime import datetime
-
+    """BuiltinToolSpec.inject_args → 实际调用参数（字面量/上下文查找/自动日期）"""
     from app.utils.time_utils import now_utc
-
-    anchor_str = context.get("latest_trade_date") or ""
-    try:
-        anchor = datetime.strptime(anchor_str, "%Y-%m-%d") if anchor_str else now_utc()
-    except ValueError:
-        anchor = now_utc()
-
-    # 上下文里的 trade_date 若晚于最近交易日（例如假期运行），夹回最近交易日
-    ctx_trade_date = context.get("trade_date", "") or ""
-    if anchor_str and ctx_trade_date and ctx_trade_date > anchor_str:
-        ctx_trade_date = anchor_str
 
     args: Dict[str, Any] = {}
     for arg_name, source in spec.inject_args.items():
