@@ -208,7 +208,7 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
             base_prompt = load_agent_config(cfg["slug"])
             if not base_prompt:
                 error_msg = f"❌ 未找到 {cfg['slug']} 智能体配置，请检查 agent_specs 智能体库（DB）。"
-                logger.error(error_msg)
+                logger.warning(error_msg)
                 raise ValueError(error_msg)
 
             system = build_context_prefix(ticker, company_name, currency) + "\n\n" + base_prompt
@@ -295,7 +295,7 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
                 os.replace(tmp_filename, filename)
                 logger.info(f"{emoji} [{label}] 已更新报告文件: {filename}")
             except Exception as e:
-                logger.error(f"{emoji} [ERROR] 保存报告文件失败: {e}")
+                logger.error(f"{emoji} [ERROR] 保存报告文件失败: {e}", exc_info=True)
 
             # ── 10. 构造返回状态（history/current_* 等由 export_legacy_state 派生）──
             new_risk_debate_state["latest_speaker"] = cfg["speaker"]

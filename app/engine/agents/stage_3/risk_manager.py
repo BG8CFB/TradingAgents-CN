@@ -58,7 +58,7 @@ def create_risk_manager(llm, memory):
 
             if not base_prompt:
                 error_msg = "❌ 未找到 risk-manager 智能体配置，请检查 agent_specs 智能体库（DB）。"
-                logger.error(error_msg)
+                logger.warning(error_msg)
                 raise ValueError(error_msg)
 
             context_prefix = build_context_prefix(ticker, company_name, currency)
@@ -73,7 +73,7 @@ def create_risk_manager(llm, memory):
             # 裁决前注入相似情景历史记忆（写读对称）
             from app.engine.agents.utils.memory import fetch_memory_brief
 
-            memory_brief = await fetch_memory_brief(memory, f"{trader_plan}\n\n{risky_report}\n\n{safe_report}")
+            memory_brief = await fetch_memory_brief(memory, f"{trader_plan}\n\n{risky_report}\n\n{safe_report}", as_of=state.get("trade_date"))
             if memory_brief and not memory_brief.startswith("暂无"):
                 messages.append(Message(role=Role.USER, content=f"=== 历史风控反思（类似情景） ===\n{memory_brief}"))
                 logger.info("👔 [Risk Manager] 已注入历史风控记忆")
@@ -152,7 +152,7 @@ def create_risk_manager(llm, memory):
                 os.replace(tmp_filename, filename)
                 logger.info(f"👔 [Risk Manager] 已生成裁决报告: {filename}")
             except Exception as e:
-                logger.error(f"👔 [ERROR] 保存裁决报告失败: {e}")
+                logger.error(f"👔 [ERROR] 保存裁决报告失败: {e}", exc_info=True)
 
             # 7. 更新状态（canonical：仅裁决结论，其余键由 export_legacy_state 派生）
             new_risk_debate_state = dict(risk_debate_state)

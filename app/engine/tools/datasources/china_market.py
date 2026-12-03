@@ -132,7 +132,7 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
                 result_sections.append("## 板块表现\n\n板块数据暂时无法获取 (空数据)")
 
         except Exception as e:
-            logger.error(f"[中国市场工具] 获取板块数据失败: {e}")
+            logger.error(f"[中国市场工具] 获取板块数据失败: {e}", exc_info=True)
             result_sections.append(f"## 板块表现\n\n获取失败: {e}")
 
     execution_time = (now_utc() - start_time).total_seconds()
@@ -151,13 +151,13 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
     return format_tool_result(success_result(combined_result))
 
 
-def get_dragon_tiger_inst(trade_date: Optional[str] = None, ts_code: Optional[str] = None) -> str:
+def get_dragon_tiger_inst(trade_date: Optional[str] = None, symbol: Optional[str] = None) -> str:
     """
     获取龙虎榜机构明细。
 
     Args:
         trade_date: 交易日期，格式 YYYYMMDD，默认今天
-        ts_code: 股票代码，可选
+        symbol: 股票代码，可选
 
     Returns:
         JSON 格式的 ToolResult
@@ -166,14 +166,11 @@ def get_dragon_tiger_inst(trade_date: Optional[str] = None, ts_code: Optional[st
         if not trade_date:
             trade_date = get_current_date_compact()
 
-        logger.info(f"获取龙虎榜数据: 日期{trade_date}, 股票{ts_code}")
+        logger.info(f"获取龙虎榜数据: 日期{trade_date}, 股票{symbol}")
 
         from app.engine.tools.common.data_access import read_with_refresh
 
         filters = {"limit": 100}
-        symbol = None
-        if ts_code:
-            symbol = ts_code.replace(".SH", "").replace(".SZ", "").replace(".sh", "").replace(".sz", "").zfill(6)
 
         if symbol:
             result = read_with_refresh("CN", "dragon_tiger", symbol=symbol, filters=filters)
@@ -195,12 +192,12 @@ def get_dragon_tiger_inst(trade_date: Optional[str] = None, ts_code: Optional[st
             error_result(ErrorCodes.DATA_FETCH_ERROR, f"无法获取龙虎榜数据: {trade_date}（请先同步 dragon_tiger 数据）")
         )
     except Exception as e:
-        logger.error(f"get_dragon_tiger_inst failed: {e}")
+        logger.error(f"get_dragon_tiger_inst failed: {e}", exc_info=True)
         return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))
 
 
 def get_block_trade(
-    start_date: Optional[str] = None, end_date: Optional[str] = None, code: Optional[str] = None
+    start_date: Optional[str] = None, end_date: Optional[str] = None, symbol: Optional[str] = None
 ) -> str:
     """
     获取大宗交易数据。
@@ -208,7 +205,7 @@ def get_block_trade(
     Args:
         start_date: 开始日期，格式 YYYYMMDD，默认 7 天前
         end_date: 结束日期，格式 YYYYMMDD，默认今天
-        code: 股票代码，可选
+        symbol: 股票代码，可选
 
     Returns:
         JSON 格式的 ToolResult
@@ -219,12 +216,11 @@ def get_block_trade(
         if not start_date:
             start_date = (now_utc() - timedelta(days=7)).strftime("%Y%m%d")
 
-        logger.info(f"获取大宗交易数据: 日期范围 {start_date}-{end_date}, 股票{code}")
+        logger.info(f"获取大宗交易数据: 日期范围 {start_date}-{end_date}, 股票{symbol}")
 
         from app.engine.tools.common.data_access import read_with_refresh
 
-        if code:
-            symbol = code.replace(".SH", "").replace(".SZ", "").replace(".sh", "").replace(".sz", "").zfill(6)
+        if symbol:
             result = read_with_refresh("CN", "block_trade", symbol=symbol)
         else:
             result = run_async(
@@ -246,5 +242,5 @@ def get_block_trade(
             error_result(ErrorCodes.DATA_FETCH_ERROR, "无法获取大宗交易数据（请先同步 block_trade 数据）")
         )
     except Exception as e:
-        logger.error(f"get_block_trade failed: {e}")
+        logger.error(f"get_block_trade failed: {e}", exc_info=True)
         return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))

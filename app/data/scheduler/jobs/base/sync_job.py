@@ -16,6 +16,7 @@ _SUPPORTED_SYNC_DOMAINS = {
     "basic_info",
     "trade_calendar",
     "daily_quotes",
+    "index_quotes",
     "daily_indicators",
     "adj_factors",
     "corporate_actions",
@@ -116,7 +117,7 @@ class BaseSyncJob(ABC):
                 for symbol in symbols:
                     result = await self._fetch_and_write(router, symbol, start_date)
                     total_count += result.get("count", 0)
-                    last_source = result.get("source")
+                    last_source = result.get("data_source")
             else:
                 concurrency = _resolve_sync_concurrency(self.market)
                 semaphore = asyncio.Semaphore(concurrency)
@@ -139,7 +140,7 @@ class BaseSyncJob(ABC):
                         )
                         continue
                     total_count += res.get("count", 0)
-                    src = res.get("source")
+                    src = res.get("data_source")
                     if src:
                         last_source = src
 
@@ -158,7 +159,7 @@ class BaseSyncJob(ABC):
                     "event_type": "SYNC_SUCCESS",
                     "market": self.market,
                     "domain": self.domain,
-                    "source": last_source,
+                    "data_source": last_source,
                     "record_count": total_count,
                     "latency_ms": elapsed,
                 }
@@ -168,7 +169,7 @@ class BaseSyncJob(ABC):
 
         except Exception as e:
             elapsed = int((time.time() - start) * 1000)
-            logger.error(f"同步失败 {self.market}/{self.domain}: {e}")
+            logger.error(f"同步失败 {self.market}/{self.domain}: {e}", exc_info=True)
             await self._metadata.insert_event(
                 {
                     "event_type": "SYNC_FAILED",
@@ -194,8 +195,8 @@ class BaseSyncJob(ABC):
 
         if result.success and result.records:
             count = await self._write_records(result.records)
-            return {"count": count, "source": result.source}
-        return {"count": 0, "source": result.source, "error": result.error}
+            return {"count": count, "data_source": result.source}
+        return {"count": 0, "data_source": result.source, "error": result.error}
 
     async def _write_records(self, records: list) -> int:
         """写入仓储。"""
@@ -217,9 +218,10 @@ class BaseSyncJob(ABC):
         """是否需要逐符号同步。
 
         basic_info 和 trade_calendar 是全量同步。
-        daily_quotes / daily_indicators / financial_data / money_flow 使用
-        批量模式（按日期/报告期参数一次获取全市场——逐 symbol 对全市场在
-        限流下不可行，fallback_router 的 _fetch_*_batch 负责选择批量分支）。
+        daily_quotes / daily_indicators / financial_data / money_flow /
+        adj_factors / margin_trading 使用批量模式（按日期/报告期参数一次
+        获取全市场——逐 symbol 对全市场在限流下不可行，fallback_router 的
+        _fetch_*_batch 负责选择批量分支）。
         market_quotes 使用批量快照模式。
         dragon_tiger / block_trade 按日期全量获取。
         news 使用市场级抓取（全市场财经快讯，不依赖逐 symbol）。
@@ -232,6 +234,8 @@ class BaseSyncJob(ABC):
             DataDomain.DAILY_INDICATORS.value,
             DataDomain.FINANCIAL_DATA.value,
             DataDomain.MONEY_FLOW.value,
+            DataDomain.ADJ_FACTORS.value,
+            DataDomain.MARGIN_TRADING.value,
             DataDomain.DRAGON_TIGER.value,
             DataDomain.BLOCK_TRADE.value,
             DataDomain.NEWS.value,

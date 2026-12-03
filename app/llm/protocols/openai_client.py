@@ -114,6 +114,10 @@ class OpenAILLMClient(BaseLLMClient):
             for b in msg.blocks():
                 if isinstance(b, TextBlock):
                     if msg.role == Role.ASSISTANT:
+                        # assistant 文本之前必须先把挂起的 tool 结果冲出去：
+                        # 每个 assistant(tool_calls) 都必须紧跟它自己的 tool 响应，
+                        # 否则 API 以 400 拒收（insufficient tool messages following tool_calls）。
+                        flush_tools()
                         api_messages.append({"role": "assistant", "content": b.text})
                     else:
                         flush_tools()
@@ -330,6 +334,7 @@ class OpenAILLMClient(BaseLLMClient):
             blocks.append(ToolUseBlock(id=entry["id"], name=entry["name"], input=args))
 
         stop = StopReason.TOOL_USE if tool_calls else _FINISH_MAP.get(finish_reason, StopReason.OTHER)
+
 
         # 思考内容经 raw 透传（runner._extract_thinking_text 从 raw 提取并发
         # thinking 事件）；canonical 层不保留 reasoning，流式也无完整 SDK 响应对象，
