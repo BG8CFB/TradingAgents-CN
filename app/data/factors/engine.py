@@ -179,16 +179,17 @@ class FactorScoreEngine:
             return pd.DataFrame()
         basic = basic[~basic["name"].astype(str).str.contains("ST", na=False)]
 
-        # 行情窗口（复权因子 join）
+        # 行情窗口（复权因子 join）；上界收到 trade_date——指定 as_of 补算历史缺口时，
+        # 不能把该日之后的行情读进来（动量/趋势/量能都取窗口末值，读到未来行情会算错日）
         quotes = await self._stream_find(market, "daily_quotes", {
-            "trade_date": {"$gte": quote_min},
+            "trade_date": {"$gte": quote_min, "$lte": trade_date},
             "period": {"$in": [None, "daily"]},
         }, {"symbol": 1, "trade_date": 1, "close": 1, "volume": 1,
             "amount": 1},
             ensure_cols=["symbol", "trade_date", "close", "volume",
                          "amount"])
         adj = await self._stream_find(market, "adj_factors", {
-            "trade_date": {"$gte": quote_min}},
+            "trade_date": {"$gte": quote_min, "$lte": trade_date}},
             {"symbol": 1, "trade_date": 1, "adj_factor": 1},
             ensure_cols=["symbol", "trade_date", "adj_factor"])
         if not adj.empty:
