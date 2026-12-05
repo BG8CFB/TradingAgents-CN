@@ -127,7 +127,7 @@ class AutoCompactor:
             logger.warning("⚠️ [compact] 熔断中：跳过自动 LLM 压缩")
             return messages, False
 
-        # LLM compact：历史整体替换为 [boundary(system标记), summary user message]
+        # LLM compact：历史整体替换为 [summary user message]
         try:
             summary = await self._summarize(messages, system)
         except Exception as e:  # noqa: BLE001 - 压缩失败不中断对话
@@ -136,15 +136,14 @@ class AutoCompactor:
             return messages, False
         self.consecutive_failures = 0
 
-        compacted: List[Message] = []
-        if system:
-            compacted.append(Message(role=Role.SYSTEM, content=system))
-        compacted.append(
+        # system 不进压缩后历史：runner 每轮都携带 system= 参数，历史里再放
+        # 一条 SYSTEM 消息会让 OpenAI 协议把系统提示词发两遍
+        compacted: List[Message] = [
             Message(
                 role=Role.USER,
                 content=CONTINUATION_HEADER + summary,
             )
-        )
+        ]
         logger.info(f"📦 [compact] LLM compact 完成: {token_before} tokens -> 摘要 {len(summary)} 字符")
         self.counter = TokenCounter()
         return compacted, True

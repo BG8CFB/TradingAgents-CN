@@ -11,11 +11,10 @@
 import logging
 from typing import List, Dict, Any
 
-import re
-
 from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.routers.auth_db import get_current_user, require_admin
+from app.utils.api_key_utils import is_truncated_api_key, truncate_api_key
 from app.models.user import User
 from app.models.config import (
     DataSourceConfigRequest,
@@ -25,6 +24,7 @@ from app.models.config import (
     DataSourceOrderRequest,
 )
 from app.services.config_service import config_service
+from app.services.config.system_service import ConfigVersionConflictError
 from app.services.operation_log_service import log_operation
 from app.models.operation_log import ActionType
 from app.routers.config.llm import SetDefaultRequest
@@ -89,35 +89,32 @@ async def get_data_source_configs(
         )
 
 
-# 前端回显的是脱敏后的 API Key（前 6 位 + "..." + 后 6 位）。若把回显值当真值落库，
-# 真实密钥就会被掩码覆盖，导致该数据源此后所有取数都失败（实测发生过）。
-_MASKED_KEY_RE = re.compile(r"^.{6}\.\.\..{6}$")
-
-
-def _truncate_api_key(api_key: str, prefix_len: int = 6, suffix_len: int = 6) -> str:
-    """截断 API Key 用于显示/比对（与前端回显格式一致）。"""
-    if not api_key or len(api_key) <= prefix_len + suffix_len:
-        return api_key
-    return f"{api_key[:prefix_len]}...{api_key[-suffix_len:]}"
+# 前端回显的是脱敏后的 API Key。若把回显值当真值落库，真实密钥就会被掩码覆盖，
+# 导致该数据源此后所有取数都失败（实测发生过）。
 
 
 def resolve_submitted_api_key(submitted, current):
-    """判定本次提交的 API Key 该如何落库。
+    """判定本次提交的 API Key / API Secret 该如何落库。
+
+    GET 回显用 api_key_utils.truncate_api_key 生成掩码，该函数会先 strip 再截断；
+    比对必须走同一个函数，否则库内密钥带首尾空白时，用户未改密钥仅保存其他
+    字段也会被判「掩码不符」而遭拒，该数据源从此保存不了。
 
     Returns:
         (落库值, 错误信息)。错误信息非空时调用方应拒绝保存。
 
     规则：
     - 未提交（None）→ 沿用现值；
-    - 不是掩码形态 → 视为用户输入的新值，原样保存；
+    - 提交值去空白后不是掩码形态 → 视为用户输入的新值，去空白后保存；
     - 是掩码且与现值掩码一致 → 用户并未修改，保留库内完整值（不覆盖）；
     - 是掩码但与现值不符 → 拒绝，避免把掩码写坏真实密钥。
     """
     if submitted is None:
         return current or "", None
-    if not _MASKED_KEY_RE.match(submitted):
+    submitted = submitted.strip() if isinstance(submitted, str) else submitted
+    if not is_truncated_api_key(submitted):
         return submitted, None
-    if current and submitted == _truncate_api_key(current):
+    if current and submitted == truncate_api_key(current):
         return current, None
     return current or "", (
         "检测到提交的是脱敏后的 API Key（形如 前6位...后6位），已拒绝保存以免覆盖真实密钥。"
@@ -155,16 +152,22 @@ async def add_data_source_config(
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=key_error)
             _req['api_key'] = resolved_key
 
-        # 处理 API Secret - 为了支持本地AI模型，不再验证
+        # 处理 API Secret - GET 同样脱敏回显，掩码一律拒收（与 api_key 同构）
         if 'api_secret' in _req:
             api_secret = _req.get('api_secret', '')
-            # 为了支持本地AI模型，保留用户输入的任何值
-            _req['api_secret'] = api_secret
+            resolved_secret, secret_error = resolve_submitted_api_key(api_secret, None)
+            if secret_error:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=secret_error)
+            _req['api_secret'] = resolved_secret
 
         ds_config = DataSourceConfig(**_req)
         config.data_source_configs.append(ds_config)
 
-        success = await config_service.save_system_config(config)
+        # 乐观锁保存：expected_version 为本次读取到的版本，读取后有其他写入时拒绝，
+        # 避免本请求用旧快照把别人刚保存的密钥回滚
+        success = await config_service.save_system_config(
+            config, expected_version=config.version
+        )
         if success:
             # 自动创建数据源分组关系
             market_categories = _req.get('market_categories', [])
@@ -203,6 +206,11 @@ async def add_data_source_config(
             )
     except HTTPException:
         raise
+    except ConfigVersionConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="配置已被其他会话修改，请刷新后重试"
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -227,13 +235,6 @@ async def update_data_source_config(
             )
 
         # 查找并更新数据源配置
-
-        def _truncate_api_key(api_key: str, prefix_len: int = 6, suffix_len: int = 6) -> str:
-            """截断 API Key 用于显示"""
-            if not api_key or len(api_key) <= prefix_len + suffix_len:
-                return api_key
-            return f"{api_key[:prefix_len]}...{api_key[-suffix_len:]}"
-
         for i, ds_config in enumerate(config.data_source_configs):
             if ds_config.name == name:
                 # 更新配置
@@ -251,18 +252,24 @@ async def update_data_source_config(
                         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=key_error)
                     _req['api_key'] = resolved_key
 
-                # 处理 API Secret - 为了支持本地AI模型，简化验证逻辑
+                # 处理 API Secret - GET 同样脱敏回显，掩码防护与 api_key 同构
                 if 'api_secret' in _req:
                     api_secret = _req.get('api_secret')
                     logger.info(f"[API Secret 更新] 收到的 API Secret: (长度: {len(api_secret) if api_secret else 0})")
 
-                    # 为了支持本地AI模型，直接使用用户输入的值
-                    _req['api_secret'] = api_secret if api_secret is not None else ds_config.api_secret
+                    resolved_secret, secret_error = resolve_submitted_api_key(api_secret, ds_config.api_secret)
+                    if secret_error:
+                        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=secret_error)
+                    _req['api_secret'] = resolved_secret
 
                 updated_config = DataSourceConfig(**_req)
                 config.data_source_configs[i] = updated_config
 
-                success = await config_service.save_system_config(config)
+                # 乐观锁保存：expected_version 为本次读取到的版本，读取后有其他写入时拒绝，
+                # 避免本请求用旧快照把别人刚保存的密钥回滚
+                success = await config_service.save_system_config(
+                    config, expected_version=config.version
+                )
                 if success:
                     # 同步市场分类关系
                     new_categories = set(_req.get('market_categories', []))
@@ -323,6 +330,11 @@ async def update_data_source_config(
         )
     except HTTPException:
         raise
+    except ConfigVersionConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="配置已被其他会话修改，请刷新后重试"
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
@@ -350,7 +362,10 @@ async def delete_data_source_config(
             if ds_config.name == name:
                 config.data_source_configs.pop(i)
 
-                success = await config_service.save_system_config(config)
+                # 乐观锁保存：expected_version 为本次读取到的版本，读取后有其他写入时拒绝
+                success = await config_service.save_system_config(
+                    config, expected_version=config.version
+                )
                 if success:
                     # 审计日志（忽略异常）
                     try:
@@ -378,6 +393,11 @@ async def delete_data_source_config(
         )
     except HTTPException:
         raise
+    except ConfigVersionConflictError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="配置已被其他会话修改，请刷新后重试"
+        )
     except Exception as e:
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,

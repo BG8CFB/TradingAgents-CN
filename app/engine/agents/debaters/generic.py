@@ -21,7 +21,7 @@ from typing import Optional
 import logging
 
 from app.llm.core.types import Message, Role
-from app.engine.orchestrator.invoker import run_node_turn
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 from app.engine.agents.utils.agent_config import (
     build_stage3_report_path,
     load_agent_config,
@@ -154,8 +154,8 @@ def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, hor
             content = submission.content
 
             if not content.strip():
-                content = f"⚠️ {display}本轮未能生成有效内容（LLM 返回空响应）。"
-                logger.warning(f"🗣️ [{display}] LLM 返回空响应，使用占位文本")
+                content = f"⚠️ {display}本轮未能生成有效内容（{empty_response_reason(submission.stop_reason)}）。"
+                logger.warning(f"🗣️ [{display}] 空响应（stop_reason={submission.stop_reason or 'unknown'}），使用占位文本")
 
             # 清洗：去除一级标题（报告分节由派生视图统一生成）
             lines = content.strip().split("\n")
@@ -304,8 +304,8 @@ def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memor
             final_content = submission.content
 
             if not final_content.strip():
-                final_content = f"⚠️ {display}未能生成有效裁决报告（LLM 返回空响应）。"
-                logger.warning(f"⚖️ [{display}] LLM 返回空响应，使用占位文本")
+                final_content = f"⚠️ {display}未能生成有效裁决报告（{empty_response_reason(submission.stop_reason)}）。"
+                logger.warning(f"⚖️ [{display}] 空响应（stop_reason={submission.stop_reason or 'unknown'}），使用占位文本")
 
             _save_report_file(state, ticker, node.slug, company_name, final_content)
 

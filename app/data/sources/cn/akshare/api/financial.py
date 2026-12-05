@@ -9,8 +9,8 @@ import pandas as pd
 import pandas.errors
 
 from app.data.sources.base.exceptions import (
+    EmptyResultError,
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
 )
 from app.data.sources.base.mappers import map_network_exception
@@ -201,6 +201,7 @@ async def fetch_financial_data(
             ("cashflow", lambda: (wait_rate_limit(), ak.stock_cash_flow_sheet_by_report_em(symbol=code))[1]),
         ]
 
+        table_errors: list = []
         for name, fn in fetch_tasks:
             try:
                 df = await asyncio.to_thread(fn)
@@ -221,7 +222,8 @@ async def fetch_financial_data(
                 # TypeError 也按子表级异常处理：东财系报表接口（*_by_report_em）
                 # 在页面结构变化/网络被拒时 akshare 内部抛 'NoneType' object is
                 # not subscriptable；单表降级跳过，不影响 THS 摘要等其他子表
-                logger.debug(f"AKShare获取财务数据 {name} 格式异常: {e}")
+                logger.warning(f"AKShare获取财务数据 {name} 格式异常: {e}")
+                table_errors.append((name, e))
                 continue
             # 其他异常（网络/超时/未知）不在此处吞掉，让其上抛到外层异常分类器处理
 
@@ -235,9 +237,15 @@ async def fetch_financial_data(
         # 其他未知异常
         raise DataSourceUnavailableError("akshare", _DOMAIN, f"code={code}: {exc}")
 
-    # 所有子表均无数据 → 视为业务空结果
+    # 所有子表均无数据：存在被吞掉的子表异常时按故障上抛（无法排除
+    # 「全部因故障取不到」），干净的全空才是业务性空结果
     if not tables:
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 所有财务子表均无数据")
+        if table_errors:
+            name, err = table_errors[-1]
+            raise DataSourceUnavailableError(
+                "akshare", _DOMAIN, f"code={code} 所有财务子表失败 ({name}: {err})"
+            )
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 所有财务子表均无数据")
 
     row = _build_financial_row(code, tables)
     return pd.DataFrame([row])
@@ -305,7 +313,7 @@ async def fetch_financial_data_by_period(period: str) -> pd.DataFrame:
     按同期自算（与 tushare 路径口径一致），不取东财同比列。
 
     Raises:
-        DataNotFoundError: 该报告期两接口均无数据（未披露/停市）
+        EmptyResultError: 该报告期两接口均无数据（未披露/停市）
     """
     date_str = str(period).replace("-", "")
     report_period = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
@@ -331,7 +339,7 @@ async def fetch_financial_data_by_period(period: str) -> pd.DataFrame:
         raise DataSourceUnavailableError("akshare", _DOMAIN, f"period={period}: {exc}")
 
     if (yjbb is None or yjbb.empty) and (zcfz is None or zcfz.empty):
-        raise DataNotFoundError(
+        raise EmptyResultError(
             "akshare", _DOMAIN, f"报告期 {period} 业绩报表与资产负债表均无数据")
 
     yjbb = _rename_key_cols(yjbb, _YJBB_KEY_COLS)
@@ -358,7 +366,7 @@ async def fetch_financial_data_batch(periods: list) -> pd.DataFrame:
     for period in periods:
         try:
             df = await fetch_financial_data_by_period(period)
-        except DataNotFoundError:
+        except EmptyResultError:
             logger.warning(f"AKShare 报告期 {period} 无数据，跳过")
             continue
         frames.append(df)

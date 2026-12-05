@@ -13,8 +13,8 @@ from app.utils.ds_key_utils import get_datasource_api_key
 import pandas as pd
 
 from app.data.sources.base.exceptions import (
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import (
     is_empty_result,
@@ -53,7 +53,7 @@ async def fetch_financials(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: Alpha Vantage 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     api_key = get_datasource_api_key("alpha_vantage") or ""
@@ -100,7 +100,7 @@ async def fetch_financials(
 
     if is_empty_result(df):
         logger.warning(f"Alpha Vantage 返回空数据: {symbol} ({statement_type})")
-        raise DataNotFoundError("alpha_vantage", _DOMAIN, f"{symbol} ({statement_type}) 无数据")
+        raise EmptyResultError("alpha_vantage", _DOMAIN, f"{symbol} ({statement_type}) 无数据")
 
     logger.info(
         f"Alpha Vantage 获取成功 ({statement_type}): {symbol} {len(df) if df is not None else 0} 条"

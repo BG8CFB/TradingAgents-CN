@@ -6,8 +6,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -27,7 +27,7 @@ async def fetch_margin_trading(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -68,7 +68,7 @@ async def fetch_margin_trading(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"AKShare 融资融券返回空: symbol={symbol}")
-        raise DataNotFoundError("akshare", _DOMAIN, f"symbol={symbol} 无融资融券数据")
+        raise EmptyResultError("akshare", _DOMAIN, f"symbol={symbol} 无融资融券数据")
 
     # 深市 stock_margin_detail_szse 按日期返回全市场明细，需按代码过滤到目标个股
     if symbol.startswith("0") or symbol.startswith("3"):

@@ -107,8 +107,12 @@ async def _get_stock_name_async(stock_code: str) -> str:
 # 辅助：构建报告查询条件（支持 _id / analysis_id / task_id）
 # ---------------------------------------------------------------------------
 
-def _build_report_query(report_id: str) -> Dict[str, Any]:
-    """构建支持多种 ID 格式的查询条件。"""
+def _build_report_query(report_id: str, user_id: Optional[str]) -> Dict[str, Any]:
+    """构建支持多种 ID 格式（ObjectId / analysis_id / task_id）的查询条件。
+
+    user_id 非 None 时把归属过滤并入查询（默认拒绝：无主报告与他人的报告
+    都查不到，与任务接口同口径）；None 表示管理员直通。
+    """
     ors: List[Dict[str, Any]] = [
         {"analysis_id": report_id},
         {"task_id": report_id},
@@ -118,7 +122,10 @@ def _build_report_query(report_id: str) -> Dict[str, Any]:
     except Exception as e:
         logger.debug(f"ObjectId转换失败: {e}")
         pass
-    return {"$or": ors}
+    query: Dict[str, Any] = {"$or": ors}
+    if user_id is not None:
+        query["user_id"] = user_id
+    return query
 
 
 # ---------------------------------------------------------------------------
@@ -240,7 +247,8 @@ class ReportsService:
         filters: Optional[Dict[str, Any]] = None,
         page: int = 1,
         page_size: int = 20,
-        user_id: Optional[str] = None,
+        *,
+        user_id: Optional[str],
     ) -> Dict[str, Any]:
         """
         分页获取分析报告列表。
@@ -254,7 +262,8 @@ class ReportsService:
                 - stock_code: 股票代码精确筛选
             page: 页码（从 1 开始）
             page_size: 每页数量
-            user_id: 可选的用户 ID 筛选
+            user_id: 归属过滤（必填关键字参数）：非 None 时只返回该用户的报告，
+                None 为管理员直通。没有默认值，避免新调用方漏传变成全量可读。
 
         Returns:
             {"reports": [...], "total": int, "page": int, "page_size": int}
@@ -284,54 +293,71 @@ class ReportsService:
             "page_size": page_size,
         }
 
-    async def get_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    async def get_report(
+        self,
+        report_id: str,
+        *,
+        user_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
         """
         获取单个报告详情。
 
         支持通过 ObjectId / analysis_id / task_id 查找。
         若 analysis_reports 中未找到，则尝试从 analysis_tasks 中还原。
+        user_id 非 None 时归属过滤并入两级查询（默认拒绝），None 为管理员直通。
 
         Returns:
             格式化后的报告字典，或 None
         """
-        query = _build_report_query(report_id)
+        query = _build_report_query(report_id, user_id)
         doc = await self.db.analysis_reports.find_one(query)
 
         if doc:
             return await self._format_report_detail_from_reports_collection(doc)
 
         # 兜底：从 analysis_tasks 中还原
-        return await self._restore_report_from_tasks(report_id)
+        return await self._restore_report_from_tasks(report_id, user_id)
 
-    async def get_report_by_task_id(self, task_id: str) -> Optional[Dict[str, Any]]:
+    async def get_report_by_task_id(
+        self,
+        task_id: str,
+        *,
+        user_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
         """
         通过 task_id 查找报告。
         先在 analysis_reports 中查找，若找不到则在 analysis_tasks 中查找。
+        user_id 非 None 时归属过滤并入两级查询（默认拒绝），None 为管理员直通。
 
         Returns:
             格式化后的报告字典，或 None
         """
         # 先在 reports 集合中按 task_id 查找
-        doc = await self.db.analysis_reports.find_one({"task_id": task_id})
+        query: Dict[str, Any] = {"task_id": task_id}
+        if user_id is not None:
+            query["user_id"] = user_id
+        doc = await self.db.analysis_reports.find_one(query)
         if doc:
             return await self._format_report_detail_from_reports_collection(doc)
 
         # 兜底：从 tasks 集合中查找
-        return await self._restore_report_from_tasks(task_id)
+        return await self._restore_report_from_tasks(task_id, user_id)
 
     async def delete_report(
         self,
         report_id: str,
-        user_id: Optional[str] = None,
+        *,
+        user_id: Optional[str],
     ) -> bool:
         """
         删除报告。
-        若提供 user_id，可做所有权校验（当前实现为可选）。
+        user_id 非 None 时归属过滤并入删除条件：只能删除自己的报告，
+        他人 / 无主报告删除计数为 0（返回 False，路由层映射 404）。
 
         Returns:
             是否删除成功
         """
-        query = _build_report_query(report_id)
+        query = _build_report_query(report_id, user_id)
         result = await self.db.analysis_reports.delete_one(query)
         return result.deleted_count > 0
 
@@ -388,14 +414,20 @@ class ReportsService:
             "last_30_days": last_30_days,
         }
 
-    async def download_report(self, report_id: str) -> Optional[Dict[str, Any]]:
+    async def download_report(
+        self,
+        report_id: str,
+        *,
+        user_id: Optional[str],
+    ) -> Optional[Dict[str, Any]]:
         """
         获取报告完整数据用于下载。
+        user_id 非 None 时归属过滤并入查询（默认拒绝），None 为管理员直通。
 
         Returns:
             原始报告文档字典（ObjectId 已转为字符串），或 None
         """
-        query = _build_report_query(report_id)
+        query = _build_report_query(report_id, user_id)
         doc = await self.db.analysis_reports.find_one(query)
 
         if not doc:
@@ -414,12 +446,12 @@ class ReportsService:
     def _build_list_query(
         self,
         filters: Dict[str, Any],
-        user_id: Optional[str] = None,
+        user_id: Optional[str],
     ) -> Dict[str, Any]:
-        """根据筛选条件构建 MongoDB 查询。"""
+        """根据筛选条件构建 MongoDB 查询。user_id 非 None 时限定归属（管理员传 None 直通）。"""
         query: Dict[str, Any] = {}
 
-        if user_id:
+        if user_id is not None:
             query["user_id"] = user_id
 
         search_keyword = filters.get("search_keyword")
@@ -541,13 +573,20 @@ class ReportsService:
     async def _restore_report_from_tasks(
         self,
         report_id: str,
+        user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         从 analysis_tasks 集合中还原报告详情（兜底逻辑）。
         当 analysis_reports 中没有找到时使用。
+        user_id 非 None 时任务查询同样并入归属过滤（默认拒绝），None 为管理员直通。
         """
+        tasks_query: Dict[str, Any] = {
+            "$or": [{"task_id": report_id}, {"result.analysis_id": report_id}],
+        }
+        if user_id is not None:
+            tasks_query["user_id"] = user_id
         tasks_doc = await self.db.analysis_tasks.find_one(
-            {"$or": [{"task_id": report_id}, {"result.analysis_id": report_id}]},
+            tasks_query,
             {"result": 1, "task_id": 1, "stock_code": 1, "created_at": 1, "completed_at": 1}
         )
 

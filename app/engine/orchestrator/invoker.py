@@ -15,14 +15,48 @@ single_turn 节点 tools=[submit_report]、max_turns=2（生成 + 提交），
 替代「取最后一轮回复」的隐式报告截取。
 """
 
+from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from app.constants.llm_defaults import DEFAULT_CONTEXT_WINDOW, DEFAULT_MAX_TOKENS
 from app.engine.orchestrator.workflow.submission import Submission
 from app.llm.core.base import BaseLLMClient
 from app.llm.core.types import Message
-from app.llm.runner import run_conversation
+from app.llm.runner import RunResult, run_conversation
 from app.llm.tools.registry import ToolRegistry
+
+# 空响应占位的原因映射（用户可见，不含内部参数值；未识别的停止原因落兜底）
+_EMPTY_RESPONSE_REASONS = {
+    "max_turns": "工具调用轮数达到上限",
+    "max_tokens": "输出长度达到上限被截断",
+    "context_window_exceeded": "上下文长度超出模型上限",
+}
+
+
+def empty_response_reason(stop_reason: str) -> str:
+    """停止原因 → 空响应占位文案的原因描述。
+
+    各业务节点空响应降级时共用：占位文案必须反映真实停止原因
+    （轮数用尽 / 输出截断 / 超窗 / 模型未返回正文），不得一律写
+    「LLM 返回空响应」，也不得把内部配置数值写进用户可见正文。
+    """
+    return _EMPTY_RESPONSE_REASONS.get(stop_reason or "", "模型未返回正文内容")
+
+
+@dataclass
+class NodeTurnOutcome:
+    """run_node_turn 的返回：提交协议视图 + 会话停止原因。
+
+    content / fields / source 与 Submission 同名同义（调用方按属性访问，
+    无类型依赖）；stop_reason 透传 run_conversation 的停止原因
+    （max_turns / max_tokens / context_window_exceeded / end_turn …），
+    供空响应降级时区分真实原因。
+    """
+
+    content: str
+    fields: Dict[str, Any] = field(default_factory=dict)
+    source: str = ""
+    stop_reason: str = ""
 
 
 def _is_bundle(llm: object) -> bool:
@@ -45,6 +79,51 @@ def _bundle_params(llm: object):
             max_output_tokens=getattr(bundle, "max_tokens", None) or DEFAULT_MAX_TOKENS,
         )
     return bundle, primary, fallback, retries, compact_config
+
+
+async def _run_turn_core(
+    llm: object,
+    history: List[Message],
+    user_message: str,
+    *,
+    system: str,
+    task_id: str = "",
+    agent_key: str = "",
+    phase: str = "",
+    user_id: str = "",
+    event_sink: Optional[object] = None,
+    max_tokens: Optional[int] = None,
+    temperature: Optional[float] = None,
+    tools: Optional[List[Any]] = None,
+    max_turns: int = 1,
+) -> RunResult:
+    """单轮业务节点调用（经 run_conversation），返回完整会话结果。"""
+    bundle, primary, fallback, retries, compact_config = _bundle_params(llm)
+
+    eff_max_tokens = max_tokens or (bundle.max_tokens if bundle else None) or DEFAULT_MAX_TOKENS
+    eff_temperature = temperature if temperature is not None else (bundle.temperature if bundle else None)
+
+    return await run_conversation(
+        primary,
+        user_message,
+        system=system,
+        tools=tools if tools is not None else [],  # 必须显式置空，否则会注入默认 registry 工具
+        registry=ToolRegistry(),
+        max_turns=max_turns,
+        max_tokens=eff_max_tokens,
+        temperature=eff_temperature,
+        # 思考参数已随客户端实例化烙入（providers.build_client），此处不透传；
+        # fallback 备模型亦用自己的思考配置（切换即跟随，不串味）
+        fallback_client=fallback,
+        retry_times=retries,
+        compact_config=compact_config,
+        history=history,
+        task_id=task_id,
+        agent_key=agent_key,
+        phase=phase,
+        user_id=user_id,
+        event_sink=event_sink,
+    )
 
 
 async def run_agent_turn(
@@ -77,31 +156,20 @@ async def run_agent_turn(
     Returns:
         模型回复文本（空响应返回空串，由调用方按 H-2 语义降级）
     """
-    bundle, primary, fallback, retries, compact_config = _bundle_params(llm)
-
-    eff_max_tokens = max_tokens or (bundle.max_tokens if bundle else None) or DEFAULT_MAX_TOKENS
-    eff_temperature = temperature if temperature is not None else (bundle.temperature if bundle else None)
-
-    result = await run_conversation(
-        primary,
+    result = await _run_turn_core(
+        llm,
+        history,
         user_message,
         system=system,
-        tools=tools if tools is not None else [],  # 必须显式置空，否则会注入默认 registry 工具
-        registry=ToolRegistry(),
-        max_turns=max_turns,
-        max_tokens=eff_max_tokens,
-        temperature=eff_temperature,
-        # 思考参数已随客户端实例化烙入（providers.build_client），此处不透传；
-        # fallback 备模型亦用自己的思考配置（切换即跟随，不串味）
-        fallback_client=fallback,
-        retry_times=retries,
-        compact_config=compact_config,
-        history=history,
         task_id=task_id,
         agent_key=agent_key,
         phase=phase,
         user_id=user_id,
         event_sink=event_sink,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        tools=tools,
+        max_turns=max_turns,
     )
     return result.final_text or ""
 
@@ -122,7 +190,7 @@ async def run_node_turn(
     event_sink: Optional[object] = None,
     display_name: str = "",
     fallback_fields: Optional[Dict[str, Any]] = None,
-) -> Submission:
+) -> NodeTurnOutcome:
     """业务节点调用 + submit_report 提交协议（P3 §4.6b，替代「取最后一轮回复」）。
 
     装配 tools=[submit_report]、max_turns=2（生成 + 提交）；工具 handler 即时
@@ -136,7 +204,8 @@ async def run_node_turn(
         fallback_fields: 降级时的结构化字段回退（调用方文本解析结果）
 
     Returns:
-        Submission（content / fields / source；content 空串由调用方按 H-2 降级）
+        NodeTurnOutcome（content / fields / source 与 Submission 同义；
+        stop_reason 供空响应降级区分真实停止原因，见 empty_response_reason）
     """
     from app.engine.orchestrator.workflow.submission import (
         SubmissionBox,
@@ -155,7 +224,7 @@ async def run_node_turn(
         phase=phase,
         display_name=display_name,
     )
-    final_text = await run_agent_turn(
+    result = await _run_turn_core(
         llm,
         history,
         user_message,
@@ -168,4 +237,12 @@ async def run_node_turn(
         tools=[submit_tool],
         max_turns=2,
     )
-    return finalize_submission(box, final_text=final_text, fallback_fields=fallback_fields)
+    submission: Submission = finalize_submission(
+        box, final_text=result.final_text, fallback_fields=fallback_fields
+    )
+    return NodeTurnOutcome(
+        content=submission.content,
+        fields=submission.fields,
+        source=submission.source,
+        stop_reason=result.stop_reason,
+    )

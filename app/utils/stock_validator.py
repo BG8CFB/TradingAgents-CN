@@ -16,6 +16,11 @@ import logging
 
 logger = logging.getLogger('stock_validator')
 
+# A 股代码的 2 位前缀白名单：覆盖全部 A 股板块（含北交所 920 段），A 股分析暂不
+# 支持 ETF / 基金（5 开头）。与前端 frontend/src/utils/stockValidator.ts 的
+# A_SHARE_PREFIXES 是同一份口径，增删时两边同步（tests/utils/test_stock_validator.py 钉住）
+A_SHARE_PREFIXES = ("60", "68", "00", "30", "43", "83", "87", "92")
+
 
 # ── 新架构同步辅助函数 ──────────────────────────────────────────────
 
@@ -176,6 +181,14 @@ class StockDataPreparer:
                     market_type="A股",
                     error_message="A股代码格式错误，应为6位数字",
                     suggestion="请输入6位数字的A股代码，如：000001、600519"
+                )
+            if not stock_code.startswith(A_SHARE_PREFIXES):
+                return StockDataPreparationResult(
+                    is_valid=False,
+                    stock_code=stock_code,
+                    market_type="A股",
+                    error_message="A股代码前缀不正确",
+                    suggestion=f"支持：{'/'.join(A_SHARE_PREFIXES)}开头；暂不支持ETF/基金等5开头代码"
                 )
         elif market_type == "港股":
             stock_code_upper = stock_code.upper()

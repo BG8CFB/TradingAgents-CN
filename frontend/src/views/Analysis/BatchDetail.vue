@@ -377,7 +377,9 @@ async function downloadOne(task: BatchTask) {
     ElMessage.success(`已下载 ${symbolText(task)} 的分析报告`)
   } catch (err: unknown) {
     console.error('下载报告出错:', err)
-    ElMessage.error(`下载报告失败: ${symbolText(task)}`)
+    // reportsApi.download 已把后端返回的文案（如缺少哪个导出依赖）解析进 err.message
+    const reason = err instanceof Error ? err.message : '未知错误'
+    ElMessage.error(`下载报告失败: ${symbolText(task)}（${reason}）`)
   }
 }
 

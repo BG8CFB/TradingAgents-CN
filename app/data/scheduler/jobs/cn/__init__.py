@@ -1,47 +1,79 @@
 """A 股调度任务注册。"""
 
 import logging
+import os
+from typing import Optional
+
+import yaml
 
 from app.data.scheduler.jobs.base.compute_job import ComputeJob
 from app.data.scheduler.jobs.base.sync_job import BaseSyncJob
 
 logger = logging.getLogger(__name__)
 
+# 调度时间表的单一事实源是同目录 schedule.yaml（SchedulerEngine 从它注册
+# cron 与 depends_on）。Job 类的 get_cron/get_timezone 委托该文件读取，
+# 避免在 Python 里再维护一份时刻表而产生漂移。
+_SCHEDULE_PATH = os.path.join(os.path.dirname(__file__), "schedule.yaml")
+_schedule_cache: dict = {}
+
+
+def _schedule_conf(domain: str) -> dict:
+    """读取 schedule.yaml 中某域的配置（进程内缓存一次）。"""
+    if not _schedule_cache:
+        with open(_SCHEDULE_PATH, "r", encoding="utf-8") as f:
+            _schedule_cache.update(yaml.safe_load(f) or {})
+    return _schedule_cache.get(domain) or {}
+
+
+def _cron_from_schedule(domain: str) -> str:
+    conf = _schedule_conf(domain)
+    if "cron" not in conf:
+        raise KeyError(
+            f"schedule.yaml 未配置 {domain} 的 cron；定时排程以 schedule.yaml 为"
+            "单一事实源，新域须先在 yaml 登记"
+        )
+    return conf["cron"]
+
+
+def _tz_from_schedule(domain: str) -> str:
+    return _schedule_conf(domain).get("timezone", "Asia/Shanghai")
+
 
 class CNTradeCalendarJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "trade_calendar")
     def get_cron(self) -> str:
-        return "0 0 * * *"
+        return _cron_from_schedule("trade_calendar")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("trade_calendar")
 
 
 class CNBasicInfoJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "basic_info")
     def get_cron(self) -> str:
-        return "0 9 * * *"
+        return _cron_from_schedule("basic_info")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("basic_info")
 
 
 class CNDailyQuotesJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "daily_quotes")
     def get_cron(self) -> str:
-        return "15 16 * * 1-5"
+        return _cron_from_schedule("daily_quotes")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("daily_quotes")
 
 
 class CNDailyIndicatorsJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "daily_indicators")
     def get_cron(self) -> str:
-        return "45 16 * * 1-5"
+        return _cron_from_schedule("daily_indicators")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("daily_indicators")
 
 
 class CNIndexQuotesJob(BaseSyncJob):
@@ -49,9 +81,9 @@ class CNIndexQuotesJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "index_quotes")
     def get_cron(self) -> str:
-        return "25 16 * * 1-5"
+        return _cron_from_schedule("index_quotes")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("index_quotes")
     async def _get_symbols(self) -> list:
         from app.data.core.index_universe import get_index_symbols
 
@@ -62,45 +94,46 @@ class CNAdjFactorsJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "adj_factors")
     def get_cron(self) -> str:
-        return "0 17 * * 1-5"
+        return _cron_from_schedule("adj_factors")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("adj_factors")
 
 
 class CNFinancialDataJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "financial_data")
     def get_cron(self) -> str:
-        return "0 20 * * *"
+        return _cron_from_schedule("financial_data")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("financial_data")
 
 
 class CNMarketQuotesJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "market_quotes")
     def get_cron(self) -> str:
-        return "5 15 * * 1-5"
+        return _cron_from_schedule("market_quotes")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("market_quotes")
 
 
 class CNNewsJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "news")
     def get_cron(self) -> str:
-        return "0 */2 * * *"
+        return _cron_from_schedule("news")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("news")
 
 
 class CNIntradayQuotesJob(BaseSyncJob):
-    """分钟级行情同步 — 仅同步热门标的或按需触发。"""
+    """分钟级行情同步 — 仅同步热门标的或按需触发（不排定时）。"""
     def __init__(self):
         super().__init__("CN", "intraday_quotes")
         self.force_sync = True
     def get_cron(self) -> str:
-        return "*/30 9-14 * * 1-5"
+        # 该域按需手动触发，schedule.yaml 不登记（登记即会被引擎排定时）
+        raise NotImplementedError("intraday_quotes 不排定时，仅按需触发")
     def get_timezone(self) -> str:
         return "Asia/Shanghai"
 
@@ -109,36 +142,56 @@ class CNMoneyFlowJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "money_flow")
     def get_cron(self) -> str:
-        return "30 16 * * 1-5"
+        return _cron_from_schedule("money_flow")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("money_flow")
 
 
 class CNMarginTradingJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "margin_trading")
     def get_cron(self) -> str:
-        return "0 17 * * 1-5"
+        return _cron_from_schedule("margin_trading")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("margin_trading")
 
 
 class CNDragonTigerJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "dragon_tiger")
     def get_cron(self) -> str:
-        return "0 18 * * 1-5"
+        return _cron_from_schedule("dragon_tiger")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("dragon_tiger")
 
 
 class CNBlockTradeJob(BaseSyncJob):
     def __init__(self):
         super().__init__("CN", "block_trade")
     def get_cron(self) -> str:
-        return "30 18 * * 1-5"
+        return _cron_from_schedule("block_trade")
     def get_timezone(self) -> str:
-        return "Asia/Shanghai"
+        return _tz_from_schedule("block_trade")
+
+
+def _backfill_alert(backfill) -> Optional[dict]:
+    """因子补算结果 → 告警明细；无需告警返回 None。
+
+    引擎契约：backfill 含 status（ok/partial/failed）与 failed（补算失败
+    日期列表）。status != "ok" 或 failed 非空时调度侧必须让失败可见，
+    不能把任务记成完全成功。
+    """
+    if not isinstance(backfill, dict):
+        return None
+    failed = backfill.get("failed") or []
+    status = backfill.get("status")
+    if status == "ok" and not failed:
+        return None
+    return {
+        "backfill_status": status or ("failed" if failed else "unknown"),
+        "backfill_failed": list(failed),
+        "backfill_missing": list(backfill.get("missing") or []),
+    }
 
 
 class CNFactorScoreJob(ComputeJob):
@@ -153,10 +206,24 @@ class CNFactorScoreJob(ComputeJob):
         result = await engine.compute_and_store("CN")
         # 补算缺口交易日：引擎只算「最新单日」，若某交易日跑批时当日行情尚未入库，
         # 那天会被永久跳过（下次跑直接算更新的日期）→ 这里检测并补算回来。
+        # 补算失败不阻断当日批算（当日分已入库），但必须在监控/事件里可见。
         try:
             result["backfill"] = await engine.backfill_missing("CN")
         except Exception as e:  # noqa: BLE001 - 补算失败不阻断当日批算
-            logger.warning("因子分缺口补算失败: %s", e)
+            logger.warning("因子分缺口补算失败: %s", e, exc_info=True)
+            result["backfill"] = {"status": "failed", "error": str(e)}
+        alert = _backfill_alert(result.get("backfill"))
+        if alert is not None:
+            logger.warning("因子分补算未完全成功: %s", alert)
+            from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
+
+            await MetadataRepo().insert_event({
+                "event_type": "SYNC_PARTIAL",
+                "market": self.market,
+                "domain": self.domain,
+                **alert,
+            })
+            result.update(alert)
         return result
 
 

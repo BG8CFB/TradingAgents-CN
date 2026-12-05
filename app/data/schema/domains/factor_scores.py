@@ -3,6 +3,15 @@
 主键：(symbol, trade_date)。中立字段，无数据源方言。
 因子字段由 app/data/factors/engine.py 批量计算写入；可选域缺失/数据不足时
 对应因子置 None，不缺行。历史按日保留（为未来回测留数据基础）。
+
+时点正确性说明（回测消费前必读）：
+- 估值 / 动量 / 趋势 / 量能 / 资金因子的历史行按「该 trade_date 时点」计算
+  （窗口上界收到当日，不带未来数据）；
+- 质量因子的历史行按「公告日期 ≤ 该 trade_date 的最新报告期」取数；
+  存量 financial_data 行多无 announce_date，这类行无条件参与取数——
+  即质量因子对无公告日的数据不是严格时点正确的；
+- name / industry 及 ST 过滤来自 basic_info **当前快照**（非历史时点），
+  历史行上「是否 ST / 所属行业」是当前状态，回测 时须自行校验口径。
 """
 
 from dataclasses import dataclass

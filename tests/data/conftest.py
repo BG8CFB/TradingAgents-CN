@@ -221,11 +221,18 @@ def _factor_trade_dates(n: int, end) -> list:
     return sorted(f"{x:%Y-%m-%d}" for x in days)
 
 
+def _per_day(val, n: int) -> list:
+    """标量展开为全长序列；已是 list 则原样返回（按日取值的种子用）。"""
+    return val if isinstance(val, list) else [val] * n
+
+
 async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
-    """按配置向 5 个标准域种股票种子数据（字段名对齐 schema 中立口径）。
+    """按配置向标准域种股票种子数据（字段名对齐 schema 中立口径）。
 
     symbols_cfg: {symbol: {name, industry, close[130], turnover[130],
-    volume, amount, pe, pb, dv, vr, inflow, np_prev, np_cur, roe, gm, dr}}
+    volume, amount, pe, pb, dv, vr（标量或按日 list）, adj_factor（可选，
+    按日 list，None 表示该日不写行=因子缺失）, inflow, np_prev, np_cur,
+    roe, gm, dr}}
     """
     from app.data.storage.mongo.collections import get_collection_name
 
@@ -234,6 +241,7 @@ async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
     b_coll = db[get_collection_name("basic_info", "CN")]
     m_coll = db[get_collection_name("money_flow", "CN")]
     f_coll = db[get_collection_name("financial_data", "CN")]
+    a_coll = db[get_collection_name("adj_factors", "CN")]
 
     for sym, cfg in symbols_cfg.items():
         await b_coll.update_one(
@@ -241,8 +249,7 @@ async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
                 "symbol": sym, "market": "CN", "name": cfg["name"],
                 "industry": cfg["industry"], "data_source": "test",
             }}, upsert=True)
-        vol = cfg["volume"] if isinstance(cfg["volume"], list) \
-            else [cfg["volume"]] * len(dates)
+        vol = _per_day(cfg["volume"], len(dates))
         q_docs = [{
             "symbol": sym, "trade_date": d, "period": "daily",
             "close": c, "volume": v, "amount": cfg["amount"],
@@ -251,24 +258,44 @@ async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
         } for d, c, v, t in zip(dates[-120:], cfg["close"][-120:],
                                 vol[-120:], cfg["turnover"][-120:])]
         await q_coll.insert_many(q_docs)
-        # indicators 覆盖全部唯一交易日（估值分位窗口数据驱动，不足 500 不影响）
+        # indicators 覆盖全部唯一交易日（估值分位窗口数据驱动，不足 500 不影响）；
+        # pe/pb/dv/vr 支持按日 list（时点正确性用例需要非常量序列）
         i_docs = [{
-            "symbol": sym, "trade_date": d, "pe_ttm": cfg["pe"], "pb": cfg["pb"],
-            "dividend_yield": cfg["dv"], "volume_ratio": cfg["vr"],
+            "symbol": sym, "trade_date": d, "pe_ttm": p, "pb": pb,
+            "dividend_yield": dv, "volume_ratio": vr,
             "data_source": "test",
-        } for d in dates]
+        } for d, p, pb, dv, vr in zip(
+            dates, _per_day(cfg["pe"], len(dates)),
+            _per_day(cfg["pb"], len(dates)),
+            _per_day(cfg["dv"], len(dates)),
+            _per_day(cfg["vr"], len(dates)))]
         await i_coll.insert_many(i_docs)
+        adjf = cfg.get("adj_factor")
+        if adjf is not None:
+            for d, f in zip(dates[-120:], _per_day(adjf, len(dates))[-120:]):
+                if f is None:
+                    continue  # 该日不写行，模拟复权因子缺失
+                await a_coll.update_one(
+                    {"symbol": sym, "trade_date": d},
+                    {"$set": {"symbol": sym, "trade_date": d,
+                              "adj_factor": f, "data_source": "test"}},
+                    upsert=True)
         for d in dates[-5:]:
             await m_coll.insert_one({
                 "symbol": sym, "trade_date": d,
                 "main_net_inflow": cfg["inflow"], "data_source": "test",
             })
-        for rp, np_ in [("2025-06-30", cfg["np_prev"]), ("2026-06-30", cfg["np_cur"])]:
+        # announce_date 早于种子日期末尾（2026-09-11）：按最新日计算时两期均已公告
+        for rp, np_, ann in [
+            ("2025-06-30", cfg["np_prev"], "2025-08-30"),
+            ("2026-06-30", cfg["np_cur"], "2026-08-30"),
+        ]:
             await f_coll.update_one(
                 {"symbol": sym, "report_period": rp},
                 {"$set": {
                     "symbol": sym, "report_period": rp,
                     "statement_type": "indicator",
+                    "announce_date": ann,
                     "net_profit": np_, "roe": cfg["roe"],
                     "gross_margin": cfg["gm"], "debt_ratio": cfg["dr"],
                     "data_source": "test",
@@ -276,10 +303,11 @@ async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
 
 
 async def _cleanup_factor_seeds(db, symbols):
-    """清理因子种子涉及的 6 个域中该批 symbol 的数据。"""
+    """清理因子种子涉及的 7 个域中该批 symbol 的数据。"""
     from app.data.storage.mongo.collections import get_collection_name
     for domain in ("daily_quotes", "daily_indicators", "basic_info",
-                   "money_flow", "financial_data", "factor_scores"):
+                   "money_flow", "financial_data", "adj_factors",
+                   "factor_scores"):
         await db[get_collection_name(domain, "CN")].delete_many(
             {"symbol": {"$in": list(symbols)}})
 

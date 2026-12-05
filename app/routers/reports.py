@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/reports", tags=["Reports"])
 
+
+def _owner_filter(user: dict) -> Optional[str]:
+    """报告归属口径（与任务接口一致）：管理员不限归属，普通用户仅自己的报告。"""
+    return None if user.get("is_admin") else str(user["id"])
+
 class ReportFilter(BaseModel):
     """报告筛选参数"""
     search_keyword: Optional[str] = None
@@ -62,7 +67,7 @@ async def get_reports_list(
             filters=filters,
             page=page,
             page_size=page_size,
-            user_id=user["id"],
+            user_id=_owner_filter(user),
         )
 
         logger.info(f"查询完成: 总数={result['total']}, 返回={len(result['reports'])}")
@@ -87,14 +92,10 @@ async def get_report_detail(
         logger.info(f"获取报告详情: {report_id}")
 
         service = get_reports_service()
-        report = await service.get_report(report_id)
+        report = await service.get_report(report_id, user_id=_owner_filter(user))
 
         if not report:
             raise HTTPException(status_code=404, detail="报告不存在")
-
-        report_user_id = str(report.get("user_id", ""))
-        if report_user_id and str(user.get("id", "")) != report_user_id:
-            raise HTTPException(status_code=403, detail="无权访问该报告")
 
         return {
             "success": True,
@@ -118,7 +119,7 @@ async def delete_report(
         logger.info(f"删除报告: {report_id}")
 
         service = get_reports_service()
-        deleted = await service.delete_report(report_id, user_id=user["id"])
+        deleted = await service.delete_report(report_id, user_id=_owner_filter(user))
 
         if not deleted:
             raise HTTPException(status_code=404, detail="报告不存在")
@@ -147,21 +148,18 @@ async def download_report(
     支持的格式:
     - markdown: Markdown 格式（默认）
     - json: JSON 格式（包含完整数据）
-    - docx: Word 文档格式（需要 pandoc）
-    - pdf: PDF 格式（需要 pandoc 和 PDF 引擎）
+    - docx: Word 文档格式（需要系统安装 pandoc 二进制）
+    - pdf: PDF 格式（Markdown→HTML→pdfkit/wkhtmltopdf 链路，需要系统安装
+      wkhtmltopdf，不依赖 pandoc）
     """
     try:
         logger.info(f"下载报告: {report_id}, 格式: {format}")
 
         service = get_reports_service()
-        doc = await service.download_report(report_id)
+        doc = await service.download_report(report_id, user_id=_owner_filter(user))
 
         if not doc:
             raise HTTPException(status_code=404, detail="报告不存在")
-
-        report_user_id = str(doc.get("user_id", ""))
-        if report_user_id and str(user.get("id", "")) != report_user_id:
-            raise HTTPException(status_code=403, detail="无权访问该报告")
 
         stock_symbol = doc.get("stock_symbol", "unknown")
         analysis_date = doc.get("analysis_date", format_date_short(now_config_tz()))
@@ -224,13 +222,14 @@ async def download_report(
             # Word 文档格式下载
             from app.utils.report_exporter import report_exporter
 
-            if not report_exporter.pandoc_available:
+            missing = report_exporter.docx_missing_dependencies()
+            if missing:
                 raise HTTPException(
                     status_code=400,
                     detail=(
-                        "Word 导出功能不可用：未检测到 pandoc 二进制。"
-                        "请在系统层安装：sudo apt install pandoc"
-                        "（pypandoc 只是调用壳，pip 安装它无效）"
+                        f"Word 导出功能不可用：缺少 {' 与 '.join(missing)}。"
+                        "系统工具请在运行后端的环境安装（容器部署时需加入镜像）；"
+                        "pypandoc 只是调用壳，pip 安装它不能替代 pandoc 二进制。"
                     ),
                 )
 
@@ -253,23 +252,17 @@ async def download_report(
                 raise HTTPException(status_code=500, detail=safe_error_message(e, "Word 文档生成失败"))
 
         elif format == "pdf":
-            # PDF 格式下载
+            # PDF 格式下载（链路：markdown→HTML→pdfkit/wkhtmltopdf，全程不用 pandoc，
+            # 能力检查只看真实依赖，避免有 wkhtmltopdf 的环境被误拒）
             from app.utils.report_exporter import report_exporter
 
-            missing = [
-                name
-                for name, ok in (
-                    ("pandoc", report_exporter.pandoc_available),
-                    ("wkhtmltopdf", report_exporter.pdfkit_available),
-                )
-                if not ok
-            ]
+            missing = report_exporter.pdf_missing_dependencies()
             if missing:
                 raise HTTPException(
                     status_code=400,
                     detail=(
                         f"PDF 导出功能不可用：缺少 {' 与 '.join(missing)}。"
-                        "请在系统层安装：sudo apt install pandoc wkhtmltopdf"
+                        "系统工具请在运行后端的环境安装（容器部署时需加入镜像）。"
                     ),
                 )
 

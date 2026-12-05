@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -31,7 +31,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
         网络/超时异常（可重试）。
     DataFormatError
         AKShare 返回结构异常（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -58,7 +58,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning("akshare_hk 股票列表返回空数据")
-        raise DataNotFoundError("akshare_hk", _DOMAIN, "港股列表无数据")
+        raise EmptyResultError("akshare_hk", _DOMAIN, "港股列表无数据")
 
     logger.info(f"akshare_hk 获取股票列表: {len(df)} 只")
     return df

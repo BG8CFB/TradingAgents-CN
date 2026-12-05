@@ -8,8 +8,8 @@ from typing import Optional
 import pandas as pd
 
 from app.data.sources.base.exceptions import (
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import (
     map_network_exception,
@@ -41,7 +41,7 @@ async def fetch_corporate_actions(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: yfinance 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -92,7 +92,7 @@ async def fetch_corporate_actions(
 
     if not records:
         logger.warning(f"yfinance 返回空数据: {symbol} 公司行为")
-        raise DataNotFoundError("yfinance", _DOMAIN, f"{symbol} 无公司行为数据")
+        raise EmptyResultError("yfinance", _DOMAIN, f"{symbol} 无公司行为数据")
 
     df = pd.DataFrame(records)
     logger.info(f"yfinance 获取成功: {symbol} {len(df)} 条")

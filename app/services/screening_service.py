@@ -1,4 +1,3 @@
-# data-access-exempt: 直接实例化 Reader；待改走 DataInterface 后移除
 """
 传统筛选服务（内部实现，请勿直接调用）
 
@@ -16,8 +15,8 @@ import pandas as pd
 # 统一指标库
 from app.utils.indicators import IndicatorSpec, compute_many
 # 统一多数据源DF接口（按优先级降级）
+from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
-from app.data.core.reader import Reader
 
 
 from app.services.screening.eval_utils import (
@@ -101,24 +100,20 @@ class ScreeningService:
         need_base = any(f in BASE_FIELDS for f in all_needed) or need_tech
         need_fund = any(f in FUND_FIELDS for f in all_needed)
 
-        # 在循环外获取读取器
-        reader = Reader() if need_base else None
-
         for code in symbols:
             try:
                 dfc = None
                 last = None
 
-                # 如需要基础行情/技术指标才取K线
+                # 如需要基础行情/技术指标才取K线（带复权价，经 DataInterface）
                 if need_base:
                     from app.core.async_utils import run_async
-                    raw_records = run_async(
-                        reader.get_data("CN", code, "daily_quotes", start_date=start_s, end_date=end_s)
+                    rows = run_async(
+                        read_daily_quotes_adjusted("CN", code, start_date=start_s, end_date=end_s)
                     )
-                    raw_data = raw_records[0] if raw_records else None
-                    if not raw_data:
+                    if not rows:
                         continue
-                    df = pd.DataFrame(raw_data) if isinstance(raw_data, list) else pd.DataFrame([raw_data])
+                    df = pd.DataFrame(rows)
                     if df.empty:
                         continue
                     # 统一列为小写
@@ -126,9 +121,27 @@ class ScreeningService:
                         "Open": "open", "High": "high", "Low": "low", "Close": "close",
                         "Volume": "vol", "Amount": "amount"
                     }).copy()
-                    # 计算派生：pct_chg
-                    if "close" in dfu.columns:
-                        dfu["pct_chg"] = dfu["close"].pct_change() * 100.0
+                    # 派生 pct_chg 用复权价（跨除权日的不复权价差是分红送股造成的
+                    # 假跳空）；库里已有 pct_chg（交易所口径，除权日按除权参考价）
+                    # 时保留库值，只补缺失行，保证条件引用 pct_chg 拿到正确口径
+                    derived_pct = (
+                        dfu["close_adj"].pct_change() * 100.0
+                        if "close_adj" in dfu.columns
+                        else dfu["close"].pct_change() * 100.0
+                    )
+                    if "pct_chg" in dfu.columns:
+                        dfu["pct_chg"] = dfu["pct_chg"].where(dfu["pct_chg"].notna(), derived_pct)
+                    else:
+                        dfu["pct_chg"] = derived_pct
+
+                    # 技术指标在前复权价序列上计算：各日复权价除以最后一日因子，
+                    # 最后一行价格等于不复权原值——普通比较条件只取最后一行，
+                    # 价格区间类条件继续命中原值；交叉类条件拿到无假跳空的序列
+                    if need_tech and "adj_factor" in dfu.columns:
+                        last_factor = float(dfu["adj_factor"].iloc[-1])
+                        if last_factor and last_factor != 1.0:
+                            for col in ("open", "high", "low", "close"):
+                                dfu[col] = dfu[f"{col}_adj"] / last_factor
 
                     # 仅在需要技术指标时计算
                     if need_tech:

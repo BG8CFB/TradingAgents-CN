@@ -4,10 +4,10 @@ import logging
 from typing import Optional, List
 
 from fastapi import APIRouter, Query, Depends
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from app.core.response import ok, fail
-from app.data.core.interface import DataInterface
+from app.data.core.interface import HISTORY_DAYS_MAX_DAYS, DataInterface
 from app.routers.auth_db import get_current_user, require_admin
 
 logger = logging.getLogger(__name__)
@@ -25,8 +25,14 @@ _VALID_SYNC_DOMAINS = [
 class RefreshRequest(BaseModel):
     domains: Optional[List[str]] = None
     force: bool = False
-    # 显式历史深度（天）：前端「历史数据天数」由此真正生效；None=纯增量（旧行为）
-    history_days: Optional[int] = None
+    # 期望历史深度（自然日）：库内已有 ≥ N 天历史则纯增量，不足才把起点拉到
+    # N 天前补齐；None=纯增量。非法值（0 / 负数 / 超过上限）由 pydantic 返回 422。
+    # 上限与刷新服务的夹取用的是同一个常量；分钟线、新闻另有更严的按域上限，
+    # 超出时不报错，由刷新服务按上限执行
+    history_days: Optional[int] = Field(
+        None, ge=1, le=HISTORY_DAYS_MAX_DAYS,
+        description=f"期望历史深度（自然日），1-{HISTORY_DAYS_MAX_DAYS}",
+    )
 
 
 class SyncTriggerRequest(BaseModel):

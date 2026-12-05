@@ -42,6 +42,18 @@ _TASK_STATUS_MESSAGES: Dict[str, str] = {
 }
 
 
+def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
+    """analysis_tasks 的单任务查询条件：user_id 为 None（管理员）不过滤，否则严格等值。
+
+    归属缺失的存量任务（没有 user_id 字段或为空）对普通用户默认拒绝，与报告
+    接口同口径；此类任务只有管理员能读到。
+    """
+    filter_doc: Dict[str, Any] = {"task_id": task_id}
+    if user_id is not None:
+        filter_doc["user_id"] = user_id
+    return filter_doc
+
+
 class TasksMixin:
     """任务 CRUD/查询/统计/搜索与结果回退 mixin。"""
 
@@ -498,27 +510,22 @@ class TasksMixin:
         # 1) 先走现有的 get_task_status（内存 + Redis 进度）
         result = await self.get_task_status(task_id)
         if result:
-            # 内存命中后仍要校验所有权：admin (user_id=None) 直通；普通用户需匹配
+            # 内存命中后仍要校验所有权：admin (user_id=None) 直通；普通用户严格匹配，
+            # 归属缺失的任务默认拒绝（与库内查询同口径）
             if user_id is None:
                 return result, {}
             owner = result.get("user_id")
-            if owner is None or owner == user_id:
+            if owner is not None and owner == user_id:
                 return result, {}
             logger.warning(f"⚠️ 用户 {user_id} 越权访问任务状态 task_id={task_id} (owner={owner})")
             return None, {}
 
         # 2) 从 analysis_tasks 集合查找（带 user_id 过滤）
-        # 老数据兼容：早期记录可能不含 user_id 字段，用 $or 兜底放行无主任务
         try:
             db = get_mongo_db()
-            filter_doc: Dict[str, Any] = {"task_id": task_id}
-            if user_id is not None:
-                filter_doc["$or"] = [
-                    {"user_id": user_id},
-                    {"user_id": {"$exists": False}},
-                    {"user_id": None},
-                ]
-            task_result = await db.analysis_tasks.find_one(filter_doc)
+            task_result = await db.analysis_tasks.find_one(
+                _task_owner_filter(task_id, user_id)
+            )
         except Exception as e:
             logger.warning(f"⚠️ get_task_with_status_fallback 查询 analysis_tasks 失败: {e}")
             task_result = None
@@ -608,15 +615,9 @@ class TasksMixin:
         if not record and status_info.get("source") != "mongodb_reports":
             try:
                 db = get_mongo_db()
-                filter_doc: Dict[str, Any] = {"task_id": task_id}
-                if user_id is not None:
-                    # 老数据兼容：与 get_task_with_status_fallback 保持一致
-                    filter_doc["$or"] = [
-                        {"user_id": user_id},
-                        {"user_id": {"$exists": False}},
-                        {"user_id": None},
-                    ]
-                record = await db.analysis_tasks.find_one(filter_doc) or {}
+                record = await db.analysis_tasks.find_one(
+                    _task_owner_filter(task_id, user_id)
+                ) or {}
             except Exception as e:
                 logger.warning(f"⚠️ get_task_overview 查询 analysis_tasks 失败: {e}")
                 record = {}
@@ -687,18 +688,11 @@ class TasksMixin:
             }
             return result_data
 
-        # 2) 从 analysis_tasks.result 兜底（同样带 user_id 过滤 + 老数据兼容）
+        # 2) 从 analysis_tasks.result 兜底（同样带 user_id 过滤）
         try:
             db = get_mongo_db()
-            fallback_filter: Dict[str, Any] = {"task_id": task_id}
-            if user_id is not None:
-                fallback_filter["$or"] = [
-                    {"user_id": user_id},
-                    {"user_id": {"$exists": False}},
-                    {"user_id": None},
-                ]
             tasks_doc = await db.analysis_tasks.find_one(
-                fallback_filter,
+                _task_owner_filter(task_id, user_id),
                 {
                     "result": 1,
                     "symbol": 1,

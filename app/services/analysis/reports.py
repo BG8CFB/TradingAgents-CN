@@ -114,14 +114,19 @@ class ReportsMixin:
 
         return reports
 
-    async def _save_analysis_results_complete(self, task_id: str, result: Dict[str, Any]):
-        """完整的分析结果保存"""
+    async def _save_analysis_results_complete(
+        self,
+        task_id: str,
+        user_id: Optional[str],
+        result: Dict[str, Any],
+    ):
+        """完整的分析结果保存。user_id 为任务发起者，直接透传给报告归属。"""
         try:
             stock_symbol = result.get("stock_symbol") or result.get("stock_code", "UNKNOWN")
             # 1. 保存到本地
             await self._save_modular_reports_to_data_dir(result, stock_symbol)
             # 2. 保存到数据库 (Web Style)
-            await self._save_analysis_result_web_style(task_id, result)
+            await self._save_analysis_result_web_style(task_id, user_id, result)
         except Exception as e:
             logger.error(f"❌ 保存结果失败: {e}", exc_info=True)
 
@@ -250,8 +255,13 @@ class ReportsMixin:
             logger.error(f"❌ 保存分模块报告失败: {e}", exc_info=True)
             return {}
 
-    async def _save_analysis_result_web_style(self, task_id: str, result: Dict[str, Any]):
-        """保存分析结果 (Web Style)"""
+    async def _save_analysis_result_web_style(
+        self,
+        task_id: str,
+        user_id: Optional[str],
+        result: Dict[str, Any],
+    ):
+        """保存分析结果 (Web Style)。user_id 为报告归属（任务发起者，管理员发起时为 None）"""
         try:
             db = get_mongo_db()
             stock_symbol = result.get("stock_symbol") or result.get("stock_code", "UNKNOWN")
@@ -326,15 +336,17 @@ class ReportsMixin:
                 if isinstance(snap, dict) and snap:
                     workflow_snapshot = snap
 
-            # 报告归属：列表/详情接口都按 user_id 过滤，缺该字段会让报告在页面上
-            # 「存了但看不到」。任务文档已带 user_id，这里按 task_id 兜底取回，
-            # 使本方法无需改动调用方签名也能落对归属。
-            report_user_id = None
-            try:
-                task_doc = await db.analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
-                report_user_id = (task_doc or {}).get("user_id")
-            except Exception as owner_err:  # noqa: BLE001 - 归属查询失败不阻断保存
-                logger.warning(f"⚠️ 报告归属 user_id 查询失败 task={task_id}: {owner_err}")
+            # 报告归属：列表/详情/删除/下载接口都按 user_id 过滤（管理员直通，
+            # 归属缺失对普通用户默认拒绝），缺该字段会让报告在页面上「存了但看不到」。
+            # 归属以调用方透传的 user_id 为准（executor 持有任务发起者）；
+            # 仅当未提供时按 task_id 回查任务文档兜底，回查不到落无主报告。
+            report_user_id = user_id
+            if report_user_id is None:
+                try:
+                    task_doc = await db.analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
+                    report_user_id = (task_doc or {}).get("user_id")
+                except Exception as owner_err:  # noqa: BLE001 - 归属兜底查询失败不阻断保存
+                    logger.warning(f"⚠️ 报告归属 user_id 兜底查询失败 task={task_id}: {owner_err}")
 
             document = {
                 "analysis_id": analysis_id,
@@ -391,35 +403,31 @@ class ReportsMixin:
 
         Args:
             task_id: 任务 ID
-            user_id: 可选用户 ID，用于所有权过滤。非 None 时仅返回该用户的报告。
+            user_id: 可选用户 ID，用于所有权过滤。非 None 时仅返回该用户的报告，
+                无主 / 归属缺失的报告默认拒绝（与报告接口口径一致，老数据用
+                scripts/backfill_report_ownership.py 补归属）；None 为管理员直通。
         """
         try:
             db = get_mongo_db()
             filter_doc: Dict[str, Any] = {"task_id": task_id}
             if user_id is not None:
-                # 老数据兼容：早期记录可能不含 user_id 字段
-                filter_doc["$or"] = [
-                    {"user_id": user_id},
-                    {"user_id": {"$exists": False}},
-                    {"user_id": None},
-                ]
+                filter_doc["user_id"] = user_id
             report = await db.analysis_reports.find_one(filter_doc)
             if report:
                 return report
 
-            # 兼容旧数据：analysis_reports 旧记录可能不含 user_id，回退到 analysis_tasks 查 analysis_id
+            # 兼容旧数据：回退到 analysis_tasks 查 analysis_id（同样带归属过滤）
             tasks_filter: Dict[str, Any] = {"task_id": task_id}
             if user_id is not None:
-                tasks_filter["$or"] = [
-                    {"user_id": user_id},
-                    {"user_id": {"$exists": False}},
-                    {"user_id": None},
-                ]
+                tasks_filter["user_id"] = user_id
             tasks_doc = await db.analysis_tasks.find_one(tasks_filter, {"result.analysis_id": 1})
             if tasks_doc:
                 analysis_id = tasks_doc.get("result", {}).get("analysis_id")
                 if analysis_id:
-                    return await db.analysis_reports.find_one({"analysis_id": analysis_id})
+                    report_query: Dict[str, Any] = {"analysis_id": analysis_id}
+                    if user_id is not None:
+                        report_query["user_id"] = user_id
+                    return await db.analysis_reports.find_one(report_query)
         except Exception as e:
             logger.warning(f"⚠️ _find_report_by_task_id 失败: {e}")
         return None

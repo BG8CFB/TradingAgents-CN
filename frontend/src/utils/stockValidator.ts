@@ -11,6 +11,12 @@ export interface StockValidationResult {
 }
 
 /**
+ * A股代码的 2 位前缀白名单：覆盖全部A股板块（920xxx 北交所新段含于 '92'）。
+ * 与后端 app/utils/stock_validator.py 的 A_SHARE_PREFIXES 是同一份口径，增删时两边同步。
+ */
+const A_SHARE_PREFIXES = ['60', '68', '00', '30', '43', '83', '87', '92']
+
+/**
  * A股代码格式验证
  * 格式：6位数字
  * - 60xxxx: 上海主板
@@ -18,11 +24,12 @@ export interface StockValidationResult {
  * - 00xxxx: 深圳主板
  * - 30xxxx: 创业板
  * - 43xxxx/83xxxx/87xxxx/920xxx: 北交所
+ * 注意：暂不支持 ETF/基金（5 开头，如 510300）的分析
  */
 export function validateAStock(code: string): StockValidationResult {
   // 移除空格和特殊字符
   const cleanCode = code.trim().replace(/[^0-9]/g, '')
-  
+
   // 必须是6位数字
   if (!/^\d{6}$/.test(cleanCode)) {
     return {
@@ -30,22 +37,16 @@ export function validateAStock(code: string): StockValidationResult {
       message: 'A股代码必须是6位数字'
     }
   }
-  
-  // 验证前缀（使用3位前缀以覆盖更多上海市场代码）
-  const prefix3 = cleanCode.substring(0, 3)
-  const validPrefixes3 = ['600', '601', '603', '605', '688', '689', '000', '001', '002', '003', '300', '301', '430', '830', '831', '832', '833', '834', '835', '836', '837', '838', '839', '870', '871', '872', '873', '920']
 
-  // 兼容：也检查2位前缀
   const prefix2 = cleanCode.substring(0, 2)
-  const validPrefixes2 = ['60', '68', '00', '30', '43', '83', '87', '92']
 
-  if (!validPrefixes3.includes(prefix3) && !validPrefixes2.includes(prefix2)) {
+  if (!A_SHARE_PREFIXES.includes(prefix2)) {
     return {
       valid: false,
-      message: 'A股代码前缀不正确（支持：60/68/00/30/43/83/87/92开头）'
+      message: `A股代码前缀不正确（支持：${A_SHARE_PREFIXES.join('/')}开头；暂不支持ETF/基金等5开头代码）`
     }
   }
-  
+
   return {
     valid: true,
     market: 'A股',

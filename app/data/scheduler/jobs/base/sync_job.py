@@ -12,6 +12,7 @@ from app.data.scheduler.checkpoint import CheckpointManager
 from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
 logger = logging.getLogger(__name__)
+
 _SUPPORTED_SYNC_DOMAINS = {
     "basic_info",
     "trade_calendar",

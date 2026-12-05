@@ -13,8 +13,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import map_network_exception
 
@@ -46,11 +46,12 @@ async def fetch_daily_indicators_by_symbol(
 
         # 用 dict 组织并发任务，避免依赖 results 的位置索引
         # key 为输出列名（与 _indicator_to_column 一致），value 为协程
+        subsource_errors: list = []
         task_map: Dict[str, "asyncio.Future"] = {
-            "total_mv": _fetch_valuation_safe(ak, code, "总市值", period),
-            "pe_ttm": _fetch_valuation_safe(ak, code, "市盈率(TTM)", period),
-            "pb": _fetch_valuation_safe(ak, code, "市净率", period),
-            "turnover_rate": _fetch_turnover_from_quotes(ak, code, start_date, end_date),
+            "total_mv": _fetch_valuation_safe(ak, code, "总市值", period, subsource_errors),
+            "pe_ttm": _fetch_valuation_safe(ak, code, "市盈率(TTM)", period, subsource_errors),
+            "pb": _fetch_valuation_safe(ak, code, "市净率", period, subsource_errors),
+            "turnover_rate": _fetch_turnover_from_quotes(ak, code, start_date, end_date, subsource_errors),
         }
 
         # 并发执行；return_exceptions=True 让单个子源失败不致整批抛错
@@ -83,9 +84,16 @@ async def fetch_daily_indicators_by_symbol(
         # 如果总市值获取失败，用PE的日期
         base_df = pe_df if pe_df is not None and not pe_df.empty else None
     if base_df is None:
-        # 所有子源都失败 → 视为无数据
+        # 所有子源都失败：若失败源于真实异常（子源内部吞掉后记录在
+        # subsource_errors），按故障上抛；全部「成功但空」才是业务性空结果
         logger.warning(f"AKShare 每日指标: {code} 无法获取任何估值数据")
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 所有子源均无数据")
+        if subsource_errors:
+            raise DataSourceUnavailableError(
+                "akshare",
+                _DOMAIN,
+                f"code={code} 所有子源失败 (last_err={subsource_errors[-1]})",
+            )
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 所有子源均无数据")
 
     merged = base_df[["date"]].copy()
 
@@ -99,7 +107,7 @@ async def fetch_daily_indicators_by_symbol(
         merged = merged.merge(turnover_df, on="date", how="left")
 
     if merged.empty:
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 合并后无数据")
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 合并后无数据")
 
     # 添加 symbol 列
     merged["symbol"] = code
@@ -117,8 +125,10 @@ async def fetch_daily_indicators_by_symbol(
     return merged.reset_index(drop=True)
 
 
-async def _fetch_valuation_safe(ak_module, code: str, indicator: str, period: str) -> Optional[pd.DataFrame]:
-    """安全获取百度估值数据，失败返回 None。"""
+async def _fetch_valuation_safe(
+    ak_module, code: str, indicator: str, period: str, errors: Optional[list] = None
+) -> Optional[pd.DataFrame]:
+    """安全获取百度估值数据，失败返回 None 并把异常记入 errors（供上层区分故障与空）。"""
     try:
         from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
 
@@ -137,12 +147,16 @@ async def _fetch_valuation_safe(ak_module, code: str, indicator: str, period: st
         result.columns = ["date", col_name]
         return result
     except Exception as e:
+        # 逐 code / 逐指标的失败属过程细节（子源全败由上层汇总打 WARNING）：DEBUG
         logger.debug(f"AKShare 百度估值 {code}/{indicator} 获取失败: {e}")
+        if errors is not None:
+            errors.append(e)
         return None
 
 
 async def _fetch_turnover_from_quotes(
-    ak_module, code: str, start_date: str = None, end_date: str = None
+    ak_module, code: str, start_date: str = None, end_date: str = None,
+    errors: Optional[list] = None,
 ) -> Optional[pd.DataFrame]:
     """从东方财富行情数据提取换手率。"""
     try:
@@ -167,7 +181,10 @@ async def _fetch_turnover_from_quotes(
         result.columns = ["date", "turnover_rate"]
         return result
     except Exception as e:
+        # 逐 code 失败属过程细节（子源全败由上层汇总打 WARNING）：DEBUG
         logger.debug(f"AKShare 换手率 {code} 获取失败: {e}")
+        if errors is not None:
+            errors.append(e)
         return None
 
 

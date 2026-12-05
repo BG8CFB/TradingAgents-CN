@@ -6,7 +6,8 @@ from typing import Optional
 
 import pandas as pd
 
-from app.data.sources.base.exceptions import DataNotFoundError
+from app.data.sources.base.error_codes import DataErrorCode
+from app.data.sources.base.exceptions import DataSourceError
 
 logger = logging.getLogger(__name__)
 
@@ -19,12 +20,13 @@ async def fetch_daily_indicators(symbol: str) -> Optional[pd.DataFrame]:
     AKShare 对港股 PE / PB / 市值等指标的支持有限，
     当前接口未实现。待后续 AKShare 提供对应接口后补充实现。
 
-    暂以 DataNotFoundError 抛出，便于上层 fallback 路由自动切换到其他数据源。
+    以 NOT_SUPPORTED 抛出（本地能力判断、请求未发出），
+    回退路由据此跳过该源并切换到其他数据源，不计失败、不熔断。
 
     Raises
     ------
-    DataNotFoundError
-        接口未实现，无数据。
+    DataSourceError
+        code=NOT_SUPPORTED：接口未实现。
 
     Parameters
     ----------
@@ -36,4 +38,6 @@ async def fetch_daily_indicators(symbol: str) -> Optional[pd.DataFrame]:
     None
     """
     logger.debug(f"akshare_hk 每日指标暂不支持: {symbol}")
-    raise DataNotFoundError("akshare_hk", _DOMAIN, f"{symbol} 接口未实现")
+    raise DataSourceError(
+        DataErrorCode.NOT_SUPPORTED, "akshare_hk", _DOMAIN, f"{symbol} 接口未实现"
+    )

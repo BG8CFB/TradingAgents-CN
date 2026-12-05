@@ -1,9 +1,12 @@
 """
 Tushare 日线行情 API
 
-fetch_daily_quotes 使用 ts.pro_bar 模块函数（非 pro_api 方法，
-带复权参数），保留独立调用体；fetch_realtime_batch 的调用模板
-收敛在 app/data/sources/tushare_common/caller.py。
+fetch_daily_quotes 使用 ts.pro_bar 模块函数（非 pro_api 方法），
+保留独立调用体；fetch_realtime_batch 的调用模板收敛在
+app/data/sources/tushare_common/caller.py。
+
+复权约定（与批量路径 fetch_daily_quotes_batch 一致）：库里只存不复权价，
+前/后复权由消费方用 adj_factors 域的累计复权因子现算，pro_bar 不传 adj。
 """
 import asyncio
 import logging
@@ -11,7 +14,7 @@ from typing import Optional
 
 import pandas as pd
 
-from app.data.sources.base.exceptions import DataNotFoundError, DataSourceUnavailableError
+from app.data.sources.base.exceptions import DataSourceUnavailableError, EmptyResultError
 from app.data.sources.base.mappers import (
     is_empty_result,
     map_network_exception,
@@ -47,9 +50,12 @@ async def fetch_daily_quotes(
     end_date: str,
     period: str = "daily",
 ) -> Optional[pd.DataFrame]:
-    """获取日线/周线/月线行情（前复权）"""
+    """获取日线/周线/月线行情（不复权；复权由消费方结合 adj_factors 计算）"""
     if not conn.is_available():
-        return None
+        # 未配置 / 连接不可用属源故障：返回 None 会被路由当业务空结果豁免熔断
+        raise DataSourceUnavailableError(
+            "tushare", "daily_quotes", "Tushare 未配置或连接不可用"
+        )
 
     start_str = _format_compact(start_date)
     end_str = _format_compact(end_date) if end_date else format_date_compact(now_config_tz())
@@ -58,7 +64,8 @@ async def fetch_daily_quotes(
     freq = freq_map.get(period, "D")
 
     try:
-        # 港股行情已独立为 tushare_hk 源（独立 Token/积分），CN 源不再处理 .HK 代码
+        # 港股行情已独立为 tushare_hk 源（独立 Token/积分），CN 源不再处理 .HK 代码。
+        # 不传 adj：pro_bar 默认返回不复权价，与批量路径（daily 接口）口径一致
         df = await asyncio.to_thread(
             ts.pro_bar,
             ts_code=ts_code,
@@ -66,7 +73,6 @@ async def fetch_daily_quotes(
             start_date=start_str,
             end_date=end_str,
             freq=freq,
-            adj="qfq",
         )
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
         raise map_network_exception(exc, _SOURCE, _DOMAIN)
@@ -81,7 +87,7 @@ async def fetch_daily_quotes(
 
     if is_empty_result(df):
         logger.warning(f"Tushare 返回空行情: {ts_code} {start_str}-{end_str}")
-        raise DataNotFoundError(
+        raise EmptyResultError(
             _SOURCE, _DOMAIN, f"ts_code={ts_code} {start_str}-{end_str} 无数据"
         )
 

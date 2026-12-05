@@ -129,6 +129,17 @@ class BaoStockCNAdapter(BaseAdapter):
         return results
 
     def adapt_adj_factors(self, raw: Any) -> List[AdjFactorsSchema]:
+        """BaoStock 复权因子（逐交易日展开后）→ AdjFactorsSchema。
+
+        入参为 api 层 ``_expand_adj_factors_daily`` 的输出：列
+        ``date / code / backAdjustFactor / foreAdjustFactor``，逐交易日
+        一行（首个除权事件之前与从未除权的股票均为 1.0）。
+
+        因子取 backAdjustFactor（累计复权因子，后复权基准）——实测后复权
+        价 / 不复权价精确等于生效日最近的 backAdjustFactor；上游原始返回
+        列中的 adjustFactor 在不同行交替等于 fore / back 值，语义不可信，
+        不采用（实测字段：2026-12-04 游客账号验证）。
+        """
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
         if df.empty:
             return []
@@ -137,16 +148,20 @@ class BaoStockCNAdapter(BaseAdapter):
             get = row.get
             raw_code = str(get("code", ""))
             symbol = raw_code.split(".")[-1] if "." in raw_code else raw_code.zfill(6)
-            trade_date = _parse_date(get("date"))
+            trade_date = _parse_date(
+                get("dividOperateDate") or get("trade_date") or get("date")
+            )
             if not trade_date:
                 continue
 
+            back_factor = _safe_float(get("backAdjustFactor"))
             results.append(AdjFactorsSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="baostock",
                 trade_date=trade_date,
+                adj_factor=back_factor,
                 fore_adj_factor=_safe_float(get("foreAdjustFactor")),
-                back_adj_factor=_safe_float(get("backAdjustFactor")),
+                back_adj_factor=back_factor,
             ))
         return results

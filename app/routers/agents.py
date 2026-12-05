@@ -159,6 +159,8 @@ async def create_agent(payload: AgentSpecPayload, user: dict = Depends(require_a
     spec = payload.model_dump(exclude={"phase"}, exclude_none=True)
     try:
         store.save_agent_spec(spec, payload.phase)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入智能体失败"))
     logger.info(f"✅ [agents] 新建智能体: {payload.slug} (phase={payload.phase})")
@@ -203,6 +205,8 @@ async def update_agent(
     spec = payload.model_dump(exclude={"phase"}, exclude_none=True)
     try:
         store.save_agent_spec(spec, doc["phase"], position=doc.get("position"))
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入智能体失败"))
     logger.info(f"✅ [agents] 更新智能体: {slug}")
@@ -257,6 +261,8 @@ async def fork_agent(
     spec["name"] = payload.name or f"{spec.get('name', slug)}（副本）"
     try:
         store.save_agent_spec(spec, doc.get("phase") or 1)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入智能体副本失败"))
     logger.info(f"✅ [agents] fork: {slug} → {payload.new_slug}")

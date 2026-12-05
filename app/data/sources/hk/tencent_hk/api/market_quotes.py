@@ -14,8 +14,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import map_network_exception
 
@@ -38,7 +38,7 @@ async def fetch_market_quotes(symbols: List[str]) -> Optional[pd.DataFrame]:
         网络/超时异常（可重试）。
     DataFormatError
         响应解析失败（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -129,7 +129,7 @@ async def fetch_market_quotes(symbols: List[str]) -> Optional[pd.DataFrame]:
     # 无候选或无记录：业务正确但无数据，不可重试
     if not records:
         logger.warning(f"tencent_hk 行情无数据: {len(symbols)} 只")
-        raise DataNotFoundError(
+        raise EmptyResultError(
             "tencent_hk", _DOMAIN, f"symbols={symbols} 无数据"
         )
 

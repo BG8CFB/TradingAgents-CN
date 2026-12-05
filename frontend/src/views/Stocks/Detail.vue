@@ -334,16 +334,10 @@
             <el-checkbox label="basic">基础数据</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
-        <el-form-item label="数据源">
-          <el-radio-group v-model="syncForm.dataSource">
-            <el-radio label="tushare">Tushare</el-radio>
-            <el-radio label="akshare">AKShare</el-radio>
-          </el-radio-group>
-        </el-form-item>
         <el-form-item label="历史数据天数" v-if="syncForm.syncTypes.includes('historical')">
-          <el-input-number v-model="syncForm.days" :min="1" :max="3650" />
+          <el-input-number v-model="syncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
           <span style="margin-left: 10px; color: #909399; font-size: 12px;">
-            (最多3650天，约10年)
+            (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
       </el-form>
@@ -367,6 +361,7 @@ import { renderMarkdown } from '@/utils/markdown'
 import { stocksApi } from '@/api/stocks'
 import { analysisApi } from '@/api/analysis'
 import { stockSyncApi } from '@/api/stockSync'
+import { SYNC_HISTORY_DAYS_MAX } from '@/constants/sync'
 import { clearAllCache } from '@/api/cache'
 import { use as echartsUse } from 'echarts/core'
 import { CandlestickChart } from 'echarts/charts'
@@ -514,7 +509,6 @@ const syncDialogVisible = ref(false)
 const syncLoading = ref(false)
 const syncForm = reactive({
   syncTypes: ['realtime'],  // 默认选中实时行情
-  dataSource: 'tushare' as 'tushare' | 'akshare',
   days: 365
 })
 
@@ -541,7 +535,6 @@ async function handleSync() {
       sync_historical: syncForm.syncTypes.includes('historical'),
       sync_financial: syncForm.syncTypes.includes('financial'),
       sync_basic: syncForm.syncTypes.includes('basic'),
-      data_source: syncForm.dataSource,
       days: syncForm.days
     })
 
@@ -550,20 +543,19 @@ async function handleSync() {
       let message = `股票 ${code.value} 数据同步完成\n`
 
       if (data.realtime_sync) {
-        if (data.realtime_sync.success) {
-          // 🔥 如果切换了数据源，显示提示信息
-          if ((data.realtime_sync as any).data_source_used && (data.realtime_sync as any).data_source_used !== syncForm.dataSource) {
-            message += `✅ 实时行情同步成功（已自动切换到 ${(data.realtime_sync as any).data_source_used.toUpperCase()} 数据源）\n`
-          } else {
-            message += `✅ 实时行情同步成功\n`
-          }
+        if (data.realtime_sync.status === 'no_data') {
+          message += `⚠ 实时行情: 该标的暂无数据\n`
+        } else if (data.realtime_sync.success) {
+          message += `✅ 实时行情同步成功\n`
         } else {
           message += `❌ 实时行情同步失败: ${data.realtime_sync.error || '未知错误'}\n`
         }
       }
 
       if (data.historical_sync) {
-        if (data.historical_sync.success) {
+        if (data.historical_sync.status === 'no_data') {
+          message += `⚠ 历史数据: 该标的暂无数据\n`
+        } else if (data.historical_sync.success) {
           if (data.historical_sync.status === 'fresh') {
             message += `✅ 历史数据: 已是最新\n`
           } else {
@@ -575,7 +567,9 @@ async function handleSync() {
       }
 
       if (data.financial_sync) {
-        if (data.financial_sync.success) {
+        if (data.financial_sync.status === 'no_data') {
+          message += `⚠ 财务数据: 该标的暂无数据\n`
+        } else if (data.financial_sync.success) {
           message += `✅ 财务数据同步成功\n`
         } else {
           message += `❌ 财务数据同步失败: ${data.financial_sync.error || '未知错误'}\n`
@@ -583,7 +577,9 @@ async function handleSync() {
       }
 
       if (data.basic_sync) {
-        if (data.basic_sync.success) {
+        if (data.basic_sync.status === 'no_data') {
+          message += `⚠ 基础数据: 该标的暂无数据\n`
+        } else if (data.basic_sync.success) {
           message += `✅ 基础数据同步成功\n`
         } else {
           message += `❌ 基础数据同步失败: ${data.basic_sync.error || '未知错误'}\n`

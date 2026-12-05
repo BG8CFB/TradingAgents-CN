@@ -1,9 +1,10 @@
-"""结算规则纯函数测试：板块推断、涨跌停幅差、一字板判定、信号/置信度归一、Wilson 区间。"""
+"""结算规则纯函数测试：板块推断、涨跌停幅差、一字板判定、昨收推算、信号/置信度归一、Wilson 区间。"""
 
 import pytest
 
 from app.services.settlement_service import (
     board_limit_pct,
+    fill_missing_pre_close,
     infer_board,
     is_limit_unfillable,
     normalize_signal,
@@ -86,6 +87,56 @@ class TestLimitUnfillable:
 
     def test_hold_never_unfillable(self):
         assert is_limit_unfillable(11.0, 11.0, 11.0, 10.0, "Hold", 10.0) is False
+
+
+class TestFillMissingPreClose:
+    def test_derives_from_previous_close_and_keeps_existing(self):
+        rows = [
+            {"trade_date": "2026-11-02", "close": 10.0, "pre_close": 9.9, "adj_factor": 1.0},
+            {"trade_date": "2026-11-03", "close": 10.5, "pre_close": None, "adj_factor": 1.0},
+        ]
+
+        out = fill_missing_pre_close(rows)
+
+        assert out[0]["pre_close"] == 9.9, "已有昨收的行原样返回"
+        assert out[1]["pre_close"] == 10.0
+        assert rows[1]["pre_close"] is None, "不改入参"
+
+    def test_keeps_gap_on_ex_div_date(self):
+        # 除权日：因子由 1.0 跳到 1.25，昨收是除权参考价 8.0 而不是前一日收盘 10.0
+        rows = [
+            {"trade_date": "2026-11-02", "close": 10.0, "pre_close": None, "adj_factor": 1.0},
+            {"trade_date": "2026-11-03", "close": 8.2, "pre_close": None, "adj_factor": 1.25},
+        ]
+
+        out = fill_missing_pre_close(rows)
+
+        assert out[0]["pre_close"] is None, "序列首行没有前一根"
+        assert out[1]["pre_close"] == 8.0
+
+    def test_rounds_to_price_tick(self):
+        rows = [
+            {"trade_date": "2026-11-02", "close": 10.0, "pre_close": None, "adj_factor": 1.0},
+            {"trade_date": "2026-11-03", "close": 3.4, "pre_close": None, "adj_factor": 3.0},
+        ]
+
+        out = fill_missing_pre_close(rows)
+
+        assert out[1]["pre_close"] == 3.33
+
+    def test_derived_pre_close_feeds_limit_board_check(self):
+        # 推算出昨收 10.0 → 主板涨停价 11.0，一字板判为买不进；昨收为空时这项判定是跳过的
+        rows = [
+            {"trade_date": "2026-11-02", "close": 10.0, "pre_close": 9.9, "adj_factor": 1.0},
+            {
+                "trade_date": "2026-11-03", "open": 11.0, "high": 11.0, "low": 11.0,
+                "close": 11.0, "pre_close": None, "adj_factor": 1.0,
+            },
+        ]
+
+        bar = fill_missing_pre_close(rows)[1]
+
+        assert is_limit_unfillable(bar["open"], bar["high"], bar["low"], bar["pre_close"], "Buy", 10.0)
 
 
 class TestNormalizeSignal:

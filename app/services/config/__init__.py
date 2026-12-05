@@ -93,8 +93,12 @@ class ConfigServiceFacade:
     async def get_system_config(self) -> Optional[SystemConfig]:
         return await self._system.get_system_config()
 
-    async def save_system_config(self, config: SystemConfig) -> bool:
-        return await self._system.save_system_config(config)
+    async def save_system_config(
+        self, config: SystemConfig, expected_version: Optional[int] = None
+    ) -> bool:
+        """保存系统配置。expected_version 为调用方读取到的版本号，提供时启用乐观锁，
+        读取后被别的保存顶掉则抛 ConfigVersionConflictError。"""
+        return await self._system.save_system_config(config, expected_version=expected_version)
 
     async def update_system_settings(self, settings: Dict[str, Any]) -> bool:
         return await self._system.update_system_settings(settings)

@@ -3,15 +3,17 @@ API 重试（参考 claude-code services/api/withRetry.ts）
 
 - 上限 10 次，指数退避（基数 500ms）
 - 429/限流连续 3 次 → 抛 FallbackTriggeredError（调用方可切换备选模型重试）
-- 401/鉴权失败不重试（直接 AuthError）
-- 网络类错误（连接重置等）可重试
+- 确定性失败不重试：鉴权（AuthError）、上下文超窗（runner 有 reactive compact
+  专门路径，同参重发只会原样超窗）、4xx 客户端错误（参数错/模型不存在等，
+  同参重发必然同样失败；429 限流与 408 超时除外）
+- 网络类错误（连接重置等）与 5xx 可重试
 """
 
 import asyncio
 import logging
 from typing import Awaitable, Callable, TypeVar
 
-from .core.errors import AuthError, LLMError, RateLimitError
+from .core.errors import AuthError, ContextWindowExceededError, LLMError, RateLimitError
 
 logger = logging.getLogger("app.llm.retry")
 
@@ -37,6 +39,11 @@ def _delay_ms(attempt: int) -> int:
 def _should_retry(exc: Exception) -> bool:
     if isinstance(exc, AuthError):
         return False  # 鉴权失败重试无意义
+    if isinstance(exc, ContextWindowExceededError):
+        return False  # 超窗交给 runner 的 reactive compact 压缩后重试
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
+        return False  # 确定性 4xx：同参重发必然同样失败
     if isinstance(exc, (RateLimitError, TimeoutError, ConnectionError, LLMError)):
         return True
     return False

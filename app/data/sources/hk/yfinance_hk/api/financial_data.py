@@ -7,8 +7,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -67,7 +67,7 @@ async def fetch_financial_data(
 
     if is_empty_result(df):
         logger.warning(f"yfinance_hk 返回空财务数据: {symbol}")
-        raise DataNotFoundError("yfinance_hk", _DOMAIN, f"{symbol} 无财务数据")
+        raise EmptyResultError("yfinance_hk", _DOMAIN, f"{symbol} 无财务数据")
 
     if start_date and end_date:
         try:
@@ -81,12 +81,12 @@ async def fetch_financial_data(
                     f"yfinance_hk 日期过滤后无财务数据: {symbol} "
                     f"{start_date}~{end_date}"
                 )
-                raise DataNotFoundError(
+                raise EmptyResultError(
                     "yfinance_hk",
                     _DOMAIN,
                     f"{symbol} 日期范围 {start_date}~{end_date} 无财务数据",
                 )
-        except DataNotFoundError:
+        except EmptyResultError:
             raise
         except Exception as exc:
             raise DataFormatError("yfinance_hk", _DOMAIN, f"{symbol}: {exc}")

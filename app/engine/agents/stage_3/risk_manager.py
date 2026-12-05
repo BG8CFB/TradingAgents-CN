@@ -12,7 +12,7 @@ from app.engine.agents.utils.agent_config import (  # noqa: E402 (intentional la
     load_agent_config,
     resolve_company_name,
 )
-from app.engine.orchestrator.invoker import run_node_turn  # noqa: E402 (intentional late import)
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn  # noqa: E402 (intentional late import)
 
 # 消费集声明化（P3 §4.6）：基础报告 = 工作流 stage.inputs 的 analyst_reports 槽、
 # 交易员计划 = trader_plan field 槽（辩论三方经辩论卷宗注入；黑名单已退役）
@@ -133,8 +133,8 @@ def create_risk_manager(llm, memory):
 
             # H-2: 空响应降级 — LLM 返回空内容时使用占位文本
             if not final_content.strip():
-                final_content = "⚠️ 首席风控官未能生成有效裁决报告（LLM 返回空响应）。"
-                logger.warning("👔 [Risk Manager] LLM 返回空响应，使用占位文本")
+                final_content = f"⚠️ 首席风控官未能生成有效裁决报告（{empty_response_reason(final_submission.stop_reason)}）。"
+                logger.warning(f"👔 [Risk Manager] 空响应（stop_reason={final_submission.stop_reason or 'unknown'}），使用占位文本")
 
             # 6. 保存报告文件
             try:

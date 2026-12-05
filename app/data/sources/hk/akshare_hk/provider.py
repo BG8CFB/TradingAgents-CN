@@ -1,11 +1,17 @@
-"""AKShare HK Provider — 委托 api/ 子模块调用 AKShare 港股 API。"""
+"""AKShare HK Provider — 委托 api/ 子模块调用 AKShare 港股 API。
+
+异常口径（空结果 vs 故障约定）：api 层已分类的 DataSourceError 子类原样
+上抛（EmptyResultError = 业务性空结果，其余 = 故障，路由/熔断器据此判定）；
+未预期异常在 provider 层转成 DataSourceUnavailableError 上抛——不得吞成
+None 返回，None 会被路由当业务空结果豁免熔断，坏源永远不暴露。
+"""
 
 import logging
 
 import pandas as pd
 
 from app.data.sources.base.provider import BaseProvider
-from app.data.sources.base.exceptions import DataNotFoundError, DataSourceError
+from app.data.sources.base.exceptions import DataSourceError, DataSourceUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -79,41 +85,41 @@ class AKShareHKProvider(BaseProvider):
             return False
 
     async def get_stock_list(self, **kwargs) -> pd.DataFrame:
-        try:
-            from app.data.sources.hk.akshare_hk.api.basic_info import fetch_stock_list
+        from app.data.sources.hk.akshare_hk.api.basic_info import fetch_stock_list
 
+        try:
             return await fetch_stock_list()
-        except (DataNotFoundError, DataSourceError) as e:
-            logger.debug(f"AKShare-HK 股票列表失败: {e}")
-            return None
+        except DataSourceError:
+            raise
         except Exception as e:
-            logger.error(f"AKShare-HK 股票列表失败: {e}", exc_info=True)
-            return None
+            raise DataSourceUnavailableError(
+                "akshare_hk", "basic_info", f"股票列表获取失败: {e}"
+            ) from e
 
     async def get_daily_quotes(
         self, symbol: str, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
-        try:
-            from app.data.sources.hk.akshare_hk.api.daily_quotes import (
-                fetch_daily_quotes,
-            )
+        from app.data.sources.hk.akshare_hk.api.daily_quotes import (
+            fetch_daily_quotes,
+        )
 
+        try:
             return await fetch_daily_quotes(symbol, start_date, end_date)
-        except (DataNotFoundError, DataSourceError) as e:
-            logger.debug(f"AKShare-HK 行情失败 {symbol}: {e}")
-            return None
+        except DataSourceError:
+            raise
         except Exception as e:
-            logger.error(f"AKShare-HK 行情失败 {symbol}: {e}", exc_info=True)
-            return None
+            raise DataSourceUnavailableError(
+                "akshare_hk", "daily_quotes", f"{symbol}: {e}"
+            ) from e
 
     async def get_corporate_actions(
         self, symbol: str, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
-        try:
-            from app.data.sources.hk.akshare_hk.api.corporate_actions import (
-                fetch_corporate_actions,
-            )
+        from app.data.sources.hk.akshare_hk.api.corporate_actions import (
+            fetch_corporate_actions,
+        )
 
+        try:
             normalized = _normalize_hk_symbol(symbol)
             df = await fetch_corporate_actions(normalized)
             # AKShare stock_hk_ggcgy_em 返回含 "除净日" 列，按 start/end 做内存过滤
@@ -123,12 +129,12 @@ class AKShareHKProvider(BaseProvider):
                 end_date,
                 date_cols=["除净日", "公告日期", "date", "日期"],
             )
-        except (DataNotFoundError, DataSourceError) as e:
-            logger.debug(f"AKShare-HK 公司行为失败 {symbol}: {e}")
-            return None
+        except DataSourceError:
+            raise
         except Exception as e:
-            logger.debug(f"AKShare-HK 公司行为失败 {symbol}: {e}")
-            return None
+            raise DataSourceUnavailableError(
+                "akshare_hk", "corporate_actions", f"{symbol}: {e}"
+            ) from e
 
     async def get_news(
         self, symbol: str, start_date: str, end_date: str, **kwargs
@@ -137,11 +143,17 @@ class AKShareHKProvider(BaseProvider):
         if not symbol:
             from app.data.sources.cn.akshare.api.news import fetch_market_news
 
-            result = await fetch_market_news(limit=100)
-            return pd.DataFrame(result) if result else None
-        try:
-            from app.data.sources.hk.akshare_hk.api.news import fetch_news
+            try:
+                return pd.DataFrame(await fetch_market_news(limit=100))
+            except DataSourceError:
+                raise
+            except Exception as e:
+                raise DataSourceUnavailableError(
+                    "akshare_hk", "news", f"市场级新闻获取失败: {e}"
+                ) from e
+        from app.data.sources.hk.akshare_hk.api.news import fetch_news
 
+        try:
             normalized = _normalize_hk_symbol(symbol)
             df = await fetch_news(normalized)
             # AKShare stock_hk_notice_report 返回含 "公告日期" 列，按 start/end 做内存过滤
@@ -151,12 +163,12 @@ class AKShareHKProvider(BaseProvider):
                 end_date,
                 date_cols=["公告日期", "除净日", "date", "日期"],
             )
-        except (DataNotFoundError, DataSourceError) as e:
-            logger.debug(f"AKShare-HK 新闻失败 {symbol}: {e}")
-            return None
+        except DataSourceError:
+            raise
         except Exception as e:
-            logger.debug(f"AKShare-HK 新闻失败 {symbol}: {e}")
-            return None
+            raise DataSourceUnavailableError(
+                "akshare_hk", "news", f"{symbol}: {e}"
+            ) from e
 
     async def get_market_quotes(self, symbols=None, **kwargs) -> pd.DataFrame:
         df = await self.get_stock_list()

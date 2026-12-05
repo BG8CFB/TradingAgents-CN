@@ -13,6 +13,7 @@ from typing import Any, Optional
 from app.data.sources.base.exceptions import (
     DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import (
     is_empty_result,
@@ -105,17 +106,26 @@ async def call_tushare(
         # 网络异常：可重试
         raise map_network_exception(exc, source, domain)
     except Exception as exc:
-        # Tushare 业务异常（限流/token/积分等）：按错误码分类
+        # Tushare 业务异常（限流/token/积分等）：先按错误码分类；无错误码时
+        # 按消息关键字兜底识别凭据/积分类错误（如 VIP 接口权限不足的消息
+        # 不带 code）——这两类不可重试，误判成 SERVICE_UNAVAILABLE 会让
+        # retry_policy 对注定失败的请求整批重试
         error_code = getattr(exc, "code", None) or getattr(exc, "error_code", None)
         mapped = map_tushare_code(error_code, source, domain, str(exc))
         if mapped is not None:
             raise mapped
+        from app.data.sources.tushare_common.client import classify_tushare_error
+
+        classified = classify_tushare_error(exc, source, domain)
+        if classified is not None:
+            raise classified
         raise DataSourceUnavailableError(source, domain, f"{f'{context}: ' if context else ''}{exc}")
 
-    # 空结果（业务正确但无数据）— 用 DataNotFoundError 表示
+    # 空结果（请求成功、上游明确返回空）— EmptyResultError：路由/熔断侧
+    # 据此区分「无数据」与「数据源故障」
     if is_empty_result(df):
         logger.warning(f"{source} {domain} 返回空数据: {context or method_name}")
-        raise DataNotFoundError(source, domain, f"{context or method_name} 无数据")
+        raise EmptyResultError(source, domain, f"{context or method_name} 无数据")
 
     logger.info(f"{source} {domain}({method_name}): {context or ''} {len(df)} 条".strip())
     return df
@@ -141,7 +151,9 @@ async def call_tushare_paged(
 
     Args:
         page_size: 每页行数（保守取 4000，低于响应上限）。
-        max_pages: 翻页上限（防异常大结果集拖垮同步）。
+        max_pages: 翻页上限（防异常大结果集拖垮同步）。走满上限且末页仍是满页，
+            说明结果集超出了「每页行数 × 上限」，尾部没有取回——记 WARNING 提示
+            调用方按需调大 max_pages。
         其余同 call_tushare；offset/limit 由本函数注入，调用方勿传。
     """
     frames = []
@@ -160,6 +172,11 @@ async def call_tushare_paged(
         frames.append(df)
         if len(df) < page_size:
             break  # 末页不满：数据已取完
+    else:
+        logger.warning(
+            f"{source} {domain}({method_name}) 翻页走满 {max_pages} 页 × {page_size} 行仍未取完，"
+            f"尾部数据未取回，需要的话调大 max_pages: {context}"
+        )
     if not frames:
         return None
 

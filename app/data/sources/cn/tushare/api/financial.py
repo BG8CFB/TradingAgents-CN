@@ -10,6 +10,8 @@ import pandas as pd
 from app.data.sources.base.exceptions import (
     DataNotFoundError,
     DataSourceUnavailableError,
+    InsufficientCreditsError,
+    TokenInvalidError,
 )
 from app.data.sources.base.mappers import (
     map_network_exception,
@@ -130,7 +132,10 @@ async def fetch_financial_data(
     start_date/end_date 对报告期（end_date 字段）做过滤，避免冗余返回。
     """
     if not conn.is_available():
-        return None
+        # 未配置 / 连接不可用属源故障：返回 None 会被路由当业务空结果豁免熔断
+        raise DataSourceUnavailableError(
+            "tushare", "financial_data", "Tushare 未配置或连接不可用"
+        )
 
     query_params: Dict[str, Any] = {"ts_code": ts_code, "limit": limit}
     if period:
@@ -171,6 +176,8 @@ async def fetch_financial_data(
             continue
 
         if df is not None and not df.empty:
+            # 同股同期多行（修正前后 / 不同报表类型）先收敛为每期一行
+            df = _pick_latest_statement(df, subset=("ts_code", "end_date"))
             records = df.to_dict("records")
             # 按报告期（end_date）做内存过滤，避免返回 start_date/end_date 范围外的冗余数据
             if start_date or end_date:
@@ -286,10 +293,60 @@ def _standardize(financial_data: Dict[str, Any], ts_code: str) -> Dict[str, Any]
 # 报告期窗口函数 recent_report_periods 位于 cn/reporting.py（两源共享）。
 
 _FINA_INDICATOR_PERIOD_FIELDS = (
+    # update_flag 为非默认输出字段，必须显式请求（用于修正后数据去重）
     "ts_code,ann_date,end_date,roe,roa,grossprofit_margin,"
-    "netprofit_margin,debt_to_assets,current_ratio,eps,bps"
+    "netprofit_margin,debt_to_assets,current_ratio,eps,bps,update_flag"
 )
-_INCOME_PERIOD_FIELDS = "ts_code,end_date,total_revenue,n_income"
+# n_income_attr_p = 归母净利润（不含少数股东损益），与逐股路径 net_profit
+# 口径一致；A股净利润同比惯用归母口径。report_type/update_flag 用于去重。
+_INCOME_PERIOD_FIELDS = (
+    "ts_code,end_date,ann_date,report_type,update_flag,total_revenue,n_income_attr_p"
+)
+
+# 进程内标记：VIP 批量接口对当前账号不可用（权限/积分不足）。
+# 置位后同进程后续报告期直接抛权限异常，不再发注定失败的 VIP 调用，
+# 也不回退普通接口（普通接口按报告期查询必填 ts_code，同样失败），
+# 由上层回退链切 AKShare 批量。
+_vip_unavailable: dict = {}
+
+
+def _pick_latest_statement(
+    df: pd.DataFrame, subset: tuple = ("ts_code",)
+) -> pd.DataFrame:
+    """同一公司同一报告期多行时，每个 subset 键取一行「最优」记录。
+
+    官方语义（利润表 doc_id=33 / 财务指标 doc_id=79）：report_type 1=合并
+    报表（最新，默认），5=调整前合并报表（数据变更后保留的原数据），
+    6+ 为母公司报表；update_flag 标记修正后数据；ann_date 为公告日期，
+    越晚越新。规则：优先保留合并报表（report_type=="1"，仅当该列存在且
+    有命中时），再按 update_flag 数值降序、ann_date 降序取首行。
+    批量路径按 ("ts_code",) 全局去重；逐股路径传 ("ts_code", "end_date")
+    保留多报告期。
+    """
+    if df.empty:
+        return df
+    df = df.copy()
+    if "report_type" in df.columns:
+        rt = df["report_type"].fillna("").astype(str)
+        merged_mask = rt.isin(["1", ""])
+        if merged_mask.any():
+            df = df[merged_mask]
+    if "update_flag" in df.columns:
+        uf = pd.to_numeric(df["update_flag"], errors="coerce").fillna(-1)
+    else:
+        uf = pd.Series(-1.0, index=df.index)
+    ann = (
+        df["ann_date"].fillna("").astype(str)
+        if "ann_date" in df.columns
+        else pd.Series("", index=df.index)
+    )
+    ranked = df.assign(_uf=uf, _ann=ann).sort_values(
+        [*subset, "_uf", "_ann"],
+        ascending=[True] * len(subset) + [False, False],
+        kind="mergesort",
+    )
+    out = ranked.drop_duplicates(subset=list(subset), keep="first")
+    return out.drop(columns=[c for c in ("_uf", "_ann") if c in out.columns])
 
 
 async def _call_period_all(
@@ -297,14 +354,20 @@ async def _call_period_all(
 ):
     """按报告期拉全市场（分页）。
 
-    官网规则：普通 income/balancesheet/cashflow/fina_indicator 的 `ts_code`
-    **必填**，「获取某一季度全部上市公司数据」**必须用 *_vip 接口**（5000 积分档）。
-    故优先 VIP；积分不足（VIP 报权限错）时回退普通接口——普通接口按报告期查询
-    通常仍会因缺 ts_code 失败，由上层回退链兜底到 AKShare。
+    官网规则（doc_id=33/79）：普通 income/balancesheet/cashflow/fina_indicator
+    的 `ts_code` **必填**，「获取某一季度全部上市公司数据」**必须用 *_vip 接口**
+    （5000 积分档）。故优先 VIP；权限/积分不足时直接上抛（不可重试，普通
+    接口按报告期查询同样必填 ts_code，回退必失败），交上层回退链切 AKShare；
+    其余异常维持回退普通接口的行为。
 
     context 保留旧值 `period=...`，使既有日志/回退链匹配不变。
     """
     ctx = f"period={period}"
+    known_reason = _vip_unavailable.get(vip_name)
+    if known_reason:
+        raise InsufficientCreditsError(
+            "tushare", _DOMAIN, f"{vip_name} 本进程内已知不可用: {known_reason}"
+        )
     try:
         return await call_tushare_paged(
             conn, vip_name, "tushare", _DOMAIN, ctx, period=period, fields=fields,
@@ -314,7 +377,14 @@ async def _call_period_all(
         # 让批量层 skip 该期继续下一期——切勿回退普通接口，否则会把「本期无数据」
         # 掩盖成误导性的「必填参数, ts_code」。
         raise
-    except Exception as exc:  # 权限不足等：回退普通接口（行为与修复前一致）
+    except (InsufficientCreditsError, TokenInvalidError) as exc:
+        # 账号权限/积分不足：不可重试、重试纯开销；记住后本进程不再撞墙
+        _vip_unavailable[vip_name] = str(exc)
+        logger.warning(
+            f"{vip_name} 账号权限/积分不足，本进程后续报告期直接跳过该接口: {exc}"
+        )
+        raise
+    except Exception as exc:  # 其它异常：回退普通接口（行为与修复前一致）
         logger.warning(
             f"{vip_name} 不可用（{exc}），回退 {plain_name}（官网要求 ts_code，可能失败）"
         )
@@ -346,10 +416,12 @@ async def fetch_financial_data_batch(
 ) -> Optional[pd.DataFrame]:
     """批量财务数据：逐期 indicator 为基表左连 income → 一报告期一行合并记录。
 
-    列名保持 Tushare 原始口径（grossprofit_margin/debt_to_assets/n_income
-    等），adapt_financial_data 零改动兼容；statement_type 显式为
-    "indicator"（合并记录同时含 income 列，_detect_stmt_type 会误判 income）。
-    income 缺失的行保留 indicator 字段（revenue/net_profit 为空不阻塞）。
+    列名保持 Tushare 原始口径（grossprofit_margin/debt_to_assets/
+    n_income_attr_p 等），adapt_financial_data 兼容映射；statement_type
+    显式为 "indicator"（合并记录同时含 income 列，_detect_stmt_type 会
+    误判 income）。同股同期多行由 _pick_latest_statement 取「合并报表 +
+    修正后 + 最新公告」的一行。income 缺失的行保留 indicator 字段
+    （revenue/net_profit 为空不阻塞）。
     """
     frames = []
     for period in periods:
@@ -360,16 +432,16 @@ async def fetch_financial_data_batch(
             continue
         if ind is None:
             return None  # 接口不存在/源不可用
-        ind = ind.drop_duplicates(subset="ts_code", keep="first")
+        ind = _pick_latest_statement(ind)
         try:
             inc = await fetch_income_by_period(conn, period)
         except DataNotFoundError:
             inc = None
             logger.warning(f"报告期 {period} income 无数据，仅用 indicator 字段")
         if inc is not None and not inc.empty:
-            inc = inc.drop_duplicates(subset="ts_code", keep="first")
+            inc = _pick_latest_statement(inc)
             ind = ind.merge(
-                inc[["ts_code", "total_revenue", "n_income"]],
+                inc[["ts_code", "total_revenue", "n_income_attr_p"]],
                 on="ts_code", how="left",
             )
         ind["statement_type"] = "indicator"

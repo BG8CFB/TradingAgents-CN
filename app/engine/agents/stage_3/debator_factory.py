@@ -19,7 +19,7 @@ from typing import Literal
 from app.llm.core.types import Message, Role
 
 import logging
-from app.engine.orchestrator.invoker import run_node_turn
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 from app.engine.agents.utils.agent_config import (
     build_stage3_report_path,
     load_agent_config,
@@ -266,8 +266,8 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
 
             # H-2: 空响应降级 — LLM 返回空内容时使用占位文本
             if not content.strip():
-                content = f"⚠️ {label}本轮未能生成有效内容（LLM 返回空响应）。"
-                logger.warning(f"{emoji} [{label}] LLM 返回空响应，使用占位文本")
+                content = f"⚠️ {label}本轮未能生成有效内容（{empty_response_reason(submission.stop_reason)}）。"
+                logger.warning(f"{emoji} [{label}] 空响应（stop_reason={submission.stop_reason or 'unknown'}），使用占位文本")
 
             # 清洗内容：去除包含辩手关键字的一级标题
             keyword = cfg["filter_keyword"]

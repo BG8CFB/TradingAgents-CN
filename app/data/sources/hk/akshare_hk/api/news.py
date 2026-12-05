@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -30,7 +30,7 @@ async def fetch_news(symbol: str) -> Optional[pd.DataFrame]:
         网络/超时异常（可重试）。
     DataFormatError
         AKShare 返回结构异常（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -70,7 +70,7 @@ async def fetch_news(symbol: str) -> Optional[pd.DataFrame]:
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"akshare_hk 公告返回空: {symbol}")
-        raise DataNotFoundError("akshare_hk", _DOMAIN, f"{symbol} 无公告数据")
+        raise EmptyResultError("akshare_hk", _DOMAIN, f"{symbol} 无公告数据")
 
     logger.info(f"akshare_hk 公告: {symbol} {len(df)} 条")
     return df

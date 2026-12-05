@@ -456,16 +456,10 @@
             <el-checkbox label="basic">基础数据</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
-        <el-form-item label="数据源">
-          <el-radio-group v-model="batchSyncForm.dataSource">
-            <el-radio label="tushare">Tushare</el-radio>
-            <el-radio label="akshare">AKShare</el-radio>
-          </el-radio-group>
-        </el-form-item>
         <el-form-item label="历史数据天数" v-if="batchSyncForm.syncTypes.includes('historical')">
-          <el-input-number v-model="batchSyncForm.days" :min="1" :max="3650" />
+          <el-input-number v-model="batchSyncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
           <span style="margin-left: 10px; color: #909399; font-size: 12px;">
-            (最多3650天，约10年)
+            (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
       </el-form>
@@ -507,16 +501,10 @@
             <el-checkbox label="basic">基础数据</el-checkbox>
           </el-checkbox-group>
         </el-form-item>
-        <el-form-item label="数据源">
-          <el-radio-group v-model="singleSyncForm.dataSource">
-            <el-radio label="tushare">Tushare</el-radio>
-            <el-radio label="akshare">AKShare</el-radio>
-          </el-radio-group>
-        </el-form-item>
         <el-form-item label="历史数据天数" v-if="singleSyncForm.syncTypes.includes('historical')">
-          <el-input-number v-model="singleSyncForm.days" :min="1" :max="3650" />
+          <el-input-number v-model="singleSyncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
           <span style="margin-left: 10px; color: #909399; font-size: 12px;">
-            (最多3650天，约10年)
+            (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
       </el-form>
@@ -547,6 +535,7 @@ import { favoritesApi } from '@/api/favorites'
 import { useFavoritesStore } from '@/stores/favorites'
 import { tagsApi } from '@/api/tags'
 import { stockSyncApi } from '@/api/stockSync'
+import { SYNC_HISTORY_DAYS_MAX } from '@/constants/sync'
 import { stocksApi } from '@/api/stocks'
 import { normalizeMarketForAnalysis } from '@/utils/market'
 
@@ -601,7 +590,6 @@ const batchSyncDialogVisible = ref(false)
 const batchSyncLoading = ref(false)
 const batchSyncForm = ref({
   syncTypes: ['historical', 'financial'],
-  dataSource: 'tushare' as 'tushare' | 'akshare',
   days: 365
 })
 
@@ -614,7 +602,6 @@ const currentSyncStock = ref({
 })
 const singleSyncForm = ref({
   syncTypes: ['realtime'],  // 默认只选中实时行情（最常用）
-  dataSource: 'tushare' as 'tushare' | 'akshare',
   days: 365
 })
 
@@ -1095,7 +1082,6 @@ const handleSingleSync = async () => {
       sync_realtime: singleSyncForm.value.syncTypes.includes('realtime'),
       sync_historical: singleSyncForm.value.syncTypes.includes('historical'),
       sync_financial: singleSyncForm.value.syncTypes.includes('financial'),
-      data_source: singleSyncForm.value.dataSource,
       days: singleSyncForm.value.days
     })
 
@@ -1104,7 +1090,9 @@ const handleSingleSync = async () => {
       let message = `股票 ${currentSyncStock.value.stock_code} 数据同步完成\n`
 
       if (data.realtime_sync) {
-        if (data.realtime_sync.success) {
+        if (data.realtime_sync.status === 'no_data') {
+          message += `⚠ 实时行情: 该标的暂无数据\n`
+        } else if (data.realtime_sync.success) {
           message += `✅ 实时行情同步成功\n`
         } else {
           message += `❌ 实时行情同步失败: ${data.realtime_sync.error || '未知错误'}\n`
@@ -1179,7 +1167,6 @@ const handleBatchSync = async () => {
       symbols,
       sync_historical: batchSyncForm.value.syncTypes.includes('historical'),
       sync_financial: batchSyncForm.value.syncTypes.includes('financial'),
-      data_source: batchSyncForm.value.dataSource,
       days: batchSyncForm.value.days
     })
 

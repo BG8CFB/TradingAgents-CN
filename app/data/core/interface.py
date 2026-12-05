@@ -8,11 +8,14 @@ from typing import Any, Dict, List, Optional
 from app.data.core.errors import DataUnavailableError
 from app.data.core.result import RefreshResult
 from app.data.core.reader import Reader
-from app.data.core.refresh_service import DataRefreshService
+from app.data.core.refresh_service import HISTORY_DAYS_MAX_DAYS, DataRefreshService
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.core.symbols import normalize_symbol
 from app.data.storage.cache.memory_cache import TTLCache
+
+# 消费方可从本门面直接取用的数据层常量：history_days 的上限（路由层入参校验用）
+__all__ = ["DataInterface", "HISTORY_DAYS_MAX_DAYS"]
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +31,19 @@ def _normalize_market(market: str) -> str:
     if m not in _VALID_MARKETS:
         raise ValueError(f"未知市场类型: {market!r}（支持 CN/HK/US）")
     return m
+
+
+async def _estimated_count(coll) -> int:
+    """集合总行数：优先元数据计数（千万级集合避免全表扫描）。
+
+    集合实现没有 estimated_document_count（如测试内存模拟集合）时回退
+    count_documents({})——否则属性缺失被上层宽 except 吞掉，看板会把
+    该域记成 records: 0。
+    """
+    fn = getattr(coll, "estimated_document_count", None)
+    if fn is not None:
+        return await fn()
+    return await coll.count_documents({})
 
 
 class DataInterface:
@@ -134,7 +150,8 @@ class DataInterface:
         if not self.reader.supports_domain(domain):
             raise ValueError(f"未注册的数据域: {domain!r}")
         if symbol is not None:
-            symbol = normalize_symbol(symbol, market)
+            # 指数域（index_quotes 等）的存储口径带交易所后缀，归一化按域区分
+            symbol = normalize_symbol(symbol, market, domain)
 
         read_kwargs: Dict[str, Any] = dict(
             start_date=start_date, end_date=end_date, filters=filters
@@ -205,11 +222,16 @@ class DataInterface:
         domain: str,
         symbol: str,
         projection: Optional[Dict] = None,
+        as_of_date: Optional[str] = None,
     ) -> Optional[Dict]:
-        """读取指定股票在某域的最新一条记录（排序键按域自动推导）。"""
+        """读取指定股票在某域的最新一条记录（排序键按域自动推导）。
+
+        as_of_date：只看排序键不晚于该日期的记录，取其中最新一条（as-of 读取，
+        如取某交易日当天及之前最近的一行复权因子）；None 取全量最新一条。
+        """
         market = _normalize_market(market)
-        symbol = normalize_symbol(symbol, market)
-        return await self.reader.read_latest(market, domain, symbol, projection)
+        symbol = normalize_symbol(symbol, market, domain)
+        return await self.reader.read_latest(market, domain, symbol, projection, as_of_date)
 
     async def read_latest_batch(
         self,
@@ -220,7 +242,7 @@ class DataInterface:
     ) -> Dict[str, Dict]:
         """批量读取多只股票各自的最新一条记录，返回 {symbol: doc}。"""
         market = _normalize_market(market)
-        symbols = [normalize_symbol(s, market) for s in symbols]
+        symbols = [normalize_symbol(s, market, domain) for s in symbols]
         return await self.reader.read_latest_batch(
             market, domain, symbols, projection
         )
@@ -236,7 +258,7 @@ class DataInterface:
     ) -> List[Dict]:
         """批量读取多只股票的记录（不折叠）。"""
         market = _normalize_market(market)
-        symbols = [normalize_symbol(s, market) for s in symbols]
+        symbols = [normalize_symbol(s, market, domain) for s in symbols]
         return await self.reader.read_batch(
             market, domain, symbols, projection, sort, limit
         )
@@ -374,9 +396,12 @@ class DataInterface:
         """按需刷新指定股票数据（symbol 容忍多种写法，自动归一）。
 
         history_days: 显式要求的历史深度（天）；None=纯增量（旧行为）。
+        单域刷新且该域为指数域时，symbol 按指数规范码归一（保留交易所
+        后缀）；多域刷新不区分（股票码语义）。
         """
         market = _normalize_market(market)
-        symbol = normalize_symbol(symbol, market)
+        norm_domain = domains[0] if domains and len(domains) == 1 else None
+        symbol = normalize_symbol(symbol, market, norm_domain)
         return await self.refresh_service.refresh(
             market, symbol, domains, force, timeout, history_days
         )
@@ -660,7 +685,7 @@ class DataInterface:
                 coll = db[get_collection_name(domain, market)]
                 # 用元数据计数：千万级集合 count_documents({}) 要 4s+ 全表扫描，
                 # 看板场景可接受轻微偏差（异常宕机后可能略有出入）
-                count = await coll.estimated_document_count()
+                count = await _estimated_count(coll)
                 last_doc = await coll.find_one(
                     {},
                     {"updated_at": 1},
@@ -687,7 +712,7 @@ class DataInterface:
         db = get_motor_db()
         coll = db[get_collection_name("daily_quotes", market)]
         # 元数据计数（同 get_domain_stats：避免千万级全表扫描）
-        total_records = await coll.estimated_document_count()
+        total_records = await _estimated_count(coll)
         pipeline = [{"$group": {"_id": "$symbol"}}, {"$count": "n"}]
         cursor = coll.aggregate(pipeline)
         agg = await cursor.to_list(length=1)
@@ -713,12 +738,23 @@ class DataInterface:
         for domain in domains:
             try:
                 coll = db[get_collection_name(domain, market)]
-                # 元数据计数（同 get_domain_stats）；下面那条带条件的计数仍是全表扫描，
-                # 属已知遗留成本，改动会变更指标口径，暂不处理
-                total = await coll.estimated_document_count()
+                # 元数据计数（同 get_domain_stats）；带条件的 missing 计数仍是
+                # 全表扫描，属已知遗留成本。完整率分母口径：missing == 0 时
+                # 无需精确化（estimated 即可）；missing > 0 说明 schema 已破损，
+                # 此时再取精确总数做分母，避免「精确分子 / 元数据近似分母」混用
+                total = await _estimated_count(coll)
                 missing_symbol = await coll.count_documents(
                     {"symbol": {"$exists": False}}
                 )
+                if missing_symbol == 0:
+                    completeness = 1.0 if total > 0 else 0.0
+                else:
+                    exact_total = await coll.count_documents({})
+                    completeness = (
+                        round((exact_total - missing_symbol) / exact_total, 3)
+                        if exact_total > 0
+                        else 0.0
+                    )
                 latest_doc = await coll.find_one(
                     {"trade_date": {"$exists": True}},
                     sort=[("trade_date", -1)],
@@ -728,9 +764,7 @@ class DataInterface:
                     "total_records": total,
                     "missing_symbol": missing_symbol,
                     # 空集合 = 0% 完整（无数据不是"完整"，避免健康误报）
-                    "completeness": round((total - missing_symbol) / total, 3)
-                    if total > 0
-                    else 0.0,
+                    "completeness": completeness,
                     "empty": total == 0,
                     "latest_date": latest_date,
                 }
@@ -739,8 +773,16 @@ class DataInterface:
         self._dashboard_cache.set(cache_key, overview)
         return overview
 
-    async def check_domain_quality(self, market: str, domain: str) -> Dict:
-        """对指定域执行完整质量检查。"""
+    async def check_domain_quality(self, market: str, domain: str,
+                                   exact: bool = True) -> Dict:
+        """对指定域执行质量检查。
+
+        计数口径：total_records 恒用集合元数据估算（与 get_domain_stats 一致，
+        千万级集合避免全表 count）。必填字段缺失检查：exact=True（单域深查）
+        全集精确计数；exact=False（全量巡检，路由不带 domain 时的形态）对
+        时序域限定在近 30 天窗口内（走 trade_date 索引），非时序域集合规模
+        可接受、保持精确。两类调用返回结构相同，窗口口径多一个 scope 字段。
+        """
         from app.data.storage.mongo.client import get_motor_db
         from app.data.storage.mongo.collections import get_collection_name
         from datetime import datetime, timedelta, timezone
@@ -755,34 +797,47 @@ class DataInterface:
 
         db = get_motor_db()
         coll = db[get_collection_name(domain, market)]
-        total = await coll.count_documents({})
+        total = await _estimated_count(coll)
         stats: Dict = {"total_records": total, "issues": []}
 
         if total == 0:
             stats["status"] = "empty"
             return stats
 
+        thirty_days_ago = (
+            datetime.now(timezone.utc) - timedelta(days=30)
+        ).strftime("%Y-%m-%d")
+        windowed = not exact and domain in _TIMESERIES_DOMAINS
+        if windowed:
+            # 窗口口径的缺失数与占比共用窗口分母（走 trade_date 索引的 count）
+            window_total = await coll.count_documents(
+                {"trade_date": {"$gte": thirty_days_ago}}
+            )
+            stats["scope"] = "recent_30d"
+        else:
+            window_total = total
+
         required = _REQUIRED_FIELDS.get(domain, ["symbol"])
         for field in required:
-            missing_count = await coll.count_documents(
-                {
-                    "$or": [{field: {"$exists": False}}, {field: None}, {field: ""}],
-                }
-            )
+            query: Dict = {
+                "$or": [{field: {"$exists": False}}, {field: None}, {field: ""}],
+            }
+            if windowed:
+                query["trade_date"] = {"$gte": thirty_days_ago}
+            missing_count = await coll.count_documents(query)
             if missing_count > 0:
                 stats["issues"].append(
                     {
                         "type": "missing_field",
                         "field": field,
                         "count": missing_count,
-                        "percentage": round(missing_count / total * 100, 2),
+                        "percentage": round(missing_count / window_total * 100, 2)
+                        if window_total
+                        else 0.0,
                     }
                 )
 
         if domain in _TIMESERIES_DOMAINS:
-            thirty_days_ago = (
-                datetime.now(timezone.utc) - timedelta(days=30)
-            ).strftime("%Y-%m-%d")
             try:
                 pipeline = [
                     {"$match": {"trade_date": {"$gte": thirty_days_ago}}},
@@ -794,9 +849,11 @@ class DataInterface:
                 trading_days_covered = len(date_counts)
                 try:
                     cal_coll = db[get_collection_name("trade_calendar", market)]
+                    # 入库口径是布尔值（adapter 侧 is_open=bool(...)）；
+                    # 兼容可能残留数字 1 的旧行，两种都计入
                     expected_days = await cal_coll.count_documents(
                         {
-                            "is_open": 1,
+                            "is_open": {"$in": [True, 1]},
                             "cal_date": {"$gte": thirty_days_ago},
                         }
                     )

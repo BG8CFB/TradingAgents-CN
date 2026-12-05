@@ -182,9 +182,11 @@ class AnalysisWorker:
 
             parameters = AnalysisParameters(**parameters_dict)
 
+            # symbol 是任务模型的必填字段（stock_code 是已废弃的别名，不会被自动映射）
             AnalysisTask(
                 task_id=task_id,
                 user_id=user_id,
+                symbol=stock_code,
                 stock_code=stock_code,
                 batch_id=task_data.get("batch_id"),
                 parameters=parameters

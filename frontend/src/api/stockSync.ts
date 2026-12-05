@@ -14,7 +14,8 @@ export interface SingleStockSyncRequest {
   sync_historical: boolean
   sync_financial: boolean
   sync_basic?: boolean
-  data_source: 'tushare' | 'akshare'
+  /** 兼容字段：按需刷新走多源优先级回退，不支持指定单一数据源，传了也忽略 */
+  data_source?: 'tushare' | 'akshare'
   days: number
 }
 
@@ -23,7 +24,8 @@ export interface BatchStockSyncRequest {
   sync_historical: boolean
   sync_financial: boolean
   sync_basic?: boolean
-  data_source: 'tushare' | 'akshare'
+  /** 兼容字段：按需刷新走多源优先级回退，不支持指定单一数据源，传了也忽略 */
+  data_source?: 'tushare' | 'akshare'
   days: number
 }
 
@@ -73,10 +75,12 @@ export interface StockSyncStatus {
 }
 
 /**
- * 将旧版单股同步请求转换为新版 refreshStock API
+ * 将旧版单股同步请求转换为新版 refreshStock API 的域列表。
+ * 每个勾选项都必须映射到后端支持的域：空 domains 会被后端判为 FAILED。
  */
 function buildRefreshDomains(req: SingleStockSyncRequest): string[] {
   const domains: string[] = []
+  if (req.sync_realtime) domains.push('market_quotes')
   if (req.sync_basic) domains.push('basic_info')
   if (req.sync_historical) {
     domains.push('daily_quotes')
@@ -96,7 +100,7 @@ export const stockSyncApi = {
       const res = await ApiClient.post(`/api/cn/data/refresh/${request.symbol}`, {
         domains,
         force: true,
-        // 「历史数据天数」→ 后端 history_days（旧版此处丢弃 days，导致该选项完全无效）
+        // 后端语义：库内历史不足 N 天时把起点拉到 N 天前补齐，已有足够历史则纯增量
         history_days: request.days,
       }, { timeout: 120000 })
 
@@ -123,36 +127,38 @@ export const stockSyncApi = {
         basic_sync: null,
       }
 
-      const _isSuccess = (s: string | undefined) => s === 'refreshed' || s === 'fresh'
+      // no_data = 源正常但该标的在此域无记录（稀疏域常态），不算失败
+      const _isSuccess = (s: string | undefined) =>
+        s === 'refreshed' || s === 'fresh' || s === 'no_data'
+
+      const _map = (d: any) => ({
+        success: _isSuccess(d?.status),
+        status: d?.status,
+        records: d?.records || 0,
+        error: d?.error || undefined,
+      })
 
       if (rd.domains) {
+        if (rd.domains.market_quotes) {
+          result.realtime_sync = _map(rd.domains.market_quotes)
+        }
         if (rd.domains.daily_quotes) {
-          result.historical_sync = {
-            success: _isSuccess(rd.domains.daily_quotes.status),
-            status: rd.domains.daily_quotes.status,
-            records: rd.domains.daily_quotes.records || 0,
-            error: rd.domains.daily_quotes.error || undefined,
-          }
+          result.historical_sync = _map(rd.domains.daily_quotes)
         }
         if (rd.domains.financial_data) {
-          result.financial_sync = {
-            success: _isSuccess(rd.domains.financial_data.status),
-            status: rd.domains.financial_data.status,
-            records: rd.domains.financial_data.records || 0,
-            error: rd.domains.financial_data.error || undefined,
-          }
+          result.financial_sync = _map(rd.domains.financial_data)
         }
         if (rd.domains.basic_info) {
-          result.basic_sync = {
-            success: _isSuccess(rd.domains.basic_info.status),
-            status: rd.domains.basic_info.status,
-            records: rd.domains.basic_info.records || 0,
-            error: rd.domains.basic_info.error || undefined,
-          }
+          result.basic_sync = _map(rd.domains.basic_info)
         }
       }
 
-      return { success: true, data: result, message: 'ok' }
+      // 整体成败看后端 data.status（failed / timeout 时外层 success 必须为 false，
+      // 否则 domains 为空的 FAILED 也会被提示成「同步完成」）
+      const overall = rd.status as string | undefined
+      const overallOk = !overall || !['failed', 'timeout'].includes(overall)
+
+      return { success: overallOk, data: result, message: overallOk ? 'ok' : (rd.error || '同步失败') }
     } catch (err: any) {
       return {
         success: false,
@@ -192,9 +198,15 @@ export const stockSyncApi = {
           history_days: request.days,
         }, { timeout: 300000 })
 
-        if (res.success) {
+        // 与 syncSingle 同口径：HTTP 成功且后端整体 status 不是 failed/timeout
+        // 才计成功——只看 res.success 会把后端 status=failed 也计成成功，
+        // 自选页弹「批量同步完成 N/N 成功」的假成功
+        const rd = res.data as any
+        const overall = rd?.status as string | undefined
+        const overallOk = !overall || !['failed', 'timeout'].includes(overall)
+
+        if (res.success && overallOk) {
           successCount++
-          const rd = res.data as any
           if (rd?.domains) {
             for (const d of Object.values(rd.domains) as any[]) {
               totalRecords += d?.records || 0

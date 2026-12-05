@@ -10,7 +10,13 @@ from typing import Optional
 from datetime import datetime, timedelta
 
 from app.utils.time_utils import now_utc, get_current_date, get_current_date_compact
-from app.engine.tools.common.tool_result import success_result, error_result, format_tool_result, ErrorCodes
+from app.engine.tools.common.tool_result import (
+    success_result,
+    no_data_result,
+    error_result,
+    format_tool_result,
+    ErrorCodes,
+)
 from app.engine.tools.common.format import format_result
 from app.engine.tools.common.data_access import read_with_refresh
 
@@ -104,7 +110,7 @@ def get_stock_fundamentals(
                     df = df[cols]
                     result_data.append(f"## A股基本面财务数据\n{format_result(df, 'A股财务数据 (标准 financial_data 域)')}")
                 else:
-                    result_data.append("## A股基本面财务数据\n暂无基本面数据（请先同步 financial_data 数据）")
+                    result_data.append("## A股基本面财务数据\n无记录：查询范围内无 financial_data 数据（未同步或该股无披露）")
             except Exception as e:
                 logger.error(f"[基本面工具] A股基本面数据获取失败: {e}", exc_info=True)
                 result_data.append(f"## A股基本面财务数据\n获取失败: {e}")
@@ -141,7 +147,7 @@ def get_stock_fundamentals(
                         f"## 美股基本面信息\n{format_result(pd.DataFrame(records), '美股财务数据 (标准 financial_data 域)')}"
                     )
                 else:
-                    result_data.append("## 美股基本面信息\n暂无详细数据")
+                    result_data.append("## 美股基本面信息\n无记录：查询范围内无 financial_data 数据")
             except Exception as info_err:
                 logger.warning(f"美股基本面信息获取失败: {info_err}")
                 result_data.append(f"## 美股基本面信息\n获取失败: {info_err}")
@@ -247,10 +253,9 @@ def get_company_performance_unified(
             return format_tool_result(success_result(format_result(data, f"{symbol} Performance ({market})")))
 
         return format_tool_result(
-            error_result(
-                ErrorCodes.DATA_FETCH_ERROR,
-                f"无法获取{market_name}业绩数据: {symbol}, data_type: {data_type}（请先同步 financial_data 数据）",
-                suggestion="建议先同步对应市场的 financial_data 数据",
+            no_data_result(
+                message=f"{market_name} {symbol} 在 {start_date}~{end_date} 无 {data_type} 业绩数据",
+                suggestion="这是正常状态，不要重试；如需该数据请先完成对应市场 financial_data 同步",
             )
         )
 
@@ -304,9 +309,9 @@ def get_stock_basic_info(
             return format_tool_result(success_result(json.dumps(data, ensure_ascii=False, default=str)))
 
         return format_tool_result(
-            error_result(
-                ErrorCodes.DATA_FETCH_ERROR,
-                f"无法获取 {symbol} 的基本信息（请先同步 basic_info 数据）",
+            no_data_result(
+                message=f"{symbol} 无基本信息记录（未同步 basic_info 或代码未收录）",
+                suggestion="这是正常状态，不要重试",
             )
         )
 

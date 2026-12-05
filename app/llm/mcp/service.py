@@ -66,11 +66,15 @@ def enabled_server_configs() -> Dict[str, NewServerConfig]:
     return result
 
 
-async def startup() -> int:
-    """应用启动：预热连接。返回已连接 server 数。"""
+async def startup(configs: Optional[Dict[str, NewServerConfig]] = None) -> int:
+    """应用启动：预热连接。返回已连接 server 数。
+
+    configs 缺省读 config/mcp.json 的启用项；显式传入时按传入集合预热
+    （测试与按需预热复用同一条「单 server 失败不阻断其余」的循环）。
+    """
     manager = get_shared_manager()
     connected = 0
-    for name, cfg in enabled_server_configs().items():
+    for name, cfg in (configs if configs is not None else enabled_server_configs()).items():
         try:
             await manager.connect(cfg)
             _server_status[name] = "connected"

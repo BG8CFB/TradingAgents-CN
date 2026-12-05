@@ -4,7 +4,7 @@ from app.llm.core.types import Message, Role
 
 # 导入统一日志系统
 import logging
-from app.engine.orchestrator.invoker import run_node_turn
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 
 logger = logging.getLogger("default")
 
@@ -123,8 +123,8 @@ def create_trader(llm, memory, horizon=None):
 
             # H-2: 空响应降级 — LLM 返回空内容时使用占位文本
             if not trader_content.strip():
-                trader_content = "⚠️ 交易员未能生成有效投资计划（LLM 返回空响应）。"
-                logger.warning("💰 [Trader] LLM 返回空响应，使用占位文本")
+                trader_content = f"⚠️ 交易员未能生成有效投资计划（{empty_response_reason(trader_submission.stop_reason)}）。"
+                logger.warning(f"💰 [Trader] 空响应（stop_reason={trader_submission.stop_reason or 'unknown'}），使用占位文本")
 
             logger.debug("💰 [DEBUG] LLM调用完成")
             logger.debug(f"💰 [DEBUG] 交易员回复长度: {len(trader_content)}")

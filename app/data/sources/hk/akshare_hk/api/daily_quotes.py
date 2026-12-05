@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -34,7 +34,7 @@ async def fetch_daily_quotes(
         网络/超时异常（可重试）。
     DataFormatError
         AKShare 返回结构异常（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -56,9 +56,11 @@ async def fetch_daily_quotes(
     try:
         import akshare as ak
 
-        # 标准化代码为 5 位
+        # 标准化代码为 5 位。adjust=""（不复权）：与 tushare_hk 及 A 股口径
+        # 一致，库存原始价；港股暂无 adj_factors 域，复权收益不可算（见
+        # 修复文档遗留），不能为平滑价格混入前复权基准
         normalized = str(symbol).replace(".HK", "").lstrip("0").zfill(5)
-        df = await asyncio.to_thread(ak.stock_hk_daily, symbol=normalized, adjust="qfq")
+        df = await asyncio.to_thread(ak.stock_hk_daily, symbol=normalized, adjust="")
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
         # 网络异常：可重试
         raise map_network_exception(exc, "akshare_hk", _DOMAIN)
@@ -72,7 +74,7 @@ async def fetch_daily_quotes(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"akshare_hk 返回空行情: {symbol}")
-        raise DataNotFoundError("akshare_hk", _DOMAIN, f"{symbol} 无行情数据")
+        raise EmptyResultError("akshare_hk", _DOMAIN, f"{symbol} 无行情数据")
 
     # 日期过滤（保留原有业务逻辑）
     date_col = "日期" if "日期" in df.columns else "date"
@@ -85,7 +87,7 @@ async def fetch_daily_quotes(
             logger.warning(
                 f"akshare_hk 日期过滤后无数据: {symbol} {start_date}~{end_date}"
             )
-            raise DataNotFoundError(
+            raise EmptyResultError(
                 "akshare_hk",
                 _DOMAIN,
                 f"{symbol} 日期范围 {start_date}~{end_date} 无数据",

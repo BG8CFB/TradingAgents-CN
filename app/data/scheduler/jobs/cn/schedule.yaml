@@ -61,14 +61,18 @@ money_flow:
   depends_on:
     - daily_quotes
 
+# 本任务只读库计算。调度引擎在执行前会无条件重跑下面的依赖（各自的 cron 都早于
+# 20:15，所以这里的依赖相当于当日同步失败后的一次补跑）；给这里加依赖前先算清配额成本。
 factor_scores:
   cron: "15 20 * * 1-5"
   timezone: "Asia/Shanghai"
-  description: "每交易日 20:15 全市场 L0 因子批算（读库计算，无外部同步）"
+  description: "每交易日 20:15 全市场 L0 因子批算（读库计算；执行前按依赖补跑日线 / 每日指标 / 资金流 / 财务 / 复权因子的增量同步）"
   depends_on:
     - financial_data
     - daily_indicators
     - money_flow
+    - daily_quotes
+    - adj_factors
 
 market_quotes:
   cron: "5 15 * * 1-5"
@@ -82,27 +86,21 @@ news:
   mode: incremental
   description: "每 2 小时增量同步新闻"
 
-# ── 补排（上游 schedule.yaml 原本漏了这 3 个域，导致它们永不自动同步）──
+# ── 盘后事件类数据（按交易日全市场拉取，晚于收盘行情发布，不消费股票列表）──
 dragon_tiger:
   cron: "50 20 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
-  description: "每交易日 20:50 增量同步龙虎榜（官方 20:00 发布）"
-  depends_on:
-    - basic_info
+  description: "每交易日 20:50 按日全市场同步龙虎榜"
 
 block_trade:
   cron: "10 21 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
-  description: "每交易日 21:10 增量同步大宗交易（官方 21:00 发布）"
-  depends_on:
-    - basic_info
+  description: "每交易日 21:10 按日全市场同步大宗交易"
 
 margin_trading:
   cron: "10 9 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
-  description: "每交易日 09:10 增量同步融资融券（官方 9:00 发布，隔一交易日披露）"
-  depends_on:
-    - basic_info
+  description: "每交易日 09:10 按日全市场同步上一交易日融资融券明细（交易所约 8:30 更新上一日数据，深交所/北交所周五数据下周一上午更新；来源 Tushare 融资融券交易明细文档 doc_id=59）"

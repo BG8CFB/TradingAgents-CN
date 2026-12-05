@@ -10,8 +10,9 @@
 
 import logging
 from datetime import timedelta
-from typing import Annotated, Any, Dict, List
+from typing import Annotated, Any
 
+from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS, SCORE_FIELDS
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
@@ -147,16 +148,17 @@ async def query_stock_quotes(
     days = max(1, min(days, 120))
     # 自然日窗口取 2 倍，保证覆盖 days 个交易日
     start = (now_tz() - timedelta(days=days * 2)).strftime("%Y-%m-%d")
-    quotes_resp = await di.read("CN", "daily_quotes", symbol, start_date=start)
-    quotes: List[Dict] = quotes_resp.get("data") or []
+    quotes = await read_daily_quotes_adjusted("CN", symbol, start_date=start)
     if not quotes:
         return f"{symbol} 无日线行情数据，数据未同步"
-    quotes.sort(key=lambda q: q.get("trade_date") or "")
-    first, last = quotes[0], quotes[-1]
+    first, last = quotes[0], quotes[-1]  # read_daily_quotes_adjusted 保证按 trade_date 升序
     close_first, close_last = first.get("close"), last.get("close")
     lines = [f"{symbol} 日线行情（{first.get('trade_date')} ~ {last.get('trade_date')}，共 {len(quotes)} 个交易日）："]
-    if close_first and close_last:
-        chg = (close_last / close_first - 1) * 100
+    adj_first, adj_last = first.get("close_adj"), last.get("close_adj")
+    if close_first and close_last and adj_first and adj_last:
+        # 区间涨跌幅用复权价：跨除权日的不复权价差是分红送股造成的假跳空；
+        # 括号里向用户展示的价格仍为不复权原值
+        chg = (adj_last / adj_first - 1) * 100
         lines.append(f"区间涨跌幅: {chg:.2f}%（{close_first} → {close_last}）")
     if last.get("volume") is not None:
         lines.append(f"最新成交量: {_fmt(last['volume'])}")

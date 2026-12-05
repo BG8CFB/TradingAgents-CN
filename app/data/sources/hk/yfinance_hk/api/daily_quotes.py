@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -40,7 +40,7 @@ async def fetch_daily_quotes(
         网络/超时异常（可重试）。
     DataFormatError
         yfinance 返回结构异常（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -91,7 +91,7 @@ async def fetch_daily_quotes(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"yfinance_hk 返回空行情: {symbol}")
-        raise DataNotFoundError("yfinance_hk", _DOMAIN, f"{symbol} 无行情数据")
+        raise EmptyResultError("yfinance_hk", _DOMAIN, f"{symbol} 无行情数据")
 
     logger.info(f"yfinance_hk 获取行情: {symbol} {len(df)} 条")
     return df

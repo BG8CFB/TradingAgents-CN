@@ -35,29 +35,30 @@ def _get_market_for_code(symbol: str) -> str:
 
 
 def _fetch_news_data(symbol: str, max_results: int = 10) -> list:
-    """内部辅助函数：通过 DataInterface 获取新闻数据列表（库空自动补数重读）。"""
+    """内部辅助函数：通过 DataInterface 获取新闻数据列表（库空自动补数重读）。
+
+    读取失败沿调用链上抛（由外层转 error_result）：把故障吞成空列表会让
+    调用方把「接口故障」误判成「无新闻」，进一步写成事实性结论。
+    """
     news_list = []
     market = _get_market_for_code(symbol)
 
-    try:
-        result = read_with_refresh(market, "news", symbol=symbol)
-        data = result.get("data") if result else None
-        source_tag = "Refreshed" if result and result.get("auto_refreshed") else "DB"
-        for item in (data or [])[:max_results]:
-            news_list.append(
-                {
-                    "title": item.get("title", "无标题"),
-                    "content": item.get("content", ""),
-                    "source": f"{item.get('data_source', item.get('source', '未知'))} ({source_tag})",
-                    "publish_time": item.get("publish_time", now_utc()),
-                    "sentiment": item.get("sentiment", "neutral"),
-                    "url": item.get("url", ""),
-                }
-            )
-        if news_list:
-            logger.info(f"[新闻工具] 数据库缓存命中: {len(news_list)} 条")
-    except Exception as e:
-        logger.warning(f"[新闻工具] 通过 DataInterface 获取失败: {e}")
+    result = read_with_refresh(market, "news", symbol=symbol)
+    data = result.get("data") if result else None
+    source_tag = "Refreshed" if result and result.get("auto_refreshed") else "DB"
+    for item in (data or [])[:max_results]:
+        news_list.append(
+            {
+                "title": item.get("title", "无标题"),
+                "content": item.get("content", ""),
+                "source": f"{item.get('data_source', item.get('source', '未知'))} ({source_tag})",
+                "publish_time": item.get("publish_time", now_utc()),
+                "sentiment": item.get("sentiment", "neutral"),
+                "url": item.get("url", ""),
+            }
+        )
+    if news_list:
+        logger.info(f"[新闻工具] 数据库缓存命中: {len(news_list)} 条")
 
     return news_list
 

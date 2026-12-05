@@ -33,9 +33,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-# 与 tushare 官方错误码映射保持一致的兜底消息关键字（仅在异常无 code 时使用）
-_TOKEN_INVALID_KEYWORDS = ("token", "登录", "未登录", "权限")
-_CREDITS_KEYWORDS = ("积分", "credit")
+# 与 tushare 官方错误码映射保持一致的兜底消息关键字（仅在异常无 code 时使用）。
+# 「权限」类消息（如 VIP 接口无权限访问）语义是账号权限/积分档位不足而非
+# token 失效：归 InsufficientCreditsError（不可重试、需提升积分），若误归
+# TokenInvalidError 会误导排障方向。
+_TOKEN_INVALID_KEYWORDS = ("token", "登录", "未登录")
+_CREDITS_KEYWORDS = ("积分", "credit", "权限")
 
 
 def classify_tushare_error(

@@ -11,9 +11,9 @@ from app.utils.ds_key_utils import get_datasource_api_key
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceError,
     DataSourceUnavailableError,
+    EmptyResultError,
     NetworkError,
 )
 from app.data.sources.base.mappers import (
@@ -38,7 +38,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: Finnhub 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     api_key = get_datasource_api_key("finnhub")
@@ -77,7 +77,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
 
     if is_empty_result(df):
         logger.warning("Finnhub 返回空数据: 股票列表")
-        raise DataNotFoundError("finnhub", _DOMAIN, "股票列表无数据")
+        raise EmptyResultError("finnhub", _DOMAIN, "股票列表无数据")
 
     logger.info(f"Finnhub 获取成功: 股票列表 {len(df) if df is not None else 0} 只")
     return df

@@ -11,9 +11,9 @@ from app.utils.ds_key_utils import get_datasource_api_key
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceError,
     DataSourceUnavailableError,
+    EmptyResultError,
     NetworkError,
 )
 from app.data.sources.base.mappers import (
@@ -41,7 +41,7 @@ async def fetch_quote(symbol: str) -> Optional[pd.DataFrame]:
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: Finnhub 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     api_key = get_datasource_api_key("finnhub") or ""
@@ -84,7 +84,7 @@ async def fetch_quote(symbol: str) -> Optional[pd.DataFrame]:
     # quote 为 dict，使用 is_empty_result 检测 None/空 dict
     if is_empty_result(quote) or not quote:
         logger.warning(f"Finnhub 返回空数据: {symbol}")
-        raise DataNotFoundError("finnhub", _DOMAIN, f"{symbol} 无数据")
+        raise EmptyResultError("finnhub", _DOMAIN, f"{symbol} 无数据")
 
     df = pd.DataFrame([{
         "symbol": ticker,

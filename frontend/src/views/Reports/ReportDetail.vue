@@ -492,16 +492,8 @@ const downloadReport = async (format: string = 'markdown') => {
     ElMessage.success(`${getFormatName(format)}报告下载成功`)
   } catch (error: any) {
     console.error('下载报告失败:', error)
-
-    // 显示详细错误信息
-    if (error.message && error.message.includes('pandoc')) {
-      ElMessage.error({
-        message: 'PDF/Word 导出需要安装 pandoc 工具',
-        duration: 5000
-      })
-    } else {
-      ElMessage.error(`下载报告失败: ${error.message || '未知错误'}`)
-    }
+    // reportsApi.download 已把后端返回的文案（如缺少哪个导出依赖）解析进 error.message
+    ElMessage.error(`下载报告失败: ${error.message || '未知错误'}`)
   }
 }
 

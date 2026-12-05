@@ -72,6 +72,18 @@ def test_low_success_rate_ignored_without_samples(calc):
     assert r["status"] == "healthy"
 
 
+def test_all_no_data_window_not_unhealthy(calc):
+    """窗口内全是业务性空结果（窗口率 None、窗口样本 0）不得判 unhealthy。
+
+    success_rate_1h 若为 0.0（而非 None），健康判定会在 total_calls_1h 为 0
+    时回落累计 total_calls（100 次）参与判定，误报与真失败同文案的 unhealthy。
+    """
+    src = _src(calls=100, rate=None, latency=None)
+    src["total_calls_1h"] = 0  # 窗口内只有 no_data 事件，无成败样本
+    r = calc.evaluate("CN", "daily_quotes", 100, RECENT, True, [src], now=NOW)
+    assert r["status"] == "healthy"
+
+
 def test_latency_over_budget_degraded(calc):
     r = calc.evaluate("CN", "daily_quotes", 100, RECENT, True,
                       [_src(calls=100, rate=1.0, latency=9000.0)], now=NOW)

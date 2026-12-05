@@ -14,7 +14,13 @@ from typing import Optional
 from datetime import timedelta
 
 from app.utils.time_utils import now_utc, get_current_date, get_current_date_compact
-from app.engine.tools.common.tool_result import success_result, error_result, format_tool_result, ErrorCodes
+from app.engine.tools.common.tool_result import (
+    success_result,
+    no_data_result,
+    error_result,
+    format_tool_result,
+    ErrorCodes,
+)
 from app.data.core.interface import DataInterface
 from app.core.async_utils import run_async
 
@@ -73,7 +79,7 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
         if indices_data:
             result_sections.append("## 主要指数\n\n" + "\n".join(indices_data))
         else:
-            result_sections.append("## 主要指数\n\n指数数据暂时无法获取（请先同步 market_quotes 数据）")
+            result_sections.append("## 主要指数\n\n无记录：market_quotes 无指数数据（未同步或读取失败，详见服务日志）")
 
     if include_sectors:
         try:
@@ -188,8 +194,20 @@ def get_dragon_tiger_inst(trade_date: Optional[str] = None, symbol: Optional[str
             json_data = json.dumps(records, ensure_ascii=False, default=str)
             return format_tool_result(success_result(data=json_data))
 
+        if symbol:
+            # 个股路径经补数确认上游无记录：当日未上榜 / 榜单未发布，属正常状态
+            return format_tool_result(
+                no_data_result(
+                    message=f"{symbol} 在 {trade_date} 无龙虎榜记录（当日未上榜或榜单未发布）",
+                    suggestion="这是正常状态，不要重试；龙虎榜非每只股票每个交易日都有",
+                )
+            )
+        # 全市场查询不触发补数：空结果无法区分「当日无榜」与「未同步」，用中性文案
         return format_tool_result(
-            error_result(ErrorCodes.DATA_FETCH_ERROR, f"无法获取龙虎榜数据: {trade_date}（请先同步 dragon_tiger 数据）")
+            no_data_result(
+                message=f"{trade_date} 全市场龙虎榜库中无记录",
+                suggestion="库中没有记录，可能尚未同步，不要因无数据重试；如需该数据请先完成 dragon_tiger 同步",
+            )
         )
     except Exception as e:
         logger.error(f"get_dragon_tiger_inst failed: {e}", exc_info=True)
@@ -238,8 +256,19 @@ def get_block_trade(
             json_data = json.dumps(records, ensure_ascii=False, default=str)
             return format_tool_result(success_result(data=json_data))
 
+        if symbol:
+            return format_tool_result(
+                no_data_result(
+                    message=f"{symbol} 在 {start_date}~{end_date} 无大宗交易记录",
+                    suggestion="这是正常状态，不要重试；无大宗交易是常见情形",
+                )
+            )
+        # 全市场查询不触发补数：空结果无法区分「窗口内无交易」与「未同步」
         return format_tool_result(
-            error_result(ErrorCodes.DATA_FETCH_ERROR, "无法获取大宗交易数据（请先同步 block_trade 数据）")
+            no_data_result(
+                message=f"{start_date}~{end_date} 全市场大宗交易库中无记录",
+                suggestion="库中没有记录，可能尚未同步，不要因无数据重试；如需该数据请先完成 block_trade 同步",
+            )
         )
     except Exception as e:
         logger.error(f"get_block_trade failed: {e}", exc_info=True)

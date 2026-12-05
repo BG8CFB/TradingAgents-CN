@@ -8,15 +8,27 @@ import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from app.data.sources.base.exceptions import DataSourceUnavailableError
+from app.data.sources.base.exceptions import (
+    DataSourceError,
+    DataSourceUnavailableError,
+    EmptyResultError,
+)
 from app.data.sources.base.mappers import map_network_exception, map_tushare_code
-from app.utils.time_utils import now_utc
+from app.utils.time_utils import now_config_tz
 
 from .connection import TushareConnection
 
 logger = logging.getLogger(__name__)
 
 _DOMAIN = "news"
+
+
+class _StrategyNotApplicable(Exception):
+    """子策略对当前参数不适用（如无 symbol 时的个股定向策略）。
+
+    既非成功也非失败：编排层跳过该策略，不计入「成功通道」——否则一个
+    恒为空的首策略会让「全部子策略失败」永远不可达，故障被伪装成空结果。
+    """
 
 NEWS_SOURCES = [
     "eastmoney", "sina", "10jqka", "wallstreetcn",
@@ -30,12 +42,14 @@ SOURCE_NAMES = {
 }
 
 
-
 def _as_datetime_range(start_date: Optional[str], end_date: Optional[str]) -> tuple:
-    """把 YYYY-MM-DD 规整为 tushare news/major_news 要求的 datetime。
+    """把日期输入规整为 tushare news/major_news 要求的 datetime 串。
 
-    这两个接口按 **datetime** 过滤，只给日期串（"2026-09-20"）会返回空集；
-    cctv_news 则相反，只接受 YYYYMMDD 的 date 参数。
+    接受 YYYY-MM-DD / YYYYMMDD（可带 HH:MM:SS 后缀）。这两个接口按
+    **datetime** 过滤，只给日期串（"2026-09-20"）会返回空集；纯 YYYYMMDD
+    必须先展开成 YYYY-MM-DD，否则会拼出 "20260920 00:00:00" 这类
+    上游无法解析的格式并静默返回空集；cctv_news 则相反，只接受
+    YYYYMMDD 的 date 参数。
     """
     def _one(value: Optional[str], end: bool = False) -> Optional[str]:
         if not value:
@@ -43,9 +57,144 @@ def _as_datetime_range(start_date: Optional[str], end_date: Optional[str]) -> tu
         text = str(value).strip()
         if " " in text or ":" in text:
             return text
+        digits = text.replace("-", "")
+        if len(digits) == 8 and digits.isdigit():
+            text = f"{digits[:4]}-{digits[4:6]}-{digits[6:]}"
         return f"{text} {'23:59:59' if end else '00:00:00'}"
 
     return _one(start_date, end=False), _one(end_date, end=True)
+
+
+async def _strategy_targeted(conn, symbol, limit, fetch_start, fetch_end, src=None):
+    """策略 0：个股定向新闻（东方财富公告直连通道）。
+
+    无 symbol 时抛 _StrategyNotApplicable（不适用，不计成功也不计失败）；
+    通道失败按通道契约上抛（计为策略失败）。
+    """
+    if not symbol:
+        raise _StrategyNotApplicable("无 symbol：个股定向策略不适用")
+    return await _fetch_targeted_news(symbol, limit)
+
+
+async def _strategy_fast(conn, symbol, limit, fetch_start, fetch_end, src=None):
+    """策略 1：快讯接口（eastmoney 源有 title）。
+
+    源级失败与源级成功但空区分：至少一个源成功调用（哪怕无匹配）即视为
+    本策略成功；全部源失败 → 抛不可用（由编排层记为策略失败）。
+    """
+    sources = [src] if src and src in NEWS_SOURCES else NEWS_SOURCES[:3]
+    all_news: List[Dict[str, Any]] = []
+    last_error: Optional[Exception] = None
+    succeeded_sources = 0
+
+    # 预获取股票名称（async 安全），避免 _is_relevant 在事件循环线程中
+    # 触发 get_stock_name_sync → run_async 嵌套死锁（R13-DS-03）。
+    stock_name: Optional[str] = None
+    if symbol:
+        try:
+            from app.data.sources.cn.stock_name_utils import get_stock_name
+
+            clean = symbol.replace(".SH", "").replace(".SZ", "").replace(".BJ", "").zfill(6)
+            stock_name = await get_stock_name(clean)
+        except Exception as e:
+            logger.debug(f"预获取股票名称失败: {e}")
+
+    for source in sources:
+        try:
+            q_start, q_end = _as_datetime_range(fetch_start, fetch_end)
+            df = await asyncio.to_thread(
+                conn.api.news, src=source, start_date=q_start, end_date=q_end
+            )
+        except Exception as e:
+            # 逐源失败属过程细节（全源失败时本策略整体抛不可用）：DEBUG
+            last_error = e
+            logger.debug(f"获取新闻数据失败（源 {source}，跳过）: {e}")
+            continue
+        succeeded_sources += 1
+        if df is not None and not df.empty:
+            all_news.extend(_process_news(df, source, symbol, limit, stock_name))
+        await asyncio.sleep(0.2)
+
+    if succeeded_sources == 0 and last_error is not None:
+        raise DataSourceUnavailableError(
+            "tushare", _DOMAIN, f"快讯源全部调用失败: {last_error}"
+        )
+    return all_news
+
+
+async def _strategy_major(conn, symbol, limit, fetch_start, fetch_end, src=None):
+    """策略 2：长篇通讯（带 title/url）。失败抛异常（= 策略失败），成功空返回 []。"""
+    m_start, m_end = _as_datetime_range(fetch_start, fetch_end)
+    df = await asyncio.to_thread(
+        conn.api.major_news, start_date=m_start, end_date=m_end
+    )
+    if df is None or df.empty:
+        return []
+
+    items = []
+    for _, row in df.head(limit).iterrows():
+        title = str(row.get("title", ""))
+        if not title:
+            continue
+        pub_time = _parse_time(row.get("pub_time", ""))
+        items.append({
+            "title": title,
+            "content": title,
+            "summary": title,
+            "url": str(row.get("url", "")),
+            "source": str(row.get("src", "tushare_major")),
+            "publish_time": pub_time,
+            "category": "major_news",
+            "sentiment": "neutral",
+            "importance": "high",
+            "keywords": [],
+            "data_source": "tushare",
+            "original_source": "major_news",
+            # 全市场通讯，不挂个股：news 域契约 symbol 缺失为 ""
+            "symbol": "",
+        })
+    return items
+
+
+async def _strategy_cctv(conn, symbol, limit, fetch_start, fetch_end, src=None):
+    """策略 3：新闻联播（权威来源）。失败抛异常（= 策略失败），成功空返回 []。"""
+    today = now_config_tz().strftime("%Y%m%d")
+    df = await asyncio.to_thread(conn.api.cctv_news, date=today)
+    if df is None or df.empty:
+        return []
+
+    items = []
+    for _, row in df.head(limit).iterrows():
+        title = str(row.get("title", ""))
+        if not title:
+            continue
+        items.append({
+            "title": title,
+            "content": str(row.get("content", "")),
+            "summary": str(row.get("content", ""))[:200],
+            "url": "",
+            "source": "央视新闻联播",
+            "publish_time": _parse_time(row.get("date", "")),
+            "category": "cctv_news",
+            "sentiment": "neutral",
+            "importance": "high",
+            "keywords": [],
+            "data_source": "tushare",
+            "original_source": "cctv_news",
+            # 新闻联播为全市场语料，不挂个股
+            "symbol": "",
+        })
+    return items
+
+
+def _default_strategies():
+    """默认四级策略链（可被 fetch_news 的 strategies 参数整体替换，供测试注入）。"""
+    return [
+        ("targeted", _strategy_targeted),
+        ("fast", _strategy_fast),
+        ("major", _strategy_major),
+        ("cctv", _strategy_cctv),
+    ]
 
 
 async def fetch_news(
@@ -56,14 +205,22 @@ async def fetch_news(
     src: str = None,
     start_date: str = None,
     end_date: str = None,
+    strategies=None,
 ) -> Optional[List[Dict[str, Any]]]:
     """获取股票/市场新闻（多策略回退）
 
-    策略链：
-    0. 个股公告/定向新闻（东方财富公告 API，按 symbol 精确匹配）
+    策略链（子策略契约：成功返回 list——可为空；失败抛异常；不适用抛
+    _StrategyNotApplicable）：
+    0. 个股公告/定向新闻（东方财富公告 API，按 symbol 精确匹配；无 symbol
+       时不适用，不计成功也不计失败）
     1. news 快讯（全市场，支持按 symbol 文本匹配）
     2. major_news 长篇通讯（带标题和 URL，质量更高）
     3. cctv_news 新闻联播（权威来源兜底）
+
+    空结果的判定（契约 2）：
+    - 全部子策略失败 → DataSourceUnavailableError（WARNING，源故障，熔断感知）
+    - 至少一个子策略成功但整体无新闻（该股该时段确实没有新闻）→
+      EmptyResultError（DEBUG，业务常态，不计失败）
 
     日期范围参数语义：
     - 未提供 start_date/end_date：默认按 ``hours_back``（24h）拉取"最近 N 小时"的新闻。
@@ -71,75 +228,87 @@ async def fetch_news(
       ``hours_back`` 行为；区间内新闻按 ``publish_time`` 字段做内存过滤。
 
     日期格式：``YYYY-MM-DD``（可带时间后缀 ``YYYY-MM-DD HH:MM:SS``）。
+
+    Args:
+        strategies: 可选的 ``[(名称, async 子策略函数)]`` 列表，整体替换默认
+            策略链（测试注入用）；子策略签名为
+            ``(conn, symbol, limit, fetch_start, fetch_end, src) -> list``。
     """
     if not conn.is_available():
-        return None
+        # 未配置 / 连接不可用属源故障：返回 None 会被路由当业务空结果豁免熔断
+        raise DataSourceUnavailableError(
+            "tushare", _DOMAIN, "Tushare 未配置或连接不可用"
+        )
     try:
         # 显式日期范围覆盖 hours_back；未提供时维持"最近 N 小时"默认行为。
+        # 窗口基准用配置时区（北京时间）：上游 datetime 字段是北京时间，
+        # 用 UTC 会把窗口整体偏移 8 小时
         date_range_filter = bool(start_date or end_date)
-        end_time = now_utc()
+        end_time = now_config_tz()
         start_time = end_time - timedelta(hours=hours_back)
         fetch_start = start_date or start_time.strftime("%Y-%m-%d %H:%M:%S")
         fetch_end = end_date or end_time.strftime("%Y-%m-%d %H:%M:%S")
 
         all_news: List[Dict[str, Any]] = []
         seen_titles: set = set()
+        failures: List[tuple] = []
+        succeeded = 0
 
-        # 策略 0: 个股定向获取（东方财富公告 + 名称搜索）
-        if symbol:
-            targeted = await _fetch_targeted_news(symbol, limit)
-            for item in targeted:
+        for name, strategy_fn in strategies or _default_strategies():
+            try:
+                items = await strategy_fn(
+                    conn, symbol, limit, fetch_start, fetch_end, src
+                )
+            except _StrategyNotApplicable:
+                # 参数不适用：跳过且不计入成功（见类 docstring）
+                continue
+            except Exception as exc:
+                failures.append((name, exc))
+                logger.debug(f"新闻子策略 {name} 失败: {exc}")
+                continue
+            succeeded += 1
+            for item in items:
                 if item["title"] not in seen_titles:
                     seen_titles.add(item["title"])
                     all_news.append(item)
-
             if len(all_news) >= limit:
-                return _deduplicate_and_sort(all_news, limit)
-
-        # 策略 1: news 快讯
-        fast_news = await _fetch_news_fast(conn, symbol, fetch_start, fetch_end, src, limit)
-        for item in fast_news:
-            if item["title"] not in seen_titles:
-                seen_titles.add(item["title"])
-                all_news.append(item)
-
-        if len(all_news) >= limit:
-            return _finalize(all_news, limit, date_range_filter, start_date, end_date)
-
-        # 策略 2: major_news 长篇通讯
-        major_items = await _fetch_major_news(conn, fetch_start, fetch_end, limit)
-        if major_items:
-            for item in major_items:
-                if item["title"] not in seen_titles:
-                    seen_titles.add(item["title"])
-                    all_news.append(item)
-
-        if len(all_news) >= limit:
-            return _finalize(all_news, limit, date_range_filter, start_date, end_date)
-
-        # 策略 3: cctv_news 新闻联播
-        cctv_items = await _fetch_cctv_news(conn, limit)
-        if cctv_items:
-            for item in cctv_items:
-                if item["title"] not in seen_titles:
-                    seen_titles.add(item["title"])
-                    all_news.append(item)
+                return _finalize(all_news, limit, date_range_filter, start_date, end_date)
 
         if not all_news:
-            return []
+            if succeeded == 0:
+                # 全部子策略失败：源故障（快讯源连不上/积分不足等），
+                # 按不可用上抛让回退链切换源并计入熔断
+                last_name, last_exc = failures[-1] if failures else ("?", None)
+                logger.warning(
+                    f"Tushare 新闻子策略全部失败（共 {len(failures)} 个）: {last_exc}"
+                )
+                raise DataSourceUnavailableError(
+                    "tushare", _DOMAIN,
+                    f"新闻策略链全部失败（最后失败: {last_name}: {last_exc}）",
+                )
+            # 至少一个子策略成功但确实无新闻：业务常态，不刷 WARNING
+            logger.debug("Tushare 新闻：调用成功但无匹配新闻")
+            raise EmptyResultError(
+                "tushare", _DOMAIN,
+                f"无匹配新闻（{succeeded} 个子策略成功但为空）",
+            )
 
         return _finalize(all_news, limit, date_range_filter, start_date, end_date)
 
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
         # 编排逻辑中触发的网络异常：透传给上层 retry_policy
         raise map_network_exception(exc, "tushare", _DOMAIN)
+    except DataSourceError:
+        # 编排层已分类的异常（EmptyResult / Unavailable 等）原样透传，
+        # 不得被下方兜底重新包装成 Unavailable 而丢失空结果语义
+        raise
     except Exception as exc:
         # 致命业务异常（鉴权/积分等）：透传给上层
         error_code = getattr(exc, "code", None) or getattr(exc, "error_code", None)
         mapped = map_tushare_code(error_code, "tushare", _DOMAIN, str(exc))
         if mapped is not None:
             raise mapped
-        # 子策略函数已有自己的 try/except，到这里通常意味着编排逻辑本身出错
+        # 子策略失败已在编排层记录；到这里通常是编排逻辑本身出错
         raise DataSourceUnavailableError("tushare", _DOMAIN, str(exc))
 
 
@@ -241,118 +410,6 @@ async def _fetch_targeted_news(
     return results
 
 
-async def _fetch_news_fast(
-    conn: TushareConnection, symbol: str,
-    start_date: str, end_date: str, src: str, limit: int,
-) -> List[Dict[str, Any]]:
-    """策略 1: 快讯接口（eastmoney 源有 title）"""
-    sources = [src] if src and src in NEWS_SOURCES else NEWS_SOURCES[:3]
-    all_news: List[Dict[str, Any]] = []
-
-    # 预获取股票名称（async 安全），避免 _is_relevant 在事件循环线程中
-    # 触发 get_stock_name_sync → run_async 嵌套死锁（R13-DS-03）。
-    stock_name: Optional[str] = None
-    if symbol:
-        try:
-            from app.data.sources.cn.stock_name_utils import get_stock_name
-
-            clean = symbol.replace(".SH", "").replace(".SZ", "").replace(".BJ", "").zfill(6)
-            stock_name = await get_stock_name(clean)
-        except Exception as e:
-            logger.debug(f"预获取股票名称失败: {e}")
-
-    for source in sources:
-        try:
-            q_start, q_end = _as_datetime_range(start_date, end_date)
-            df = await asyncio.to_thread(
-                conn.api.news, src=source, start_date=q_start, end_date=q_end
-            )
-            if df is not None and not df.empty:
-                items = _process_news(df, source, symbol, limit, stock_name)
-                all_news.extend(items)
-                if len(all_news) >= limit:
-                    break
-        except Exception as e:
-            logger.debug(f"获取新闻数据失败: {e}")
-            continue
-        await asyncio.sleep(0.2)
-
-    return all_news
-
-
-async def _fetch_major_news(
-    conn: TushareConnection, start_date: str, end_date: str, limit: int,
-) -> List[Dict[str, Any]]:
-    """策略 2: 长篇通讯（带 title/url，质量更高）"""
-    try:
-        m_start, m_end = _as_datetime_range(start_date, end_date)
-        df = await asyncio.to_thread(
-            conn.api.major_news, start_date=m_start, end_date=m_end
-        )
-        if df is None or df.empty:
-            return []
-
-        items = []
-        for _, row in df.head(limit).iterrows():
-            title = str(row.get("title", ""))
-            if not title:
-                continue
-            pub_time = _parse_time(row.get("pub_time", ""))
-            items.append({
-                "title": title,
-                "content": title,
-                "summary": title,
-                "url": str(row.get("url", "")),
-                "source": str(row.get("src", "tushare_major")),
-                "publish_time": pub_time,
-                "category": "major_news",
-                "sentiment": "neutral",
-                "importance": "high",
-                "keywords": [],
-                "data_source": "tushare",
-                "original_source": "major_news",
-            })
-        return items
-    except Exception as e:
-        logger.debug(f"Tushare major_news 失败（可能积分不足）: {e}")
-        return []
-
-
-async def _fetch_cctv_news(
-    conn: TushareConnection, limit: int,
-) -> List[Dict[str, Any]]:
-    """策略 3: 新闻联播（权威来源）"""
-    try:
-        today = now_utc().strftime("%Y%m%d")
-        df = await asyncio.to_thread(conn.api.cctv_news, date=today)
-        if df is None or df.empty:
-            return []
-
-        items = []
-        for _, row in df.head(limit).iterrows():
-            title = str(row.get("title", ""))
-            if not title:
-                continue
-            items.append({
-                "title": title,
-                "content": str(row.get("content", "")),
-                "summary": str(row.get("content", ""))[:200],
-                "url": "",
-                "source": "央视新闻联播",
-                "publish_time": _parse_time(row.get("date", "")),
-                "category": "cctv_news",
-                "sentiment": "neutral",
-                "importance": "high",
-                "keywords": [],
-                "data_source": "tushare",
-                "original_source": "cctv_news",
-            })
-        return items
-    except Exception as e:
-        logger.debug(f"Tushare cctv_news 失败: {e}")
-        return []
-
-
 def _deduplicate_and_sort(
     news_list: List[Dict[str, Any]], limit: int
 ) -> List[Dict[str, Any]]:
@@ -385,6 +442,10 @@ def _process_news(
     df, source: str, symbol: str = None, limit: int = 10, stock_name: str = None
 ) -> List[Dict[str, Any]]:
     items = []
+    clean = (
+        symbol.replace(".SH", "").replace(".SZ", "").replace(".BJ", "").zfill(6)
+        if symbol else ""
+    )
     for _, row in df.head(limit * 2).iterrows():
         content = str(row.get("content", ""))
         raw_title = row.get("title", "")
@@ -403,24 +464,41 @@ def _process_news(
             "keywords": _keywords(content, title),
             "data_source": "tushare",
             "original_source": source,
+            # 无标的查询时保持 ""：news 域契约 symbol 缺失为 ""（不能是 NaN，
+            # 否则 DataFrame 转换后 str(NaN) 得到 "nan" 污染主键与检索）
+            "symbol": clean,
         }
         if not symbol or _is_relevant(item, symbol, stock_name):
             items.append(item)
     return items
 
 
-def _parse_time(time_str) -> Optional[datetime]:
+def _parse_time(time_str) -> Optional[str]:
+    """上游时间 → 统一的 ``YYYY-MM-DD HH:MM:SS`` 北京时间字符串。
+
+    库内 news 域的 publish_time 契约是字符串；返回 naive datetime 会在
+    入库时被 Mongo 按 UTC 解释（差 8 小时）。解析失败回退当前北京时间。
+    """
+    def _fmt(dt: datetime) -> str:
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
     if not time_str:
-        return now_utc()
+        return _fmt(now_config_tz())
+    text = str(time_str).strip()
     try:
-        return datetime.strptime(str(time_str), "%Y-%m-%d %H:%M:%S")
-    except Exception as e:
-        logger.debug(f"解析日期格式失败: {e}")
-        # 尝试纯日期格式（cctv_news 返回 YYYYMMDD）
-        try:
-            return datetime.strptime(str(time_str), "%Y%m%d")
-        except Exception as e:
-            return now_utc()
+        return _fmt(datetime.strptime(text, "%Y-%m-%d %H:%M:%S"))
+    except ValueError:
+        pass
+    try:
+        # 纯日期 / cctv_news 的 YYYYMMDD
+        return _fmt(datetime.strptime(text, "%Y%m%d"))
+    except ValueError:
+        pass
+    try:
+        return _fmt(datetime.strptime(text, "%Y-%m-%d"))
+    except ValueError as e:
+        logger.warning(f"新闻时间格式无法解析，回退当前时间: {time_str!r} ({e})")
+        return _fmt(now_config_tz())
 
 
 def _classify(channels: str, content: str) -> str:

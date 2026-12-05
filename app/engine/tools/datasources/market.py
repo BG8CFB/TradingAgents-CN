@@ -10,7 +10,13 @@ from typing import Optional
 from datetime import datetime, timedelta
 
 from app.utils.time_utils import now_utc, get_current_date, get_current_date_compact
-from app.engine.tools.common.tool_result import success_result, error_result, format_tool_result, ErrorCodes
+from app.engine.tools.common.tool_result import (
+    success_result,
+    no_data_result,
+    error_result,
+    format_tool_result,
+    ErrorCodes,
+)
 from app.engine.tools.common.format import format_result
 from app.engine.tools.common.data_access import read_with_refresh
 from app.engine.tools.common.param_validators import MCPToolValidators
@@ -37,12 +43,25 @@ def _validate_window(start_date: Optional[str], end_date: Optional[str], as_of: 
 
 
 def _to_json_str(data) -> str:
-    """将 DataFrame 或其他类型转为 JSON 字符串"""
+    """将 DataFrame 或其他类型转为 JSON 字符串。
+
+    NaN 先转 null 再序列化：json.dumps 的 allow_nan 默认产出 `NaN` 字面量，
+    那不是合法 JSON，严格解析器（多数 LLM 网关）会拒收。
+    """
     import pandas as pd
 
     if isinstance(data, pd.DataFrame):
-        return json.dumps(data.to_dict(orient="records"), ensure_ascii=False, default=str)
+        cleaned = data.astype(object).where(pd.notna(data), None)
+        return json.dumps(cleaned.to_dict(orient="records"), ensure_ascii=False, default=str)
     return str(data)
+
+
+def _project_columns(df, columns: Optional[list]) -> "object":
+    """按需投影列（只保留请求且存在的列）；columns 为空时原样返回。"""
+    if not columns or not hasattr(df, "loc"):
+        return df
+    present = [c for c in columns if c in df.columns]
+    return df.loc[:, present] if present else df
 
 
 def _read_daily_quotes(market: str, symbol: str, start_date: str, end_date: str):
@@ -71,6 +90,7 @@ def get_stock_data(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
     current_date: Optional[str] = None,
+    columns: Optional[list] = None,
 ) -> str:
     """
     获取股票行情数据。
@@ -83,9 +103,11 @@ def get_stock_data(
         start_date: 开始日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认基准日 120 个自然日前
         end_date: 结束日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认基准日
         current_date: 分析基准日（注入 trade_date）；窗口锚定并截止到该日，防止历史分析前视
+        columns: 列投影（如 ["trade_date","open","high","low","close","volume"]）；
+            预注入场景用窄列集控制上下文体量，缺省返回全部列
 
     Returns:
-        JSON 格式的 ToolResult
+        JSON 格式的 ToolResult（status 三态：success / no_data / error）
     """
     try:
         from app.utils.stock_utils import StockUtils
@@ -128,13 +150,14 @@ def get_stock_data(
         data = _read_daily_quotes(market_key, symbol, start_date, end_date)
 
         if data is not None:
+            data = _project_columns(data, columns)
             return format_tool_result(success_result(_to_json_str(data)))
         else:
+            # 读取成功但无记录：正常状态（区间无交易或未同步），不是接口故障
             return format_tool_result(
-                error_result(
-                    ErrorCodes.UNKNOWN_MARKET,
-                    f"无法获取 {symbol} 的行情数据（请先同步 daily_quotes 数据）",
-                    suggestion="请使用标准格式的股票代码，如 000001.SZ、00700.HK、AAPL",
+                no_data_result(
+                    message=f"{symbol} 在 {start_date}~{end_date} 无日线行情数据",
+                    suggestion="这是正常状态，不要因无数据重试；如需更长历史可扩大日期窗口",
                 )
             )
 
@@ -198,8 +221,9 @@ def get_stock_data_minutes(
             return format_tool_result(success_result(format_result(data, f"{symbol} {freq} Data")))
 
         return format_tool_result(
-            error_result(
-                ErrorCodes.DATA_FETCH_ERROR, f"无法获取分钟级行情数据: {symbol}（请先同步 intraday_quotes 数据）"
+            no_data_result(
+                message=f"{symbol} 在 {start_datetime[:10]}~{end_datetime[:10]} 无 {freq} 分钟线数据",
+                suggestion="这是正常状态，不要因无数据重试；如需分钟线请先确认已完成 intraday_quotes 同步",
             )
         )
     except Exception as e:
@@ -264,8 +288,9 @@ def get_index_data(
             return format_tool_result(success_result(format_result(data, f"Index: {symbol}")))
 
         return format_tool_result(
-            error_result(
-                ErrorCodes.DATA_FETCH_ERROR, f"指数行情数据暂不可用: {symbol}（请先同步 market_quotes 数据）"
+            no_data_result(
+                message=f"指数 {symbol} 在 {start_date}~{end_date} 无行情数据",
+                suggestion="这是正常状态，不要因无数据重试；请确认指数代码正确（如 000001.SH）",
             )
         )
     except Exception as e:
@@ -342,9 +367,9 @@ def get_stock_indicators(
             return format_tool_result(success_result(format_result(data, f"{symbol} Indicators")))
 
         return format_tool_result(
-            error_result(
-                ErrorCodes.DATA_FETCH_ERROR,
-                f"无法获取 {symbol} 的估值指标数据（请先同步 daily_indicators 数据）",
+            no_data_result(
+                message=f"{symbol} 在 {start_date}~{end_date} 无估值指标数据",
+                suggestion="这是正常状态，不要因无数据重试；部分市场不含 daily_indicators 域",
             )
         )
 

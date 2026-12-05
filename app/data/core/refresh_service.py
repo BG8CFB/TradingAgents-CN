@@ -11,6 +11,7 @@ from app.data.core.result import RefreshResult, DomainRefreshResult
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.schema.base.enums import RefreshStatus
+from app.data.storage.mongo.repositories.adj_factors_repo import AdjFactorsRepo
 from app.data.storage.redis.locks import DistributedLock
 from app.data.storage.cache.memory_cache import TTLCache
 
@@ -42,7 +43,6 @@ _SUPPORTED_ON_DEMAND_DOMAINS = {
 _INCREMENTAL_DOMAINS = {
     "daily_quotes": ("trade_date", 60),
     "daily_indicators": ("trade_date", 60),
-    "adj_factors": ("trade_date", 60),
     "financial_data": ("report_period", 365),
     "intraday_quotes": ("datetime", 5),
     "money_flow": ("trade_date", 60),
@@ -51,6 +51,22 @@ _INCREMENTAL_DOMAINS = {
     "block_trade": ("trade_date", 60),
     "corporate_actions": ("ex_date", 365),
     "news": ("publish_time", 7),
+}
+
+# 整只替换的域：按需刷新时取全历史并替换该标的的整段序列，不按库内最新日期增量拉。
+# 复权因子：各数据源的累计因子算法不同（同一只股票同一天相差约一成，比值还随历史
+# 变化），增量写入会把两个来源的行拼在同一只股票里；整只替换让这只股票始终只跟随
+# 当时可用的那一个来源。history_days 对这些域没有意义
+_WHOLE_REPLACE_DOMAINS = {"adj_factors"}
+
+# history_days 的上限（自然日，约 10 年）：刷新服务夹取用，路由层的入参校验
+# 引用的是同一个值（经 app.data.core.interface 导出），两处不会各写一份而漂移
+HISTORY_DAYS_MAX_DAYS = 3650
+# 按域的更严上限：分钟线单股单日数百根、拉数千天既不可行也无意义；新闻回看
+# 1 年足够。不在表里的域用 HISTORY_DAYS_MAX_DAYS。超过上限的请求按上限执行并记日志
+_HISTORY_DAYS_DOMAIN_CAPS = {
+    "intraday_quotes": 30,
+    "news": 365,
 }
 
 
@@ -89,9 +105,11 @@ class DataRefreshService:
             domains: 要刷新的域列表（None = 全部）
             force: 是否强制刷新（忽略冷却期）
             timeout: 超时秒数
-            history_days: 显式要求的历史深度（天）。None=纯增量（旧行为）；
-                给了就保证 start 不晚于「今天 − history_days」（每次按 N 天拉取，
-                调用次数不变，写入幂等）
+            history_days: 期望的历史深度（自然日）。None=纯增量（从库内最新
+                记录前 7 天起拉）；给了 N 则当且仅当库内已有历史不足 N 天时，
+                把起点拉到「今天 − N 天」补齐——已有足够历史则仍是纯增量。
+                上限见 HISTORY_DAYS_MAX_DAYS 与 _HISTORY_DAYS_DOMAIN_CAPS。
+                整只替换的域（见 _WHOLE_REPLACE_DOMAINS）总是取全历史，不用它
 
         Returns:
             RefreshResult 刷新结果
@@ -136,9 +154,16 @@ class DataRefreshService:
             latest_db_date 为库中已有最新日期（"%Y-%m-%d" 或 None），
             调用方可据此判断数据是否已是最新。
             若无历史数据则 start 回退到默认 lookback。
+
+        history_days 的「已有 ≥ N 天」按首尾跨度（最新 − 最早）判定：
+        中间的缺口（停牌、稀疏域、历史同步中断）不触发补齐——按需刷新
+        保证的是历史深度下限，不是连续性；稀疏域若改按实际行数判定会
+        每次刷新都重拉全区间。中间缺口的补齐走完整性巡检 / 修复脚本，
+        不在本服务职责内（已知边界，遗留）。
         """
         date_field, default_lookback = _INCREMENTAL_DOMAINS[domain]
         latest_db_date: Optional[str] = None
+        earliest_db_date: Optional[str] = None
 
         try:
             from app.data.storage.mongo.client import get_motor_db
@@ -151,6 +176,11 @@ class DataRefreshService:
                 {date_field: 1},
                 sort=[(date_field, -1)],
             )
+            first_doc = await db[coll_name].find_one(
+                {"symbol": symbol},
+                {date_field: 1},
+                sort=[(date_field, 1)],
+            )
 
             if doc and doc.get(date_field):
                 latest = doc[date_field]
@@ -162,22 +192,41 @@ class DataRefreshService:
                 start = (latest_date - timedelta(days=7)).strftime("%Y-%m-%d")
             else:
                 start = (datetime.now(timezone.utc) - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
+
+            if first_doc and first_doc.get(date_field):
+                v = str(first_doc[date_field])
+                try:
+                    ed = datetime.strptime(v[:10] if len(v) >= 10 else v,
+                                           "%Y-%m-%d" if len(v) >= 10 else "%Y%m%d")
+                    earliest_db_date = ed.strftime("%Y-%m-%d")
+                except ValueError:
+                    earliest_db_date = None
         except Exception as e:
             logger.debug(f"查询最新日期失败，使用默认范围: {e}")
             start = (datetime.now(timezone.utc) - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
 
-        # 显式历史下限（调用方要求「同步 N 天」时）：把 start 夹到更早的日期。
-        # ⚠️ 语义是「每次按 N 天拉取」而不是「只在不足时补」：N 较大时它总会盖过
-        # 增量起点（最新−7 天）。调用次数不变（仍是一次 fetch）、写入幂等，只是
-        # 返回体更大；若要「只在不足时补」需额外查库内最早日期，本项目不做。
+        # 期望历史深度（「同步 N 天」）：库内已有 ≥ N 天历史 → 纯增量；
+        # 不足 N 天（含无历史）→ 把 start 夹到「今天 − N 天」补齐。单位自然日，
+        # 按域设上限。同一条 (symbol, trade_date) 主键 upsert 覆盖写入。
         if history_days:
             try:
-                floor = (
-                    datetime.now(timezone.utc)
-                    - timedelta(days=max(1, min(int(history_days), 3650)))
-                ).strftime("%Y-%m-%d")
-                if floor < start:
-                    start = floor
+                cap = _HISTORY_DAYS_DOMAIN_CAPS.get(domain, HISTORY_DAYS_MAX_DAYS)
+                days = max(1, min(int(history_days), cap))
+                if days < int(history_days):
+                    logger.info(
+                        f"history_days={history_days} 超过 {market}/{domain} 的上限 {cap}，{symbol} 按 {days} 天执行"
+                    )
+                span_days = (
+                    (datetime.strptime(latest_db_date, "%Y-%m-%d")
+                     - datetime.strptime(earliest_db_date, "%Y-%m-%d")).days
+                    if latest_db_date and earliest_db_date else 0
+                )
+                if span_days < days:
+                    floor = (
+                        datetime.now(timezone.utc) - timedelta(days=days)
+                    ).strftime("%Y-%m-%d")
+                    if floor < start:
+                        start = floor
             except (TypeError, ValueError):
                 pass
 
@@ -255,6 +304,14 @@ class DataRefreshService:
                     dr.source = fetch_result.source
                     dr.latency_ms = int((time.time() - start) * 1000)
                     return dr
+                if fetch_result.no_data:
+                    # 所有源都正常但无记录（稀疏域常态，如该标的从无两融数据）：
+                    # 不是失败，不写库、不记 checkpoint；下游（预拉取/前端）按
+                    # 「无数据」呈现而非报错
+                    dr.status = "no_data"
+                    dr.source = fetch_result.source
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
                 dr.status = "failed"
                 dr.error = fetch_result.error or "所有数据源失败"
                 dr.fallback_from = fetch_result.fallback_from
@@ -267,7 +324,11 @@ class DataRefreshService:
                 dr.latency_ms = int((time.time() - start) * 1000)
                 return dr
 
-            count = await self._write_to_mongo(fetch_result.records, domain, market)
+            count = (
+                await self._replace_whole_symbol(symbol, fetch_result.records, domain, market)
+                if domain in _WHOLE_REPLACE_DOMAINS
+                else await self._write_to_mongo(fetch_result.records, domain, market)
+            )
 
             dr.status = "refreshed"
             dr.source = fetch_result.source
@@ -315,15 +376,33 @@ class DataRefreshService:
 
     async def _write_to_mongo(self, records: list, domain: str, market: str) -> int:
         """写入 MongoDB。通过 DataInterface 单例获取 Reader，避免创建多余实例。"""
-        try:
-            from app.data.core.interface import DataInterface
-            di = DataInterface.get_instance()
-            repo = di.reader._get_repo(domain)
-        except Exception as e:
-            # 降级：直接创建（测试或特殊场景）
-            logger.debug(f"通过 DataInterface 获取 Reader 失败，降级创建: {e}")
-            from app.data.core.reader import Reader
-            repo = Reader()._get_repo(domain)
+        repo = self._get_repo(domain)
         if repo:
             return await repo.upsert_many(records, market)
         return 0
+
+    async def _replace_whole_symbol(
+        self, symbol: str, records: list, domain: str, market: str
+    ) -> int:
+        """整只替换：用这次取到的全历史序列替换该标的在库内的整段序列。
+
+        走仓储的 replace_symbol（带「新序列必须覆盖库内首末日」的校验，校验不过抛
+        ValueError，由 _refresh_domain 记成 failed）。
+        """
+        repo = self._get_repo(domain)
+        if repo is None:
+            return 0
+        if isinstance(repo, AdjFactorsRepo):
+            return await repo.replace_symbol(symbol, records, market)
+        return await repo.upsert_many(records, market)
+
+    @staticmethod
+    def _get_repo(domain: str):
+        """取该域的仓储：优先经 DataInterface 的 Reader，取不到时降级直接建 Reader。"""
+        try:
+            from app.data.core.interface import DataInterface
+            return DataInterface.get_instance().reader._get_repo(domain)
+        except Exception as e:
+            logger.debug(f"通过 DataInterface 获取 Reader 失败，降级创建: {e}")
+            from app.data.core.reader import Reader
+            return Reader()._get_repo(domain)

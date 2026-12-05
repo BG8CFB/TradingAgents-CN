@@ -9,6 +9,7 @@ from typing import Any, Dict, Optional
 import pandas as pd
 
 from app.data.sources.base.exceptions import (
+    EmptyResultError,
     DataFormatError,
     DataNotFoundError,
     DataSourceError,
@@ -32,7 +33,7 @@ async def fetch_financial_data(
     异常分类策略：
     - asyncio.TimeoutError / ConnectionError / TimeoutError → NetworkError
     - 单个子查询失败 → 记录并跳过（保持原有容错语义），但用分类异常类型记录
-    - 所有子查询均无数据 → DataNotFoundError
+    - 所有子查询均无数据 → EmptyResultError
     - DataFrame 组装异常 → DataFormatError
     - 其他 → DataSourceUnavailableError
     """
@@ -88,7 +89,7 @@ async def fetch_financial_data(
 
         if len(result) <= 2:
             logger.warning(f"BaoStock {_DOMAIN} 返回空: {hint}")
-            raise DataNotFoundError(
+            raise EmptyResultError(
                 "baostock",
                 _DOMAIN,
                 f"{hint} year={year} quarter={quarter} 无财务数据",
@@ -133,7 +134,7 @@ def _run_query(query_fn, code, year, quarter):
     抛出分类异常：
     - DataSourceUnavailableError：rs.error_code != '0' 或网络/系统错误
     - DataFormatError：组装 DataFrame 时的 KeyError / ValueError / AttributeError
-    返回 None 时由上层 fetch_financial_data 判定 DataNotFoundError。
+    返回 None 时由上层 fetch_financial_data 判定 EmptyResultError。
     """
     if year is None:
         year = datetime.datetime.now().year

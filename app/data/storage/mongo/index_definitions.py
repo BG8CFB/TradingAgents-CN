@@ -74,7 +74,9 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     ],
     "news": [
         ([("content_hash", 1)], True),
-        ([("symbol", 1), ("pub_date", -1)], False),
+        # 发布时间字段是 publish_time（schema/adapter 写入口径）；此前定义在
+        # 不存在的 pub_date 上，等于该查询模式没有索引
+        ([("symbol", 1), ("publish_time", -1)], False),
         ([("updated_at", -1)], False),
     ],
     "connect_status": [
@@ -205,6 +207,9 @@ _LEGACY_UNIQUE_WITH_SOURCE: Dict[str, List[tuple]] = {
 _LEGACY_NAMED_INDEXES: Dict[str, List[str]] = {
     # database.py 旧启动逻辑用自定义名建的索引，与默认命名规则不一致
     "market_quotes": ["symbol_unique", "last_price_idx", "updated_at_idx"],
+    # news 旧定义建在 pub_date 字段上（实际字段是 publish_time），
+    # 键不同 MongoDB 视为不同索引，需显式点名清理
+    "news": ["symbol_1_pub_date_-1"],
 }
 
 

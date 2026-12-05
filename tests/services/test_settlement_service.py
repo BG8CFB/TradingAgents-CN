@@ -28,10 +28,13 @@ FAKE_SCORE = "999981"      # 记分卡聚合
 FAKE_LIST = "999982"       # 列表/按任务查询
 FAKE_MID = "999983"        # 中线档（20 交易日）
 FAKE_LONG = "999984"       # 长线档（60 交易日）
+FAKE_NOPRE = "999985"          # 主板（日线没有昨收：一字涨停）
+FAKE_NOPRE_OFF = "999986"      # 主板（日线没有昨收：一字但未到涨停价）
+FAKE_NOPRE_FIRST = "999987"    # 主板（日线没有昨收，且入场日前没有任何日线）
 ALL_FAKES = [
     FAKE_REGISTER, FAKE_SETTLE, FAKE_SELL, FAKE_HOLD, FAKE_LIMIT,
     FAKE_BSE, FAKE_SUSP, FAKE_TODAY, FAKE_SCORE, FAKE_LIST,
-    FAKE_MID, FAKE_LONG,
+    FAKE_MID, FAKE_LONG, FAKE_NOPRE, FAKE_NOPRE_OFF, FAKE_NOPRE_FIRST,
 ]
 
 
@@ -86,6 +89,30 @@ async def _seed_rising_quotes(db, symbol: str, days: list, start_price: float = 
         prev = closes[d]
         price = round(price + 0.06, 2)
     return {"first_open": start_price, "closes": closes}
+
+
+async def _seed_quote_without_pre_close(db, symbol: str, trade_date: str, open_, high, low, close):
+    """按 AKShare 日线入库后的形态种一行：没有昨收，涨跌额与涨跌幅也无从推导。"""
+    await db[get_collection_name("daily_quotes", "CN")].update_one(
+        {"symbol": symbol, "trade_date": trade_date},
+        {
+            "$set": {
+                "symbol": symbol,
+                "trade_date": trade_date,
+                "period": "daily",
+                "open": open_,
+                "high": high,
+                "low": low,
+                "close": close,
+                "pre_close": None,
+                "change": None,
+                "pct_chg": None,
+                "volume": 1_000_000.0,
+                "amount": 10_000_000.0,
+            }
+        },
+        upsert=True,
+    )
 
 
 @pytest.fixture(autouse=True)
@@ -298,6 +325,78 @@ class TestSettle:
         assert doc["error_type"] == "unfillable"
         assert doc["failure_reason"] == "一字涨停无法买入"
         assert doc["entry_date"] == entry_day
+        assert doc["entry_price"] == 11.0
+
+    async def test_settle_unfillable_on_limit_board_without_pre_close(
+        self, real_mongo_db, trade_days
+    ):
+        """日线没有昨收（AKShare 形态）时，昨收由入场日前一根收盘推算，一字板照样判得出。"""
+        db = real_mongo_db
+        task_id = _task_id("nopre")
+        decision_date = trade_days[-15]
+        entry_day = trade_days[-14]
+        await _seed_quote_without_pre_close(db, FAKE_NOPRE, decision_date, 10.0, 10.1, 9.9, 10.0)
+        await _seed_quote_without_pre_close(db, FAKE_NOPRE, entry_day, 11.0, 11.0, 11.0, 11.0)
+        result = {
+            "stock_symbol": FAKE_NOPRE,
+            "market_type": "A股",
+            "analysis_date": decision_date,
+            "structured_summary": _summary("Buy", 85.0),
+        }
+        svc = get_settlement_service()
+        await svc.register_from_result(task_id, "u1", result)
+        await svc.settle_due()
+        doc = await db["decision_settlements"].find_one({"task_id": task_id})
+        assert doc["status"] == "unfillable"
+        assert doc["failure_reason"] == "一字涨停无法买入"
+        assert doc["entry_date"] == entry_day
+
+    async def test_settle_one_price_day_off_limit_without_pre_close(
+        self, real_mongo_db, trade_days
+    ):
+        """全天一个价但没到涨停价，推算昨收后不会误判成一字板。"""
+        db = real_mongo_db
+        task_id = _task_id("nopre-off")
+        decision_date = trade_days[-15]
+        after = trade_days[-14:]
+        await _seed_quote_without_pre_close(db, FAKE_NOPRE_OFF, decision_date, 10.0, 10.1, 9.9, 10.0)
+        for d in after:
+            await _seed_quote_without_pre_close(db, FAKE_NOPRE_OFF, d, 10.5, 10.5, 10.5, 10.5)
+        result = {
+            "stock_symbol": FAKE_NOPRE_OFF,
+            "market_type": "A股",
+            "analysis_date": decision_date,
+            "structured_summary": _summary("Buy", 80.0),
+        }
+        svc = get_settlement_service()
+        await svc.register_from_result(task_id, "u1", result)
+        await svc.settle_due()
+        doc = await db["decision_settlements"].find_one({"task_id": task_id})
+        assert doc["status"] == "settled"
+        assert doc["entry_price"] == 10.5
+        assert doc["return_pct"] == 0.0
+
+    async def test_settle_limit_board_without_any_prior_bar_is_not_detected(
+        self, real_mongo_db, trade_days
+    ):
+        """入场日之前库里没有任何日线时昨收推不出来，一字板判定跳过（按可成交结算）。"""
+        db = real_mongo_db
+        task_id = _task_id("nopre-first")
+        decision_date = trade_days[-15]
+        after = trade_days[-14:]
+        for d in after:
+            await _seed_quote_without_pre_close(db, FAKE_NOPRE_FIRST, d, 11.0, 11.0, 11.0, 11.0)
+        result = {
+            "stock_symbol": FAKE_NOPRE_FIRST,
+            "market_type": "A股",
+            "analysis_date": decision_date,
+            "structured_summary": _summary("Buy", 85.0),
+        }
+        svc = get_settlement_service()
+        await svc.register_from_result(task_id, "u1", result)
+        await svc.settle_due()
+        doc = await db["decision_settlements"].find_one({"task_id": task_id})
+        assert doc["status"] == "settled"
         assert doc["entry_price"] == 11.0
 
     async def test_settle_bse_30_percent_limit(self, real_mongo_db, trade_days):

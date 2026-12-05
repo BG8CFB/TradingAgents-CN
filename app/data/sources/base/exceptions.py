@@ -77,3 +77,16 @@ class DataNotFoundError(DataSourceError):
 
     def __init__(self, source: str, domain: str, message: str = ""):
         super().__init__(DataErrorCode.EMPTY_RESULT, source, domain, message or f"{source}/{domain} 无数据")
+
+
+class EmptyResultError(DataNotFoundError):
+    """业务性空结果：上游调用成功，但该标的 / 该日期确实没有记录。
+
+    只用于「请求已成功发出、上游明确返回了空」的分支。回退路由与熔断器据此
+    把这类结果视为「无数据」而不是「数据源故障」，不计失败、不熔断。
+    吞掉了真实故障的兜底分支、未配置、接口不存在等情况不得用本类，
+    应抛对应的故障异常，否则数据源坏了也不会被熔断。
+    """
+
+    def __init__(self, source: str, domain: str, message: str = ""):
+        super().__init__(source, domain, message or f"{source}/{domain} 无记录")

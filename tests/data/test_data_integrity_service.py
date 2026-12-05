@@ -158,3 +158,46 @@ class TestIntegrityService:
         s1 = get_integrity_service()
         s2 = get_integrity_service()
         assert s1 is s2
+
+
+class TestMissingDates:
+    """最近 5 个交易日的缺失检测（真实 MongoDB，独占一个临时库）。"""
+
+    @pytest.mark.asyncio
+    async def test_boolean_calendar_dedupes_exchanges_and_skips_future(self, real_mongo_db):
+        """日历的 is_open 是布尔值；同一天多个交易所的行只算一个交易日；未来日期不参与。"""
+        import uuid
+        from datetime import date, timedelta
+
+        from app.data.storage.mongo.collections import get_collection_name
+        from app.data.sync.cn_data_integrity_service import DataIntegrityService, IntegrityReport
+
+        db = real_mongo_db.client[f"tradingagents_test_integrity_{uuid.uuid4().hex[:8]}"]
+        today = date.today()
+
+        def day(offset: int) -> str:
+            return (today + timedelta(days=offset)).isoformat()
+
+        # 往前 7 个自然日全部开市（其中一天另有第二个交易所的同一日期）；明天开市、后天休市
+        calendar = [{"exchange": "TESTINT", "cal_date": day(-i), "is_open": True} for i in range(7)]
+        calendar += [
+            {"exchange": "TESTINT2", "cal_date": day(-1), "is_open": True},
+            {"exchange": "TESTINT", "cal_date": day(1), "is_open": True},
+            {"exchange": "TESTINT", "cal_date": day(2), "is_open": False},
+        ]
+        # 最近 5 个交易日是 day(-4) ~ day(0)：除 day(-2) 外每天都种一行日线
+        quote_days = [day(-i) for i in range(7) if i != 2]
+        try:
+            await db[get_collection_name("trade_calendar", "CN")].insert_many(calendar)
+            await db[get_collection_name("daily_quotes", "CN")].insert_many(
+                {"symbol": "609401", "trade_date": d, "period": "daily", "close": 1.0}
+                for d in quote_days
+            )
+
+            report = IntegrityReport()
+            await DataIntegrityService()._check_missing_dates(db, report, ["609401"])
+
+            missing = [i.description for i in report.issues if i.issue_type == "missing_dates"]
+            assert missing == [f"交易日 {day(-2)} 无日线数据"], report.to_dict()
+        finally:
+            await real_mongo_db.client.drop_database(db.name)

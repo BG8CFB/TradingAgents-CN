@@ -101,10 +101,13 @@ class TestHKUSSourceErrorMappingStatic:
 
         mod = importlib.import_module(module_path)
         src = inspect.getsource(mod)
-        # 至少应引用了某个异常子类
+        # 至少应引用了某个异常子类（含契约 2 引入的空结果类与 NOT_SUPPORTED
+        # 用的基类名——daily_indicators 等占位模块只抛基类 + 错误码）
         exception_keywords = [
             "DataNotFoundError",
+            "EmptyResultError",
             "DataSourceUnavailableError",
+            "DataSourceError",
             "DataFormatError",
             "NetworkError",
             "RateLimitedError",

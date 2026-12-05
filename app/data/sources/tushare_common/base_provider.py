@@ -3,8 +3,10 @@
 吸收三段结构性重复：
 1. ``_get_api`` / ``connect`` / ``is_available``：委托 TushareClient
    （Token 解析、试探探测、错误分类、一次性重连）。
-2. 各 ``get_xxx`` 的"委托 + 吞错"模板：业务异常在 Provider 层统一降级为
-   ``return None``（异常细节由调用模板 call_tushare 记录日志）。
+2. 各 ``get_xxx`` 的"委托 + 包装"模板：api 层已分类的 DataSourceError
+   子类原样上抛（EmptyResultError = 业务性空结果，其余 = 故障），
+   未预期异常统一包装成 DataSourceUnavailableError——不得吞成 None 返回，
+   None 会被回退路由当业务空结果豁免熔断，坏源永远不暴露。
 3. 域 → Tushare endpoint 的绑定表：子类声明 ``DOMAIN_ENDPOINTS``，
    基类按表分发，市场差异（endpoint 名、代码转换、报表路由）由子类注入。
 
@@ -19,7 +21,7 @@ from typing import Dict, Optional
 
 import pandas as pd
 
-from app.data.sources.base.exceptions import DataSourceError
+from app.data.sources.base.exceptions import DataSourceError, DataSourceUnavailableError
 from app.data.sources.base.provider import BaseProvider
 from app.data.sources.tushare_common.caller import call_tushare
 from app.data.sources.tushare_common.client import TushareClient
@@ -82,25 +84,36 @@ class TushareBaseProvider(BaseProvider):
         """市场代码 → Tushare ts_code。子类按市场规则覆写。"""
         return symbol
 
-    # ── 委托 + 吞错模板 ──────────────────────────────────────
+    # ── 委托 + 包装模板 ──────────────────────────────────────
 
     async def _delegate(self, coro, label: str) -> Optional[pd.DataFrame]:
-        """执行调用并在业务异常时降级为 None（异常已由底层记录日志）。"""
+        """执行调用：DataSourceError 子类原样上抛，未预期异常包装为不可用。
+
+        路由 / 熔断器依据异常类别判定「业务空结果」与「源故障」：
+        吞成 None 会让两类不可区分（None 被路由当空结果豁免熔断）。
+        """
         try:
             return await coro
-        except DataSourceError as e:
-            logger.debug(f"{self.name} {label} 失败: {e}")
-            return None
+        except DataSourceError:
+            raise
         except Exception as e:
             logger.error(f"{self.name} {label} 失败: {e}", exc_info=True)
-            return None
+            raise DataSourceUnavailableError(
+                self.name, "", f"{label}: {e}"
+            ) from e
 
     async def _call(self, domain: str, context: str = "", **params) -> Optional[pd.DataFrame]:
         """按 DOMAIN_ENDPOINTS 分发一次调用（不吞错，供需要异常的调用方使用）。"""
         endpoint = self.DOMAIN_ENDPOINTS.get(domain)
         if endpoint is None:
             raise NotImplementedError(f"{self.name} 不支持 {domain}")
-        return await call_tushare(self._get_api(), endpoint, self.name, domain, context, **params)
+        api = self._get_api()
+        if api is None:
+            # Token 未配置 / 试探探测失败：数据源不可用属故障，不伪装成空结果
+            raise DataSourceUnavailableError(
+                self.name, domain, "Token 未配置或连接建立失败"
+            )
+        return await call_tushare(api, endpoint, self.name, domain, context, **params)
 
     # ── 通用域方法 ───────────────────────────────────────────
 

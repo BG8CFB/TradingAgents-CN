@@ -87,9 +87,11 @@ async def test_llm_compact_replaces_history(protocol):
     new_messages, llm_compacted = await compactor.compact(messages, system="你是股票分析助手。")
 
     assert llm_compacted is True
-    assert len(new_messages) == 2  # [system, summary user]
-    assert new_messages[0].role == Role.SYSTEM
-    summary = new_messages[1].content
+    # system 不进压缩后历史（runner 每轮传 system=，历史里的 SYSTEM 会让
+    # OpenAI 协议把系统提示词发两遍）
+    assert len(new_messages) == 1  # [summary user]
+    assert new_messages[0].role == Role.USER
+    summary = new_messages[0].content
     assert isinstance(summary, str) and len(summary) > 20
     # 摘要应保留关键事实
     assert "平安银行" in summary or "000001" in summary

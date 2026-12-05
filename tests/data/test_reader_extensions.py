@@ -69,6 +69,49 @@ async def test_read_latest_returns_latest_by_trade_date(reader_db):
 
 
 @pytest.mark.asyncio
+async def test_read_latest_batch_exclusion_projection(reader_db):
+    """排除式投影不得拼成「包含 + 排除」混合（MongoDB 会报错）。
+
+    排除 close：返回应含除 close 外的全部字段（symbol 默认保留，用于
+    组装返回键）。
+    """
+    reader = Reader()
+    result = await reader.read_latest_batch(
+        "CN", "daily_quotes", ["TEST0001", "TEST0002"],
+        projection={"close": 0},
+    )
+    assert set(result.keys()) == {"TEST0001", "TEST0002"}
+    assert "close" not in result["TEST0001"]
+    assert result["TEST0001"]["symbol"] == "TEST0001"
+    assert result["TEST0001"]["trade_date"] == "2026-01-03"
+
+
+@pytest.mark.asyncio
+async def test_read_latest_batch_explicit_symbol_exclusion(reader_db):
+    """显式排除 symbol：不再静默返回空（该字段是返回结构的键，保留它）。"""
+    reader = Reader()
+    result = await reader.read_latest_batch(
+        "CN", "daily_quotes", ["TEST0001"],
+        projection={"symbol": 0, "close": 0},
+    )
+    assert "TEST0001" in result
+    assert result["TEST0001"]["trade_date"] == "2026-01-03"
+
+
+@pytest.mark.asyncio
+async def test_read_latest_batch_inclusion_projection_still_works(reader_db):
+    """包含式投影（既有调用方形态）：自动补 symbol，返回非空。"""
+    reader = Reader()
+    result = await reader.read_latest_batch(
+        "CN", "daily_quotes", ["TEST0001", "TEST0002"],
+        projection={"close": 1, "trade_date": 1},
+    )
+    assert set(result.keys()) == {"TEST0001", "TEST0002"}
+    assert result["TEST0001"]["close"] == 13.0
+    assert "symbol" in result["TEST0001"]
+
+
+@pytest.mark.asyncio
 async def test_read_latest_missing_returns_none(reader_db):
     reader = Reader()
     assert await reader.read_latest("CN", "daily_quotes", "TEST8888") is None

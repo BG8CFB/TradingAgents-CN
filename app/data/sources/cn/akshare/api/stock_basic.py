@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -29,7 +29,7 @@ async def fetch_stock_list() -> pd.DataFrame:
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     global _stock_list_cache, _stock_list_cache_time
@@ -59,7 +59,7 @@ async def fetch_stock_list() -> pd.DataFrame:
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning("AKShare 股票列表返回空")
-        raise DataNotFoundError("akshare", _DOMAIN, "无股票列表数据")
+        raise EmptyResultError("akshare", _DOMAIN, "无股票列表数据")
 
     _stock_list_cache = df
     _stock_list_cache_time = time.time()
@@ -73,7 +73,7 @@ async def fetch_stock_basic_info(code: str) -> dict:
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -98,7 +98,7 @@ async def fetch_stock_basic_info(code: str) -> dict:
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"AKShare 基础信息返回空: code={code}")
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 无基础信息")
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 无基础信息")
 
     result = {}
     for _, row in df.iterrows():

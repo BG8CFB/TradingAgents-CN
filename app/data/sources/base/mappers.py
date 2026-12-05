@@ -26,9 +26,10 @@ import logging
 from typing import Any, Optional, Union
 
 from app.data.sources.base.exceptions import (
+    DataFormatError,
     DataSourceError,
     DataSourceUnavailableError,
-    DataNotFoundError,
+    EmptyResultError,
     InsufficientCreditsError,
     NetworkError,
     RateLimitedError,
@@ -56,8 +57,14 @@ _HTTP_RATE_LIMITED = {429}
 _HTTP_AUTH_FAILED = {401, 403}
 # 5xx 服务器错误
 _HTTP_SERVER_ERROR = {500, 502, 503, 504}
-# 4xx 客户端错误（除限流和鉴权外）
-_HTTP_CLIENT_ERROR = {400, 404, 409, 422}
+# 请求本身有错（参数/契约不匹配）：重试必然同样失败，映射为不可重试的
+# DataFormatError（DATA_INVALID）——语义即「请求载荷不符合上游契约」。
+# 不得映射成 SERVICE_UNAVAILABLE（retry_policy 会白重试两次退避 5s/15s）
+_HTTP_CLIENT_ERROR = {400, 409, 422}
+# 404 资源不存在：当前唯一调用方 finnhub 的 404 官方语义是「symbol 不
+# 存在」（业务性结果而非故障），按契约 2 归 EmptyResultError——豁免熔断、
+# 不重试；本函数无 symbol 参数，无法构造更精确的 SymbolNotFoundError
+_HTTP_NOT_FOUND = {404}
 # 408 请求超时
 _HTTP_TIMEOUT = {408, 504}
 
@@ -90,7 +97,9 @@ def map_http_status_to_error(
     if status in _HTTP_SERVER_ERROR:
         return DataSourceUnavailableError(source, domain, message or f"HTTP {status}")
     if status in _HTTP_CLIENT_ERROR:
-        return DataNotFoundError(source, domain, message or f"HTTP {status} 客户端错误")
+        return DataFormatError(source, domain, message or f"HTTP {status} 客户端错误")
+    if status in _HTTP_NOT_FOUND:
+        return EmptyResultError(source, domain, message or f"HTTP {status} 资源不存在")
     # 其他状态码默认走通用错误
     return DataSourceUnavailableError(source, domain, message or f"HTTP {status}")
 
@@ -116,6 +125,8 @@ _TUSHARE_DATA_NOT_FOUND_CODES = frozenset({
     40001,   # 股票代码不存在
     40002,   # 无数据
 })
+# 以上两码均为「请求成功、上游明确表示无该数据」的业务性空结果，
+# 映射为 EmptyResultError（EMPTY_RESULT）：路由/熔断侧据此豁免、不记失败
 
 
 def map_tushare_code(
@@ -149,7 +160,7 @@ def map_tushare_code(
     if code_int in _TUSHARE_INSUFFICIENT_CREDITS_CODES:
         return InsufficientCreditsError(source, domain, message)
     if code_int in _TUSHARE_DATA_NOT_FOUND_CODES:
-        return DataNotFoundError(source, domain, message)
+        return EmptyResultError(source, domain, message)
     return None
 
 
@@ -172,7 +183,8 @@ def map_tushare_response(
         如果是错误响应则返回对应异常；否则返回 None
     """
     if response is None:
-        return DataNotFoundError(source, domain, "Tushare 返回 None")
+        # query 正常路径不会返回 None：视为上游异常而非空结果
+        return DataSourceUnavailableError(source, domain, "Tushare 返回 None")
     if isinstance(response, dict):
         code = response.get("code")
         msg = response.get("msg", "")
@@ -182,7 +194,7 @@ def map_tushare_response(
         # 空数据校验
         data = response.get("data") or response.get("items")
         if data is None or (isinstance(data, (list, dict)) and len(data) == 0):
-            return DataNotFoundError(source, domain, "Tushare 返回空数据")
+            return EmptyResultError(source, domain, "Tushare 返回空数据")
     return None
 
 

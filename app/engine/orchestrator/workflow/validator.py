@@ -16,7 +16,8 @@
 锚点校验需要读 registry（YAML I/O），独立入口 validate_registry_anchor。
 """
 
-from typing import Dict, List, Set, Tuple
+import re
+from typing import Any, Dict, List, Set, Tuple
 
 from .spec import (
     ALL_UPSTREAM,
@@ -273,6 +274,41 @@ def validate(spec: WorkflowSpec) -> List[str]:
     # ── 输入连线（P3）──
     errors.extend(validate_inputs(spec))
 
+    return errors
+
+
+# 输出模板（roleDefinition 的 ``` 代码块）里不得出现的具体统计值模式：
+# 「1327次」「置信度95%」「上涨概率58%」这类数字会被模型当作既成事实照抄；
+# 百分比类含小数形态（置信度95.5%）
+_TEMPLATE_STAT_PATTERNS = (
+    re.compile(r"\d+\s*次"),
+    re.compile(r"置信度\s*\d{1,3}(?:\.\d+)?\s*%"),
+    re.compile(r"概率\s*[><=]?\s*\d{1,3}(?:\.\d+)?\s*%"),
+    re.compile(r"样本\s*[><=]?\s*\d+"),
+)
+
+
+def validate_analyst_prompt(agent_spec: Dict[str, Any]) -> List[str]:
+    """分析师提示词最小约束：输出模板（代码块）不得预置具体统计值。
+
+    模板里的「历史回测样本：1327次」「次日上涨概率58%」等数字没有任何回测
+    数据支撑，模型会照抄进报告充当事实。占位符（[X]次 / [X]%）合法。
+    只查 ``` 围栏代码块——正文规则里的阈值（如「涨幅>20%」）不在此约束内。
+    返回错误列表（空 = 通过）；供种子注入/保存入口调用。
+    """
+    errors: List[str] = []
+    slug = agent_spec.get("slug", "<unknown>")
+    rd = agent_spec.get("roleDefinition") or ""
+    for match in re.finditer(r"```(.*?)```", rd, re.DOTALL):
+        block = match.group(1)
+        for pattern in _TEMPLATE_STAT_PATTERNS:
+            hit = pattern.search(block)
+            if hit:
+                errors.append(
+                    f"agent '{slug}' 输出模板含具体统计值 {hit.group(0)!r}"
+                    "（须改为占位符，如 [X]次 / [X]%；无回测支撑的数字会被模型照抄）"
+                )
+                break
     return errors
 
 

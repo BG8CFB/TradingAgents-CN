@@ -96,7 +96,27 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["daily_quotes"],
             markets=["CN", "HK", "US"],
             fn=_lazy_import(f"{_M}.market", "get_stock_data"),
-            inject_args={"symbol": "ticker", "current_date": "trade_date"},
+            inject_args={
+                "symbol": "ticker",
+                "current_date": "trade_date",
+                # 预注入投影：120 自然日窗口 ≈ 80 行，全列 15 列里 OHLCV 之外的
+                # 元数据列对分析无用（symbol/data_source 等由 format 层提出），
+                # 窄列集控制每日常驻上下文体量；可调用场景仍返回全列。
+                # turnover_rate / pre_close 是模板会引用的业务列（换手率分析、
+                # 跳空缺口计算），不能随元数据一起裁掉
+                "columns": [
+                    "trade_date",
+                    "open",
+                    "high",
+                    "low",
+                    "close",
+                    "pre_close",
+                    "volume",
+                    "amount",
+                    "pct_chg",
+                    "turnover_rate",
+                ],
+            },
             description="股票日线行情数据（开盘价、最高价、最低价、收盘价、成交量；窗口锚定分析日）",
         ),
         DatasourceSpec(

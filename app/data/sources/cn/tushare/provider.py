@@ -202,6 +202,14 @@ class TushareCNProvider(BaseProvider):
         end_date: str = None,
         **kwargs,
     ) -> pd.DataFrame:
+        """龙虎榜（Tushare top_list）。
+
+        参数契约：全市场按日同步必须走 trade_date（或 start/end_date）且
+        symbol=None —— top_list 官方语义就是「按交易日拉当日全市场榜单」，
+        单日全市场一次取回。symbol 只用于单标的查询（api 层会扫描最近
+        30 个交易日逐日匹配），传入 "__all__" 之类的哨兵会拼出无效
+        ts_code，_to_ts_code 对非数字输入直接抛 ValueError。
+        """
         from .api.dragon_tiger import fetch_dragon_tiger
 
         ts_code = self._to_ts_code(symbol) if symbol else None
@@ -214,13 +222,28 @@ class TushareCNProvider(BaseProvider):
         )
 
     async def get_block_trade(
-        self, symbol: str = None, start_date: str = None, end_date: str = None, **kwargs
+        self,
+        symbol: str = None,
+        trade_date: str = None,
+        start_date: str = None,
+        end_date: str = None,
+        **kwargs,
     ) -> pd.DataFrame:
+        """大宗交易（Tushare block_trade）。
+
+        参数契约与 get_dragon_tiger 一致：全市场按日同步传 trade_date 且
+        symbol=None（block_trade 官方支持「代码与日期至少一个」，单次上限
+        1000 行，api 层分页取全）；symbol 只用于单标的查询。
+        """
         from .api.block_trade import fetch_block_trade
 
         ts_code = self._to_ts_code(symbol) if symbol else None
         return await fetch_block_trade(
-            self._get_conn(), ts_code=ts_code, start_date=start_date, end_date=end_date
+            self._get_conn(),
+            ts_code=ts_code,
+            trade_date=trade_date,
+            start_date=start_date,
+            end_date=end_date,
         )
 
     async def get_intraday_quotes(
@@ -238,7 +261,22 @@ class TushareCNProvider(BaseProvider):
 
     @staticmethod
     def _to_ts_code(symbol: str) -> str:
-        code = str(symbol).zfill(6)
+        """标准 6 位数字代码 → Tushare ts_code（可容忍已带 .SH/.SZ/.BJ 后缀）。
+
+        只接受数字标的代码；全市场哨兵（如 "__all__"）、指数代码等非数字
+        输入直接抛 ValueError——若继续执行会拼出 "__all__.SZ" 这类无效
+        ts_code，触发上游 30 天逐日扫描等 30 次无效调用后才以「无记录」
+        收场。全市场批量取数应走 get_*_batch(trade_date=...) 系列方法。
+        """
+        raw = str(symbol).strip()
+        if "." in raw:
+            raw = raw.split(".")[0]
+        if not raw.isdigit() or not 1 <= len(raw) <= 6:
+            raise ValueError(
+                f"_to_ts_code 只接受 1-6 位数字代码，收到 {symbol!r}；"
+                "全市场同步请改用按 trade_date 的批量方法（symbol 传 None）"
+            )
+        code = raw.zfill(6)
         # 沪市：60/68 股票、90 B股，以及 5 开头的基金/ETF（50/51/52/56/58…）
         # 注意：5 开头不可漏，否则 510xxx/588xxx 等沪市 ETF 会被误判为深市 → 取不到数
         if code.startswith(("60", "68", "90", "5")):

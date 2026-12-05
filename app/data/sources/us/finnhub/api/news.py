@@ -11,9 +11,9 @@ from app.utils.ds_key_utils import get_datasource_api_key
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceError,
     DataSourceUnavailableError,
+    EmptyResultError,
     NetworkError,
 )
 from app.data.sources.base.mappers import (
@@ -48,7 +48,7 @@ async def fetch_news(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: Finnhub 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     api_key = get_datasource_api_key("finnhub") or ""
@@ -89,7 +89,7 @@ async def fetch_news(
 
     if is_empty_result(df):
         logger.warning(f"Finnhub 返回空数据: {symbol} 新闻")
-        raise DataNotFoundError("finnhub", _DOMAIN, f"{symbol} 无新闻数据")
+        raise EmptyResultError("finnhub", _DOMAIN, f"{symbol} 无新闻数据")
 
     logger.info(f"Finnhub 获取成功: {symbol} {len(df) if df is not None else 0} 条")
     return df

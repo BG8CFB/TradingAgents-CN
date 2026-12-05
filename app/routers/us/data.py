@@ -208,7 +208,8 @@ async def trigger_quality_check(
         domains = [domain] if domain else _all_domains()
         for d in domains:
             try:
-                stats = await check_domain_quality(_MARKET, d)
+                # 全量巡检（不带 domain）走窗口口径，避免逐域全表扫描
+                stats = await check_domain_quality(_MARKET, d, exact=not domain)
                 results[d] = stats
             except Exception as exc:
                 results[d] = {"error": str(exc)}

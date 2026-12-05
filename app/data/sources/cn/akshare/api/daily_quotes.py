@@ -8,8 +8,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -23,14 +23,17 @@ async def fetch_daily_quotes(
     start_date: str,
     end_date: str,
     period: str = "daily",
-    adjust: str = "qfq",
+    adjust: str = "",
 ) -> pd.DataFrame:
-    """获取 A 股历史行情
+    """获取 A 股历史行情（不复权）
+
+    复权约定（与 Tushare 批量路径一致）：库里只存不复权价，前/后复权由
+    消费方用 adj_factors 域的累计复权因子现算，默认 adjust=""。
 
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -68,7 +71,7 @@ async def fetch_daily_quotes(
                 from app.data.sources.cn.akshare.api.adj_factors import _to_sina_symbol
                 wait_rate_limit()
                 sina_df = ak.stock_zh_a_daily(
-                    symbol=_to_sina_symbol(code), adjust=adjust if adjust != "" else "",
+                    symbol=_to_sina_symbol(code), adjust=adjust,
                     start_date=start_date.replace("-", ""),
                     end_date=end_date.replace("-", ""),
                 )
@@ -90,7 +93,7 @@ async def fetch_daily_quotes(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"AKShare 行情返回空: code={code}")
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 无行情数据")
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 无行情数据")
 
     # 东财/新浪接口返回的 df 不含代码列，adapter 会把 symbol 解析成
     # "".zfill(6)="000000" 入库；与 daily_indicators 一致，这里注入 symbol 列

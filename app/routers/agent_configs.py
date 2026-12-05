@@ -227,6 +227,9 @@ async def save_agent_config(
 
     try:
         store.replace_phase_agent_specs(phase, normalized_modes)
+    except ValueError as exc:
+        # 提示词校验不通过：属于输入问题，原因（哪个智能体、模板里哪处）可以直接给用户看
+        raise HTTPException(status_code=422, detail=str(exc))
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入配置失败"))
 

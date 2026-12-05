@@ -182,7 +182,6 @@ def test_exempt_files_snapshot():
         "services/scheduler_service.py",
         "services/screening/insight_service.py",
         "services/screening/strategy_service.py",
-        "services/screening_service.py",
         "services/secret_service.py",
         "services/settlement_service.py",
         "services/tags_service.py",

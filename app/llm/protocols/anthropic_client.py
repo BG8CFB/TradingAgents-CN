@@ -116,7 +116,8 @@ class AnthropicLLMClient(BaseLLMClient):
     # ── canonical → Anthropic 请求体 ──────────────────────────────
 
     def _to_api_messages(self, messages: List[Message]) -> List[Dict[str, Any]]:
-        ensure_pairing(messages)
+        # ensure_pairing 是纯函数（孤儿修复在返回值里），必须接住返回值
+        messages = ensure_pairing(messages)
         api_messages: List[Dict[str, Any]] = []
         for msg in messages:
             if msg.role == Role.SYSTEM:

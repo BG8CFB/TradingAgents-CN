@@ -161,6 +161,10 @@ class SimulatedMongoCollection:
         return sum(1 for doc in self._data.values()
                    if _match_filter(doc, filter_dict))
 
+    async def estimated_document_count(self):
+        """对齐 Motor 集合接口。内存模拟没有元数据近似，精确值即近似值。"""
+        return len(self._data)
+
     def find(self, filter_dict=None, *args, **kwargs):
         return SimulatedCursor(self._data.values(), filter_dict)
 

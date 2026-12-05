@@ -31,6 +31,7 @@ from ..core.types import (
     ToolUseBlock,
     Usage,
 )
+from ..tools.pairing import ensure_pairing
 from .thinking import merge_openai_thinking_params
 
 _FINISH_MAP = {
@@ -51,6 +52,12 @@ def _translate_error(e: Exception) -> LLMError:
     if status == 429 or code == "rate_limit_exceeded":
         return RateLimitError(msg, protocol="openai", status_code=status)
     if "context_length_exceeded" in msg or code == "context_length_exceeded":
+        return ContextWindowExceededError(msg, protocol="openai", status_code=status)
+    if "maximum context length" in msg:
+        # vLLM 等自建网关不带结构化 code，只在 message 里携带超窗文案。
+        # 原文出处：vllm-project/vllm v0.10.1 vllm/entrypoints/openai/serving_engine.py
+        # （_validate_input，"This model's maximum context length is ... tokens.
+        # However, you requested ..."）；与 OpenAI 官方 400 文案同形。
         return ContextWindowExceededError(msg, protocol="openai", status_code=status)
     if isinstance(e, TimeoutError):
         return TimeoutError_(msg, protocol="openai")
@@ -92,10 +99,18 @@ class OpenAILLMClient(BaseLLMClient):
     def _to_api_messages(self, messages: List[Message], system: Optional[str]) -> List[Dict[str, Any]]:
         """canonical → OpenAI 消息列表。
 
-        关键顺序约束：一条 canonical user 消息若同时含 tool_result 与 text，
-        必须先产出 role:"tool" 消息再产出 user 文本（OpenAI 要求 tool 消息
-        紧跟对应的 assistant.tool_calls 之后）。
+        关键顺序约束：
+        - 一条 canonical user 消息若同时含 tool_result 与 text，必须先产出
+          role:"tool" 消息再产出 user 文本（OpenAI 要求 tool 消息紧跟对应的
+          assistant.tool_calls 之后）
+        - 新的 assistant tool_use 之前必须先落地上一轮挂起的 tool 结果，
+          否则跨轮 tool_call 会被并进同一条 assistant——历史被改写成
+          「看到 c1 结果之前就同时发起了 c1、c2」，且后端复用 tool_call id
+          时同一条消息里出现重复 id
+        - 发送前经 ensure_pairing 修复孤儿块（孤儿 tool_use / 无主 tool_result
+          同样会被 API 以 400 拒收）
         """
+        messages = ensure_pairing(messages)
         api_messages: List[Dict[str, Any]] = []
         if system:
             api_messages.append({"role": "system", "content": system})
@@ -123,7 +138,8 @@ class OpenAILLMClient(BaseLLMClient):
                         flush_tools()
                         api_messages.append({"role": "user", "content": b.text})
                 elif isinstance(b, ToolUseBlock):
-                    # tool_use 附着到 assistant 消息的 tool_calls
+                    # 先落地上一轮挂起的 tool 结果，再归并本轮 tool_use
+                    flush_tools()
                     last = api_messages[-1] if api_messages else None
                     if not (last and last.get("role") == "assistant" and "tool_calls" in last):
                         last = {"role": "assistant", "content": "", "tool_calls": []}

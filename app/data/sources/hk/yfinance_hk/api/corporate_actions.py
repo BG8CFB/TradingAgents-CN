@@ -9,8 +9,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import map_network_exception
 
@@ -41,7 +41,7 @@ async def fetch_corporate_actions(
         网络/超时异常（可重试）。
     DataFormatError
         yfinance 返回结构异常（不可重试）。
-    DataNotFoundError
+    EmptyResultError
         返回空数据（不可重试）。
     DataSourceUnavailableError
         其他未知异常。
@@ -117,7 +117,7 @@ async def fetch_corporate_actions(
         logger.debug(
             f"yfinance_hk 无公司行为: {symbol} {start_date}~{end_date}"
         )
-        raise DataNotFoundError(
+        raise EmptyResultError(
             "yfinance_hk",
             _DOMAIN,
             f"{symbol} 日期范围 {start_date}~{end_date} 无公司行为",

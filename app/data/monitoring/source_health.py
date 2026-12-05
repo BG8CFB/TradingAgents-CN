@@ -63,8 +63,14 @@ class SourceHealthMonitor:
         latency_ms: int = 0,
         error: Optional[str] = None,
         circuit_state: str = "closed",
+        no_data: bool = False,
     ):
-        """记录一次数据源调用。"""
+        """记录一次数据源调用。
+
+        no_data=True 表示业务性空结果（源正常、该标的在此域无记录）：单独
+        计数，不计成功也不计失败——稀疏域（两融/龙虎榜/大宗…）逐标的遍历
+        天然大量空结果，计入失败会拖垮成功率与域健康判定。
+        """
         key = f"{market}:{source}:{domain}"
         now = time.time()
         with self._stats_lock:
@@ -75,6 +81,7 @@ class SourceHealthMonitor:
                     "domain": domain,
                     "success_count": 0,
                     "failure_count": 0,
+                    "no_data_count": 0,
                     "total_latency_ms": 0,
                     "call_count": 0,
                     "last_success_at": None,
@@ -92,7 +99,9 @@ class SourceHealthMonitor:
             if circuit_state == "open":
                 s["open_count"] = s.get("open_count", 0) + 1
 
-            if success:
+            if no_data:
+                s["no_data_count"] = s.get("no_data_count", 0) + 1
+            elif success:
                 s["success_count"] += 1
                 s["last_success_at"] = datetime.now(timezone.utc).isoformat()
                 s["consecutive_failures"] = 0
@@ -104,7 +113,7 @@ class SourceHealthMonitor:
                     s["last_error"] = error
 
             events = self._events[key]
-            events.append((now, success, latency_ms))
+            events.append((now, "no_data" if no_data else ("success" if success else "failure"), latency_ms))
             # 摊销清理：丢弃窗口外的事件，避免下一次 compute 时 O(N) 扫描
             cutoff = now - _WINDOW_SECONDS
             while events and events[0][0] < cutoff:
@@ -168,24 +177,32 @@ class SourceHealthMonitor:
             else 0
         )
 
-        # 真实滑动窗口：扫描最近 _WINDOW_SECONDS 内的事件，计算窗口内成功率与平均延迟
+        # 真实滑动窗口：扫描最近 _WINDOW_SECONDS 内的事件，计算窗口内成功率与
+        # 平均延迟。no_data 事件既不算成功也不算失败，不进成功率分母；窗口内
+        # 没有成败样本（全是 no_data 或无事件）时窗口指标为 None 而非 0——
+        # 0 会被域健康（core/health.py）回落累计样本后误判成 unhealthy，
+        # None 则正确表达「窗口内无成败结论」
         window_success = 0
         window_total = 0
         window_latency_sum = 0
+        window_no_data = 0
         if events:
             now = time.time()
             cutoff = now - _WINDOW_SECONDS
-            for ts, ok, lat in events:
+            for ts, outcome, lat in events:
                 if ts >= cutoff:
+                    if outcome == "no_data":
+                        window_no_data += 1
+                        continue
                     window_total += 1
-                    if ok:
-                        window_success += 1
                     window_latency_sum += lat
+                    if outcome == "success":
+                        window_success += 1
         success_rate_1h = (
-            window_success / window_total if window_total > 0 else 0.0
+            window_success / window_total if window_total > 0 else None
         )
         avg_latency_1h = (
-            window_latency_sum / window_total if window_total > 0 else 0.0
+            window_latency_sum / window_total if window_total > 0 else None
         )
 
         return {
@@ -198,12 +215,18 @@ class SourceHealthMonitor:
             "domain": stats["domain"],
             "circuit_state": stats.get("circuit_state", "closed"),
             "success_rate": round(success_rate, 4),
-            "success_rate_1h": round(success_rate_1h, 4),
+            "success_rate_1h": (
+                round(success_rate_1h, 4) if success_rate_1h is not None else None
+            ),
             "success_rate_total": round(success_rate, 4),
             "success_count": stats["success_count"],
             "failure_count": stats["failure_count"],
+            "no_data_count": stats.get("no_data_count", 0),
+            "no_data_count_1h": window_no_data,
             "avg_latency_ms": round(avg_latency, 1),
-            "avg_latency_1h": round(avg_latency_1h, 1),
+            "avg_latency_1h": (
+                round(avg_latency_1h, 1) if avg_latency_1h is not None else None
+            ),
             "avg_latency_total": round(avg_latency, 1),
             "total_calls": stats["call_count"],
             "total_calls_1h": window_total,

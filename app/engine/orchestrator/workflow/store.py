@@ -172,6 +172,24 @@ def get_agent_spec(slug: str) -> Optional[Dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _validate_analyst_entries(phase: int, entries: List[Dict[str, Any]]) -> None:
+    """phase1（分析师）条目写库前校验提示词：输出模板不得预置编造统计值。
+
+    校验规则见 validator.validate_analyst_prompt（只查 roleDefinition 的
+    ``` 围栏块，正文阈值不受限）。不通过抛 ValueError 拒绝入库——带统计值
+    的模板会让模型把无回测支撑的数字照抄进报告。
+    """
+    if phase != 1:
+        return
+    from .validator import validate_analyst_prompt
+
+    errors: List[str] = []
+    for entry in entries:
+        errors.extend(validate_analyst_prompt(entry))
+    if errors:
+        raise ValueError("分析师提示词校验失败: " + "; ".join(errors))
+
+
 def replace_phase_agent_specs(phase: int, entries: List[Dict[str, Any]]) -> None:
     """全量覆盖某 phase（PUT /api/agent-configs/{phase} 语义）。
 
@@ -179,6 +197,7 @@ def replace_phase_agent_specs(phase: int, entries: List[Dict[str, Any]]) -> None
     - 不在 payload 的种子条目：写 tombstone（builtin=true + deleted=true，防 seed 复活）
     - 不在 payload 的非种子条目：物理删除
     """
+    _validate_analyst_entries(phase, entries)
     now = datetime.now(timezone.utc)
     coll = _db()[AGENT_SPECS_COLLECTION]
     seed_by_slug = seeds_mod.agent_seed_by_slug()
@@ -258,6 +277,7 @@ def save_agent_spec(spec: Dict[str, Any], phase: int, position: Optional[int] = 
     position 缺省 = 该 phase 现有最大值 +1（新建追加到末尾）。同名 tombstone
     被覆盖复活（用户显式重建，非 seed 复活路径）。
     """
+    _validate_analyst_entries(phase, [spec])
     now = datetime.now(timezone.utc)
     coll = _db()[AGENT_SPECS_COLLECTION]
     slug = spec["slug"]
@@ -332,6 +352,7 @@ def upsert_agent_spec_from_seed(seed_entry: Dict[str, Any], position: int) -> st
     - builtin 且 hash 落后 → upgraded（覆盖为最新种子内容）
     - builtin=false → kept（用户版本不动）
     """
+    _validate_analyst_entries(seed_entry["phase"], [seed_entry["spec"]])
     now = datetime.now(timezone.utc)
     coll = _db()[AGENT_SPECS_COLLECTION]
     slug = seed_entry["spec"]["slug"]

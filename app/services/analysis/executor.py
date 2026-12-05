@@ -211,8 +211,8 @@ class ExecutorMixin:
             # 完成
             await asyncio.to_thread(progress_tracker.mark_completed)
 
-            # 保存结果
-            await self._save_analysis_results_complete(task_id, result)
+            # 保存结果（user_id 为任务发起者，直接作为报告归属落库）
+            await self._save_analysis_results_complete(task_id, user_id, result)
 
             # 更新完成状态：内存只留摘要——全量 result（含 state/messages 大对象）
             # 已由 _save_analysis_results_complete 落入 analysis_reports 与

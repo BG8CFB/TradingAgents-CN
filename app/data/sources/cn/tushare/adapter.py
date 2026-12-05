@@ -8,6 +8,7 @@
 """
 
 import logging
+from datetime import datetime
 from typing import Any, List
 
 import pandas as pd
@@ -331,7 +332,12 @@ class TushareCNAdapter(BaseAdapter):
                     statement_type=stmt_type,
                     announce_date=_parse_date(get("ann_date")),
                     revenue=_safe_float(get("total_revenue") or get("revenue")),
-                    net_profit=_safe_float(get("net_profit") or get("n_income")),
+                    # 归母口径（n_income_attr_p，不含少数股东损益）优先：
+                    # 与逐股路径 net_profit 及 A 股净利润同比惯例一致；
+                    # n_income（含少数股东损益）仅作最后回退
+                    net_profit=_safe_float(
+                        get("net_profit") or get("n_income_attr_p") or get("n_income")
+                    ),
                     total_assets=_safe_float(get("total_assets")),
                     total_equity=_safe_float(
                         get("total_hldr_eqy_exc_min_int") or get("total_equity")
@@ -362,6 +368,31 @@ class TushareCNAdapter(BaseAdapter):
 
     # ── news ──
 
+    @staticmethod
+    def _clean_news_symbol(value: Any) -> str:
+        """新闻 symbol 清洗：NaN/None/"nan" → ""。
+
+        混合列表转 DataFrame 时缺失键会变成 float NaN，直接 str() 会得到
+        "nan" 字符串污染入库主键（news 域契约：symbol 缺失为 ""）。
+        """
+        if value is None:
+            return ""
+        if isinstance(value, float) and value != value:
+            return ""
+        text = str(value).strip()
+        return "" if text.lower() == "nan" else text
+
+    @staticmethod
+    def _clean_news_time(value: Any) -> Any:
+        """publish_time 规范化：datetime → ``YYYY-MM-DD HH:MM:SS`` 字符串。
+
+        naive datetime 直接入库会被 Mongo 存成 Date 类型并按 UTC 解释
+        （差 8 小时）；news 域契约是北京时间字符串。
+        """
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%d %H:%M:%S")
+        return value
+
     def adapt_news(self, raw: Any) -> List[StockNewsSchema]:
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
         if df.empty:
@@ -370,8 +401,10 @@ class TushareCNAdapter(BaseAdapter):
         for _, row in df.iterrows():
             get = row.get
             title = get("title", "")
-            publish_time = get("datetime", "") or get("publish_time", "")
-            symbol = str(get("symbol", ""))
+            publish_time = self._clean_news_time(
+                get("datetime", "") or get("publish_time", "")
+            )
+            symbol = self._clean_news_symbol(get("symbol", ""))
             content_hash = (
                 StockNewsSchema.compute_hash(title, str(publish_time), symbol)
                 if title

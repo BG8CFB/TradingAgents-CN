@@ -1,66 +1,69 @@
 """
 报告导出工具 - 支持 Markdown、Word、PDF 格式
 
-依赖安装:
-    pip install pypandoc markdown
+pip 依赖（均在 pyproject 核心依赖中）:
+    pypandoc / markdown / pdfkit
 
-PDF 导出需要额外工具:
-    - wkhtmltopdf (推荐): https://wkhtmltopdf.org/downloads.html
-    - 或 LaTeX: https://www.latex-project.org/get/
+系统级二进制（缺失时对应导出不可用，需在运行后端的环境安装）:
+    - pandoc: Word 导出（pypandoc 只是调用壳，pip 装它不能替代二进制）
+    - wkhtmltopdf: PDF 导出（链路为 Markdown → HTML → pdfkit/wkhtmltopdf，
+      不依赖 pandoc）
 """
 
 import logging
 import os
 import tempfile
-from typing import Dict, Any
+from typing import Any, Dict, List
 
 logger = logging.getLogger(__name__)
 
-# 检查依赖是否可用（用 find_spec 做能力探测，避免在模块顶层 import 重量级可选依赖）
+# 依赖能力探测（find_spec 避免在模块顶层 import 重量级可选依赖）
 from importlib.util import find_spec  # noqa: E402 (intentional late import)
 
-_EXPORT_DEPS_AVAILABLE = find_spec("pypandoc") is not None and find_spec("markdown") is not None
-if _EXPORT_DEPS_AVAILABLE:
+PYPANDOC_INSTALLED = find_spec("pypandoc") is not None
+MARKDOWN_INSTALLED = find_spec("markdown") is not None
+PDFKIT_INSTALLED = find_spec("pdfkit") is not None
+
+# Word 导出链路只依赖 pypandoc + pandoc 二进制
+PANDOC_AVAILABLE = False
+if PYPANDOC_INSTALLED:
     import pypandoc
 
-    # 检查 pandoc 是否可用
     try:
         pypandoc.get_pandoc_version()
         PANDOC_AVAILABLE = True
         logger.info("✅ Pandoc 可用")
     except OSError:
         PANDOC_AVAILABLE = False
-        logger.warning("⚠️ Pandoc 不可用，Word 和 PDF 导出功能将不可用")
+        logger.warning("⚠️ Pandoc 二进制不可用，Word 导出功能将不可用")
 
-    EXPORT_AVAILABLE = True
-else:
-    EXPORT_AVAILABLE = False
-    PANDOC_AVAILABLE = False
-    missing = [name for name in ("pypandoc", "markdown") if find_spec(name) is None]
-    logger.warning(f"⚠️ 导出功能依赖包缺失: {', '.join(missing)}")
+EXPORT_AVAILABLE = PYPANDOC_INSTALLED and MARKDOWN_INSTALLED
+if not EXPORT_AVAILABLE:
+    _missing_pkgs = [n for n, ok in (("pypandoc", PYPANDOC_INSTALLED), ("markdown", MARKDOWN_INSTALLED)) if not ok]
+    logger.warning(f"⚠️ 导出功能依赖包缺失: {', '.join(_missing_pkgs)}")
     logger.info("💡 请安装: pip install pypandoc markdown")
 
-# 检查 pdfkit（唯一的 PDF 生成工具）
-PDFKIT_AVAILABLE = False
+# PDF 链路：markdown(pip) → pdfkit(pip) → wkhtmltopdf(系统二进制)
+WKHTMLTOPDF_AVAILABLE = False
 PDFKIT_ERROR = None
 
-try:
+if PDFKIT_INSTALLED:
     import pdfkit
-    # 检查 wkhtmltopdf 是否安装
+
     try:
         pdfkit.configuration()
-        PDFKIT_AVAILABLE = True
+        WKHTMLTOPDF_AVAILABLE = True
         logger.info("✅ pdfkit + wkhtmltopdf 可用（PDF 生成工具）")
     except Exception as e:
         PDFKIT_ERROR = str(e)
         logger.warning("⚠️ wkhtmltopdf 未安装，PDF 导出功能不可用")
         logger.info("💡 安装方法: https://wkhtmltopdf.org/downloads.html")
-except ImportError:
+else:
     logger.warning("⚠️ pdfkit 未安装，PDF 导出功能不可用")
     logger.info("💡 安装方法: pip install pdfkit")
-except Exception as e:
-    PDFKIT_ERROR = str(e)
-    logger.warning(f"⚠️ pdfkit 检测失败: {e}")
+
+# 兼容既有属性名：PDF 导出链路完整可用（pip 包 + 系统二进制齐备）
+PDFKIT_AVAILABLE = PDFKIT_INSTALLED and WKHTMLTOPDF_AVAILABLE
 
 
 class ReportExporter:
@@ -75,6 +78,31 @@ class ReportExporter:
         logger.info(f"  - export_available: {self.export_available}")
         logger.info(f"  - pandoc_available: {self.pandoc_available}")
         logger.info(f"  - pdfkit_available: {self.pdfkit_available}")
+
+    def docx_missing_dependencies(self) -> List[str]:
+        """Word 导出链路缺失的依赖清单（空列表 = 可用）。
+
+        每项自带安装指引，供路由层原样返回给前端。
+        """
+        if PANDOC_AVAILABLE:
+            return []
+        if not PYPANDOC_INSTALLED:
+            return ["pypandoc（pip 包：pip install pypandoc）"]
+        return ["pandoc（系统工具，https://pandoc.org/installing.html）"]
+
+    def pdf_missing_dependencies(self) -> List[str]:
+        """PDF 导出链路（markdown→HTML→pdfkit/wkhtmltopdf）缺失的依赖清单。
+
+        与 Word 链路无关：不要求 pandoc。每项自带安装指引。
+        """
+        missing: List[str] = []
+        if not MARKDOWN_INSTALLED:
+            missing.append("markdown（pip 包：pip install markdown）")
+        if not PDFKIT_INSTALLED:
+            missing.append("pdfkit（pip 包：pip install pdfkit）")
+        elif not WKHTMLTOPDF_AVAILABLE:
+            missing.append("wkhtmltopdf（系统工具，https://wkhtmltopdf.org/downloads.html）")
+        return missing
     
     def generate_markdown_report(self, report_doc: Dict[str, Any]) -> str:
         """生成 Markdown 格式报告"""
@@ -639,11 +667,10 @@ pre, code {
 
         # 检查 pdfkit 是否可用
         if not self.pdfkit_available:
+            missing = self.pdf_missing_dependencies()
             error_msg = (
-                "pdfkit 不可用，无法生成 PDF。\n\n"
-                "安装方法:\n"
-                "1. 安装 pdfkit: pip install pdfkit\n"
-                "2. 安装 wkhtmltopdf: https://wkhtmltopdf.org/downloads.html\n"
+                f"PDF 生成工具不可用，缺少：{'、'.join(missing)}。\n"
+                "系统工具请在运行后端的环境安装（容器部署时需加入镜像）。"
             )
             if PDFKIT_ERROR:
                 error_msg += f"\n错误详情: {PDFKIT_ERROR}"

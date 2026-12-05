@@ -8,8 +8,9 @@ from typing import Optional
 import pandas as pd
 
 from app.data.sources.base.exceptions import (
-    DataFormatError,
     DataNotFoundError,
+    EmptyResultError,
+    DataFormatError,
     DataSourceUnavailableError,
     NetworkError,
 )
@@ -28,7 +29,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
     异常分类：
     - asyncio.TimeoutError / ConnectionError / TimeoutError → NetworkError
     - rs.error_code != '0' → DataSourceUnavailableError
-    - 空结果 → DataNotFoundError
+    - 空结果 → EmptyResultError
     - DataFrame 组装异常 → DataFormatError
     - 其他 → DataSourceUnavailableError
     """
@@ -55,7 +56,7 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
 
         if is_empty_result(df):
             logger.warning(f"BaoStock {_DOMAIN} 返回空: 股票列表无数据")
-            raise DataNotFoundError(
+            raise EmptyResultError(
                 "baostock", _DOMAIN, "query_stock_basic 返回空"
             )
 
@@ -71,6 +72,8 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
         DataSourceUnavailableError,
         DataFormatError,
     ):
+        # 已分类异常（含 EmptyResultError——DataNotFoundError 子类）原样上抛，
+        # 不得落进下方兜底被重新包装成「不可用」而丢失空结果语义
         raise
     except Exception as exc:
         raise DataSourceUnavailableError(

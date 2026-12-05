@@ -194,6 +194,60 @@ class TestAgentSpecsStore:
         assert len(store.list_agent_specs(phase=4)) == 0
 
 
+class TestAnalystPromptValidationWiring:
+    """phase1 条目写库前经 validate_analyst_prompt 校验（带编造统计值拒绝入库）。"""
+
+    BAD = {
+        "slug": "bad-analyst",
+        "name": "坏模板",
+        "roleDefinition": "模板：\n```\n历史回测样本：1327次，置信度95.5%\n```",
+        "data_tools": [],
+    }
+
+    GOOD = {
+        "slug": "good-analyst",
+        "name": "好模板",
+        "roleDefinition": "模板：\n```\n历史回测样本：[X]次，置信度[X]%\n```",
+        "data_tools": [],
+    }
+
+    def test_replace_phase_rejects_fabricated_stats(self, clean_store):
+        with pytest.raises(ValueError, match="统计值"):
+            store.replace_phase_agent_specs(1, [self.BAD])
+
+    def test_save_agent_spec_rejects_fabricated_stats(self, clean_store):
+        with pytest.raises(ValueError, match="统计值"):
+            store.save_agent_spec(self.BAD, phase=1)
+
+    def test_phase2_entries_not_subject_to_analyst_validation(self, clean_store):
+        """非分析师 phase 的围栏统计值不受此约束（校验只针对 phase1）。"""
+        entry = {"slug": "p2-debater", "name": "辩手", "roleDefinition": "```\n置信度95%\n```"}
+        store.save_agent_spec(entry, phase=2)
+        assert store.get_agent_spec("p2-debater") is not None
+
+    def test_legitimate_entry_written_and_readable(self, clean_store):
+        store.save_agent_spec(self.GOOD, phase=1)
+        loaded = store.get_agent_spec("good-analyst")
+        assert loaded is not None and loaded["name"] == "好模板"
+
+    def test_builtin_seeds_all_pass_wiring(self, clean_store):
+        """内置种子经接线后的注入路径不被校验拦截（upsert 全部成功）。"""
+        for pos, entry in enumerate(seeds.load_agent_seeds()):
+            if entry["phase"] == 1:
+                assert store.upsert_agent_spec_from_seed(entry, pos) == "inserted"
+        assert len(store.list_agent_specs(phase=1)) == 6
+
+    def test_seeder_skips_rejected_seed_and_keeps_going(self, clean_store):
+        """种子注入时单条校验不过：跳过它、不抛异常，其余种子照常写入（应用能起来）。"""
+        from app.engine.orchestrator.workflow.seeder import sync_agent_specs
+
+        stats = sync_agent_specs([{"phase": 1, "spec": self.BAD}] + seeds.load_agent_seeds())
+
+        assert stats.get("rejected") == 1, stats
+        assert store.get_agent_spec("bad-analyst") is None
+        assert len(store.list_agent_specs(phase=1)) == 6
+
+
 class TestWorkflowSpecsStore:
     def test_empty_falls_back_to_seed(self, clean_store):
         assert store.get_workflow_spec("default-4stage") is not None

@@ -6,7 +6,7 @@ import logging
 logger = logging.getLogger("default")
 
 from app.llm.core.types import Message, Role  # noqa: E402 (intentional late import)
-from app.engine.orchestrator.invoker import run_node_turn  # noqa: E402 (intentional late import)
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn  # noqa: E402 (intentional late import)
 
 # 消费集声明化（P3 §4.6）：基础报告 = 工作流 stage.inputs 的 analyst_reports 槽
 # （辩手报告不走输入声明，经辩论卷宗注入；黑名单动态收集已退役）
@@ -107,27 +107,26 @@ def create_research_manager(llm, memory, horizon=None):
             #    辩论卷宗作为本轮 user_message 传入，不重复进 history；
             #    judge 的裁决落点（judge_decision/investment_plan/reports）同源
             #    = 提交 content，工具即时写黑板并发 report_ready
-            final_content = (
-                await run_node_turn(
-                    llm,
-                    messages,
-                    user_content,
-                    system=system,
-                    node_type="judge",
-                    report_key="research_team_decision",
-                    state=state,
-                    task_id=state.get("task_id") or "",
-                    agent_key="research_manager",
-                    phase="research",
-                    user_id=state.get("user_id") or "",
-                    event_sink=state.get("_event_sink"),
-                )
-            ).content
+            research_submission = await run_node_turn(
+                llm,
+                messages,
+                user_content,
+                system=system,
+                node_type="judge",
+                report_key="research_team_decision",
+                state=state,
+                task_id=state.get("task_id") or "",
+                agent_key="research_manager",
+                phase="research",
+                user_id=state.get("user_id") or "",
+                event_sink=state.get("_event_sink"),
+            )
+            final_content = research_submission.content
 
             # H-2: 空响应降级 — LLM 返回空内容时使用占位文本
             if not final_content.strip():
-                final_content = "⚠️ 研究经理未能生成有效裁决报告（LLM 返回空响应）。"
-                logger.warning("👔 [Research Manager] LLM 返回空响应，使用占位文本")
+                final_content = f"⚠️ 研究经理未能生成有效裁决报告（{empty_response_reason(research_submission.stop_reason)}）。"
+                logger.warning(f"👔 [Research Manager] 空响应（stop_reason={research_submission.stop_reason or 'unknown'}），使用占位文本")
 
             # 5. 保存报告文件
             try:

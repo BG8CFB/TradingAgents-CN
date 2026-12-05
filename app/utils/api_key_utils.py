@@ -36,6 +36,13 @@ _PLACEHOLDER_SUBSTRINGS = (
     "[api",
 )
 
+# 掩码保留首尾各几位、中间用什么隔开
+_MASK_EDGE_CHARS = 6
+_MASK_SEPARATOR = "..."
+# 不短于这个长度的密钥才生成掩码；更短的原样展示（首尾各 6 位已经盖住整个
+# 密钥时，掩码一位都藏不住）
+_TRUNCATED_KEY_MIN_LENGTH = 2 * _MASK_EDGE_CHARS + 1
+
 
 def _normalize_api_key(api_key: Optional[str]) -> str:
     """标准化 API Key 输入。"""
@@ -79,13 +86,34 @@ def truncate_api_key(api_key: Optional[str]) -> Optional[str]:
         api_key: 要缩略的 API Key
 
     Returns:
-        str: 缩略后的 API Key，如果输入为空或长度 <= 12 则返回原值
+        str: 缩略后的 API Key，如果输入为空或长度不到 _TRUNCATED_KEY_MIN_LENGTH 则返回原值
     """
     normalized = _normalize_api_key(api_key)
-    if not normalized or len(normalized) <= 12:
+    if not normalized or len(normalized) < _TRUNCATED_KEY_MIN_LENGTH:
         return normalized or api_key
 
-    return f"{normalized[:6]}...{normalized[-6:]}"
+    return f"{normalized[:_MASK_EDGE_CHARS]}{_MASK_SEPARATOR}{normalized[-_MASK_EDGE_CHARS:]}"
+
+
+def is_truncated_api_key(api_key: Optional[str]) -> bool:
+    """
+    判断值是否已经是 truncate_api_key 的输出形态（再截断一次结果不变）。
+
+    界面回显的密钥是掩码，用户没改密钥就保存时，提交回来的就是它。识别掩码
+    走 truncate_api_key 本身，不另写一份「前 6 位 + ... + 后 6 位」的规则：
+    回显格式一旦调整，两处对不上就会把回显的掩码当成新密钥落库。长度不到
+    _TRUNCATED_KEY_MIN_LENGTH 的值截断后就是自身，不算掩码。
+
+    Args:
+        api_key: 待判定的值（带首尾空白也可以）
+
+    Returns:
+        bool: True 表示该值是掩码形态
+    """
+    normalized = _normalize_api_key(api_key)
+    if not normalized or len(normalized) < _TRUNCATED_KEY_MIN_LENGTH:
+        return False
+    return truncate_api_key(normalized) == normalized
 
 
 def should_skip_api_key_update(api_key: Optional[str]) -> bool:

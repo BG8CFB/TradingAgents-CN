@@ -4,6 +4,7 @@ AKShare 返回的数据单位已是标准单位（股/元），主要做字段�
 """
 
 import logging
+from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 import pandas as pd
@@ -189,8 +190,10 @@ class AKShareCNAdapter(BaseAdapter):
             qfq_factor = _safe_float(get("qfq_factor") or get("fore_adj_factor"))
             hfq_factor = _safe_float(get("hfq_factor") or get("back_adj_factor"))
             adj_factor = _safe_float(get("adj_factor"))
-            if adj_factor is None and qfq_factor is not None:
-                adj_factor = qfq_factor
+            # adj_factor 语义 = 累计复权因子（后复权基准），缺失时只能从
+            # hfq_factor 补，不得用 qfq_factor（前复权基准，历史值随除权漂移）
+            if adj_factor is None and hfq_factor is not None:
+                adj_factor = hfq_factor
 
             results.append(AdjFactorsSchema(
                 symbol=str(get("symbol", "") or get("code", "")).zfill(6),
@@ -238,12 +241,30 @@ class AKShareCNAdapter(BaseAdapter):
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
         if df.empty:
             return []
+
+        def _clean_symbol(value) -> str:
+            """新闻 symbol 清洗：NaN/None/"nan" → ""（news 域契约）。"""
+            if value is None:
+                return ""
+            if isinstance(value, float) and value != value:
+                return ""
+            text = str(value).strip()
+            return "" if text.lower() == "nan" else text
+
+        def _clean_time(value):
+            """datetime → YYYY-MM-DD HH:MM:SS 字符串（避免 Mongo 存成 Date 差 8 小时）。"""
+            if isinstance(value, datetime):
+                return value.strftime("%Y-%m-%d %H:%M:%S")
+            return value
+
         results = []
         for _, row in df.iterrows():
             get = row.get
             title = get("title", "") or get("标题", "")
-            publish_time = get("datetime", "") or get("publish_time", "") or get("发布时间", "")
-            symbol = str(get("symbol", ""))
+            publish_time = _clean_time(
+                get("datetime", "") or get("publish_time", "") or get("发布时间", "")
+            )
+            symbol = _clean_symbol(get("symbol", ""))
             content_hash = StockNewsSchema.compute_hash(title, str(publish_time), symbol) if title else None
             results.append(StockNewsSchema(
                 symbol=symbol,

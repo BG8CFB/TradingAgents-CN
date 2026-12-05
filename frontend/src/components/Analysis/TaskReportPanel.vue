@@ -388,24 +388,9 @@ const FORMAT_EXTS: Record<string, string> = {
   json: 'json',
 }
 
-/** 从错误中提取后端 message（blob 错误响应需读文本解析 JSON detail） */
-async function extractErrorMessage(err: unknown): Promise<string> {
-  const anyErr = err as { message?: string; response?: { data?: unknown } }
-  const data = anyErr?.response?.data
-  if (data instanceof Blob) {
-    try {
-      const text = await data.text()
-      try {
-        const parsed = JSON.parse(text) as { detail?: string; message?: string }
-        return parsed.detail || parsed.message || text
-      } catch {
-        return text
-      }
-    } catch {
-      // fallthrough
-    }
-  }
-  return anyErr?.message || '未知错误'
+/** 从错误中提取可展示文案（reportsApi.download 已把后端 detail 解析进 Error.message） */
+function errorMessageOf(err: unknown): string {
+  return err instanceof Error ? err.message : String(err || '未知错误')
 }
 
 const downloading = ref(false)
@@ -447,12 +432,7 @@ async function download(format: string = 'markdown') {
   } catch (err: unknown) {
     loadingMsg.close()
     console.error('下载报告出错:', err)
-    const message = await extractErrorMessage(err)
-    if (message.includes('pandoc')) {
-      ElMessage.error({ message: 'PDF/Word 导出需要安装 pandoc 工具', duration: 5000 })
-    } else {
-      ElMessage.error(`下载报告失败: ${message}`)
-    }
+    ElMessage.error(`下载报告失败: ${errorMessageOf(err)}`)
   } finally {
     downloading.value = false
   }

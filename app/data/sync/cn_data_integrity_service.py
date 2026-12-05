@@ -125,20 +125,26 @@ class DataIntegrityService:
         self, db, report: IntegrityReport,
         symbols: Optional[List[str]] = None,
     ):
-        """检查最近 5 个交易日是否有日线数据"""
+        """检查最近 5 个交易日是否有日线数据。
+
+        日历行的 ``is_open`` 入库是布尔值（兼容历史上存成数字 1 的旧行），``cal_date``
+        是 ``YYYY-MM-DD``。同一天可能有多个交易所的行，按日期去重；晚于今天的行不参与
+        （日历通常排到了年底）。该检测看的是「这一天全市场有没有任何日线」。
+        """
         from app.data.storage.mongo.collections import get_collection_name
+
+        def _iso(day: str) -> str:
+            return day if len(day) == 10 else f"{day[:4]}-{day[4:6]}-{day[6:8]}"
 
         try:
             cal_collection = db[get_collection_name("trade_calendar", "CN")]
             quotes_collection = db[get_collection_name("daily_quotes", "CN")]
 
-            # 获取最近 5 个交易日
-            today = now_utc().strftime("%Y%m%d")
-            cursor = cal_collection.find(
-                {"is_open": 1, "cal_date": {"$lte": today}},
-                {"cal_date": 1},
-            ).sort("cal_date", -1).limit(5)
-            trade_days = [doc["cal_date"] async for doc in cursor]
+            today = now_utc().strftime("%Y-%m-%d")
+            open_days = await cal_collection.distinct(
+                "cal_date", {"is_open": {"$in": [True, 1]}}
+            )
+            trade_days = sorted((d for d in map(_iso, open_days) if d <= today), reverse=True)[:5]
 
             if not trade_days:
                 report.issues.append(IntegrityIssue(
@@ -150,17 +156,13 @@ class DataIntegrityService:
 
             # 检查每个交易日有数据的股票数量
             for td in trade_days:
-                td_formatted = f"{td[:4]}-{td[4:6]}-{td[6:8]}"
-                count = await quotes_collection.count_documents({"trade_date": td_formatted})
-                if count == 0:
-                    # 尝试原始格式
-                    count = await quotes_collection.count_documents({"trade_date": td})
+                count = await quotes_collection.count_documents({"trade_date": td})
 
                 if count == 0:
                     report.issues.append(IntegrityIssue(
                         severity="warning", domain="daily_quotes",
                         issue_type="missing_dates",
-                        description=f"交易日 {td_formatted} 无日线数据",
+                        description=f"交易日 {td} 无日线数据",
                     ))
 
         except Exception as e:

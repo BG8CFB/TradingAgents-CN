@@ -4,10 +4,12 @@ import logging
 
 import pandas as pd
 
+from app.data.sources.base.error_codes import DataErrorCode
 from app.data.sources.base.exceptions import (
+    DataSourceError,
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -27,7 +29,7 @@ async def fetch_money_flow_by_symbol(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -52,7 +54,7 @@ async def fetch_money_flow_by_symbol(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"AKShare 资金流向返回空: symbol={symbol}")
-        raise DataNotFoundError("akshare", _DOMAIN, f"symbol={symbol} 无资金流向数据")
+        raise EmptyResultError("akshare", _DOMAIN, f"symbol={symbol} 无资金流向数据")
 
     logger.debug(f"AKShare 资金流向: {symbol} {len(df)} 条")
     return df
@@ -62,7 +64,8 @@ async def fetch_money_flow_rank(trade_date: str) -> pd.DataFrame:
     """全市场资金流排名（东财 ak.stock_individual_fund_flow_rank）。
 
     该接口只提供「今日」快照且不含日期列，历史日期不可查：调用方传入
-    trade_date，非当日直接抛 DataNotFoundError（批量同步按日循环时跳过）；
+    trade_date，非当日直接抛 NOT_SUPPORTED（本地能力判断、请求未发出，
+    由回退路由按不支持豁免）；
     当日则把日期注入为「日期」列以满足 adapt_money_flow 的 trade_date 契约。
     单位与逐股接口一致（元），adapter 直接映射。
     """
@@ -73,8 +76,9 @@ async def fetch_money_flow_rank(trade_date: str) -> pd.DataFrame:
     date_str = str(trade_date).replace("-", "")
     today = datetime.now(get_market_timezone("CN")).strftime("%Y%m%d")
     if date_str != today:
-        raise DataNotFoundError(
-            "akshare", _DOMAIN, f"排名接口仅支持当日数据: {trade_date}"
+        raise DataSourceError(
+            DataErrorCode.NOT_SUPPORTED,
+            "akshare", _DOMAIN, f"排名接口仅支持当日数据: {trade_date}",
         )
 
     try:
@@ -95,7 +99,7 @@ async def fetch_money_flow_rank(trade_date: str) -> pd.DataFrame:
 
     if is_empty_result(df):
         logger.warning("AKShare 资金流排名返回空")
-        raise DataNotFoundError("akshare", _DOMAIN, "资金流排名无数据")
+        raise EmptyResultError("akshare", _DOMAIN, "资金流排名无数据")
 
     df["日期"] = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:]}"
     logger.info(f"AKShare 资金流排名: {len(df)} 条")

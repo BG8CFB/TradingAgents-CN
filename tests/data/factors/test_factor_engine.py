@@ -9,12 +9,17 @@ from app.data.factors.engine import FactorScoreEngine
 from tests.data.conftest import _cleanup_factor_seeds, _seed_factor_stocks
 
 
-async def test_factor_values_match_hand_calc(real_mongo_db, seed_factor_inputs):
-    db = real_mongo_db
-    dates = seed_factor_inputs["dates"]
+_ST_STOCK = ["TESTF003"]
 
-    # ST 股（name 含 "ST" 子串应被剔除）：先清残留再种，验证过滤生效
-    await _cleanup_factor_seeds(db, ["TESTF003"])
+
+@pytest.fixture
+async def st_stock(real_mongo_db, seed_factor_inputs):
+    """种一只 ST 测试股（name 含 "ST" 子串，应被引擎剔除）；用例前后都清。
+
+    残留的种子会经引擎的全集合日期窗口把别的因子用例带偏，所以用例中途失败也不能留。
+    """
+    db = real_mongo_db
+    await _cleanup_factor_seeds(db, _ST_STOCK)
     await _seed_factor_stocks(db, {
         "TESTF003": {
             "name": "ST测试", "industry": "电子",
@@ -24,8 +29,12 @@ async def test_factor_values_match_hand_calc(real_mongo_db, seed_factor_inputs):
             "inflow": 0.0, "np_prev": 10.0, "np_cur": 8.0,
             "roe": 2.0, "gm": 8.0, "dr": 80.0,
         },
-    }, dates)
+    }, seed_factor_inputs["dates"])
+    yield
+    await _cleanup_factor_seeds(db, _ST_STOCK)
 
+
+async def test_factor_values_match_hand_calc(seed_factor_inputs, st_stock):
     engine = FactorScoreEngine()
     df = await engine.compute_factors("CN")
     got = df.set_index("symbol")
@@ -71,5 +80,3 @@ async def test_factor_values_match_hand_calc(real_mongo_db, seed_factor_inputs):
     # macd_golden_days：全程上行 dif>dea 持续 → 正；下行 → 负
     assert got.loc["TESTF001", "macd_golden_days"] > 0
     assert got.loc["TESTF002", "macd_golden_days"] < 0
-
-    await _cleanup_factor_seeds(db, ["TESTF003"])

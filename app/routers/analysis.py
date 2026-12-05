@@ -705,14 +705,24 @@ async def cancel_task(
     try:
         # 验证任务所有权：队列(Redis qa:task:*) → analysis_tasks(Mongo) 逐级回退。
         # 运行中任务被 worker 领取后 Redis 键即删除，仅查队列会恒 404（取消功能失效）。
+        # 管理员不受限；普通用户只能取消自己的任务，归属缺失的任务默认拒绝
+        # （与状态 / 结果 / 事件接口同口径）。
+        lookup_user_id = None if user.get("is_admin") else user["id"]
         task = await svc.get_task(task_id)
-        if not task:
-            from app.services.analysis import get_analysis_service
-            task = await get_analysis_service().get_task_with_status_fallback(
-                task_id, user_id=user["id"]
-            )
         owner = (task or {}).get("user") or (task or {}).get("user_id")
-        if not task or (owner is not None and owner != user["id"]):
+        allowed = task is not None and owner is not None and (
+            lookup_user_id is None or owner == lookup_user_id
+        )
+        if task is None or owner is None:
+            # 队列里没有、或队列记录不带归属：按内存 / 库里的归属判定
+            from app.services.analysis import get_analysis_service
+            allowed = (
+                await get_analysis_service().get_task_with_status_fallback(
+                    task_id, user_id=lookup_user_id
+                )
+                is not None
+            )
+        if not allowed:
             raise HTTPException(status_code=404, detail="任务不存在")
 
         success = await svc.cancel_task(task_id)

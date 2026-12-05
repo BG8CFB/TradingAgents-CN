@@ -116,6 +116,36 @@ class TestSourceHealthMonitor:
         assert health["success_rate"] == 0.0
         assert health["avg_latency_ms"] == 0.0
 
+    def test_window_all_no_data_rates_are_none(self):
+        """窗口内全是业务性空结果：窗口成功率/延迟为 None 而非 0。
+
+        0.0 会被域健康（core/health.py）在 total_calls_1h 为 0 时回落累计
+        total_calls 判成 unhealthy；None 正确表达「窗口内无成败结论」。
+        """
+        monitor = self._create_monitor()
+        for _ in range(30):
+            monitor.record_call("CN", "tushare", "margin_trading",
+                                success=False, latency_ms=100, no_data=True)
+        h = monitor.get_health("CN", "tushare", "margin_trading")
+        assert h["no_data_count_1h"] == 30
+        assert h["total_calls_1h"] == 0
+        assert h["success_rate_1h"] is None
+        assert h["avg_latency_1h"] is None
+
+    def test_window_mixed_success_and_no_data_excludes_no_data(self):
+        """混合场景：no_data 不进成功率分母（10 成功 + 20 空 → 100%）。"""
+        monitor = self._create_monitor()
+        for _ in range(10):
+            monitor.record_call("CN", "tushare", "margin_trading",
+                                success=True, latency_ms=100)
+        for _ in range(20):
+            monitor.record_call("CN", "tushare", "margin_trading",
+                                success=False, latency_ms=100, no_data=True)
+        h = monitor.get_health("CN", "tushare", "margin_trading")
+        assert h["total_calls_1h"] == 10
+        assert h["success_rate_1h"] == 1.0
+        assert h["no_data_count_1h"] == 20
+
 
 # ============================================================================
 # CompletenessChecker 测试 — 使用 SimulatedMongoDB

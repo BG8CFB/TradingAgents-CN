@@ -33,7 +33,7 @@ async def test_save_extracts_workflow_snapshot(real_mongo_db):
         # 任务文档由任务创建流程预写（update_one 非 upsert），此处模拟该前置
         await db.analysis_tasks.insert_one({"task_id": task_id, "status": "running"})
         service = AnalysisService()
-        await service._save_analysis_result_web_style(task_id, result)
+        await service._save_analysis_result_web_style(task_id, None, result)
 
         # 对外 state 已剥离快照（内部执行元数据不外泄）
         assert "_plan_snapshot" not in result["state"]

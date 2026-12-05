@@ -6,8 +6,8 @@ import pandas as pd
 
 from app.data.sources.base.exceptions import (
     DataFormatError,
-    DataNotFoundError,
     DataSourceUnavailableError,
+    EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
 
@@ -29,7 +29,7 @@ async def fetch_intraday_quotes(
     Raises:
         NetworkError: 网络/超时异常（可重试）
         DataFormatError: AKShare 返回结构异常（不可重试）
-        DataNotFoundError: 返回空数据（不可重试）
+        EmptyResultError: 返回空数据（不可重试）
         DataSourceUnavailableError: 其他未知异常
     """
     try:
@@ -76,7 +76,7 @@ async def fetch_intraday_quotes(
     # 空结果：业务正确但无数据，不可重试
     if is_empty_result(df):
         logger.warning(f"AKShare 分钟线返回空: code={code}")
-        raise DataNotFoundError("akshare", _DOMAIN, f"code={code} 无分钟线数据")
+        raise EmptyResultError("akshare", _DOMAIN, f"code={code} 无分钟线数据")
 
     logger.debug(f"AKShare 分钟线: {code} freq={period} {len(df)} 条")
     return df

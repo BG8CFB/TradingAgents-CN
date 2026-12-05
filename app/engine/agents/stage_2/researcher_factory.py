@@ -17,7 +17,7 @@ from typing import Literal
 from app.llm.core.types import Message, Role
 import logging
 from app.engine.agents.utils.agent_config import load_agent_config, resolve_company_name
-from app.engine.orchestrator.invoker import run_node_turn
+from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 
 logger = logging.getLogger("default")
 
@@ -267,8 +267,8 @@ def create_researcher(llm, memory, side: Literal["bull", "bear"] = "bull", *, gr
 
             # H-2: 空响应降级 — LLM 返回空内容时使用占位文本
             if not content.strip():
-                content = f"⚠️ {label}研究员本轮未能生成有效内容（LLM 返回空响应）。"
-                logger.warning(f"{emoji} [{label}研究员] LLM 返回空响应，使用占位文本")
+                content = f"⚠️ {label}研究员本轮未能生成有效内容（{empty_response_reason(submission.stop_reason)}）。"
+                logger.warning(f"{emoji} [{label}研究员] 空响应（stop_reason={submission.stop_reason or 'unknown'}），使用占位文本")
 
             # 清洗内容：去除一级标题和含"分析报告"的二级标题
             lines = content.strip().split("\n")

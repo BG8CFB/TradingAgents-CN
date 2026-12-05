@@ -59,6 +59,43 @@ class TestFreshnessCheck:
         result = asyncio.run(reader.check_freshness("CN", "000001", "basic_info", data))
         assert result == "unknown" or (hasattr(result, 'value') and result.value == "unknown")
 
+    def test_mixed_updated_at_types_across_rows(self):
+        """同一标的的历史行里 ISO 字符串与 datetime 两种 updated_at 并存。
+
+        开发库实测：schema 的写入路径记 ISO 字符串，早期写入路径留 datetime 对象，
+        同一只股票的复权因子行里两种都有。取最大值前必须先归一成同一类型，
+        否则 ``max()`` 抛 TypeError，整次读取以 DataUnavailableError 失败。
+        解析不了的行忽略，以最新的一行为准。
+        """
+        from datetime import datetime, timedelta, timezone
+
+        from app.utils.time_utils import now_utc
+
+        reader = self._get_reader()
+        data = [
+            {"trade_date": "2026-01-05", "updated_at": datetime(2026, 1, 5, tzinfo=timezone.utc)},
+            {"trade_date": "2026-01-06", "updated_at": (now_utc() - timedelta(hours=1)).isoformat()},
+            {"trade_date": "2026-01-07", "updated_at": "not-a-date"},
+        ]
+
+        result = asyncio.run(reader.check_freshness("CN", "000001", "basic_info", data))
+        assert result.value == "fresh"
+
+    def test_newest_row_wins_regardless_of_type(self):
+        """最新的一行是 datetime、其余是字符串：同样取最新的那行，不按类型分先后。"""
+        from datetime import datetime, timedelta, timezone
+
+        from app.utils.time_utils import now_utc
+
+        reader = self._get_reader()
+        data = [
+            {"updated_at": (now_utc() - timedelta(hours=48)).isoformat()},
+            {"updated_at": datetime.now(timezone.utc) - timedelta(hours=1)},
+        ]
+
+        result = asyncio.run(reader.check_freshness("CN", "000001", "basic_info", data))
+        assert result.value == "fresh"
+
     def test_hk_default_24h(self):
         """HK 市场应使用默认阈值。"""
         reader = self._get_reader()

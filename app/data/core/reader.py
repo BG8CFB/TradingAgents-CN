@@ -34,6 +34,30 @@ def _strip_nan(value: Any) -> Any:
     return value
 
 
+def _as_utc_datetime(value: Any) -> Optional[datetime]:
+    """把文档里的 ``updated_at`` 归一成带时区的 datetime；无法解析返回 None。
+
+    库里两种形态并存：schema 约定的 ISO 8601 字符串（``CommonFields.to_db_doc``）
+    和早期写入路径留下的 datetime 对象，同一只股票的历史行里两种都有。
+    新鲜度要跨行比较时间，比较之前必须先归一成同一类型。不带时区的值按 UTC 理解。
+    """
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value:
+        # Python 3.10 及更早版本的 fromisoformat 不支持 "Z" 后缀，先归一化
+        # （3.11+ 原生支持，这里统一兼容两种形式）
+        iso_str = value.replace("Z", "+00:00") if value.endswith("Z") else value
+        try:
+            parsed = datetime.fromisoformat(iso_str)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
 def _apply_projection(domain: str, data: Any) -> None:
     """读取出口的字段方言投影（就地修改）——消费方不再做双字段兼容。
 
@@ -357,17 +381,23 @@ class Reader:
     async def read_latest(
         self, market: str, domain: str, symbol: str,
         projection: Optional[Dict] = None,
+        as_of_date: Optional[str] = None,
     ) -> Optional[Dict]:
         """读取指定股票在某域的最新一条记录。
 
         排序键按域推导（trade_date/report_period/updated_at 等），
         追加 updated_at 作为次级排序键以稳定同键记录的顺序。
+        as_of_date 给定时只在排序键不晚于它的记录里取最新一条（as-of 读取）：
+        走 (symbol, 排序键) 索引点查，扫描量不随该标的历史深度增长。
         """
         sort_field = self._latest_sort_field(domain)
+        query: Dict[str, Any] = {"symbol": symbol}
+        if as_of_date is not None:
+            query[sort_field] = {"$lte": as_of_date}
         sort_spec = [(sort_field, -1), ("updated_at", -1)]
         coll = self._get_coll(market, domain)
         doc = await coll.find_one(
-            {"symbol": symbol},
+            query,
             self._normalize_projection(projection),
             sort=sort_spec,
         )
@@ -399,11 +429,16 @@ class Reader:
         ]
         proj = self._normalize_projection(projection)
         if proj != {"_id": 0}:
-            # `symbol` 是下方组装返回值用的字典键（doc.get("symbol")）。投影若把它裁掉，
-            # 该键恒为 None，所有文档会被静默丢弃 → 函数恒返回 {}（实测：调用方传
-            # {close, pct_chg, trade_date} 时，自选页价格/涨跌幅永远为空）。
-            if proj.get("symbol") != 0:
+            # `symbol` 是下方组装返回值用的字典键（doc.get("symbol")）。投影若把它
+            # 裁掉，该键恒为 None，所有文档会被静默丢弃 → 函数恒返回 {}。
+            # 按投影形态分别处理：包含式直接补 symbol:1；排除式默认保留全部
+            # 字段（symbol 自然在内），若被显式排除则移除该排除——包含式与
+            # 排除式混投会被 MongoDB 拒绝，不能对排除式投影直接加 "symbol": 1。
+            fields = {k: v for k, v in proj.items() if k != "_id"}
+            if any(fields.values()):
                 proj = {**proj, "symbol": 1}
+            elif "symbol" in fields:
+                proj = {k: v for k, v in proj.items() if k != "symbol"}
             pipeline.append({"$project": proj})
 
         coll = self._get_coll(market, domain)
@@ -497,42 +532,28 @@ class Reader:
         if not domain_rule:
             return FreshnessState.UNKNOWN
 
-        # 获取最新更新时间：
-        # 注意：daily_quotes 等仓储返回的列表可能是 trade_date 升序排列，
-        # 因此 data[0] 是最早记录而非最新记录。必须取 max(updated_at) 才正确。
-        updated_at = None
+        # 取全量记录里 updated_at 的最大值：仓储可能按 trade_date 升序返回，
+        # data[0] 是最早记录而非最新记录。
         if isinstance(data, dict):
-            updated_at = data.get("updated_at")
-        elif isinstance(data, list) and data:
-            # 从所有记录中取 updated_at 最大值（兼容仓储升序/降序排列）
-            candidates = [
-                d.get("updated_at")
-                for d in data
-                if isinstance(d, dict) and d.get("updated_at")
-            ]
-            if candidates:
-                updated_at = max(candidates)
+            updated = _as_utc_datetime(data.get("updated_at"))
+        elif isinstance(data, list):
+            updated = max(
+                (
+                    ts
+                    for d in data
+                    if isinstance(d, dict)
+                    for ts in (_as_utc_datetime(d.get("updated_at")),)
+                    if ts is not None
+                ),
+                default=None,
+            )
+        else:
+            updated = None
 
-        if not updated_at:
+        if updated is None:
             return FreshnessState.UNKNOWN
 
         try:
-            # 如果 updated_at 是 datetime 对象（第三方写入或迁移残留），
-            # 直接使用；否则要求为 str 再做字符串操作，避免 .endswith 抛
-            # AttributeError 且不被 except (ValueError, TypeError) 捕获。
-            if isinstance(updated_at, datetime):
-                updated = updated_at
-            elif isinstance(updated_at, str):
-                # Python 3.10 及更早版本的 datetime.fromisoformat 不支持 "Z" 后缀，
-                # 需要先归一化；3.11+ 原生支持，这里统一兼容两种形式。
-                iso_str = updated_at.replace("Z", "+00:00") if updated_at.endswith("Z") else updated_at
-                updated = datetime.fromisoformat(iso_str)
-            else:
-                # int / float / None 等无法解析的类型
-                return FreshnessState.UNKNOWN
-
-            if updated.tzinfo is None:
-                updated = updated.replace(tzinfo=timezone.utc)
             now = datetime.now(timezone.utc)
 
             rule_type = domain_rule.get("rule_type", "time_window")

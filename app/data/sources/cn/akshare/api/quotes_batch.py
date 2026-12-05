@@ -5,7 +5,7 @@ import asyncio
 import logging
 from typing import Dict, List, Optional, Any
 
-from app.data.sources.base.exceptions import DataNotFoundError
+from app.data.sources.base.exceptions import DataSourceUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -16,8 +16,10 @@ async def fetch_batch_quotes(codes: List[str]) -> Dict[str, Dict[str, Any]]:
     """批量获取实时行情（三级回退）
 
     Raises:
-        DataNotFoundError: 所有策略链均无数据（不可重试）
+        DataSourceUnavailableError: 所有策略链均失败（策略异常已被吞掉，
+            无法区分「无数据」与「故障」，按故障上抛让熔断器感知）
     """
+    last_error: Optional[Exception] = None
     for strategy_name, strategy_fn in [
         ("em_direct", _fetch_em_spot_direct),
         ("tencent_batch", _fetch_tencent_batch),
@@ -30,12 +32,19 @@ async def fetch_batch_quotes(codes: List[str]) -> Dict[str, Dict[str, Any]]:
                 logger.debug(f"AKShare 批量行情: {strategy_name} 返回 {len(result)} 只")
                 return result
         except Exception as e:
+            last_error = e
+            # 逐策略失败属过程细节（全策略失败时整体抛不可用并打 WARNING）：DEBUG
             logger.debug(f"AKShare 批量行情 {strategy_name} 失败: {e}")
             continue
 
-    # 所有策略链均失败 → 业务空数据
+    # 所有策略链均失败：真实错误被逐层吞掉，必须按故障上抛（带最后错误），
+    # 否则上游故障会被误判成「该批无数据」而绕过熔断
     logger.warning(f"AKShare 批量行情: 所有策略失败 codes_count={len(codes)}")
-    raise DataNotFoundError("akshare", _DOMAIN, f"所有策略链均无数据 (codes={len(codes)})")
+    raise DataSourceUnavailableError(
+        "akshare",
+        _DOMAIN,
+        f"所有策略链均失败 (codes={len(codes)}, last_err={last_error})",
+    )
 
 
 async def _fetch_em_spot_direct(codes: List[str]) -> Optional[Dict[str, Dict[str, Any]]]:

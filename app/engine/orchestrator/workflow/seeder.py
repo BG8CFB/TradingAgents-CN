@@ -19,7 +19,7 @@
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, List, Optional
 
 from app.engine.orchestrator.workflow import store
 from app.engine.orchestrator.workflow.seeds import (
@@ -159,15 +159,27 @@ def _first_time_migrate_agents() -> Optional[Dict[str, int]]:
     return stats
 
 
-def sync_agent_specs() -> Dict[str, int]:
-    """同步 agent_specs（含首次迁移探测）。"""
+def sync_agent_specs(entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, int]:
+    """同步 agent_specs（含首次迁移探测）。
+
+    entries 缺省读种子文件；显式传入时按传入的条目同步。
+    单条种子校验不过（如输出模板里带了编造的统计值，见 store._validate_analyst_entries）
+    时跳过这一条、保留库里的旧版本并记一条 ERROR——种子文件的问题不该让应用起不来。
+    """
     migrated = _first_time_migrate_agents()
     if migrated is not None:
         return migrated
 
     stats = {"inserted": 0, "upgraded": 0, "kept": 0, "tombstoned": 0}
-    for pos, entry in enumerate(load_agent_seeds()):
-        action = store.upsert_agent_spec_from_seed(entry, pos)
+    for pos, entry in enumerate(load_agent_seeds() if entries is None else entries):
+        try:
+            action = store.upsert_agent_spec_from_seed(entry, pos)
+        except ValueError as e:
+            logger.error(
+                f"🌱 [seeder] 种子校验未通过，跳过 {entry['spec'].get('slug')}: {e}", exc_info=True
+            )
+            stats["rejected"] = stats.get("rejected", 0) + 1
+            continue
         stats[action] = stats.get(action, 0) + 1
     return stats
 

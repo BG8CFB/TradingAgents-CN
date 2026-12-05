@@ -5,7 +5,7 @@ from typing import Optional
 
 import pandas as pd
 
-from app.data.sources.base.exceptions import DataNotFoundError
+from app.data.sources.base.exceptions import DataSourceUnavailableError, EmptyResultError
 from app.data.sources.base.mappers import is_empty_result
 from app.data.sources.tushare_common.caller import call_tushare
 
@@ -30,7 +30,10 @@ async def fetch_index_quotes(
 ) -> Optional[pd.DataFrame]:
     """获取指数日线（tushare index_daily；ts_code 如 000300.SH，带交易所后缀）。"""
     if not conn.is_available():
-        return None
+        # 未配置 / 连接不可用属源故障：返回 None 会被路由当业务空结果豁免熔断
+        raise DataSourceUnavailableError(
+            _SOURCE, _DOMAIN, "Tushare 未配置或连接不可用"
+        )
 
     start_str = str(start_date).replace("-", "")
     end_str = str(end_date).replace("-", "")
@@ -48,7 +51,7 @@ async def fetch_index_quotes(
 
     if is_empty_result(df):
         logger.warning(f"Tushare 指数返回空: {ts_code} {start_str}-{end_str}")
-        raise DataNotFoundError(_SOURCE, _DOMAIN, f"ts_code={ts_code} {start_str}-{end_str} 无数据")
+        raise EmptyResultError(_SOURCE, _DOMAIN, f"ts_code={ts_code} {start_str}-{end_str} 无数据")
 
     logger.info(f"Tushare 获取指数日线: {ts_code} {len(df)} 条")
     return df

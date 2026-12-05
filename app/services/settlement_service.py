@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import get_mongo_db
 from app.core.horizons import horizon_days_of, max_wait_days
+from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.index_universe import resolve_benchmark
 from app.data.core.interface import DataInterface
 from app.data.core.market import get_market_timezone
@@ -50,6 +51,12 @@ _BOARD_LIMIT_PCT = {"主板": 10.0, "创业板": 20.0, "科创板": 20.0, "北�
 # summary 失败占位文案特征（兜底包不进结算样本）
 _PLACEHOLDER_KEYWORDS = ("解析失败", "系统错误", "数据获取失败", "无法生成")
 _CALIBRATION_BUCKETS = ("<60", "60-70", "70-80", "80+")
+# 推算昨收时向前多读的自然日数：入场日之前最近的一根日线通常就在前几天。
+# 按交易日历，相邻两个交易日最长相隔 13 天（2004 年春节；1990 年代到 2002 年
+# 有过 17~20 天），15 天覆盖 2003 年以后的全部休市间隔。维护脚本
+# scripts/repair_data_consistency.py 的 PRE_CLOSE_LOOKBACK_DAYS 与此同值。
+# 长期停牌后复牌的除外——那种情况向前多读也取不到前一根，一字板判定照旧跳过
+_PRE_CLOSE_LOOKBACK_DAYS = 15
 
 
 def normalize_signal(raw: Any) -> Optional[str]:
@@ -116,6 +123,27 @@ def is_limit_unfillable(
         limit_down = round(pre_close * (1 - limit_pct / 100), 2)
         return open_ <= limit_down + _PRICE_EPS
     return False
+
+
+def fill_missing_pre_close(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """给缺 ``pre_close`` 的日线行推算昨收，返回新列表（不改入参）。
+
+    推算式：前一根日线 ``close × 前日 adj_factor ÷ 当日 adj_factor``。除权除息日同样
+    成立——后复权价两日连续，比值就是除权参考价系数；实测与交易所公布值四舍五入到
+    分后一致（300750 在 2026-04-22：推算 440.6935，公布 440.69），结果保留两位小数。
+    入参须按 ``trade_date`` 升序且每行带 ``adj_factor``（``read_daily_quotes_adjusted``
+    的返回值即满足）。序列首行没有前一根、或前一根缺收盘价时保持 None。
+    """
+    out: List[Dict[str, Any]] = []
+    prev: Optional[Dict[str, Any]] = None
+    for row in rows:
+        if row.get("pre_close") is None and prev is not None and prev.get("close") is not None:
+            prev_factor = prev.get("adj_factor") or 1.0
+            cur_factor = row.get("adj_factor") or 1.0
+            row = {**row, "pre_close": round(float(prev["close"]) * prev_factor / cur_factor, 2)}
+        out.append(row)
+        prev = row
+    return out
 
 
 def wilson_ci(k: int, n: int, z: float = 1.96) -> Optional[Dict[str, float]]:
@@ -280,11 +308,24 @@ class SettlementService:
         return sorted({r["cal_date"] for r in rows if r.get("is_open") and r.get("cal_date")})
 
     async def _quotes(self, market: str, symbol: str, start: str, end: str) -> Dict[str, Dict]:
-        resp = await DataInterface.get_instance().read(
-            market, "daily_quotes", symbol, start_date=start, end_date=end
+        """日线序列 {trade_date: bar}，行内同时含不复权原值与复权值。
+
+        不复权 open/high/low/pre_close 供一字板判定（涨跌停价按交易所公布的
+        不复权价算）；open_adj/close_adj 供跨除权日的收益计算。无因子行的
+        股票复权值等于原值（降级见 app.data.core.adjusted）。
+
+        AKShare 日线（东财 / 新浪）不返回昨收，逐股路径写入的行 ``pre_close`` 为空，
+        一字板判定会被跳过。读取窗口向前多取 ``_PRE_CLOSE_LOOKBACK_DAYS`` 天，只用来
+        给窗口首行（入场日）推算昨收（见 ``fill_missing_pre_close``）；返回值仍只含
+        [start, end] 的行。
+        """
+        lookback = (date.fromisoformat(start) - timedelta(days=_PRE_CLOSE_LOOKBACK_DAYS)).isoformat()
+        rows = fill_missing_pre_close(
+            await read_daily_quotes_adjusted(market, symbol, start_date=lookback, end_date=end)
         )
-        rows = (resp or {}).get("data") or []
-        return {r["trade_date"]: r for r in rows if r.get("trade_date")}
+        return {
+            r["trade_date"]: r for r in rows if r.get("trade_date") and start <= r["trade_date"] <= end
+        }
 
     async def _symbol_flags(
         self, market: str, symbol: str, board_hint: Optional[str], cache: Dict
@@ -473,7 +514,11 @@ class SettlementService:
 
         entry_price = float(entry_quote["open"])
         exit_price = float(quotes[exit_day]["close"])
-        return_pct = round((exit_price - entry_price) / entry_price * 100, 2)
+        # 收益率用复权价：除权日不复权价真实跳水（分红/送股），直接相除会把
+        # 权益变化误记为亏损。entry_price/exit_price 落库仍存不复权原值（展示口径）
+        entry_adj = float(entry_quote["open_adj"])
+        exit_adj = float(quotes[exit_day]["close_adj"])
+        return_pct = round((exit_adj - entry_adj) / entry_adj * 100, 2)
         if return_pct > 0:
             direction = "up"
         elif return_pct < 0:

@@ -12,6 +12,7 @@
 - compute_and_store(market) -> dict      算+落库（调度入口）
 """
 
+import asyncio
 import logging
 from typing import Dict, List, Optional
 
@@ -28,6 +29,14 @@ from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
 
+# 补算完整性阈值：因子行数低于「当日行情行数 × 该比例」视为半截写入，
+# 需要重算。引擎剔除 ST 与行情不足 60 日的股票，典型占全市场 <20%，0.8 留出余量
+_BACKFILL_COMPLETENESS_RATIO = 0.8
+
+# 期初因子点查的并发上限：need 覆盖全市场（~5000 标的）时不打满 Motor
+# 连接池（默认 maxPoolSize=100），也避免对库瞬时打出全量 QPS
+_PRIOR_QUERY_SEM = asyncio.Semaphore(16)
+
 
 def _ema(values: np.ndarray, span: int) -> np.ndarray:
     """EMA 递推（口径同 app/utils/indicators）。"""
@@ -40,8 +49,15 @@ def _ema(values: np.ndarray, span: int) -> np.ndarray:
 
 
 def _macd_golden_days(close: np.ndarray) -> float:
-    """金叉状态天数：dif>dea 时为最近一次死叉以来的天数（正），反之为负。"""
+    """金叉状态天数：dif>dea 时为最近一次死叉以来的天数（正），反之为负。
+
+    窗口内有缺失价（NaN，例如复权因子缺失导致复权价算不出）时返回 NaN：
+    EMA 递推会让缺失一路传染到末位，dif / dea 的比较全部为假，不拦的话会
+    得到「-窗口长度」这种看似有效的脏值。
+    """
     if len(close) < 35:  # EMA26+DEA9 预热不足，不可判
+        return np.nan
+    if not np.isfinite(close).all():
         return np.nan
     dif = _ema(close, 12) - _ema(close, 26)
     dea = _ema(dif, 9)
@@ -95,21 +111,39 @@ class FactorScoreEngine:
 
     async def backfill_missing(self, market: str = "CN", lookback: int = 10,
                                max_dates: int = 5) -> Dict:
-        """补算「缺口交易日」的因子分。
+        """补算「缺口 / 不完整交易日」的因子分。
 
         背景：compute_and_store 只算 daily_quotes 的**最新单日**。若某交易日跑批时
         当日行情尚未入库（同步慢/失败），那次会回退算成上一日，且之后每次跑都只算
         「当时最新」→ 该交易日永久缺失。这里按最近 lookback 个交易日对比
-        factor_scores 已有的 trade_date，把缺的那几天补算回来。
+        factor_scores 的完整性，把缺的 / 只写了半截的日子补算回来。
+
+        「已补」以完整性为准而非日期存在性：factor 行数低于「当日行情行数 ×
+        _BACKFILL_COMPLETENESS_RATIO」即视为不完整（半截写入）。
+
+        Returns:
+            {"status": ok/partial/failed, "checked": n, "missing": [...],
+             "filled": [...], "failed": [...]}——status 与 failed 供调用方
+            （调度）上报：补算异常不应被吞成监控里的成功。
         """
-        dates = await self._recent_trade_dates(
-            market, get_collection_name("daily_quotes", market), lookback)
+        quotes_coll = get_collection_name("daily_quotes", market)
+        dates = await self._recent_trade_dates(market, quotes_coll, lookback)
         if not dates:
-            return {"checked": 0, "missing": [], "filled": [], "failed": []}
+            return {"status": "ok", "checked": 0, "missing": [],
+                    "filled": [], "failed": []}
         db = get_motor_db()
-        have = set(await db[get_collection_name("factor_scores", market)].distinct(
-            "trade_date", {"trade_date": {"$in": dates}}))
-        missing = [d for d in dates if d not in have]
+        fs_coll = db[get_collection_name("factor_scores", market)]
+        missing: List[str] = []
+        for d in dates:
+            f_cnt = await fs_coll.count_documents({"trade_date": d})
+            if f_cnt == 0:
+                missing.append(d)
+                continue
+            q_cnt = await db[quotes_coll].count_documents(
+                {"trade_date": d, "period": {"$in": [None, "daily"]}})
+            # 浮点比较（不做 int 截断）：截断会让「差半截」的小样本日漏判
+            if q_cnt and f_cnt < q_cnt * _BACKFILL_COMPLETENESS_RATIO:
+                missing.append(d)
         filled: List[str] = []
         failed: List[str] = []
         for d in missing[:max_dates]:
@@ -122,8 +156,9 @@ class FactorScoreEngine:
                 logger.info("因子分补算 %s: %s", d, res)
             except Exception as e:  # noqa: BLE001 - 单日失败不阻断其余补算
                 failed.append(d)
-                logger.warning("因子分补算失败 %s: %s", d, e)
-        return {"checked": len(dates), "missing": missing,
+                logger.warning("因子分补算失败 %s: %s", d, e, exc_info=True)
+        status = "ok" if not failed else ("partial" if filled else "failed")
+        return {"status": status, "checked": len(dates), "missing": missing,
                 "filled": filled, "failed": failed}
 
     # ── 读取 ────────────────────────────────────────────────
@@ -194,9 +229,35 @@ class FactorScoreEngine:
             ensure_cols=["symbol", "trade_date", "adj_factor"])
         if not adj.empty:
             quotes = quotes.merge(adj, on=["symbol", "trade_date"], how="left")
-            quotes["close_adj"] = quotes["close"] * quotes["adj_factor"].fillna(1.0)
+            # 复权因子只在除权除息日变动：缺失日按该标的前一已知值填充。
+            # 窗口内整段无因子行的标的（稀疏序列源、同步中断超过窗口）先取
+            # 窗口前最近一行因子作期初值写入首行，前向填充自然铺开（as-of：
+            # 期初因子持有到窗口内第一个真实因子行）。窗口中段才开始有因子
+            # 行的标的前段保持 NaN（groupby.first 跳过 NaN，检测不到「首段
+            # 缺失」，不补期初值——动量因子按数据缺失处理）。库里从头到尾
+            # 都没有因子行的标的同样保持 NaN（close_adj 及受影响的动量/趋势
+            # 因子为 NaN），不得假设 1.0 —— 1.0 与窗口内其他日子差一个
+            # 因子量级
+            quotes = quotes.sort_values(["symbol", "trade_date"])
+            first_na = quotes.groupby("symbol")["adj_factor"].first()
+            need = sorted(first_na[first_na.isna()].index.tolist())
+            prior = await self._prior_adj_factors(market, need, quote_min)
+            quotes = self._apply_prior_adj_factors(quotes, prior)
+            quotes["adj_factor"] = quotes.groupby("symbol")["adj_factor"].ffill()
+            quotes["close_adj"] = quotes["close"] * quotes["adj_factor"]
         else:
-            quotes["close_adj"] = quotes["close"]
+            # 窗口内全市场无因子行（同步中断超过窗口 / 源当日全缺）：窗口前
+            # 有因子行的标的同样带期初值；窗口前也没有的维持「该市场无复权
+            # 数据按 1 处理」的既有降级（close_adj = close）
+            all_symbols = sorted(quotes["symbol"].unique().tolist())
+            prior = await self._prior_adj_factors(market, all_symbols, quote_min)
+            if prior:
+                quotes["adj_factor"] = np.nan
+                quotes = self._apply_prior_adj_factors(quotes, prior)
+                quotes["adj_factor"] = quotes.groupby("symbol")["adj_factor"].ffill()
+                quotes["close_adj"] = quotes["close"] * quotes["adj_factor"].fillna(1.0)
+            else:
+                quotes["close_adj"] = quotes["close"]
 
         quotes = quotes[quotes["symbol"].isin(set(basic["symbol"]))]
         quotes = quotes.sort_values(["symbol", "trade_date"])
@@ -211,8 +272,8 @@ class FactorScoreEngine:
         df = df.join(await self._compute_valuation(market, trade_date))
         # 资金（可选域）
         df = df.join(await self._compute_flow(market, quote_dates))
-        # 质量财务
-        df = df.join(await self._compute_quality(market))
+        # 质量财务（按公告日 ≤ trade_date 过滤，保证补算历史日的时点正确）
+        df = df.join(await self._compute_quality(market, as_of=trade_date))
 
         # 评分（rank 需 industry 列；join 后 symbol 回列供落库）
         df = rank_factors_by_industry(df, FACTOR_FIELDS)
@@ -259,15 +320,73 @@ class FactorScoreEngine:
             lambda s: _consecutive_up_days(s.to_numpy(dtype=float)))
         return out
 
+    async def _prior_adj_factors(self, market: str, symbols: List[str],
+                                 quote_min: str) -> Dict[str, float]:
+        """取每个标的在行情窗口起点之前最近一行复权因子（期初值）。
+
+        按标的做 ``(symbol, trade_date)`` 索引点查（``find_one`` + 逆序排序
+        取最近一行）：任意长的历史缺口都能带到期初值，且扫描量不随历史深度
+        放大——聚合写法（``$match trade_date < 窗口起点`` 后 ``$group``）在
+        need 覆盖全市场时（新部署 / 因子长缺口）会把每个标的的全部历史因子
+        行扫一遍，而 ``backfill_missing`` 每天最多重算 5 次。窗口前也没有
+        因子行的标的不出现在返回值里（保持 NaN——数据缺失不能当成 1）。
+        """
+        if not symbols:
+            return {}
+        db = get_motor_db()
+        coll = db[get_collection_name("adj_factors", market)]
+
+        async def _latest_prior(symbol: str):
+            async with _PRIOR_QUERY_SEM:
+                doc = await coll.find_one(
+                    {"symbol": symbol, "trade_date": {"$lt": quote_min}},
+                    {"adj_factor": 1},
+                    sort=[("trade_date", -1)],
+                )
+            if doc and doc.get("adj_factor") is not None:
+                return symbol, doc["adj_factor"]
+            return None
+
+        pairs = await asyncio.gather(*(_latest_prior(s) for s in symbols))
+        prior: Dict[str, float] = {}
+        for pair in pairs:
+            if pair:
+                sym, factor = pair
+                prior[sym] = factor
+        return prior
+
+    @staticmethod
+    def _apply_prior_adj_factors(quotes: pd.DataFrame,
+                                 prior: Dict[str, float]) -> pd.DataFrame:
+        """把窗口前期初因子写入各标的的窗口首行（纯 pandas，便于单测）。
+
+        只写首行：后续 NaN 由调用方的组内前向填充铺开，窗口内出现第一个
+        真实因子行时自然切换为真实值（as-of 语义）。
+        """
+        if not prior:
+            return quotes
+        first_rows = quotes.drop_duplicates(subset="symbol", keep="first")
+        for idx, row in first_rows.iterrows():
+            v = prior.get(row["symbol"])
+            if pd.isna(row["adj_factor"]) and v is not None and pd.notna(v):
+                quotes.loc[idx, "adj_factor"] = v
+        return quotes
+
     async def _compute_valuation(self, market: str, trade_date: str) -> pd.DataFrame:
+        """估值分位 + 股息 + 量比 — 全部取 trade_date 时点的值。
+
+        窗口与末值都以 trade_date 为上界：补算历史日时读到其后的
+        daily_indicators，会把「最新一天的估值」写进历史行（前视偏差，
+        回测时等于提前知道了未来）。
+        """
         dates = await self._recent_trade_dates(
             market, get_collection_name("daily_indicators", market),
-            self.PERCENTILE_WINDOW_TRADE_DAYS)
+            self.PERCENTILE_WINDOW_TRADE_DAYS, as_of=trade_date)
         cols = ["pe_ttm_percentile", "pb_percentile", "dividend_yield", "volume_ratio"]
         if not dates:
             return pd.DataFrame(columns=cols)
         ind = await self._stream_find(market, "daily_indicators", {
-            "trade_date": {"$gte": dates[-1]}},
+            "trade_date": {"$gte": dates[-1], "$lte": trade_date}},
             {"symbol": 1, "trade_date": 1, "pe_ttm": 1, "pb": 1,
              "dividend_yield": 1, "volume_ratio": 1},
             ensure_cols=["symbol", "trade_date", "pe_ttm", "pb",
@@ -277,7 +396,7 @@ class FactorScoreEngine:
         g = ind.sort_values(["symbol", "trade_date"]).groupby("symbol", sort=False)
 
         def _pct_rank(series: pd.Series) -> float:
-            """当前值在窗口内的分位（0-100，值越小分位越低）。"""
+            """窗口末值在窗口内的分位（0-100，值越小分位越低）。"""
             cur = series.iloc[-1]
             valid = series.dropna()
             if pd.isna(cur) or valid.empty:
@@ -310,15 +429,32 @@ class FactorScoreEngine:
         out["main_inflow_5d_pct"] = (g.sum() / amt_sum * 100.0).dropna()
         return out
 
-    async def _compute_quality(self, market: str) -> pd.DataFrame:
+    async def _compute_quality(self, market: str,
+                               as_of: Optional[str] = None) -> pd.DataFrame:
+        """质量财务因子 — 每 symbol 取「截至 as_of 已公告的最新报告期」。
+
+        时点正确性：as_of 给定时按「公告日期 ≤ as_of」过滤（读到未来公告的
+        报告期 = 提前知道未来，回测失真）。无 announce_date 的行保留——存量
+        数据多数没有该字段，全滤掉会让质量因子整列为空；ST / 行业取自
+        basic_info 当前快照（非时点数据），见 factor_scores schema 说明。
+        """
         fin = await self._stream_find(market, "financial_data", {}, {
             "symbol": 1, "report_period": 1, "statement_type": 1,
+            "announce_date": 1,
             "net_profit": 1, "roe": 1, "gross_margin": 1, "debt_ratio": 1},
             ensure_cols=["symbol", "report_period", "statement_type",
+                         "announce_date",
                          "net_profit", "roe", "gross_margin", "debt_ratio"])
         if fin.empty:
             return pd.DataFrame(columns=["roe", "gross_margin", "net_profit_yoy",
                                          "debt_ratio"])
+        if as_of:
+            ann = fin["announce_date"]
+            announced = ann.astype(str).str[:10]
+            fin = fin[ann.isna() | (announced <= str(as_of))]
+            if fin.empty:
+                return pd.DataFrame(columns=["roe", "gross_margin", "net_profit_yoy",
+                                             "debt_ratio"])
         rows = []
         for sym, grp in fin.groupby("symbol"):
             # 同报告期可能存有多形态记录（存量逐股 income 行 + 批量 indicator

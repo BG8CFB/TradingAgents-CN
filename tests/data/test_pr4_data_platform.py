@@ -108,13 +108,18 @@ class TestMapHttpStatusToError:
             exc = map_http_status_to_error(status, "tushare", "daily_quotes")
             assert isinstance(exc, NetworkError), f"status={status}"
 
-    def test_4xx_client_error_maps_to_data_not_found(self):
+    def test_4xx_client_error_maps_to_non_retryable(self):
+        """契约 2：HTTP 400/409/422 是确定性请求错误 → DataFormatError
+        （DATA_INVALID，不可重试）；404 = 资源不存在 → 业务性空结果。"""
+        from app.data.sources.base.exceptions import DataFormatError, EmptyResultError
         from app.data.sources.base.mappers import map_http_status_to_error
-        from app.data.sources.base.exceptions import DataNotFoundError
 
-        for status in (400, 404):
+        for status in (400, 409, 422):
             exc = map_http_status_to_error(status, "tushare", "basic_info")
-            assert isinstance(exc, DataNotFoundError), f"status={status}"
+            assert isinstance(exc, DataFormatError), f"status={status}"
+
+        exc404 = map_http_status_to_error(404, "tushare", "basic_info")
+        assert isinstance(exc404, EmptyResultError)
 
 
 class TestMapTushareCode:
@@ -165,12 +170,13 @@ class TestMapTushareCode:
 class TestMapTushareResponse:
     """C1：从 Tushare 完整响应字典提取错误。"""
 
-    def test_none_response_returns_data_not_found(self):
+    def test_none_response_returns_unavailable(self):
+        """契约 2：query 正常路径不返回 None，None 视为上游异常而非空结果。"""
         from app.data.sources.base.mappers import map_tushare_response
-        from app.data.sources.base.exceptions import DataNotFoundError
+        from app.data.sources.base.exceptions import DataSourceUnavailableError
 
         exc = map_tushare_response(None, "tushare", "daily_quotes")
-        assert isinstance(exc, DataNotFoundError)
+        assert isinstance(exc, DataSourceUnavailableError)
 
     def test_success_response_returns_none(self):
         from app.data.sources.base.mappers import map_tushare_response

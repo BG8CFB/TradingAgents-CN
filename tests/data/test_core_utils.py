@@ -12,6 +12,9 @@ from app.data.core.result import DomainRefreshResult, RefreshResult
 from app.data.schema.base.enums import RefreshStatus
 from app.data.schema.base.markets import MarketType, get_full_symbol, normalize_symbol
 
+# 查询归一化唯一权威（schema 层同名函数已废弃，仅为 get_full_symbol 伴生）
+from app.data.core.symbols import normalize_symbol as normalize_query_symbol
+
 
 # ── DataDomain 枚举 ───────────────────────────────────────
 
@@ -173,6 +176,31 @@ class TestNormalizeSymbol:
 
     def test_us_already_upper(self):
         assert normalize_symbol("MSFT", "US") == "MSFT"
+
+
+class TestNormalizeSymbolSuffixedDomains:
+    """指数域（存储口径带交易所后缀）读取不剥后缀。
+
+    剥掉后缀的 000300 查不到存成 000300.SH 的指数日线——结算基准
+    （settlement_service）因此恒为空的实盘缺陷守卫。
+    """
+
+    def test_index_quotes_keeps_suffix(self):
+        assert normalize_query_symbol("000300.SH", "CN", "index_quotes") == "000300.SH"
+
+    def test_index_quotes_uppercases(self):
+        assert normalize_query_symbol("399006.sz", "CN", "index_quotes") == "399006.SZ"
+
+    def test_tushare_universe_keeps_suffix(self):
+        assert normalize_query_symbol("899050.BJ", "CN", "tushare_universe") == "899050.BJ"
+
+    def test_stock_domains_still_strip_suffix(self):
+        assert normalize_query_symbol("000300.SH", "CN", "daily_quotes") == "000300"
+        assert normalize_query_symbol("600000.SH", "CN") == "600000"
+
+    def test_hk_us_index_codes_unchanged(self):
+        assert normalize_query_symbol("hsi", "HK", "index_quotes") == "HSI"
+        assert normalize_query_symbol("spx", "US", "index_quotes") == "SPX"
 
 
 class TestGetFullSymbol:

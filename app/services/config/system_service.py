@@ -3,7 +3,9 @@
 """
 # data-access-exempt: 系统配置导入导出（system_configs 应用层集合）
 
+import asyncio
 import logging
+import weakref
 from typing import List, Optional, Dict, Any
 
 
@@ -21,6 +23,35 @@ from app.utils.timezone import now_tz
 logger = logging.getLogger(__name__)
 
 EXPORT_VERSION = "2.0"
+
+
+class ConfigVersionConflictError(RuntimeError):
+    """system_configs 活跃版本已前进：调用方持有的快照过期，应刷新后重试。
+
+    乐观锁信号：save_system_config(expected_version=...) 在「认领读取时的那一版
+    活跃文档」一步比对版本，认领落空且库中确有活跃配置时抛出，本次不写入，
+    防止并发保存互相回滚（例如后到的保存把先到刚存的新密钥覆盖回旧值）。
+    """
+
+# 系统配置保存的进程内串行锁，按事件循环各一把：asyncio.Lock 不能跨循环等待，
+# 而测试里每个用例各开一个新循环
+_save_locks: "weakref.WeakKeyDictionary[Any, asyncio.Lock]" = weakref.WeakKeyDictionary()
+
+
+def _save_lock() -> asyncio.Lock:
+    """取当前事件循环的系统配置保存锁。
+
+    单机版 MongoDB 没有事务，「插入新文档 → 停用旧文档」分几步完成；同一进程内
+    并发的保存在这几步之间交错，会出现零份或两份活跃配置。保存流程在本锁上排队，
+    跨进程的并发由版本认领、按版本封顶的收尾和「至少保留一份活跃配置」的后置
+    条件兜底。
+    """
+    loop = asyncio.get_running_loop()
+    lock = _save_locks.get(loop)
+    if lock is None:
+        lock = asyncio.Lock()
+        _save_locks[loop] = lock
+    return lock
 
 SENSITIVE_KEY_PATTERS = ("key", "secret", "password", "token", "client_secret")
 
@@ -198,8 +229,35 @@ class SystemService:
         await self.save_system_config(default_config)
         return default_config
 
-    async def save_system_config(self, config: SystemConfig) -> bool:
-        """保存系统配置到数据库（原子操作）"""
+    async def save_system_config(
+        self,
+        config: SystemConfig,
+        expected_version: Optional[int] = None,
+    ) -> bool:
+        """保存系统配置：写入 version+1 的新文档，并停用被它取代的旧文档。
+
+        expected_version 提供时启用乐观锁：只认领「读取时的那一版」活跃文档；
+        该版本已被别的保存顶掉时抛 ConfigVersionConflictError，调用方应刷新后重试，
+        本次不写入。不提供时保持最后写入胜出。
+
+        同一进程内的保存在此排队执行；跨进程的并发由版本认领、按版本封顶的收尾
+        和「至少保留一份活跃配置」的后置条件兜底。除版本冲突外的失败返回 False。
+        """
+        async with _save_lock():
+            return await self._save_system_config_serialized(config, expected_version)
+
+    async def _save_system_config_serialized(
+        self,
+        config: SystemConfig,
+        expected_version: Optional[int],
+    ) -> bool:
+        """save_system_config 的实现，调用方须已持有 _save_lock()。
+
+        活跃文档的切换有两条路径：副本集上在一个事务里「认领旧文档 + 插入新文档」；
+        单机版 MongoDB 没有事务，走「先插入新文档 → 认领 → 收尾」的回退路径，
+        任何时刻库里至少有一份活跃文档——读者找不到活跃文档时会新建默认配置，
+        所以不能先停用再插入。
+        """
         try:
             logger.info(f"保存配置，LLM配置数量: {len(config.llm_configs)}")
 
@@ -214,31 +272,82 @@ class SystemService:
                 del config_dict['_id']
             config_dict['is_active'] = True
 
-            # 尝试使用事务保证原子性
+            async def _deactivate_with_guard(session=None, exclude_id=None) -> bool:
+                """停用活跃文档；返回读取时的那一版是否已被别的保存顶掉。
+
+                exclude_id 用来把某份文档排除在外（无事务路径先插入新文档再调本函数）。
+                更新落空后，只有「库里既没有这个版本的文档、也没有别的活跃文档」
+                才放行（首次保存）。判定一律不带 session：事务快照看不到并发事务
+                刚提交的停用，只有读最新已提交状态才判得准。
+                """
+                guard: Dict[str, Any] = {"is_active": True}
+                if expected_version is not None:
+                    guard["version"] = expected_version
+                if exclude_id is not None:
+                    guard["_id"] = {"$ne": exclude_id}
+                result = await config_collection.update_many(
+                    guard, {"$set": {"is_active": False}}, session=session
+                )
+                if result.matched_count > 0 or expected_version is None:
+                    return False
+                version_doc = await config_collection.find_one(
+                    {"version": expected_version}, {"_id": 1}
+                )
+                if version_doc is not None:
+                    return True
+                others: Dict[str, Any] = {"is_active": True}
+                if exclude_id is not None:
+                    others["_id"] = {"$ne": exclude_id}
+                other_active = await config_collection.find_one(others, {"_id": 1})
+                return other_active is not None
+
+            def _version_conflict() -> ConfigVersionConflictError:
+                return ConfigVersionConflictError(
+                    f"配置版本冲突：读取时版本 {expected_version} 已被其他修改取代"
+                )
+
+            # 副本集：在一个事务里「认领旧文档 + 插入新文档」
             try:
                 async with await db.client.start_session() as session:
                     async with session.start_transaction():
-                        await config_collection.update_many(
-                            {"is_active": True},
-                            {"$set": {"is_active": False}},
-                            session=session,
-                        )
+                        if await _deactivate_with_guard(session):
+                            raise _version_conflict()
                         insert_result = await config_collection.insert_one(
                             config_dict, session=session
                         )
                 logger.info(f"配置保存成功（事务模式），ID: {insert_result.inserted_id}")
                 return True
+            except ConfigVersionConflictError:
+                raise
             except Exception as txn_err:
-                # fallback：先插入新配置，再标记旧配置
+                # 无事务可用：先插入新文档（保证始终有一份活跃配置），再认领读取时的
+                # 那一版（把它停用）；认领落空说明已被别的保存顶掉，撤回刚插入的文档
                 logger.debug(f"事务不可用，使用 fallback: {txn_err}")
-                insert_result = await config_collection.insert_one(config_dict)
-                await config_collection.update_many(
-                    {"is_active": True, "_id": {"$ne": insert_result.inserted_id}},
-                    {"$set": {"is_active": False}},
-                )
-                logger.info(f"配置保存成功（fallback模式），ID: {insert_result.inserted_id}")
+                new_id = (await config_collection.insert_one(config_dict)).inserted_id
+                if await _deactivate_with_guard(exclude_id=new_id):
+                    await config_collection.delete_one({"_id": new_id})
+                    raise _version_conflict()
+                # 收尾只停用不晚于读取版本的文档：更晚版本的文档来自基于本次保存结果
+                # 的后续保存，由它们自己的认领步骤负责停用本次写入的文档
+                stale: Dict[str, Any] = {"is_active": True, "_id": {"$ne": new_id}}
+                if expected_version is not None:
+                    stale["version"] = {"$lte": expected_version}
+                await config_collection.update_many(stale, {"$set": {"is_active": False}})
+                # 后置条件：库里始终至少一份活跃配置（读者找不到活跃文档会新建默认配置）
+                if await config_collection.count_documents({"is_active": True}) == 0:
+                    logger.warning(
+                        "系统配置保存后库内无活跃文档，重新激活本次写入的文档（version=%s）",
+                        config_dict.get("version"),
+                    )
+                    await config_collection.update_one(
+                        {"_id": new_id}, {"$set": {"is_active": True}}
+                    )
+                logger.info(f"配置保存成功（fallback模式），ID: {new_id}")
                 return True
 
+        except ConfigVersionConflictError:
+            logger.warning("保存被乐观锁拒绝：读取版本 %s 已过期", expected_version)
+            raise
         except Exception as e:
             logger.error("保存系统配置失败: %s", e, exc_info=True)
             return False
