@@ -309,7 +309,7 @@ class TestProductionSecurityChecks:
     def test_docker_production_tolerates_bare_wildcard_env(self):
         """一键部署事故回归：compose 回落默认值传裸 `*`（非 JSON），后端导入不得崩溃。
 
-        拓扑复刻 docker-compose.hub.nginx.yml：DEBUG 未设（默认 False → 生产）、
+        拓扑复刻 deploy/docker-compose.hub.yml：DEBUG 未设（默认 False → 生产）、
         DOCKER_CONTAINER=true、ALLOWED_ORIGINS/ALLOWED_HOSTS 均为裸 `*`。
         修复前 pydantic-settings 对 List[str] 按 JSON 解析抛 SettingsError，
         后端容器在模块导入阶段即崩、无限重启。

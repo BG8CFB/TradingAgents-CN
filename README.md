@@ -120,29 +120,33 @@
 
 ## 快速部署
 
-### 一键部署（推荐）
+仓库只保留 3 个 Compose 文件，按场景选择：
 
-最快 5 分钟完成部署，无需克隆代码仓库。**所有变量都有合理默认值，不创建 `.env` 也能启动**。
+| 场景 | 文件 | 使用位置 |
+|------|------|----------|
+| 开发（前后端热更新） | `docker-compose.dev.yml` | 仓库根目录 |
+| 生产 · 预构建镜像拉取 | `deploy/docker-compose.hub.yml` | `deploy/` |
+| 生产 · 本地源码构建 | `deploy/docker-compose.yml` | `deploy/` |
 
-#### 1. 下载部署文件
+生产数据全部落盘在 `deploy/data/`（MongoDB、Redis、runtime、config），**停止服务后完整复制 `deploy/` 目录**即可在新机器还原原状态。详细迁移、备份、升级说明见 [deploy/README.md](./deploy/README.md)。
 
-下载 [`docker-compose.hub.nginx.yml`](./docker-compose.hub.nginx.yml) 到任意目录：
+### 生产部署（预构建镜像，推荐）
+
+无需完整代码仓库，只需要 `deploy/` 目录和目标机器能拉取镜像。
+
+#### 1. 进入部署目录
 
 ```bash
-# 命令行下载
-curl -O https://raw.githubusercontent.com/BG8CFB/TradingAgents-CN/main/docker-compose.hub.nginx.yml
-
-# 或浏览器访问上方链接，右键"另存为"
+cd deploy
 ```
 
-#### 2.（可选）创建 .env 自定义配置
+#### 2.（可选）创建 .env
 
-`docker-compose.hub.nginx.yml` 内置了所有默认值，开箱即用。如需自定义密码、Token 或端口，在部署目录创建 `.env`：
+`deploy/docker-compose.hub.yml` 内置了所有默认值，不创建 `.env` 也能启动。如需自定义密码、Token 或端口：
 
 ```bash
-# 模板参考：deploy/.env.example
-# 下载后重命名为 .env 即可
-curl -o .env https://raw.githubusercontent.com/BG8CFB/TradingAgents-CN/main/deploy/.env.example
+cp .env.example .env
+vi .env
 ```
 
 最常用的自定义项：
@@ -150,6 +154,9 @@ curl -o .env https://raw.githubusercontent.com/BG8CFB/TradingAgents-CN/main/depl
 ```env
 # 对外端口（默认 8080）
 NGINX_PORT=8080
+
+# 镜像版本（默认 latest，可固定到指定 tag）
+TA_VERSION=latest
 
 # 数据库密码（首次部署后请勿修改）
 MONGODB_PASSWORD=change-me-strong-password
@@ -169,8 +176,8 @@ TUSHARE_TOKEN=
 ```
 
 > **配置加载优先级（高 → 低）**：
-> 1. 部署目录 `.env`（用户显式配置）
-> 2. `docker-compose.hub.nginx.yml` 的 `${VAR:-default}` 内联默认值
+> 1. `deploy/.env`（用户显式配置）
+> 2. `deploy/docker-compose*.yml` 的 `${VAR:-default}` 内联默认值
 > 3. 应用代码默认值
 >
 > LLM API Key（DeepSeek、通义千问等）请在系统启动后通过 Web UI 的"配置中心"配置，无需写入 `.env`。
@@ -179,10 +186,10 @@ TUSHARE_TOKEN=
 #### 3. 启动服务
 
 ```bash
-docker compose -f docker-compose.hub.nginx.yml up -d
+docker compose -f docker-compose.hub.yml up -d
 ```
 
-Docker 自动从 GitHub Container Registry 拉取预构建镜像（后端 + 前端 + MongoDB + Redis + Nginx），无需编译。
+Docker 自动拉取预构建镜像（后端 + 前端 + MongoDB + Redis + Nginx），无需编译。
 
 #### 4. 访问系统
 
@@ -193,89 +200,83 @@ Docker 自动从 GitHub Container Registry 拉取预构建镜像（后端 + 前�
 
 ```bash
 # 查看服务状态
-docker compose -f docker-compose.hub.nginx.yml ps
+docker compose -f docker-compose.hub.yml ps
 
 # 查看后端日志
-docker compose -f docker-compose.hub.nginx.yml logs -f backend
+docker compose -f docker-compose.hub.yml logs -f backend
 
-# 停止服务（保留数据）
-docker compose -f docker-compose.hub.nginx.yml down
+# 停止服务（保留 data/ 数据）
+docker compose -f docker-compose.hub.yml down
 
 # 更新到最新版本
-docker compose -f docker-compose.hub.nginx.yml pull && docker compose -f docker-compose.hub.nginx.yml up -d
+docker compose -f docker-compose.hub.yml pull && docker compose -f docker-compose.hub.yml up -d
 ```
 
 #### 自定义端口
 
-默认 `8080`，如需修改：
+默认 `8080`，可在 `.env` 中修改 `NGINX_PORT`，或临时覆盖：
 
 ```bash
-NGINX_PORT=9090 docker compose -f docker-compose.hub.nginx.yml up -d
+NGINX_PORT=9090 docker compose -f docker-compose.hub.yml up -d
 ```
+
+#### 数据目录与迁移
+
+```text
+deploy/data/
+├── mongodb/    # MongoDB 数据
+├── redis/      # Redis 数据
+├── runtime/    # 后端运行时产物（日志、缓存、结果）
+└── config/     # 用户配置（MCP、模型/系统配置、技能等）
+```
+
+- **复制迁移**：先 `docker compose -f docker-compose.hub.yml down` 停服务，再把整个 `deploy/` 目录（包含 `.env` 和 `data/`）复制到新机器，在目标机器 `cd deploy && docker compose -f docker-compose.hub.yml up -d`。目标机需能拉取镜像，离线环境提前 `docker save` / `docker load`。
+- **备份**：停止服务后复制 `deploy/data/` 或整个 `deploy/`，不要在运行中直接复制 MongoDB 数据文件。
+- **升级**：重新构建或 `pull` 镜像后 `up -d`，不会清空 `data/`；首次启动镜像会自动补齐空的 `data/config` 静态配置并刷新内置 seeds。
+
+### 生产部署（本地源码构建）
+
+需要完整仓库源码构建镜像，数据目录同样是 `deploy/data/`：
+
+```bash
+cd deploy
+docker compose up -d --build
+```
+
+修改依赖/Dockerfile/前端后重新执行 `--build`。与预构建方式共用同一项目名与数据目录，切换前先停掉另一种启动方式。
 
 > **注意**: 分析股票前，请先完成数据同步（系统内"数据管理"页面），否则可能导致分析结果异常。
 >
-> 详细部署说明请参考 [deploy/README.md](./deploy/README.md)。
+> 完整部署、旧命名卷迁移、备份与故障排查见 [deploy/README.md](./deploy/README.md)。
 
-### 源码热更新（已部署服务器快速迭代）
+### 本地开发（前后端热更新）
 
-适用于已按上述方式用镜像部署的服务器（如 NAS 演示站）：本地改完代码后**跳过 镜像构建/推送/拉取 链路**，一条命令把源码推到服务器，后端秒级热重载、前端即时生效，全程不停容器。
-
-#### 一次性启用
-
-在**本地仓库根目录**执行（需配置 SSH 免密登录到目标服务器）：
-
-```bash
-# 1. 上传覆盖层到服务器部署目录（替换下例中的 NAS 目录）
-scp docker-compose.hub.dev.yml NAS:/vol1/1000/System/DockerYml/TradingAgents-CN/
-
-# 2. 首次同步源码（自动构建前端并传输）
-bash scripts/sync_nas.sh
-
-# 3. 在服务器上用覆盖层重启 backend/frontend（数据卷不受影响）
-ssh NAS "cd /vol1/1000/System/DockerYml/TradingAgents-CN && \
-  docker compose -f docker-compose.hub.nginx.yml -f docker-compose.hub.dev.yml up -d backend frontend"
-```
-
-#### 日常更新
-
-```bash
-bash scripts/sync_nas.sh                      # 前端重新构建 + 后端/前端全量同步
-SYNC_FRONTEND=0 bash scripts/sync_nas.sh     # 只同步后端代码（最快路径）
-```
-
-脚本同步 `app/` → 服务器 `src/app/`（uvicorn `--reload` 自动重载）、`frontend/dist/` → `src/frontend-dist/`（nginx 直接待生效）；目标目录用 `NAS_HOST` / `NAS_DIR` 环境变量可指向其他服务器。
-
-> **边界**: 新增/升级 Python 依赖仍需走镜像构建链路（改 `pyproject.toml` 后重建镜像）；`config/` 为命名卷不随源码同步。回滚 = 去掉 `-f docker-compose.hub.dev.yml` 重新 `up -d`，即回到镜像内代码。
-
-### 本地开发
-
-适用于参与代码贡献或二次开发的开发者。
+适用于参与代码贡献或二次开发的开发者，需要完整仓库源码。容器内后端 `uvicorn --reload`、前端 Vite HMR，修改代码后自动更新。
 
 #### 环境要求
 
-- Python 3.10 - 3.13
-- Node.js >= 18.0.0
-- Docker（用于 MongoDB / Redis）
-- Miniconda（推荐）
+- Docker（Docker Compose）
+- Python 3.10 - 3.13 + Miniconda（宿主机运行测试用）
+- Node.js >= 18.0.0（可选，仅宿主机前端工具）
 
 #### 启动开发环境
 
 ```bash
-# 1. 启动基础设施
+# 1. 按需准备根目录配置
+cp .env.example .env
+
+# 2. 启动全部开发服务（后端热重载 + 前端 HMR + MongoDB + Redis）
+docker compose -f docker-compose.dev.yml up --build -d
+
+# 3. 仅启动基础设施（测试/宿主机脚本用）
 docker compose -f docker-compose.dev.yml up -d mongodb redis
-
-# 2. 创建 conda 环境
-conda create -n tradingagents python=3.12 -y
-conda activate tradingagents
-pip install -e .
-
-# 3. 启动后端（热重载）
-docker compose -f docker-compose.dev.yml up -d backend
-
-# 4. 启动前端（HMR）
-cd frontend && npm install && npm run dev
 ```
+
+- 修改后端 `app/` 下 Python 文件：uvicorn 自动重载，无需重建镜像。
+- 修改前端 `frontend/` 源码：Vite HMR 即时更新。
+- 修改 `pyproject.toml` 依赖：执行 `docker compose -f docker-compose.dev.yml up --build -d backend`。
+- 修改 `frontend/package.json` 依赖：执行 `docker compose -f docker-compose.dev.yml exec frontend npm install`。
+- 停止：`docker compose -f docker-compose.dev.yml down`。
 
 #### 访问地址
 
@@ -283,6 +284,16 @@ cd frontend && npm install && npm run dev
 |------|------|
 | 前端（Vite HMR） | http://localhost:3000 |
 | 后端 API 文档 | http://localhost:8000/docs |
+
+#### 宿主机测试环境（Miniconda）
+
+```bash
+docker compose -f docker-compose.dev.yml up -d mongodb redis
+conda create -n tradingagents python=3.12 -y
+conda activate tradingagents
+pip install -e .
+python -m pytest tests/ -v --tb=short
+```
 
 ---
 
@@ -316,7 +327,8 @@ TradingAgents-CN/
 │   ├── defaults/               # 默认配置
 │   └── skills/                 # 技能定义
 ├── tests/                      # 测试套件
-├── docker/                     # Docker 构建文件
+├── deploy/                     # 生产部署目录（两个生产 compose + nginx + data/）
+├── docker/                     # Docker 构建文件（Dockerfile、entrypoint、前端 Nginx）
 ├── docs/                       # 文档
 ├── scripts/                    # 辅助脚本
 └── runtime/                    # 运行时产物（日志、缓存、结果）

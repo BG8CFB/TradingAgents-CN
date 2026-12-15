@@ -1,10 +1,11 @@
-# TradingAgents-CN 开发模式 Docker Compose
-# 特性：后端热重载（uvicorn --reload）、前端 HMR（Vite dev server）
+# TradingAgents-CN 开发环境 Docker Compose
+# 后端：挂载 ./app + uvicorn --reload，修改 Python 文件自动重载
+# 前端：挂载 ./frontend + Vite dev server，修改前端代码 HMR 即时更新
 #
 # 使用方法：
-#   docker compose -f docker-compose.dev.yml up --build
-#   后台运行：docker compose -f docker-compose.dev.yml up --build -d
-#   仅重建某个服务：docker compose -f docker-compose.dev.yml up --build -d backend
+#   docker compose -f docker-compose.dev.yml up --build -d   # 首次/改依赖后
+#   docker compose -f docker-compose.dev.yml up -d           # 日常启动
+#   docker compose -f docker-compose.dev.yml up -d mongodb redis  # 仅基础设施（测试用）
 #
 # 访问地址：
 #   前端（Vite HMR）：http://localhost:3000
@@ -73,13 +74,13 @@ services:
     ports:
       - "8000:8000"
     volumes:
-      # 🔥 核心开发挂载：源码热重载
+      # 源码热重载
       - ./app:/app/app
       # 运行时产物持久化
       - ./runtime:/app/runtime
       # 用户配置持久化
       - ./config:/app/config
-      # pyproject.toml 变更后 pip install 生效（首次构建时安装）
+      # 依赖声明变更后需重新构建镜像
       - ./pyproject.toml:/app/pyproject.toml:ro
       - ./README.md:/app/README.md:ro
     env_file:
@@ -114,7 +115,6 @@ services:
       ALLOWED_ORIGINS: '["*"]'
       # 首次管理员（首次启动后可移除）
       INITIAL_ADMIN_PASSWORD: ${INITIAL_ADMIN_PASSWORD:-admin123}
-    # 🔥 开发模式：uvicorn --reload，修改 Python 文件后自动重启
     command: ["python", "-m", "uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--reload", "--reload-dir", "/app/app"]
     depends_on:
       mongodb:
@@ -138,19 +138,17 @@ services:
     ports:
       - "3000:3000"
     volumes:
-      # 🔥 核心开发挂载：源码 HMR 热更新
+      # 源码 HMR 热更新
       - ./frontend:/app/frontend
       # 使用匿名卷保护 node_modules，防止宿主机覆盖
       - frontend_node_modules:/app/frontend/node_modules
     environment:
       TZ: "Asia/Shanghai"
-      # Docker 内 Vite 代理目标（覆盖 localhost，使用 Docker 服务名）
+      # Docker 内 Vite 代理目标（使用 Docker 服务名）
       API_PROXY_TARGET: "http://backend:8000"
       CHOKIDAR_USEPOLLING: "true"
-    # 🔥 开发模式：Vite dev server + HMR（使用 npmmirror 国内源加速）
-    # node_modules 在匿名卷中持久化：仅在缺失（首启/卷被清）时安装，避免
-    # 每次容器重启都跑 npm install 造成数分钟 CPU 冲高。改 package.json 后
-    # 需 docker compose exec frontend npm install 手动更新。
+    # Vite dev server + HMR；node_modules 缺失（首启/卷被清）时自动安装。
+    # 修改 package.json 后需执行：docker compose -f docker-compose.dev.yml exec frontend npm install
     command: ["sh", "-c", "npm config set registry https://registry.npmmirror.com && ([ -d node_modules ] && echo 'node_modules exists, skip install' || npm install) && npx vite --host 0.0.0.0 --port 3000"]
     depends_on:
       - backend

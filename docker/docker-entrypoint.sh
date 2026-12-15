@@ -23,10 +23,25 @@ if [ -n "$INITIAL_ADMIN_PASSWORD" ] && [ "$INITIAL_ADMIN_PASSWORD" = "admin123" 
 fi
 
 if [ "$(id -u)" = "0" ]; then
+    mkdir -p /app/runtime /app/config
+
+    # 宿主机绑定挂载的 config 首次为空时，从镜像内副本补齐静态配置
+    if [ -d /app/config.default ]; then
+        cp -an /app/config.default/. /app/config/ 2>/dev/null || true
+        # 内置种子随镜像升级刷新；用户可改配置不覆盖
+        if [ -f /app/config.default/seeds/agents.json ]; then
+            mkdir -p /app/config/seeds
+            cp -f /app/config.default/seeds/agents.json /app/config/seeds/agents.json
+            if [ -f /app/config.default/seeds/workflows.json ]; then
+                cp -f /app/config.default/seeds/workflows.json /app/config/seeds/workflows.json
+            fi
+        fi
+    fi
+
     # Fix ownership of volume-mounted directories
     chown -R appuser:appuser /app/runtime /app/config 2>/dev/null || true
 
-    # Drop to appuser and execute the command (CMD or docker-compose command)
+    # Drop to appuser and execute the command (CMD or compose override)
     exec runuser -u appuser -- "$@"
 fi
 

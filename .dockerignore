@@ -48,6 +48,15 @@ uv.lock
 # 运行时产物（容器内会重新创建 runtime/）
 runtime/
 
+# 生产部署数据（挂载在宿主机 deploy/data）
+deploy/data/
+
+# 本地含密钥的运行时配置（仅保留静态定价文件；种子等子目录不在此匹配范围）
+config/*.json
+!config/pricing.json
+config/*.lock
+config/skills/.cache/
+
 # 本地原始数据（不应进镜像）
 data/
 

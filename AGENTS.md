@@ -85,13 +85,15 @@ cd frontend && npm install
 
 ## Docker Reference
 
-**Container Selection Rule**: 默认始终使用 `docker-compose.dev.yml`（开发模式）。仅在用户明确要求"生产部署"时才切换到 `docker-compose.build.yml`。
+**Container Selection Rule**: 默认始终使用 `docker-compose.dev.yml`（开发模式）。仅在用户明确要求"生产部署"时，才使用 `deploy/` 下两个生产文件之一。
 
 | Compose File | Mode | Use When |
 |--------------|------|----------|
-| `docker-compose.dev.yml` | Development (hot-reload, HMR) | **默认** — 始终优先使用 |
-| `docker-compose.build.yml` | Production (Nginx, built images) | 用户明确说"生产部署" |
-| `docker-compose.hub.nginx.yml` + `docker-compose.hub.dev.yml` | 已部署服务器（如 NAS）源码热更新 | 更新远程演示站：本地跑 `bash scripts/sync_nas.sh`（backend 经 uvicorn `--reload` 秒级生效，frontend dist 经 nginx 即时生效）。约束：新增 pip 依赖仍需走镜像链路；`config/` 命名卷不随源码同步 |
+| `docker-compose.dev.yml` | Development (backend reload, frontend HMR) | **默认** — 始终优先使用 |
+| `deploy/docker-compose.hub.yml` | Production（预构建镜像拉取） | 用户明确说"生产部署"，且无需本地构建；`deploy/` 目录可独立迁移，数据全部绑定到 `deploy/data/` |
+| `deploy/docker-compose.yml` | Production（本地源码构建 + Nginx） | 用户明确说"生产部署"且需从源码构建镜像；数据同样在 `deploy/data/`，构建上下文为仓库根目录 |
+
+生产两个文件共用项目名 `tradingagents-prod` 与 `deploy/data/{mongodb,redis,runtime,config}`，可切换但不可同时启动。命令必须在 `deploy/` 目录执行（`.env` 与相对路径解析）；切换/迁移/备份说明见 `deploy/README.md`。
 
 ### 开发模式热重载机制（重要）
 
@@ -118,9 +120,14 @@ docker compose -f docker-compose.dev.yml up --build -d
 docker compose -f docker-compose.dev.yml restart backend
 
 # ── Production (ONLY when user requests) ──
-# Full stack (MongoDB + Redis + Nginx + backend + frontend)
-docker compose -f docker-compose.build.yml up -d
-# Access: http://localhost:3000 (Nginx proxy) | API: http://localhost:8000/api
+# 必须先进入 deploy/ 目录（项目名 tradingagents-prod，数据绑定 deploy/data/）
+cd deploy
+# 预构建镜像（推荐，目录可独立迁移）
+docker compose -f docker-compose.hub.yml up -d
+# 本地源码构建
+docker compose up -d --build
+# Access: http://localhost:8080 (Nginx 统一入口) | API: http://localhost:8080/api
+# 切换前先对旧方式执行 down；停止服务不删除 deploy/data/
 
 # ── Infrastructure Only (for testing) ──
 docker compose -f docker-compose.dev.yml up -d mongodb redis

@@ -75,6 +75,8 @@ frontend/tsconfig.tsbuildinfo
 /data/
 /runtime/
 /cache/
+/deploy/data/
+/deploy/.env
 
 # app/data 下的缓存目录
 app/data/cache/data_cache/

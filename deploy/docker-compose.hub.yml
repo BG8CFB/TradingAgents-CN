@@ -1,0 +1,203 @@
+# TradingAgents-CN 生产环境（预构建镜像拉取）
+#
+# 使用方法（必须在 deploy/ 目录执行，使相对路径与 .env 解析一致）：
+#   cd deploy
+#   cp .env.example .env   # 可选，不创建也可启动
+#   docker compose -f docker-compose.hub.yml up -d
+#
+# 访问地址：
+#   http://localhost:8080（端口由 NGINX_PORT 控制）
+#
+# 持久化数据全部位于本目录 data/ 下：
+#   data/mongodb  -> /data/db
+#   data/redis    -> /data
+#   data/runtime  -> /app/runtime
+#   data/config   -> /app/config
+# 完整复制 deploy/ 目录即可在新机器恢复原状态（目标机需能拉取镜像）。
+
+name: tradingagents-prod
+
+services:
+  mongodb:
+    image: docker.1ms.run/library/mongo:7.0
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    volumes:
+      - ./data/mongodb:/data/db
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-admin}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:-tradingagents123}
+      MONGO_INITDB_DATABASE: tradingagents
+      TZ: "Asia/Shanghai"
+    networks:
+      - tradingagents-network
+    healthcheck:
+      test: echo 'db.runCommand("ping").ok' | mongosh localhost:27017/test --quiet
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  redis:
+    image: docker.1ms.run/library/redis:7-alpine
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    volumes:
+      - ./data/redis:/data
+    environment:
+      TZ: "Asia/Shanghai"
+      REDISCLI_AUTH: ${REDIS_PASSWORD:-tradingagents123}
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-tradingagents123}
+    networks:
+      - tradingagents-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+  backend:
+    image: docker.1ms.run/bg8cfb/tradingagents-backend:${TA_VERSION:-latest}
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 2G
+    expose:
+      - "8000"
+    volumes:
+      - ./data/runtime:/app/runtime
+      - ./data/config:/app/config
+    environment:
+      TZ: "Asia/Shanghai"
+      DOCKER_CONTAINER: "true"
+      TRADINGAGENTS_LOG_LEVEL: "INFO"
+      TRADINGAGENTS_LOG_DIR: "/app/runtime/logs"
+      TRADINGAGENTS_LOG_FILE: "/app/runtime/logs/tradingagents.log"
+      MCP_CONFIG_PATH: "/app/config/mcp.json"
+      AGENT_CONFIG_DIR: "/app/config/agents"
+      MONGODB_HOST: "mongodb"
+      MONGODB_PORT: "27017"
+      MONGODB_USERNAME: ${MONGO_ROOT_USERNAME:-admin}
+      MONGODB_PASSWORD: ${MONGODB_PASSWORD:-tradingagents123}
+      MONGODB_DATABASE: "tradingagents"
+      MONGODB_AUTH_SOURCE: "admin"
+      MONGODB_URL: "mongodb://${MONGO_ROOT_USERNAME:-admin}:${MONGODB_PASSWORD:-tradingagents123}@mongodb:27017/tradingagents?authSource=admin"
+      MONGODB_CONNECTION_STRING: "mongodb://${MONGO_ROOT_USERNAME:-admin}:${MONGODB_PASSWORD:-tradingagents123}@mongodb:27017/tradingagents?authSource=admin"
+      REDIS_HOST: "redis"
+      REDIS_PORT: "6379"
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-tradingagents123}
+      REDIS_URL: "redis://:${REDIS_PASSWORD:-tradingagents123}@redis:6379/0"
+      # 安全密钥：留空则首次启动自动生成并持久化
+      JWT_SECRET: "${JWT_SECRET:-}"
+      CSRF_SECRET: "${CSRF_SECRET:-}"
+      JWT_ALGORITHM: "HS256"
+      ACCESS_TOKEN_EXPIRE_MINUTES: "480"
+      REFRESH_TOKEN_EXPIRE_DAYS: "30"
+      BCRYPT_ROUNDS: "12"
+      ALLOWED_ORIGINS: '${ALLOWED_ORIGINS:-["*"]}'
+      ALLOWED_HOSTS: '${ALLOWED_HOSTS:-["*"]}'
+      # 首次管理员（仅首次启动使用，登录后请修改密码）
+      INITIAL_ADMIN_USERNAME: "${INITIAL_ADMIN_USERNAME:-admin}"
+      INITIAL_ADMIN_EMAIL: "${INITIAL_ADMIN_EMAIL:-admin@tradingagents.cn}"
+      INITIAL_ADMIN_PASSWORD: "${INITIAL_ADMIN_PASSWORD:-admin123}"
+      # AI 模型 API 密钥（也可在 Web UI 配置）
+      DASHSCOPE_API_KEY: "${DASHSCOPE_API_KEY:-}"
+      DASHSCOPE_ENABLED: "${DASHSCOPE_ENABLED:-false}"
+      DEEPSEEK_API_KEY: "${DEEPSEEK_API_KEY:-}"
+      DEEPSEEK_ENABLED: "${DEEPSEEK_ENABLED:-false}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY:-}"
+      OPENAI_ENABLED: "${OPENAI_ENABLED:-false}"
+      GOOGLE_API_KEY: "${GOOGLE_API_KEY:-}"
+      GOOGLE_ENABLED: "${GOOGLE_ENABLED:-false}"
+      BAIDU_API_KEY: "${BAIDU_API_KEY:-}"
+      BAIDU_SECRET_KEY: "${BAIDU_SECRET_KEY:-}"
+      BAIDU_ENABLED: "${BAIDU_ENABLED:-false}"
+      OPENROUTER_API_KEY: "${OPENROUTER_API_KEY:-}"
+      OPENROUTER_ENABLED: "${OPENROUTER_ENABLED:-false}"
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY:-}"
+      ANTHROPIC_ENABLED: "${ANTHROPIC_ENABLED:-false}"
+      SILICONFLOW_API_KEY: "${SILICONFLOW_API_KEY:-}"
+      SILICONFLOW_ENABLED: "${SILICONFLOW_ENABLED:-false}"
+      # 数据源 API 密钥
+      TUSHARE_TOKEN: "${TUSHARE_TOKEN:-}"
+      TUSHARE_CN_TOKEN: "${TUSHARE_CN_TOKEN:-}"
+      TUSHARE_HK_TOKEN: "${TUSHARE_HK_TOKEN:-}"
+      TUSHARE_US_TOKEN: "${TUSHARE_US_TOKEN:-}"
+      TUSHARE_ENABLED: "${TUSHARE_ENABLED:-false}"
+      AKSHARE_ENABLED: "${AKSHARE_ENABLED:-true}"
+      BAOSTOCK_ENABLED: "${BAOSTOCK_ENABLED:-true}"
+      FINNHUB_API_KEY: "${FINNHUB_API_KEY:-}"
+      FINNHUB_ENABLED: "${FINNHUB_ENABLED:-false}"
+      ALPHA_VANTAGE_API_KEY: "${ALPHA_VANTAGE_API_KEY:-}"
+      ALPHA_VANTAGE_ENABLED: "${ALPHA_VANTAGE_ENABLED:-false}"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - tradingagents-network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/healthz"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  frontend:
+    image: docker.1ms.run/bg8cfb/tradingagents-frontend:${TA_VERSION:-latest}
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    expose:
+      - "80"
+    environment:
+      TZ: "Asia/Shanghai"
+      VITE_API_BASE_URL: "/api"
+    depends_on:
+      - backend
+    networks:
+      - tradingagents-network
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:80"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+  nginx:
+    image: docker.1ms.run/library/nginx:alpine
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    ports:
+      - "${NGINX_PORT:-8080}:80"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      - frontend
+      - backend
+    networks:
+      - tradingagents-network
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s
+
+networks:
+  tradingagents-network:
+    driver: bridge
