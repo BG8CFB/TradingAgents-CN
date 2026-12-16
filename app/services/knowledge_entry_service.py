@@ -1,0 +1,841 @@
+# data-access-exempt: 应用层集合（knowledge_entries/knowledge_entry_revisions/knowledge_injection_logs）直查属架构豁免
+"""经验知识条目服务（方向五：学习进化机制与知识库）。
+
+职责：
+- 知识条目 CRUD、过滤查询（分页）、版本修订（knowledge_entry_revisions）；
+- 生命周期：submit → pending_review，approve / reject / reopen，expire（手动/到期），
+  merge（源条目 → merged + superseded_by 目标，citation 合并），conflict（双向标记）；
+- 检索与注入：search_entries（仅 approved + as-of 防前视 + 注入长度控制，embedding
+  不可用降级关键词过滤并返回 semantic=False）；注入台账 knowledge_injection_logs 记录/查询；
+- 索引同步：reindex_entries / 审核通过时写入/更新 Chroma `kb_entries`；
+- 效果评估 get_eval：注入任务 vs 未注入任务的方向命中率/平均收益/样本数，以及条目统计。
+
+向量索引/检索实现在数据层 `app/data/knowledge/entries.py`。
+"""
+
+import asyncio
+import logging
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from pydantic import ValidationError
+
+from app.core.database import get_mongo_db
+from app.data.knowledge import entries as kb_entries
+from app.data.knowledge.config import KBEmbeddingNotConfigured  # noqa: F401
+from app.data.knowledge.util import end_of_day_ts, parse_publish_ts
+from app.models.knowledge_entry import (
+    KnowledgeEntryCreate,
+    KnowledgeEntryUpdate,
+)
+
+logger = logging.getLogger(__name__)
+
+ENTRIES_COLLECTION = "knowledge_entries"
+REVISIONS_COLLECTION = "knowledge_entry_revisions"
+INJECTION_LOGS_COLLECTION = "knowledge_injection_logs"
+
+
+class KnowledgeError(Exception):
+    """知识条目服务异常基类。"""
+
+
+class KnowledgeNotFoundError(KnowledgeError, LookupError):
+    """知识条目不存在。"""
+
+
+class KnowledgeValidationError(KnowledgeError, ValueError):
+    """请求参数/字段校验失败。"""
+
+
+class KnowledgeStateError(KnowledgeError, RuntimeError):
+    """条目状态不允许当前操作。"""
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _today_str() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def _now_ts() -> float:
+    return time.time()
+
+
+def _public(doc: Dict[str, Any]) -> Dict[str, Any]:
+    out = {k: v for k, v in doc.items() if k not in ("_id", "created_ts", "updated_ts")}
+    return out
+
+
+class KnowledgeEntryService:
+    """知识条目业务服务（应用层集合 knowledge_entries）。"""
+
+    def __init__(self):
+        self.collection = ENTRIES_COLLECTION
+        self.revisions_collection = REVISIONS_COLLECTION
+        self.logs_collection = INJECTION_LOGS_COLLECTION
+        self._indexes_ready = False
+
+    # ── 基础设施 ──────────────────────────────────────────────────────
+
+    def _coll(self):
+        return get_mongo_db()[self.collection]
+
+    def _rev_coll(self):
+        return get_mongo_db()[self.revisions_collection]
+
+    def _logs_coll(self):
+        return get_mongo_db()[self.logs_collection]
+
+    async def _ensure_indexes(self) -> None:
+        if self._indexes_ready:
+            return
+        try:
+            await self._coll().create_index([("entry_id", 1)], unique=True, name="idx_kentry_id")
+            await self._coll().create_index(
+                [("review_status", 1), ("created_ts", -1)], name="idx_kentry_status_created"
+            )
+            await self._coll().create_index([("source.symbol", 1)], name="idx_kentry_symbol")
+            await self._coll().create_index(
+                [("source.verification_id", 1)], name="idx_kentry_verification"
+            )
+            await self._coll().create_index([("source.task_id", 1)], name="idx_kentry_task")
+            await self._rev_coll().create_index(
+                [("entry_id", 1), ("version", 1)], unique=True, name="idx_krev_entry_version"
+            )
+            await self._logs_coll().create_index([("task_id", 1)], name="idx_kinj_task")
+            await self._logs_coll().create_index([("created_ts", -1)], name="idx_kinj_created")
+            self._indexes_ready = True
+        except Exception as e:  # noqa: BLE001 - 索引失败不阻断业务
+            logger.warning(f"knowledge_entries 索引创建失败(忽略): {e}")
+
+    async def _load(self, entry_id: str) -> Dict[str, Any]:
+        doc = await self._coll().find_one({"entry_id": entry_id})
+        if not doc:
+            raise KnowledgeNotFoundError(f"知识条目不存在: entry_id={entry_id}")
+        return doc
+
+    async def _write_revision(self, doc: Dict[str, Any], actor: Optional[str]) -> None:
+        snapshot = _public(doc)
+        await self._rev_coll().insert_one(
+            {
+                "entry_id": doc["entry_id"],
+                "version": int(doc.get("version") or 1),
+                "snapshot": snapshot,
+                "actor": actor,
+                "created_at": _now_iso(),
+            }
+        )
+
+    async def _sync_index(self, doc: Dict[str, Any]) -> int:
+        """写入/更新单条向量索引；embedding 不可用时跳过（不抛异常）。"""
+        try:
+            public = _public(doc)
+            return await asyncio.to_thread(kb_entries.index_entries, [public])
+        except Exception as e:  # noqa: BLE001 - 索引是增强路径
+            logger.warning(
+                f"[kb-entries] 索引同步跳过 entry_id={doc.get('entry_id')}: {e}"
+            )
+            return 0
+
+    async def _remove_index(self, entry_id: str) -> None:
+        try:
+            await asyncio.to_thread(kb_entries.remove_entry, entry_id)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[kb-entries] 移除索引跳过 entry_id={entry_id}: {e}")
+
+    # ── CRUD ─────────────────────────────────────────────────────────
+
+    async def create_entry(
+        self,
+        payload: Any,
+        actor: Optional[str] = None,
+        *,
+        review_status: Optional[str] = None,
+        origin: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """创建知识条目（默认 draft / human；promote 传 pending_review / auto_draft）。"""
+        await self._ensure_indexes()
+        if isinstance(payload, KnowledgeEntryCreate):
+            req = payload
+        elif isinstance(payload, dict):
+            data = dict(payload)
+            if review_status is not None:
+                data["review_status"] = review_status
+            if origin is not None:
+                data["origin"] = origin
+            try:
+                req = KnowledgeEntryCreate.model_validate(data)
+            except ValidationError as e:
+                raise KnowledgeValidationError(f"创建知识条目参数非法: {e}") from e
+        else:
+            raise KnowledgeValidationError(
+                f"创建知识条目参数非法: 期望 KnowledgeEntryCreate/dict，收到 {type(payload).__name__}"
+            )
+        status = review_status or req.review_status
+        if status not in ("draft", "pending_review", "approved", "rejected", "expired", "merged"):
+            raise KnowledgeValidationError(f"review_status 非法: {status}")
+        entry_id = f"kb-{uuid.uuid4().hex[:16]}"
+        now = _now_iso()
+        doc: Dict[str, Any] = {
+            "entry_id": entry_id,
+            "source": req.source.model_dump(),
+            "scene": req.scene.model_dump(),
+            "attribution": req.attribution.model_dump(),
+            "lesson": req.lesson,
+            "applicability": req.applicability.model_dump(),
+            "valid_from": req.valid_from,
+            "valid_until": req.valid_until,
+            "confidence": req.confidence,
+            "tags": list(req.tags),
+            "version": 1,
+            "review_status": status,
+            "superseded_by": None,
+            "conflict_with": [],
+            "origin": origin or req.origin,
+            "citation_count": 0,
+            "created_at": now,
+            "updated_at": now,
+            "created_ts": _now_ts(),
+            "updated_ts": _now_ts(),
+            "reviewed_by": None,
+            "reviewed_at": None,
+        }
+        await self._coll().insert_one(doc)
+        await self._write_revision(doc, actor)
+        if status == "approved":
+            await self._sync_index(doc)
+        return _public(doc)
+
+    async def get_entry(self, entry_id: str) -> Dict[str, Any]:
+        await self._ensure_indexes()
+        return _public(await self._load(entry_id))
+
+    async def list_entries(
+        self,
+        *,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        market: Optional[str] = None,
+        industry: Optional[str] = None,
+        horizon: Optional[str] = None,
+        attribution_category: Optional[str] = None,
+        tag: Optional[str] = None,
+        source_type: Optional[str] = None,
+        verification_id: Optional[str] = None,
+        task_id: Optional[str] = None,
+        date_from: Optional[str] = None,
+        date_to: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict[str, Any]:
+        await self._ensure_indexes()
+        query: Dict[str, Any] = {}
+        if status:
+            query["review_status"] = status
+        if symbol:
+            query["source.symbol"] = symbol
+        if market:
+            query["source.market"] = market.upper()
+        if source_type:
+            query["source.type"] = source_type
+        if verification_id:
+            query["source.verification_id"] = verification_id
+        if task_id:
+            query["source.task_id"] = task_id
+        if industry:
+            query["scene.industry"] = industry
+        if horizon:
+            query["scene.horizon"] = horizon
+        if attribution_category:
+            query["attribution.category"] = attribution_category
+        if tag:
+            query["$or"] = [{"tags": tag}, {"scene.tags": tag}]
+        if date_from or date_to:
+            rng: Dict[str, Any] = {}
+            if date_from:
+                ts = parse_publish_ts(date_from)
+                if ts is None:
+                    raise KnowledgeValidationError(f"date_from 非法: {date_from}")
+                rng["$gte"] = ts
+            if date_to:
+                ts = end_of_day_ts(date_to) if len(date_to) <= 10 else parse_publish_ts(date_to)
+                if ts is None:
+                    raise KnowledgeValidationError(f"date_to 非法: {date_to}")
+                rng["$lte"] = ts
+            query["created_ts"] = rng
+
+        page = max(1, int(page or 1))
+        page_size = max(1, min(int(page_size or 20), 200))
+        total = await self._coll().count_documents(query)
+        cursor = (
+            self._coll()
+            .find(query, {"_id": 0})
+            .sort("created_ts", -1)
+            .skip((page - 1) * page_size)
+            .limit(page_size)
+        )
+        items = [_public(d) async for d in cursor]
+        return {"items": items, "total": total, "page": page, "page_size": page_size}
+
+    async def update_entry(
+        self, entry_id: str, patch: Any, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """编辑条目：有实际变更时递增 version 并写修订快照；approved 同步向量索引。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        if doc.get("review_status") == "merged":
+            raise KnowledgeStateError(f"知识条目 {entry_id} 已合并（merged），不可编辑")
+        if isinstance(patch, KnowledgeEntryUpdate):
+            model = patch
+        elif isinstance(patch, dict):
+            try:
+                model = KnowledgeEntryUpdate.model_validate(patch)
+            except ValidationError as e:
+                raise KnowledgeValidationError(f"编辑知识条目参数非法: {e}") from e
+        else:
+            raise KnowledgeValidationError(
+                f"编辑知识条目参数非法: 期望 dict/KnowledgeEntryUpdate，收到 {type(patch).__name__}"
+            )
+
+        raw = model.model_dump(exclude_unset=True)
+        updates: Dict[str, Any] = {}
+        for key, value in raw.items():
+            if key in ("valid_from", "valid_until"):
+                updates[key] = value  # 显式 null 可清空有效期
+            elif value is not None:
+                updates[key] = value
+        if not updates:
+            return _public(doc)
+
+        merged = {**doc, **updates}
+        if merged.get("valid_from") and merged.get("valid_until") and merged["valid_from"] > merged["valid_until"]:
+            raise KnowledgeValidationError(
+                f"valid_from({merged['valid_from']}) 不得晚于 valid_until({merged['valid_until']})"
+            )
+        changed = any(doc.get(k) != merged.get(k) for k in updates)
+        if not changed:
+            return _public(doc)
+
+        new_version = int(doc.get("version") or 1) + 1
+        now = _now_iso()
+        set_fields = {**updates, "version": new_version, "updated_at": now, "updated_ts": _now_ts()}
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        updated = {**doc, **set_fields}
+        await self._write_revision(updated, actor)
+        if updated.get("review_status") == "approved":
+            await self._sync_index(updated)
+        else:
+            await self._remove_index(entry_id)
+        return _public(updated)
+
+    # ── 生命周期 ─────────────────────────────────────────────────────
+
+    async def submit_entry(self, entry_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
+        """提交审核：draft/rejected → pending_review（已 pending_review 幂等返回）。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        status = doc.get("review_status")
+        if status == "pending_review":
+            return _public(doc)
+        if status not in ("draft", "rejected"):
+            raise KnowledgeStateError(
+                f"知识条目 {entry_id} 当前状态 {status}，仅 draft/rejected 可提交审核"
+            )
+        now = _now_iso()
+        set_fields = {
+            "review_status": "pending_review",
+            "reviewed_by": None,
+            "reviewed_at": None,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        return _public({**doc, **set_fields})
+
+    async def approve_entry(self, entry_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
+        """审核通过：pending_review → approved，并写入/更新向量索引。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        if doc.get("review_status") != "pending_review":
+            raise KnowledgeStateError(
+                f"知识条目 {entry_id} 当前状态 {doc.get('review_status')}，仅 pending_review 可通过审核"
+            )
+        now = _now_iso()
+        set_fields = {
+            "review_status": "approved",
+            "reviewed_by": actor,
+            "reviewed_at": now,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        updated = {**doc, **set_fields}
+        await self._sync_index(updated)
+        return _public(updated)
+
+    async def reject_entry(
+        self, entry_id: str, actor: Optional[str] = None, comment: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """审核驳回：pending_review → rejected，并移除向量索引。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        if doc.get("review_status") != "pending_review":
+            raise KnowledgeStateError(
+                f"知识条目 {entry_id} 当前状态 {doc.get('review_status')}，仅 pending_review 可驳回"
+            )
+        now = _now_iso()
+        set_fields = {
+            "review_status": "rejected",
+            "reviewed_by": actor,
+            "reviewed_at": now,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        await self._remove_index(entry_id)
+        return _public({**doc, **set_fields})
+
+    async def reopen_entry(self, entry_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
+        """重新打开：rejected → draft（可编辑后重新提交）。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        if doc.get("review_status") != "rejected":
+            raise KnowledgeStateError(
+                f"知识条目 {entry_id} 当前状态 {doc.get('review_status')}，仅 rejected 可重新打开"
+            )
+        now = _now_iso()
+        set_fields = {
+            "review_status": "draft",
+            "reviewed_by": None,
+            "reviewed_at": None,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        return _public({**doc, **set_fields})
+
+    async def review_entry(
+        self,
+        entry_id: str,
+        action: str,
+        actor: Optional[str] = None,
+        comment: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """审核动作分发（submit / approve / reject / reopen）。"""
+        if action == "submit":
+            return await self.submit_entry(entry_id, actor=actor)
+        if action == "approve":
+            return await self.approve_entry(entry_id, actor=actor)
+        if action == "reject":
+            return await self.reject_entry(entry_id, actor=actor, comment=comment)
+        if action == "reopen":
+            return await self.reopen_entry(entry_id, actor=actor)
+        raise KnowledgeValidationError(f"未知审核动作: {action}")
+
+    async def expire_entry(
+        self, entry_id: str, actor: Optional[str] = None, reason: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """手动失效：review_status → expired，并移除向量索引。"""
+        await self._ensure_indexes()
+        doc = await self._load(entry_id)
+        if doc.get("review_status") == "merged":
+            raise KnowledgeStateError(f"知识条目 {entry_id} 已合并（merged），不可失效")
+        if doc.get("review_status") == "expired":
+            return _public(doc)
+        now = _now_iso()
+        set_fields = {
+            "review_status": "expired",
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+            "expire_reason": reason,
+            "expired_by": actor,
+        }
+        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        await self._remove_index(entry_id)
+        return _public({**doc, **set_fields})
+
+    async def expire_due(self, as_of: Optional[str] = None) -> int:
+        """按 valid_until 批量标记到期条目（valid_until < as_of 的 approved 条目）。"""
+        await self._ensure_indexes()
+        day = as_of or _today_str()
+        cursor = self._coll().find(
+            {
+                "review_status": "approved",
+                "valid_until": {"$ne": None, "$lt": day},
+            },
+            {"entry_id": 1},
+        )
+        ids = [d["entry_id"] async for d in cursor if d.get("entry_id")]
+        if not ids:
+            return 0
+        now = _now_iso()
+        await self._coll().update_many(
+            {"entry_id": {"$in": ids}},
+            {
+                "$set": {
+                    "review_status": "expired",
+                    "updated_at": now,
+                    "updated_ts": _now_ts(),
+                    "expire_reason": "valid_until",
+                }
+            },
+        )
+        for eid in ids:
+            await self._remove_index(eid)
+        return len(ids)
+
+    async def merge_entry(
+        self, source_id: str, target_id: str, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """合并：源条目 → merged + superseded_by=target，citation_count 并入目标。"""
+        await self._ensure_indexes()
+        if not target_id:
+            raise KnowledgeValidationError("target_entry_id 不能为空")
+        if source_id == target_id:
+            raise KnowledgeValidationError("不能将条目合并到自身")
+        source = await self._load(source_id)
+        target = await self._load(target_id)
+        if source.get("review_status") == "merged":
+            if source.get("superseded_by") == target_id:
+                return {"source": _public(source), "target": _public(target)}
+            raise KnowledgeStateError(
+                f"知识条目 {source_id} 已合并到 {source.get('superseded_by')}"
+            )
+        if target.get("review_status") == "merged":
+            raise KnowledgeStateError(f"目标条目 {target_id} 已被合并，不可作为合并目标")
+
+        now = _now_iso()
+        merged_citations = int(target.get("citation_count") or 0) + int(source.get("citation_count") or 0)
+        src_fields = {
+            "review_status": "merged",
+            "superseded_by": target_id,
+            "citation_count": 0,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        tgt_fields = {
+            "citation_count": merged_citations,
+            "updated_at": now,
+            "updated_ts": _now_ts(),
+        }
+        await self._coll().update_one({"entry_id": source_id}, {"$set": src_fields})
+        await self._coll().update_one({"entry_id": target_id}, {"$set": tgt_fields})
+        await self._remove_index(source_id)
+        updated_target = {**target, **tgt_fields}
+        if updated_target.get("review_status") == "approved":
+            await self._sync_index(updated_target)
+        return {"source": _public({**source, **src_fields}), "target": _public(updated_target)}
+
+    async def mark_conflict(
+        self, entry_id: str, other_entry_id: str, actor: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """标记冲突：双向写入 conflict_with（去重）。"""
+        await self._ensure_indexes()
+        if not other_entry_id:
+            raise KnowledgeValidationError("other_entry_id 不能为空")
+        if entry_id == other_entry_id:
+            raise KnowledgeValidationError("不能将条目标记为与自身冲突")
+        doc = await self._load(entry_id)
+        other = await self._load(other_entry_id)
+        now = _now_iso()
+        c1 = list(doc.get("conflict_with") or [])
+        if other_entry_id not in c1:
+            c1.append(other_entry_id)
+        c2 = list(other.get("conflict_with") or [])
+        if entry_id not in c2:
+            c2.append(entry_id)
+        await self._coll().update_one(
+            {"entry_id": entry_id},
+            {"$set": {"conflict_with": c1, "updated_at": now, "updated_ts": _now_ts()}},
+        )
+        await self._coll().update_one(
+            {"entry_id": other_entry_id},
+            {"$set": {"conflict_with": c2, "updated_at": now, "updated_ts": _now_ts()}},
+        )
+        return _public({**doc, "conflict_with": c1, "updated_at": now})
+
+    async def get_revisions(self, entry_id: str) -> List[Dict[str, Any]]:
+        """修订历史（按 version 升序）。"""
+        await self._ensure_indexes()
+        await self._load(entry_id)
+        cursor = self._rev_coll().find({"entry_id": entry_id}, {"_id": 0}).sort("version", 1)
+        return [d async for d in cursor]
+
+    # ── 检索与索引 ───────────────────────────────────────────────────
+
+    async def search_entries(self, query: str = "", as_of: Optional[str] = None, **kwargs) -> Dict[str, Any]:
+        """检索已审核通过且未过期的经验条目（线程池执行同步数据层检索）。"""
+        await self._ensure_indexes()
+        return await asyncio.to_thread(kb_entries.search_entries, query, as_of, **kwargs)
+
+    async def reindex_entries(self) -> Dict[str, Any]:
+        """重建条目向量索引：清空集合后写入全部 approved 条目。"""
+        await self._ensure_indexes()
+        docs = [d async for d in self._coll().find({}, {"_id": 0})]
+        approved = [_public(d) for d in docs if d.get("review_status") == "approved"]
+
+        def _rebuild() -> Dict[str, Any]:
+            try:
+                kb_entries.clear_index()
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[kb-entries] 清空索引失败: {e}")
+            if not approved:
+                return {"indexed": 0, "total": len(docs), "error": None}
+            try:
+                n = kb_entries.index_entries(approved)
+                return {"indexed": n, "total": len(docs), "error": None}
+            except KBEmbeddingNotConfigured as e:
+                return {"indexed": 0, "total": len(docs), "error": str(e)}
+            except Exception as e:  # noqa: BLE001
+                logger.warning(f"[kb-entries] 重建索引失败: {e}")
+                return {"indexed": 0, "total": len(docs), "error": str(e)}
+
+        result = await asyncio.to_thread(_rebuild)
+        result["approved"] = len(approved)
+        return result
+
+    async def index_status(self) -> Dict[str, Any]:
+        """当前条目向量集合计数。"""
+        try:
+            count = await asyncio.to_thread(kb_entries.index_count)
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"[kb-entries] 读取索引计数失败: {e}")
+            count = 0
+        return {"collection": kb_entries.ENTRY_COLLECTION, "indexed_count": count}
+
+    # ── 注入台账 ─────────────────────────────────────────────────────
+
+    async def record_injection(
+        self,
+        task_id: Optional[str] = None,
+        entry_ids: Optional[List[str]] = None,
+        scores: Optional[List[float]] = None,
+        injected_chars: int = 0,
+        symbol: Optional[str] = None,
+        as_of: Optional[str] = None,
+        agent_key: Optional[str] = None,
+    ) -> Optional[Dict[str, Any]]:
+        """记录一次知识注入（写 knowledge_injection_logs + 递增 citation_count）。"""
+        await self._ensure_indexes()
+        doc = await asyncio.to_thread(
+            kb_entries.record_injection,
+            task_id,
+            list(entry_ids or []),
+            list(scores or []),
+            int(injected_chars or 0),
+            symbol,
+            as_of,
+            agent_key,
+        )
+        if doc is None:
+            return None
+        return {k: v for k, v in doc.items() if k != "_id"}
+
+    async def list_injection_logs(
+        self,
+        task_id: Optional[str] = None,
+        symbol: Optional[str] = None,
+        limit: int = 100,
+        as_of: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """查询注入台账（最新在前；as_of 截断 created_ts）。"""
+        await self._ensure_indexes()
+        until_ts = None
+        if as_of:
+            until_ts = end_of_day_ts(as_of) if len(as_of) <= 10 else parse_publish_ts(as_of)
+        return await asyncio.to_thread(
+            kb_entries.query_injection_logs, task_id, symbol, limit, None, until_ts
+        )
+
+    # ── 效果评估 ─────────────────────────────────────────────────────
+
+    @staticmethod
+    def _group_stats(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+        n = len(items)
+        hit_items = [i for i in items if isinstance(i.get("direction_hit"), bool)]
+        hit_n = sum(1 for i in hit_items if i["direction_hit"])
+        rets = [
+            float(i["return_pct"])
+            for i in items
+            if isinstance(i.get("return_pct"), (int, float)) and not isinstance(i.get("return_pct"), bool)
+        ]
+        return {
+            "n": n,
+            "hit_n": hit_n,
+            "hit_denominator": len(hit_items),
+            "hit_rate": round(hit_n / len(hit_items), 4) if hit_items else None,
+            "return_n": len(rets),
+            "avg_return_pct": round(sum(rets) / len(rets), 4) if rets else None,
+        }
+
+    async def _load_outcomes(self, as_of: Optional[str]) -> List[Dict[str, Any]]:
+        """读取验证任务（带 task 别名）与在线结算的方向命中/收益结果。"""
+        db = get_mongo_db()
+        cutoff_date = None
+        if as_of:
+            cutoff_date = str(as_of)[:10]
+        outcomes: List[Dict[str, Any]] = []
+        seen = set()
+
+        vquery: Dict[str, Any] = {"status": {"$in": ["scored", "reviewed"]}}
+        if cutoff_date:
+            vquery["as_of_date"] = {"$lte": cutoff_date}
+        async for doc in db["verification_tasks"].find(vquery, {"_id": 0}):
+            prelim = doc.get("prelim_score") or {}
+            outcome = doc.get("outcome") or {}
+            direction_hit = prelim.get("direction_hit")
+            return_pct = outcome.get("return_pct")
+            if direction_hit is None and return_pct is None:
+                continue
+            aliases = [str(a) for a in (doc.get("task_id"), doc.get("analysis_task_id")) if a]
+            for a in aliases:
+                seen.add(a)
+            outcomes.append(
+                {
+                    "task_ids": aliases,
+                    "direction_hit": direction_hit,
+                    "return_pct": return_pct,
+                    "source": "verification",
+                }
+            )
+
+        squery: Dict[str, Any] = {
+            "status": "settled",
+            "channel": {"$ne": "backtest"},
+        }
+        if cutoff_date:
+            squery["decision_date"] = {"$lte": cutoff_date}
+        async for doc in db["decision_settlements"].find(squery, {"_id": 0}):
+            task_id = str(doc.get("task_id") or "")
+            if not task_id or task_id in seen:
+                continue
+            direction_hit = doc.get("direction_hit")
+            return_pct = doc.get("return_pct")
+            if direction_hit is None and return_pct is None:
+                continue
+            outcomes.append(
+                {
+                    "task_ids": [task_id],
+                    "direction_hit": direction_hit,
+                    "return_pct": return_pct,
+                    "source": "settlement",
+                }
+            )
+        return outcomes
+
+    async def get_eval(self, as_of: Optional[str] = None) -> Dict[str, Any]:
+        """效果评估：注入任务 vs 未注入任务的方向命中率/平均收益/样本数 + 条目统计。"""
+        await self._ensure_indexes()
+        cutoff_ts = None
+        if as_of:
+            cutoff_ts = end_of_day_ts(as_of) if len(as_of) <= 10 else parse_publish_ts(as_of)
+        logs = await asyncio.to_thread(
+            kb_entries.query_injection_logs, None, None, 1000, None, cutoff_ts
+        )
+        empty_stats = self._group_stats([])
+        base = {
+            "has_data": False,
+            "note": "",
+            "as_of": as_of,
+            "log_count": len(logs),
+            "injected": empty_stats,
+            "not_injected": dict(empty_stats),
+            "lift": {"hit_rate_diff": None, "avg_return_diff": None},
+            "entries": [],
+        }
+        if not logs:
+            base["note"] = (
+                f"截至 {as_of} 暂无知识注入记录，无法评估知识注入效果"
+                if as_of
+                else "暂无知识注入记录，无法评估知识注入效果（请先执行带经验注入的分析/验证任务）"
+            )
+            return base
+
+        log_task_ids = set()
+        entry_inj_count: Dict[str, int] = {}
+        entry_tasks: Dict[str, set] = {}
+        for log in logs:
+            tid = str(log.get("task_id") or "")
+            if tid:
+                log_task_ids.add(tid)
+            for eid in log.get("entry_ids") or []:
+                eid = str(eid)
+                entry_inj_count[eid] = entry_inj_count.get(eid, 0) + 1
+                entry_tasks.setdefault(eid, set()).add(tid)
+
+        outcomes = await self._load_outcomes(as_of)
+        injected_group: List[Dict[str, Any]] = []
+        not_injected_group: List[Dict[str, Any]] = []
+        for item in outcomes:
+            if any(t in log_task_ids for t in item["task_ids"]):
+                injected_group.append(item)
+            else:
+                not_injected_group.append(item)
+
+        injected_stats = self._group_stats(injected_group)
+        not_injected_stats = self._group_stats(not_injected_group)
+
+        hit_diff = None
+        if injected_stats["hit_rate"] is not None and not_injected_stats["hit_rate"] is not None:
+            hit_diff = round(injected_stats["hit_rate"] - not_injected_stats["hit_rate"], 4)
+        ret_diff = None
+        if injected_stats["avg_return_pct"] is not None and not_injected_stats["avg_return_pct"] is not None:
+            ret_diff = round(injected_stats["avg_return_pct"] - not_injected_stats["avg_return_pct"], 4)
+
+        # 条目统计：注入次数 / 被引用次数 / 命中率
+        entries_map: Dict[str, Dict[str, Any]] = {}
+        if entry_inj_count:
+            async for doc in self._coll().find(
+                {"entry_id": {"$in": list(entry_inj_count.keys())}}, {"_id": 0}
+            ):
+                entries_map[str(doc["entry_id"])] = doc
+
+        outcome_by_task: Dict[str, Dict[str, Any]] = {}
+        for item in outcomes:
+            for t in item["task_ids"]:
+                outcome_by_task[t] = item
+        entry_stats: List[Dict[str, Any]] = []
+        for eid, count in sorted(entry_inj_count.items(), key=lambda kv: (-kv[1], kv[0])):
+            doc = entries_map.get(eid) or {}
+            lesson = str(doc.get("lesson") or "")
+            task_ids = entry_tasks.get(eid) or set()
+            matched = [outcome_by_task[t] for t in task_ids if t in outcome_by_task]
+            stats = self._group_stats(matched)
+            entry_stats.append(
+                {
+                    "entry_id": eid,
+                    "lesson_preview": lesson[:160],
+                    "injection_count": count,
+                    "cited_count": int(doc.get("citation_count") or 0),
+                    "review_status": doc.get("review_status"),
+                    "task_n": stats["n"],
+                    "hit_n": stats["hit_n"],
+                    "hit_rate": stats["hit_rate"],
+                    "avg_return_pct": stats["avg_return_pct"],
+                }
+            )
+
+        note = ""
+        if not outcomes:
+            note = "已有知识注入记录，但暂无已结算的验证任务/分析任务结果可对照"
+        base.update(
+            {
+                "has_data": True,
+                "note": note,
+                "injected": injected_stats,
+                "not_injected": not_injected_stats,
+                "lift": {"hit_rate_diff": hit_diff, "avg_return_diff": ret_diff},
+                "entries": entry_stats,
+            }
+        )
+        return base
+
+
+def get_knowledge_entry_service() -> KnowledgeEntryService:
+    """依赖注入工厂（FastAPI Depends 用）。"""
+    return KnowledgeEntryService()

@@ -70,13 +70,72 @@ def _injection_query(symbol: str, current_date: str) -> str:
     )
 
 
+def _experience_query(symbol: str, current_date: str) -> str:
+    return (
+        f"{symbol} {current_date or ''} 复盘 经验 教训 归因 预测 偏差 规则 数据 风险"
+    )
+
+
+def _search_experiences(
+    symbol: str, current_date: Optional[str], injection_key: Optional[str]
+) -> Dict:
+    """检索历史经验条目（仅 approved + 未过期 + as_of 防前视），并记录注入台账。
+
+    失败只记日志返回空结果，不影响新闻语料注入主链路。
+    """
+    empty = {
+        "entries": [],
+        "injected_text": "",
+        "injected_chars": 0,
+        "semantic": False,
+    }
+    try:
+        from app.data.knowledge import entries as kb_entries
+
+        result = kb_entries.search_entries(
+            _experience_query(symbol, current_date or ""),
+            as_of=current_date,
+            top_k=kb_entries.DEFAULT_TOP_K,
+            max_chars=kb_entries.DEFAULT_MAX_CHARS,
+            min_score=kb_entries.DEFAULT_MIN_SCORE,
+        )
+    except Exception as e:  # noqa: BLE001 - 经验注入是增强路径
+        logger.warning(f"[知识库工具] 历史经验检索失败 {symbol}: {e}")
+        return empty
+
+    entries = result.get("entries") or []
+    if not entries:
+        return {**result, "entries": [], "injected_chars": result.get("injected_chars", 0)}
+
+    task_id = None
+    agent_key = None
+    if injection_key:
+        if "::" in injection_key:
+            task_id, agent_key = injection_key.split("::", 1)
+        else:
+            task_id = injection_key
+    try:
+        kb_entries.record_injection(
+            task_id=task_id or None,
+            entry_ids=[e.get("entry_id") for e in entries if e.get("entry_id")],
+            scores=[float(e.get("score") or 0.0) for e in entries],
+            injected_chars=int(result.get("injected_chars") or 0),
+            symbol=symbol,
+            as_of=current_date,
+            agent_key=agent_key or None,
+        )
+    except Exception as e:  # noqa: BLE001 - 台账失败不影响注入
+        logger.warning(f"[知识库工具] 历史经验注入台账写入失败 {symbol}: {e}")
+    return result
+
+
 def get_knowledge_base_brief(
     symbol: str,
     current_date: Optional[str] = None,
     top_k: Optional[int] = None,
     injection_key: Optional[str] = None,
 ) -> str:
-    """预检索知识库 top-K 语料，返回 ToolResult JSON。
+    """预检索知识库 top-K 语料 + 历史经验条目，返回 ToolResult JSON。
 
     Args:
         symbol: 股票代码（如 000001.SZ / 00700.HK / AAPL）
@@ -109,7 +168,11 @@ def get_knowledge_base_brief(
         logger.warning(f"[知识库工具] 检索失败 {symbol}@{market}: {e}")
         return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, f"知识库检索失败: {e}"))
 
-    if not refs:
+    # 历史经验条目：独立章节，只读参考，不参与 [序号] 新闻语料引用体系
+    experience_result = _search_experiences(symbol, current_date, injection_key)
+    experiences = experience_result.get("entries") or []
+
+    if not refs and not experiences:
         return format_tool_result(no_data_result(
             message=f"知识库暂无 {symbol} 可检索语料（索引未就绪、语料未同步或未配置向量模型）",
             suggestion="这是正常状态，不要重试；可基于其他新闻数据继续分析",
@@ -126,10 +189,10 @@ def get_knowledge_base_brief(
         }
         for i, r in enumerate(refs)
     ]
-    if injection_key:
+    if references and injection_key:
         record_injection(injection_key, references)
 
-    payload = {
+    payload: Dict = {
         "as_of": current_date or "",
         "references": references,
         "citation_rule": (
@@ -137,7 +200,31 @@ def get_knowledge_base_brief(
             "序号只能取自 references 列表，不得引用列表之外的来源或编造序号"
         ),
     }
-    logger.info(f"[知识库工具] {symbol}@{market} 注入 {len(references)} 条（as_of={current_date}）")
+    if experiences:
+        payload.update({
+            "experience_section": "历史经验参考（只读）",
+            "experiences": [
+                {
+                    "entry_id": e.get("entry_id", ""),
+                    "lesson": e.get("lesson", ""),
+                    "summary": e.get("summary", ""),
+                    "score": e.get("score", 0.0),
+                    "source": e.get("source", {}),
+                }
+                for e in experiences
+            ],
+            "experience_injected_text": experience_result.get("injected_text", ""),
+            "experience_injected_chars": experience_result.get("injected_chars", 0),
+            "experience_semantic": bool(experience_result.get("semantic")),
+            "experience_rule": (
+                "历史经验仅供参考，已在经验文本中自带 entry_id；"
+                "不得为其编造 [序号]，也不得用 [序号] 引用经验条目"
+            ),
+        })
+    logger.info(
+        f"[知识库工具] {symbol}@{market} 注入语料 {len(references)} 条、"
+        f"历史经验 {len(experiences)} 条（as_of={current_date}）"
+    )
     return format_tool_result(success_result(json.dumps(payload, ensure_ascii=False, indent=2)))
 
 

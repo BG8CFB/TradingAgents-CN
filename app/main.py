@@ -875,6 +875,11 @@ from app.routers import verification as verification_router  # noqa: E402
 
 app.include_router(verification_router.router)
 
+# 学习进化：复盘记录与改进动作（方向五）
+from app.routers import review as review_router  # noqa: E402
+
+app.include_router(review_router.router)
+
 # WebSocket 通知模块
 app.include_router(websocket_notifications_router.router)
 
