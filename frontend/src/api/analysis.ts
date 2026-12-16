@@ -239,6 +239,11 @@ export const analysisApi = {
     return request.post(`/api/analysis/tasks/${taskId}/cancel`, {})
   },
 
+  /** 用失败/已取消任务的原始参数创建一个新任务并后台执行 */
+  retryTask(taskId: string): Promise<ApiResponse<{ task_id: string; message: string }>> {
+    return request.post(`/api/analysis/tasks/${taskId}/retry`, {})
+  },
+
   // 标记任务为失败
   markTaskAsFailed(taskId: string): Promise<{ success: boolean; message: string }> {
     return request.post(`/api/analysis/tasks/${taskId}/mark-failed`, {})

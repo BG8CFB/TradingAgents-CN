@@ -325,7 +325,19 @@ const openTaskDetail = (row: AnalysisTask): void => {
   router.push({ name: 'AnalysisTaskDetail', params: { taskId: id } })
 }
 
-const retryTask = (_row: AnalysisTask) => { ElMessage.info('重试功能待实现') }
+const retryTask = async (row: AnalysisTask) => {
+  const id = row?.task_id
+  if (!id) { ElMessage.warning('未找到任务ID'); return }
+  try {
+    const res = await analysisApi.retryTask(id)
+    const newTaskId = res?.data?.task_id
+    ElMessage.success(newTaskId ? '已创建重试任务' : '已提交重试')
+    await loadList()
+    if (newTaskId) router.push({ name: 'AnalysisTaskDetail', params: { taskId: newTaskId } })
+  } catch (e: unknown) {
+    ElMessage.error((e as Error)?.message || '重试失败')
+  }
+}
 
 // 显示错误详情
 const showErrorDetail = async (row: AnalysisTask) => {

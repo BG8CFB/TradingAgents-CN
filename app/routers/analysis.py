@@ -25,6 +25,21 @@ logger = logging.getLogger(__name__)
 _background_tasks: set = set()
 
 # 新版API端点
+async def _run_analysis_task(task_id: str, user_id: str, request: SingleAnalysisRequest) -> None:
+    """BackgroundTasks 包装：在后台运行一次分析任务（首次提交与失败重试共用）。"""
+    try:
+        logger.info(f"🚀 [BackgroundTask] 开始执行分析任务: {task_id}")
+        logger.info(f"📝 [BackgroundTask] task_id={task_id}, user_id={user_id}")
+        logger.info(f"📝 [BackgroundTask] request={request}")
+        from app.services.analysis import get_analysis_service
+
+        service = get_analysis_service()
+        await service.execute_analysis_background(task_id, user_id, request)
+        logger.info(f"✅ [BackgroundTask] 分析任务完成: {task_id}")
+    except Exception as e:
+        logger.error(f"❌ [BackgroundTask] 分析任务失败: {task_id}, 错误: {e}", exc_info=True)
+
+
 @router.post("/single", response_model=Dict[str, Any])
 async def submit_single_analysis(
     request: SingleAnalysisRequest,
@@ -42,37 +57,8 @@ async def submit_single_analysis(
         analysis_service = get_analysis_service()
         result = await analysis_service.create_analysis_task(user["id"], request)
 
-        # 提取变量，避免闭包问题
-        task_id = result["task_id"]
-        user_id = user["id"]
-
-        # 定义一个包装函数来运行异步任务
-        async def run_analysis_task():
-            """包装函数：在后台运行分析任务"""
-            try:
-                logger.info(f"🚀 [BackgroundTask] 开始执行分析任务: {task_id}")
-                logger.info(f"📝 [BackgroundTask] task_id={task_id}, user_id={user_id}")
-                logger.info(f"📝 [BackgroundTask] request={request}")
-
-                # 重新获取服务实例，确保在正确的上下文中
-                logger.info("🔧 [BackgroundTask] 正在获取服务实例...")
-                # 延迟导入，避免循环引用
-                from app.services.analysis import get_analysis_service
-                service = get_analysis_service()
-                logger.info(f"✅ [BackgroundTask] 服务实例获取成功: {id(service)}")
-
-                logger.info("🚀 [BackgroundTask] 准备调用 execute_analysis_background...")
-                await service.execute_analysis_background(
-                    task_id,
-                    user_id,
-                    request
-                )
-                logger.info(f"✅ [BackgroundTask] 分析任务完成: {task_id}")
-            except Exception as e:
-                logger.error(f"❌ [BackgroundTask] 分析任务失败: {task_id}, 错误: {e}", exc_info=True)
-
         # 使用 BackgroundTasks 执行异步任务
-        background_tasks.add_task(run_analysis_task)
+        background_tasks.add_task(_run_analysis_task, result["task_id"], user["id"], request)
 
         logger.info(f"✅ 分析任务已在后台启动: {result}")
 
@@ -84,6 +70,37 @@ async def submit_single_analysis(
     except Exception as e:
         logger.error(f"❌ 提交单股分析任务失败: {e}", exc_info=True)
         raise HTTPException(status_code=400, detail=safe_error_message(e, "提交分析任务失败"))
+
+
+@router.post("/tasks/{task_id}/retry", response_model=Dict[str, Any])
+async def retry_analysis_task(
+    task_id: str,
+    background_tasks: BackgroundTasks,
+    user: dict = Depends(get_current_user),
+):
+    """用失败/已取消任务的原始参数快照创建一个新分析任务并后台执行。"""
+    from app.services.analysis import get_analysis_service
+    from app.services.analysis.retry import RetryNotAllowedError, build_retry_request
+
+    try:
+        request = await build_retry_request(task_id, user)
+    except LookupError:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    except RetryNotAllowedError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    try:
+        service = get_analysis_service()
+        result = await service.create_analysis_task(user["id"], request)
+        background_tasks.add_task(_run_analysis_task, result["task_id"], user["id"], request)
+        return {
+            "success": True,
+            "data": result,
+            "message": "已创建重试任务并启动",
+        }
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"❌ 重试分析任务失败: {task_id}, 错误: {e}", exc_info=True)
+        raise HTTPException(status_code=400, detail=safe_error_message(e, "重试分析任务失败"))
 
 
 @router.get("/tasks/{task_id}/status", response_model=Dict[str, Any])
