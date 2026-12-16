@@ -57,6 +57,8 @@
 | 方向一 | 数据域规划文档 | 已落地 20 域 schema/唯一键/来源/频率/质量 + 缺失域 gap 台账 | 指挥官 | `docs/design/01-data-domains.md` | 与 schema/index_definitions 对照 | DONE | cc105850 |
 | 方向六/三 | golden 等价回归 | `tests/engine/workflow/test_golden_equivalence.py` 重跑 | 指挥官 | `/tmp/ta_golden.log` | 7 passed in 171.86s（horizon 改动前基线） | DONE | - |
 | 方向五 | 知识库条目 + 学习闭环后端 | 知识条目模型/治理/as_of 检索注入、复盘记录、改进动作、效果评估、API | impl-knowledge-loop | models/knowledge_entry|review、data/knowledge/entries、services、routers、测试 | 48 passed（复核），lint-imports 通过 | DONE | 0b3be0ff |
+| 方向四/五 | 学习闭环端到端验收 | 验证→结算→审核→复盘→promote→审核→检索注入→在线结算→get_eval→as_of 防泄漏 | impl-learning-loop-demo | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 指挥官复跑 40 passed（含知识/验证回归），ruff 通过 | DONE | 见 git log |
+| 方向一 | 数据更正审计 | data_revisions 字段级留痕 + 仓储接入 + 配置开关 | 指挥官 | `revisions.py`、`base.py`、`update_strategy.*`、测试 | 15 passed，ruff 通过 | DONE | 5ef62cda |
 | 方向七 | 选股筛选引擎增强 | 嵌套条件 DSL、排序分页、排除规则、字段元数据、结果存储导出、自定义策略 | impl-screening | models/screening_dsl.py、screening_query.py、services/screening/*、routers/screening.py、strategies.yaml + 测试 | 复核 91 passed（含 lint），ruff/lint-imports 通过 | DONE | c5c1ab75 |
 | 方向七 | 筛选前端增强 | 嵌套条件构造器、排序分页、排除/新鲜度/解释展示、导出、运行历史、自定义策略、策略说明 | impl-screening-ui | frontend/src/views/Screening/*、api/screening.ts | 待验收 | WIP | - |
 | 方向七 | 策略说明文档 | 6 策略含义/场景/风险/依赖/权重/自定义策略 | 指挥官 | docs/design/07-screening-strategies.md | 已写入 | DONE | 见 git log |
@@ -76,7 +78,7 @@
 | 2026-12-17 | 子代理并发上限 | 同时最多 2 个 | AGENTS.md 项目经验：4 并发会 429 |
 | 2026-12-17 | 审计结论采信前复核 | 关键结论由指挥官抽查（如 template_inputs 丢失已实测复现） | 任务目标第九节验收硬门 |
 | 2026-12-17 | 浏览器 E2E 工具 | 当前环境 chrome-devtools 找不到 Chrome 可执行文件（/opt/google/chrome/chrome），改走「前端 type-check/lint/build + 接口冒烟 + 页面路由 200」；真实浏览器走查列为待解决项，必要时安装 headless chromium/playwright | 环境限制，非代码问题 |
-| 2026-12-17 | 开发库因子表误清事件 | impl-screening 一次测试命令漏传 MONGODB_DATABASE 在开发库运行用例，现有用例清空 stock_factor_scores；子代理已用 `FactorScoreEngine().compute_and_store("CN")` 恢复 2026-12-16 的 5004 行，指挥官用 `backfill_missing("CN", lookback=10, max_dates=10)` 从库内行情回算补齐 12-15、12-14 等最近 10 个交易日；更早历史因子行无法确认是否曾存在，列为风险项。后续测试一律显式 `-e MONGODB_DATABASE=tradingagents_test -e REDIS_DB=15` | 测试库隔离纪律；开发库恢复以库内行情可重算 |
+| 2026-12-17 | 开发库因子表误清事件 | impl-screening 一次测试命令漏传 MONGODB_DATABASE 在开发库运行用例，现有用例清空 stock_factor_scores；子代理已用 `FactorScoreEngine().compute_and_store("CN")` 恢复 2026-12-16 的 5004 行，指挥官用 `backfill_missing("CN", lookback=10, max_dates=10)` 从库内行情回算补齐最近 10 个交易日（12-03 至 12-16，各 5002–5004 行）；更早历史因子行无法确认是否曾存在，列为风险项。后续测试一律显式 `-e MONGODB_DATABASE=tradingagents_test -e REDIS_DB=15` | 测试库隔离纪律；开发库恢复以库内行情可重算 |
 
 ## 4. 总体路线图（按依赖顺序，滚动更新）
 
