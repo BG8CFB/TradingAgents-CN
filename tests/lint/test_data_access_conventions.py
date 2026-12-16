@@ -187,6 +187,7 @@ def test_exempt_files_snapshot():
         "services/tags_service.py",
         "services/token_usage_recorder.py",
         "services/usage_statistics_service.py",
+        "services/verification_service.py",
     ]
     current = _exempt_files()
     added = set(current) - set(exempt_snapshot)

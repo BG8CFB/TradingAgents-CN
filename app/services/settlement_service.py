@@ -347,23 +347,6 @@ class SettlementService:
         cache[key] = (is_st, board)
         return is_st, board
 
-    async def _mark_unfillable(
-        self, rec: Dict, reason: str, entry_day: Optional[str] = None, entry_price: Optional[float] = None
-    ) -> str:
-        db = get_mongo_db()
-        update: Dict[str, Any] = {
-            "status": "unfillable",
-            "error_type": "unfillable",
-            "failure_reason": reason,
-            "settled_at": now_tz(),
-        }
-        if entry_day:
-            update["entry_date"] = entry_day
-        if entry_price is not None:
-            update["entry_price"] = entry_price
-        await db[self.collection].update_one({"_id": rec["_id"]}, {"$set": update})
-        return "unfillable"
-
     async def _benchmark_series(
         self, market: str, bench_symbol: str, start: str, end: str, cache: Dict
     ) -> Dict[str, Dict]:
@@ -444,7 +427,12 @@ class SettlementService:
             logger.debug(f"基准计算失败(降级 null) {bench_symbol}: {e}")
         return fields
 
-    async def _settle_record(self, rec: Dict, flags_cache: Dict, bench_cache: Dict) -> str:
+    async def _compute_settlement(self, rec: Dict, flags_cache: Dict, bench_cache: Dict) -> Dict[str, Any]:
+        """按结算规则计算一条决策的结果（不落库）。
+
+        返回 {"status": "pending"} / {"status": "unfillable", ...} /
+        {"status": "settled", ...}；结算任务的落库与验证/回测对照共用同一份计算。
+        """
         market, symbol = rec["market"], rec["symbol"]
         decision_date = rec["decision_date"]
         horizon = rec.get("horizon_days") or DEFAULT_HORIZON_DAYS
@@ -461,14 +449,14 @@ class SettlementService:
         after = [d for d in tdays if d > decision_date]
         if not after:
             if today >= cap_date:
-                return await self._mark_unfillable(rec, "长期停牌或交易日历缺失")
-            return "pending"
+                return self._unfillable("长期停牌或交易日历缺失")
+            return {"status": "pending"}
 
         quotes = await self._quotes(market, symbol, after[0], window_end)
         if not quotes:
             if today >= cap_date:
-                return await self._mark_unfillable(rec, "长期停牌或行情数据缺失")
-            return "pending"
+                return self._unfillable("长期停牌或行情数据缺失")
+            return {"status": "pending"}
 
         # 板块上移到入场判定前：一字板与基准映射都需要（flags_cache 去重 IO）
         is_st, board = False, rec.get("board")
@@ -479,8 +467,8 @@ class SettlementService:
         entry_idx = next((i for i, d in enumerate(after) if d in quotes), None)
         if entry_idx is None:
             if today >= cap_date:
-                return await self._mark_unfillable(rec, "长期停牌")
-            return "pending"
+                return self._unfillable("长期停牌")
+            return {"status": "pending"}
         entry_day = after[entry_idx]
         entry_quote = quotes[entry_day]
 
@@ -496,21 +484,22 @@ class SettlementService:
                 limit_pct,
             ):
                 reason = "一字涨停无法买入" if rec["signal"] == "Buy" else "一字跌停无法卖出"
-                return await self._mark_unfillable(
-                    rec, reason, entry_day=entry_day, entry_price=entry_quote.get("open")
-                )
+                out = self._unfillable(reason)
+                out["entry_date"] = entry_day
+                out["entry_price"] = entry_quote.get("open")
+                return out
 
         # 出场：自决策日起第 horizon 个交易日（含入场日），停牌顺延
         exit_idx = entry_idx + horizon - 1
         if exit_idx >= len(after):
             if today >= cap_date:
-                return await self._mark_unfillable(rec, "持有期内长期停牌")
-            return "pending"
+                return self._unfillable("持有期内长期停牌")
+            return {"status": "pending"}
         exit_day = next((d for d in after[exit_idx:] if d in quotes), None)
         if exit_day is None:
             if today >= cap_date:
-                return await self._mark_unfillable(rec, "持有期内长期停牌")
-            return "pending"
+                return self._unfillable("持有期内长期停牌")
+            return {"status": "pending"}
 
         entry_price = float(entry_quote["open"])
         exit_price = float(quotes[exit_day]["close"])
@@ -537,26 +526,161 @@ class SettlementService:
             market, board, signal, entry_day, exit_day, return_pct, bench_cache
         )
 
+        return {
+            "status": "settled",
+            "entry_date": entry_day,
+            "entry_price": entry_price,
+            "exit_date": exit_day,
+            "exit_price": exit_price,
+            "return_pct": return_pct,
+            "actual_direction": direction,
+            "direction_hit": direction_hit,
+            **bench_fields,
+            "error_type": "direction_wrong" if direction_hit is False else None,
+            "settled_at": now_tz(),
+        }
+
+    @staticmethod
+    def _unfillable(reason: str) -> Dict[str, Any]:
+        return {
+            "status": "unfillable",
+            "error_type": "unfillable",
+            "failure_reason": reason,
+            "settled_at": now_tz(),
+        }
+
+    async def _settle_record(self, rec: Dict, flags_cache: Dict, bench_cache: Dict) -> str:
+        result = await self._compute_settlement(rec, flags_cache, bench_cache)
+        status = result.get("status") or "pending"
+        if status == "pending":
+            return "pending"
+        fields = {k: v for k, v in result.items() if k != "status"}
         db = get_mongo_db()
         await db[self.collection].update_one(
             {"_id": rec["_id"]},
-            {
-                "$set": {
-                    "status": "settled",
-                    "entry_date": entry_day,
-                    "entry_price": entry_price,
-                    "exit_date": exit_day,
-                    "exit_price": exit_price,
-                    "return_pct": return_pct,
-                    "actual_direction": direction,
-                    "direction_hit": direction_hit,
-                    **bench_fields,
-                    "error_type": "direction_wrong" if direction_hit is False else None,
-                    "settled_at": now_tz(),
-                }
-            },
+            {"$set": {"status": status, **fields}},
         )
-        return "settled"
+        return status
+
+    async def evaluate_outcome(
+        self,
+        *,
+        market: str,
+        symbol: str,
+        decision_date: str,
+        signal: str,
+        horizon_days: Optional[int] = None,
+        board: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """计算单条决策的结算结果而不落库（验证任务对照/回测复用结算规则）。
+
+        返回与 ``_compute_settlement`` 同形：{"status": "pending"} /
+        {"status": "unfillable", "error_type", "failure_reason", ...} /
+        {"status": "settled", entry/exit/收益/方向/基准/alpha...}
+        """
+        rec = {
+            "market": market,
+            "symbol": symbol,
+            "decision_date": decision_date,
+            "signal": signal,
+            "horizon_days": horizon_days or DEFAULT_HORIZON_DAYS,
+            "board": board if board is not None else (infer_board(symbol) if market == "CN" else None),
+        }
+        return await self._compute_settlement(rec, {}, {})
+
+    async def register_backtest(
+        self,
+        *,
+        task_id: str,
+        user_id: Any,
+        symbol: str,
+        stock_name: Optional[str],
+        market: str,
+        decision_date: str,
+        signal: str,
+        stated_confidence: Optional[float],
+        key_prices: Optional[Dict[str, Any]],
+        horizon_days: int,
+        board: Optional[str] = None,
+        decision_summary: str = "",
+        signal_source: Optional[str] = None,
+        outcome: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """写入/更新 channel=backtest 的结算记录（验证任务同步给记分卡复用）。
+
+        outcome 为 ``evaluate_outcome`` 的返回值；None 表示仅登记待结算。
+        幂等：按 (task_id, channel=backtest) upsert。
+        """
+        await self._ensure_indexes()
+        doc: Dict[str, Any] = {
+            "task_id": task_id,
+            "user_id": str(user_id),
+            "symbol": symbol,
+            "stock_name": stock_name,
+            "market": market,
+            "decision_date": decision_date[:10],
+            "signal": signal,
+            "stated_confidence": stated_confidence,
+            "key_prices": key_prices or {},
+            "horizon_days": horizon_days or DEFAULT_HORIZON_DAYS,
+            "channel": "backtest",
+            "status": "pending",
+            "board": board,
+            "signal_source": signal_source or "verification",
+            "decision_summary": (decision_summary or "")[:600],
+            "entry_date": None,
+            "entry_price": None,
+            "exit_date": None,
+            "exit_price": None,
+            "return_pct": None,
+            "actual_direction": None,
+            "direction_hit": None,
+            "benchmark_symbol": None,
+            "bench_entry": None,
+            "bench_exit": None,
+            "benchmark_return_pct": None,
+            "alpha_pct": None,
+            "direction_hit_vs_benchmark": None,
+            "error_type": None,
+            "failure_reason": None,
+            "settled_at": None,
+        }
+        if outcome:
+            doc["status"] = outcome.get("status") or "pending"
+            for field in (
+                "entry_date",
+                "entry_price",
+                "exit_date",
+                "exit_price",
+                "return_pct",
+                "actual_direction",
+                "direction_hit",
+                "benchmark_symbol",
+                "bench_entry",
+                "bench_exit",
+                "benchmark_return_pct",
+                "alpha_pct",
+                "direction_hit_vs_benchmark",
+                "error_type",
+                "failure_reason",
+                "settled_at",
+            ):
+                if field in outcome:
+                    doc[field] = outcome[field]
+        db = get_mongo_db()
+        await db[self.collection].update_one(
+            {"task_id": task_id, "channel": "backtest"},
+            {
+                "$set": doc,
+                "$setOnInsert": {
+                    "created_at": now_tz(),
+                    "reflection_status": None,
+                    "reflected_at": None,
+                    "reflection_retry_count": 0,
+                },
+            },
+            upsert=True,
+        )
 
     async def backfill_benchmarks(self, batch_size: int = 2000) -> int:
         """存量 settled 记录补基准字段（幂等，不重定价股票腿）。
@@ -988,16 +1112,17 @@ class SettlementService:
             out["days_remaining"] = await self._days_remaining(out)
         return out
 
-    async def _days_remaining(self, doc: Dict[str, Any]) -> Optional[int]:
+    async def days_remaining(
+        self, market: str, decision_date: str, horizon_days: Optional[int] = None
+    ) -> Optional[int]:
         """待结算剩余交易日（按计划出场日计，含停牌顺延前的原计划）。"""
         try:
-            horizon = doc.get("horizon_days") or DEFAULT_HORIZON_DAYS
-            decision_date = doc["decision_date"]
-            # 与 _settle_record 的 unfillable cap 同源（max_wait_days），防判定错位
+            horizon = horizon_days or DEFAULT_HORIZON_DAYS
+            # 与 _compute_settlement 的 unfillable cap 同源（max_wait_days），防判定错位
             end = (
                 date.fromisoformat(decision_date) + timedelta(days=max_wait_days(horizon))
             ).isoformat()
-            tdays = await self._trading_days(doc["market"], decision_date, end)
+            tdays = await self._trading_days(market, decision_date, end)
             after = [d for d in tdays if d > decision_date]
             if len(after) < horizon:
                 return None
@@ -1008,8 +1133,13 @@ class SettlementService:
             return sum(1 for d in after if today < d <= planned)
         except Exception as e:
             # 静默返回 None 会让该决策的剩余天数不可知、可能永不结算且无从排查
-            logger.warning(f"计算剩余交易日失败（决策 {decision_date}）: {e}", exc_info=True)
+            logger.warning(f"计算剩余交易日失败（市场 {market}，决策 {decision_date}）: {e}", exc_info=True)
             return None
+
+    async def _days_remaining(self, doc: Dict[str, Any]) -> Optional[int]:
+        return await self.days_remaining(
+            doc["market"], doc["decision_date"], doc.get("horizon_days") or DEFAULT_HORIZON_DAYS
+        )
 
 
 _settlement_service: Optional[SettlementService] = None

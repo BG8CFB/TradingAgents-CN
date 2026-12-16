@@ -870,6 +870,11 @@ from app.routers import settlement as settlement_router  # noqa: E402
 
 app.include_router(settlement_router.router)
 
+# 预测验证与复盘（方向四）
+from app.routers import verification as verification_router  # noqa: E402
+
+app.include_router(verification_router.router)
+
 # WebSocket 通知模块
 app.include_router(websocket_notifications_router.router)
 

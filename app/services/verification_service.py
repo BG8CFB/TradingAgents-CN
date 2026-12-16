@@ -1,0 +1,1426 @@
+# data-access-exempt: 应用层集合（verification_tasks）直查属架构豁免，行情/新闻/公司行为经 DataInterface
+"""预测验证与复盘服务（方向四）。
+
+职责：
+- 创建验证任务并复用分析任务链路发起**时点隔离分析**（analysis_date=as_of_date、
+  prefetch_data=False 防预拉取写入未来数据、horizon/selected_nodes/stage_overrides 直通）；
+- 到期后对照真实结果并做初步评分（复用 SettlementService 的结算规则/基准/复权收益）；
+- 人工审核与复核状态流转；
+- 统计聚合（方向命中/Wilson CI/超额方向/区间命中/置信度校准/Brier/ECE/分组）；
+- 导出 md / csv / json。
+
+分析执行可通过构造参数 `analysis_runner(request, analysis_task_id, user_id) -> dict`
+注入确定性驱动（测试用真实子类客户端/固定回复），默认走现有 AnalysisService
+执行链路。详见 `docs/design/04-prediction-validation.md`。
+"""
+
+from __future__ import annotations
+
+import csv
+import inspect
+import io
+import json
+import logging
+import re
+import statistics
+import uuid
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+from pydantic import ValidationError
+
+from app.core.database import get_mongo_db
+from app.core.horizons import HORIZON_DEFAULT_POOL, horizon_days_of
+from app.data.core.adjusted import read_daily_quotes_adjusted
+from app.data.core.interface import DataInterface
+from app.models.analysis import AnalysisParameters, AnalysisStatus, SingleAnalysisRequest
+from app.models.verification import (
+    CONTROLLABLE_FACTOR_LABELS,
+    CalibrationBucketOut,
+    CreateVerificationRequest,
+    DecisionOut,
+    HorizonVerificationStatOut,
+    MarketVerificationStatOut,
+    OutcomeOut,
+    PrelimScoreOut,
+    ReviewOut,
+    ReviewRequest,
+    VerificationStatisticsOut,
+    VerificationTaskListOut,
+    VerificationTaskOut,
+    VerdictStatOut,
+    parse_as_of_date,
+)
+from app.services.memory_state_manager import TaskStatus
+from app.services.settlement_service import (
+    DEFAULT_HORIZON_DAYS,
+    get_settlement_service,
+    infer_board,
+    normalize_signal,
+    to_confidence,
+    wilson_ci,
+)
+from app.utils.timezone import now_tz
+
+logger = logging.getLogger(__name__)
+
+_MARKET_TO_TYPE = {"CN": "A股", "HK": "港股", "US": "美股"}
+_VALID_STATUS = ("pending", "running", "analyzed", "scored", "reviewed", "failed")
+_VALID_HORIZONS = ("short", "mid", "long")
+_VALID_MARKETS = ("CN", "HK", "US")
+_VALID_VERDICTS = ("accurate", "partial", "inaccurate")
+# 与 settlement_service._CALIBRATION_BUCKETS 同口径（0-100 置信度）
+_CALIBRATION_BUCKETS = ("<60", "60-70", "70-80", "80+")
+_HORIZON_ORDER = {"short": 0, "mid": 1, "long": 2}
+_MARKET_ORDER = {"CN": 0, "HK": 1, "US": 2}
+
+_TARGET_PRICE_ALIASES = ("target_price", "target", "目标价", "目标价位")
+_STOP_LOSS_ALIASES = ("stop_loss", "stop_loss_price", "止损价", "止损")
+_EVENT_LIMIT = 50
+_SUMMARY_MAX_CHARS = 600
+
+_EXPORT_MEDIA_TYPES = {
+    "md": "text/markdown; charset=utf-8",
+    "csv": "text/csv; charset=utf-8",
+    "json": "application/json; charset=utf-8",
+}
+
+
+class VerificationError(Exception):
+    """验证服务异常基类。"""
+
+
+class VerificationNotFoundError(VerificationError, LookupError):
+    """验证任务不存在。"""
+
+
+class VerificationPermissionError(VerificationError, PermissionError):
+    """当前用户无权访问该验证任务。"""
+
+
+class VerificationValidationError(VerificationError, ValueError):
+    """请求参数/字段校验失败。"""
+
+
+class VerificationStateError(VerificationError, RuntimeError):
+    """任务状态不允许当前操作。"""
+
+
+def _parse_price(value: Any) -> Optional[float]:
+    """从价格字段提取数值（支持数字、'11.5'、'11.5元' 等文本）。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        s = value.replace(",", "").strip()
+        if not s:
+            return None
+        m = re.search(r"-?\d+(?:\.\d+)?", s)
+        if m:
+            try:
+                return float(m.group(0))
+            except ValueError:
+                return None
+    return None
+
+
+def _find_price(container: Any, aliases: Tuple[str, ...]) -> Optional[float]:
+    if not isinstance(container, dict):
+        return None
+    for key in aliases:
+        if key in container:
+            price = _parse_price(container.get(key))
+            if price is not None:
+                return price
+    return None
+
+
+def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
+    """从隔离分析结果提取当时视角结论（与结算登记同源：summary 优先，回退 decision）。"""
+    result = result if isinstance(result, dict) else {}
+    summary = result.get("structured_summary") if isinstance(result.get("structured_summary"), dict) else {}
+    decision_raw = result.get("decision") if isinstance(result.get("decision"), dict) else {}
+
+    signal = normalize_signal(summary.get("final_signal"))
+    confidence = to_confidence(summary.get("model_confidence"))
+    source = "summary" if signal is not None else None
+    if signal is None:
+        signal = normalize_signal(decision_raw.get("action") or decision_raw.get("signal"))
+        if signal is not None:
+            source = "decision"
+    if confidence is None and decision_raw.get("confidence") is not None:
+        confidence = to_confidence(decision_raw.get("confidence"))
+
+    key_indicators: Dict[str, Any] = {}
+    if isinstance(summary.get("key_indicators"), dict):
+        key_indicators = dict(summary["key_indicators"])
+    elif isinstance(decision_raw.get("key_indicators"), dict):
+        key_indicators = dict(decision_raw["key_indicators"])
+
+    target_price = _find_price(key_indicators, _TARGET_PRICE_ALIASES)
+    if target_price is None:
+        target_price = _find_price(decision_raw, _TARGET_PRICE_ALIASES)
+    if target_price is None:
+        target_price = _find_price(summary, _TARGET_PRICE_ALIASES)
+    stop_loss = _find_price(key_indicators, _STOP_LOSS_ALIASES)
+    if stop_loss is None:
+        stop_loss = _find_price(decision_raw, _STOP_LOSS_ALIASES)
+    if stop_loss is None:
+        stop_loss = _find_price(summary, _STOP_LOSS_ALIASES)
+
+    summary_text = summary.get("analysis_summary") or decision_raw.get("summary") or decision_raw.get("reasoning") or ""
+    return {
+        "signal": signal,
+        "confidence": confidence,
+        "target_price": target_price,
+        "stop_loss": stop_loss,
+        "summary": str(summary_text)[:_SUMMARY_MAX_CHARS],
+        "key_indicators": key_indicators,
+        "signal_source": source,
+    }
+
+
+def _compute_max_drawdown_pct(rows: List[Dict[str, Any]], entry_date: str) -> Optional[float]:
+    """持有期最大回撤（%，峰值到谷值，≤0）；基于复权收盘价序列。无数据返回 None。"""
+    if not rows:
+        return None
+    peak: Optional[float] = None
+    for r in rows:
+        if str(r.get("trade_date") or "")[:10] == entry_date:
+            v = r.get("open_adj") if r.get("open_adj") is not None else r.get("open")
+            if v is not None:
+                peak = float(v)
+            break
+    min_dd = 0.0
+    saw_close = False
+    for r in rows:
+        v = r.get("close_adj") if r.get("close_adj") is not None else r.get("close")
+        if v is None:
+            continue
+        v = float(v)
+        saw_close = True
+        if peak is None or v > peak:
+            peak = v
+        if peak:
+            dd = (v - peak) / peak * 100
+            if dd < min_dd:
+                min_dd = dd
+    return round(min_dd, 2) if saw_close else None
+
+
+def _compute_range_hit(
+    signal: Optional[str],
+    decision: Dict[str, Any],
+    range_mode: str,
+    band_pct: float,
+    return_pct: Optional[float],
+    rows: List[Dict[str, Any]],
+) -> Optional[bool]:
+    """区间命中：Hold / 缺目标价 / 无行情 → None（不参与分母）。"""
+    if signal not in ("Buy", "Sell"):
+        return None
+    if range_mode == "return_band":
+        if return_pct is None:
+            return None
+        return abs(float(return_pct)) <= float(band_pct)
+    if signal == "Buy":
+        target = _parse_price(decision.get("target_price"))
+        if target is None:
+            return None
+        highs = [float(r["high"]) for r in rows if r.get("high") is not None]
+        if not highs:
+            return None
+        return any(h >= target for h in highs)
+    stop = _parse_price(decision.get("stop_loss"))
+    if stop is None:
+        return None
+    lows = [float(r["low"]) for r in rows if r.get("low") is not None]
+    if not lows:
+        return None
+    return any(low <= stop for low in lows)
+
+
+def _validate_date_str(value: Optional[str], field_name: str) -> Optional[str]:
+    if value is None:
+        return None
+    try:
+        return datetime.strptime(str(value).strip()[:10], "%Y-%m-%d").strftime("%Y-%m-%d")
+    except ValueError as e:
+        raise VerificationValidationError(f"{field_name} 格式须为 YYYY-MM-DD，收到 {value!r}") from e
+
+
+def _bucket_of(confidence: float) -> str:
+    if confidence < 60:
+        return "<60"
+    if confidence < 70:
+        return "60-70"
+    if confidence < 80:
+        return "70-80"
+    return "80+"
+
+
+class VerificationService:
+    """预测验证与复盘服务（应用层集合 verification_tasks）。"""
+
+    def __init__(
+        self,
+        *,
+        analysis_runner: Optional[Callable[..., Any]] = None,
+        analysis_service: Optional[Any] = None,
+        settlement_service: Optional[Any] = None,
+    ):
+        self.collection = "verification_tasks"
+        self._analysis_runner = analysis_runner
+        self._analysis_service = analysis_service
+        self._settlement_service = settlement_service
+
+    # ── 基础设施 ──────────────────────────────────────────────────────
+
+    def _coll(self):
+        return get_mongo_db()[self.collection]
+
+    @property
+    def settlement(self):
+        return self._settlement_service or get_settlement_service()
+
+    def _get_analysis_service(self):
+        if self._analysis_service is not None:
+            return self._analysis_service
+        from app.services.analysis import get_analysis_service
+
+        return get_analysis_service()
+
+    def _resolve_runner(self):
+        if self._analysis_runner is not None:
+            return self._analysis_runner
+        service = self._get_analysis_service()
+
+        async def _default(req: SingleAnalysisRequest, analysis_task_id: str, user_id: str) -> Dict[str, Any]:
+            return await service._execute_analysis_sync(analysis_task_id, user_id, req, None, [])
+
+        return _default
+
+    async def _ensure_indexes(self) -> None:
+        try:
+            coll = self._coll()
+            await coll.create_index([("task_id", 1)], unique=True, name="idx_vtask_task_id")
+            await coll.create_index([("user_id", 1), ("created_at", -1)], name="idx_vtask_user_created")
+            await coll.create_index([("status", 1), ("as_of_date", 1)], name="idx_vtask_status_asof")
+            await coll.create_index([("symbol", 1), ("as_of_date", -1)], name="idx_vtask_symbol_asof")
+        except Exception as e:
+            logger.warning(f"verification_tasks 索引创建失败(忽略): {e}")
+
+    def _to_out(self, doc: Dict[str, Any]) -> VerificationTaskOut:
+        return VerificationTaskOut.model_validate(doc)
+
+    @staticmethod
+    def _check_owner(doc: Dict[str, Any], owner_id: Optional[str]) -> None:
+        if owner_id is None:
+            return
+        if str(doc.get("user_id")) != str(owner_id):
+            raise VerificationPermissionError(f"无权访问验证任务 {doc.get('task_id')}（归属不符）")
+
+    async def _load_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
+        doc = await self._coll().find_one({"task_id": task_id})
+        if not doc:
+            raise VerificationNotFoundError(f"验证任务不存在: task_id={task_id}")
+        self._check_owner(doc, owner_id)
+        return doc
+
+    # ── 参数构建 ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _build_parameters_snapshot(req: CreateVerificationRequest) -> Dict[str, Any]:
+        params = req.parameters.model_dump(exclude_none=True)
+        nodes = req.parameters.selected_nodes or list(HORIZON_DEFAULT_POOL.get(req.horizon, ()))
+        params["horizon"] = req.horizon
+        params["selected_nodes"] = list(nodes)
+        params["range_mode"] = req.parameters.range_mode
+        params["return_band_pct"] = req.parameters.return_band_pct
+        # 验证任务为历史时点隔离分析：禁止预拉取写入标准库（防未来数据混入）
+        params["prefetch_data"] = False
+        return params
+
+    def _build_analysis_request(self, doc: Dict[str, Any]) -> SingleAnalysisRequest:
+        params = doc.get("parameters") or {}
+        horizon = doc.get("horizon")
+        nodes = params.get("selected_nodes") or list(HORIZON_DEFAULT_POOL.get(horizon, ()))
+        if not nodes:
+            raise VerificationStateError(
+                f"验证任务 {doc.get('task_id')} 无可用分析师池（horizon={horizon}）"
+            )
+        kwargs: Dict[str, Any] = {
+            "market_type": _MARKET_TO_TYPE.get(doc.get("market"), "A股"),
+            "analysis_date": datetime.strptime(doc["as_of_date"], "%Y-%m-%d"),
+            "selected_nodes": list(nodes),
+            "stage_overrides": params.get("stage_overrides") or None,
+            "horizon": horizon,
+            "prefetch_data": False,
+        }
+        for key in (
+            "phase2_enabled",
+            "phase2_debate_rounds",
+            "phase3_enabled",
+            "phase3_debate_rounds",
+            "analyst_model",
+            "debate_model",
+        ):
+            if params.get(key) is not None:
+                kwargs[key] = params[key]
+        analysis_params = AnalysisParameters(**kwargs)
+        return SingleAnalysisRequest(
+            symbol=doc["symbol"],
+            workflow_slug=params.get("workflow_slug"),
+            parameters=analysis_params,
+        )
+
+    # ── 创建与执行 ────────────────────────────────────────────────────
+
+    async def create_task(self, request: Any, user_id: Any) -> Dict[str, Any]:
+        """创建验证任务（status=pending）并关联隔离分析任务（不在此处启动执行）。"""
+        if isinstance(request, CreateVerificationRequest):
+            req = request
+        elif isinstance(request, dict):
+            try:
+                req = CreateVerificationRequest.model_validate(request)
+            except ValidationError as e:
+                raise VerificationValidationError(f"创建验证任务参数非法: {e}") from e
+        else:
+            raise VerificationValidationError(
+                f"创建验证任务参数非法: 期望 CreateVerificationRequest/dict，收到 {type(request).__name__}"
+            )
+
+        as_of_date = parse_as_of_date(req.as_of_date)
+        horizon_days = horizon_days_of(req.horizon) or DEFAULT_HORIZON_DAYS
+        params_snapshot = self._build_parameters_snapshot(req)
+        task_id = str(uuid.uuid4())
+        now = now_tz()
+        doc: Dict[str, Any] = {
+            "task_id": task_id,
+            "user_id": str(user_id),
+            "symbol": req.symbol,
+            "market": req.market,
+            "as_of_date": as_of_date,
+            "horizon": req.horizon,
+            "horizon_days": horizon_days,
+            "parameters": params_snapshot,
+            "status": "pending",
+            "analysis_task_id": None,
+            "report_id": None,
+            "decision": None,
+            "data_cutoff": None,
+            "outcome": None,
+            "prelim_score": None,
+            "review": ReviewOut().model_dump(),
+            "channel": "backtest",
+            "error": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        await self._ensure_indexes()
+        await self._coll().insert_one(doc)
+
+        try:
+            analysis_req = self._build_analysis_request(doc)
+            analysis_svc = self._get_analysis_service()
+            created = await analysis_svc.create_analysis_task(str(user_id), analysis_req)
+            analysis_task_id = created["task_id"]
+            await self._coll().update_one(
+                {"task_id": task_id},
+                {"$set": {"analysis_task_id": analysis_task_id, "updated_at": now_tz()}},
+            )
+            doc["analysis_task_id"] = analysis_task_id
+        except Exception as e:
+            logger.error(
+                f"验证任务创建分析任务失败 task_id={task_id} symbol={req.symbol} as_of={as_of_date}: {e}",
+                exc_info=True,
+            )
+            update = {"status": "failed", "error": f"创建分析任务失败: {e}"[:500], "updated_at": now_tz()}
+            await self._coll().update_one({"task_id": task_id}, {"$set": update})
+            doc.update(update)
+            raise VerificationStateError(f"验证任务 {task_id} 创建分析任务失败: {e}") from e
+        return self._to_out(doc).model_dump()
+
+    async def _sync_analysis_task(self, analysis_svc: Any, analysis_task_id: str, phase: str, error: str = "") -> None:
+        """让关联的分析任务状态跟随验证执行阶段流转（失败只记录，不影响主流程）。"""
+        try:
+            manager = getattr(analysis_svc, "memory_manager", None)
+            if phase == "running":
+                if manager is not None:
+                    await manager.update_task_status(
+                        task_id=analysis_task_id,
+                        status=TaskStatus.RUNNING,
+                        progress=5,
+                        message="验证任务隔离分析开始...",
+                    )
+                await analysis_svc._update_task_status(analysis_task_id, AnalysisStatus.PROCESSING, 5)
+            elif phase == "completed":
+                if manager is not None:
+                    await manager.update_task_status(
+                        task_id=analysis_task_id,
+                        status=TaskStatus.COMPLETED,
+                        progress=100,
+                        message="分析完成",
+                        current_step="completed",
+                    )
+                await analysis_svc._update_task_status(analysis_task_id, AnalysisStatus.COMPLETED, 100)
+            elif phase == "failed":
+                if manager is not None:
+                    await manager.update_task_status(
+                        task_id=analysis_task_id,
+                        status=TaskStatus.FAILED,
+                        progress=0,
+                        message="分析失败",
+                        error_message=error,
+                    )
+                await analysis_svc._update_task_status(
+                    analysis_task_id, AnalysisStatus.FAILED, 0, error_message=error
+                )
+        except Exception as e:
+            logger.warning(f"同步分析任务状态失败 analysis_task_id={analysis_task_id} phase={phase}: {e}")
+
+    async def run_analysis_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
+        """执行验证任务的隔离分析（pending → running → analyzed / failed）。"""
+        doc = await self._load_task(task_id, owner_id)
+        if doc.get("status") in ("analyzed", "scored", "reviewed"):
+            return self._to_out(doc).model_dump()
+
+        coll = self._coll()
+        update = {"status": "running", "error": None, "updated_at": now_tz()}
+        await coll.update_one({"task_id": task_id}, {"$set": update})
+        doc.update(update)
+
+        analysis_svc = self._get_analysis_service()
+        analysis_task_id = doc.get("analysis_task_id")
+        try:
+            request = self._build_analysis_request(doc)
+            if not analysis_task_id:
+                created = await analysis_svc.create_analysis_task(str(doc["user_id"]), request)
+                analysis_task_id = created["task_id"]
+                await coll.update_one(
+                    {"task_id": task_id},
+                    {"$set": {"analysis_task_id": analysis_task_id, "updated_at": now_tz()}},
+                )
+                doc["analysis_task_id"] = analysis_task_id
+            await self._sync_analysis_task(analysis_svc, analysis_task_id, "running")
+
+            runner = self._resolve_runner()
+            result = runner(request, analysis_task_id, str(doc["user_id"]))
+            if inspect.isawaitable(result):
+                result = await result
+            if not isinstance(result, dict):
+                raise VerificationStateError(
+                    f"验证任务 {task_id} 分析执行器返回非法结果类型 {type(result).__name__}"
+                )
+
+            await analysis_svc._save_analysis_result_web_style(analysis_task_id, str(doc["user_id"]), result)
+            await self._sync_analysis_task(analysis_svc, analysis_task_id, "completed")
+
+            report_id = None
+            try:
+                report = await analysis_svc._find_report_by_task_id(analysis_task_id, str(doc["user_id"]))
+                if isinstance(report, dict):
+                    report_id = report.get("analysis_id") or (
+                        str(report["_id"]) if report.get("_id") is not None else None
+                    )
+            except Exception as e:
+                logger.warning(f"读取验证任务报告引用失败 task_id={task_id} analysis_task_id={analysis_task_id}: {e}")
+            if not report_id:
+                report_id = result.get("analysis_id")
+
+            decision = extract_decision(result)
+            data_cutoff = result.get("data_cutoff") or doc["as_of_date"]
+            update = {
+                "status": "analyzed",
+                "report_id": report_id,
+                "decision": decision,
+                "data_cutoff": data_cutoff,
+                "error": None,
+                "updated_at": now_tz(),
+            }
+            await coll.update_one({"task_id": task_id}, {"$set": update})
+            doc.update(update)
+
+            # 同步写一条 decision_settlements(channel=backtest) 记录供记分卡复用
+            if decision.get("signal"):
+                try:
+                    await self.settlement.register_backtest(
+                        task_id=task_id,
+                        user_id=doc["user_id"],
+                        symbol=doc["symbol"],
+                        stock_name=None,
+                        market=doc["market"],
+                        decision_date=doc["as_of_date"],
+                        signal=decision["signal"],
+                        stated_confidence=decision.get("confidence"),
+                        key_prices=decision.get("key_indicators") or {},
+                        horizon_days=doc.get("horizon_days") or DEFAULT_HORIZON_DAYS,
+                        board=infer_board(doc["symbol"]) if doc["market"] == "CN" else None,
+                        decision_summary=decision.get("summary") or "",
+                        signal_source=decision.get("signal_source") or "verification",
+                        outcome=None,
+                    )
+                except Exception as e:
+                    logger.warning(f"验证任务回测结算登记失败(忽略) task_id={task_id}: {e}")
+            return self._to_out(doc).model_dump()
+        except Exception as e:
+            logger.error(
+                f"验证任务隔离分析失败 task_id={task_id} analysis_task_id={analysis_task_id}: {e}",
+                exc_info=True,
+            )
+            if analysis_task_id:
+                await self._sync_analysis_task(analysis_svc, analysis_task_id, "failed", str(e))
+            update = {"status": "failed", "error": str(e)[:500], "updated_at": now_tz()}
+            await coll.update_one({"task_id": task_id}, {"$set": update})
+            doc.update(update)
+            return self._to_out(doc).model_dump()
+
+    # ── 查询 ──────────────────────────────────────────────────────────
+
+    async def get_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
+        doc = await self._load_task(task_id, owner_id)
+        return self._to_out(doc).model_dump()
+
+    async def list_tasks(
+        self,
+        *,
+        status: Optional[str] = None,
+        symbol: Optional[str] = None,
+        market: Optional[str] = None,
+        horizon: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        user_id: Optional[str] = None,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> VerificationTaskListOut:
+        query: Dict[str, Any] = {}
+        if status:
+            if status not in _VALID_STATUS:
+                raise VerificationValidationError(f"status 非法: {status!r}（允许 {'/'.join(_VALID_STATUS)}）")
+            query["status"] = status
+        if symbol:
+            query["symbol"] = symbol.strip()
+        if market:
+            if market not in _VALID_MARKETS:
+                raise VerificationValidationError(f"market 非法: {market!r}")
+            query["market"] = market
+        if horizon:
+            if horizon not in _VALID_HORIZONS:
+                raise VerificationValidationError(f"horizon 非法: {horizon!r}")
+            query["horizon"] = horizon
+        if user_id:
+            query["user_id"] = str(user_id)
+        start = _validate_date_str(start_date, "start_date")
+        end = _validate_date_str(end_date, "end_date")
+        if start or end:
+            dr: Dict[str, str] = {}
+            if start:
+                dr["$gte"] = start
+            if end:
+                dr["$lte"] = end
+            query["as_of_date"] = dr
+        page = max(1, int(page))
+        page_size = min(100, max(1, int(page_size)))
+
+        await self._ensure_indexes()
+        coll = self._coll()
+        total = await coll.count_documents(query)
+        cursor = (
+            coll.find(query, {"_id": 0})
+            .sort([("created_at", -1), ("task_id", 1)])
+            .skip((page - 1) * page_size)
+            .limit(page_size)
+        )
+        docs = await cursor.to_list(length=page_size)
+        items = [self._to_out(d) for d in docs]
+        return VerificationTaskListOut(items=items, total=total, page=page, page_size=page_size)
+
+    # ── 对照与初步评分 ────────────────────────────────────────────────
+
+    async def _load_window_quotes(
+        self, market: str, symbol: str, entry_date: str, exit_date: str, task_id: str
+    ) -> List[Dict[str, Any]]:
+        try:
+            rows = await read_daily_quotes_adjusted(
+                market, symbol, start_date=entry_date, end_date=exit_date
+            )
+        except Exception as e:
+            logger.warning(
+                f"读取持有期行情失败(区间/回撤降级 None) task_id={task_id} {market}/{symbol} "
+                f"{entry_date}~{exit_date}: {e}"
+            )
+            return []
+        return [
+            r
+            for r in (rows or [])
+            if entry_date <= str(r.get("trade_date") or "")[:10] <= exit_date
+        ]
+
+    async def _collect_events(
+        self, market: str, symbol: str, start_date: str, end_date: str
+    ) -> List[Dict[str, Any]]:
+        """区间内事件摘要：公司行为（除权除息）与新闻/公告，仅经 DataInterface 标准库读取。"""
+        events: List[Dict[str, Any]] = []
+        di = DataInterface.get_instance()
+        try:
+            resp = await di.read(
+                market, "corporate_actions", symbol, start_date=start_date, end_date=end_date
+            )
+            for r in (resp or {}).get("data") or []:
+                day = str(r.get("ex_date") or r.get("announce_date") or "")[:10]
+                if not day or not (start_date <= day <= end_date):
+                    continue
+                events.append(
+                    {
+                        "type": "corporate_action",
+                        "date": day,
+                        "action_type": r.get("action_type"),
+                        "title": f"除权除息：{r.get('action_type') or '公司行为'}",
+                        "detail": {
+                            k: r.get(k)
+                            for k in (
+                                "action_type",
+                                "amount",
+                                "currency",
+                                "ratio_from",
+                                "ratio_to",
+                                "rights_price",
+                                "announce_date",
+                                "ex_date",
+                            )
+                            if r.get(k) is not None
+                        },
+                        "source_domain": "corporate_actions",
+                    }
+                )
+        except Exception as e:
+            logger.debug(f"读取公司行为事件失败(跳过) {market}/{symbol}: {e}")
+
+        try:
+            resp = await di.read(
+                market, "news", symbol, start_date=start_date, end_date=end_date, as_of=end_date
+            )
+            for r in (resp or {}).get("data") or []:
+                day = str(r.get("publish_time") or "")[:10]
+                if not day or not (start_date <= day <= end_date):
+                    continue
+                is_announcement = str(r.get("type") or "").lower() in ("announcement", "公告")
+                events.append(
+                    {
+                        "type": "announcement" if is_announcement else "news",
+                        "date": day,
+                        "publish_time": r.get("publish_time"),
+                        "title": r.get("title") or "",
+                        "summary": str(r.get("summary") or r.get("content") or "")[:200],
+                        "source": r.get("source"),
+                        "source_domain": "news",
+                    }
+                )
+        except Exception as e:
+            logger.debug(f"读取新闻事件失败(跳过) {market}/{symbol}: {e}")
+
+        events.sort(key=lambda e: (str(e.get("date") or ""), str(e.get("publish_time") or "")))
+        return events[:_EVENT_LIMIT]
+
+    async def score_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
+        """到期后对照真实结果与区间事件并做初步评分；未到期不结算。"""
+        doc = await self._load_task(task_id, owner_id)
+        status = doc.get("status")
+        if status not in ("analyzed", "scored", "reviewed"):
+            raise VerificationStateError(
+                f"验证任务 {task_id} 当前状态为 {status}，需先完成隔离分析（analyzed）后才能评分"
+            )
+
+        market = doc["market"]
+        symbol = doc["symbol"]
+        as_of_date = doc["as_of_date"]
+        horizon_days = doc.get("horizon_days") or horizon_days_of(doc.get("horizon")) or DEFAULT_HORIZON_DAYS
+        decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+        signal = normalize_signal(decision.get("signal")) or "Hold"
+        board = infer_board(symbol) if market == "CN" else None
+
+        settlement = self.settlement
+        evaluation = await settlement.evaluate_outcome(
+            market=market,
+            symbol=symbol,
+            decision_date=as_of_date,
+            signal=signal,
+            horizon_days=horizon_days,
+            board=board,
+        )
+        eval_status = evaluation.get("status")
+        if eval_status == "pending":
+            days_remaining = await settlement.days_remaining(market, as_of_date, horizon_days)
+            out = self._to_out(doc)
+            return {
+                "task_id": task_id,
+                "task_status": out.status,
+                "scored": False,
+                "reason": "not_due",
+                "days_remaining": days_remaining,
+                "task": out.model_dump(),
+            }
+
+        params = doc.get("parameters") if isinstance(doc.get("parameters"), dict) else {}
+        range_mode = params.get("range_mode") or "target_based"
+        band_pct = float(params.get("return_band_pct") or 5.0)
+        confidence = to_confidence(decision.get("confidence"))
+
+        if eval_status == "unfillable":
+            outcome: Dict[str, Any] = {
+                "settlement_status": "unfillable",
+                "entry_date": evaluation.get("entry_date"),
+                "entry_price": evaluation.get("entry_price"),
+                "failure_reason": evaluation.get("failure_reason"),
+                "events": [],
+            }
+            prelim: Dict[str, Any] = {
+                "direction_hit": None,
+                "direction_hit_vs_benchmark": None,
+                "range_hit": None,
+                "confidence_calibrated": None,
+                "confidence": confidence,
+                "range_mode": range_mode,
+                "range_band_pct": band_pct,
+            }
+        else:
+            entry_date = evaluation["entry_date"]
+            exit_date = evaluation["exit_date"]
+            rows = await self._load_window_quotes(market, symbol, entry_date, exit_date, task_id)
+            max_dd = _compute_max_drawdown_pct(rows, entry_date)
+            range_hit = _compute_range_hit(
+                signal, decision, range_mode, band_pct, evaluation.get("return_pct"), rows
+            )
+            direction_hit = evaluation.get("direction_hit")
+            bench_hit = evaluation.get("direction_hit_vs_benchmark")
+            events = await self._collect_events(market, symbol, as_of_date, exit_date)
+            outcome = {
+                "settlement_status": "settled",
+                "entry_date": entry_date,
+                "entry_price": evaluation.get("entry_price"),
+                "exit_date": exit_date,
+                "exit_price": evaluation.get("exit_price"),
+                "return_pct": evaluation.get("return_pct"),
+                "benchmark_symbol": evaluation.get("benchmark_symbol"),
+                "bench_entry": evaluation.get("bench_entry"),
+                "bench_exit": evaluation.get("bench_exit"),
+                "benchmark_return_pct": evaluation.get("benchmark_return_pct"),
+                "alpha_pct": evaluation.get("alpha_pct"),
+                "max_drawdown_pct": max_dd,
+                "actual_direction": evaluation.get("actual_direction"),
+                "events": events,
+            }
+            calibrated = None
+            if confidence is not None and direction_hit is not None:
+                calibrated = (confidence >= 50) == bool(direction_hit)
+            prelim = {
+                "direction_hit": direction_hit,
+                "direction_hit_vs_benchmark": bench_hit,
+                "range_hit": range_hit,
+                "confidence_calibrated": calibrated,
+                "confidence": confidence,
+                "range_mode": range_mode,
+                "range_band_pct": band_pct,
+            }
+
+        new_status = "reviewed" if status == "reviewed" else "scored"
+        update = {
+            "status": new_status,
+            "outcome": outcome,
+            "prelim_score": prelim,
+            "error": None,
+            "updated_at": now_tz(),
+        }
+        await self._coll().update_one({"task_id": task_id}, {"$set": update})
+        doc.update(update)
+
+        if decision.get("signal"):
+            try:
+                await settlement.register_backtest(
+                    task_id=task_id,
+                    user_id=doc["user_id"],
+                    symbol=symbol,
+                    stock_name=None,
+                    market=market,
+                    decision_date=as_of_date,
+                    signal=decision.get("signal") or signal,
+                    stated_confidence=confidence,
+                    key_prices=decision.get("key_indicators") or {},
+                    horizon_days=horizon_days,
+                    board=board,
+                    decision_summary=decision.get("summary") or "",
+                    signal_source=decision.get("signal_source") or "verification",
+                    outcome=evaluation,
+                )
+            except Exception as e:
+                logger.warning(f"验证任务回测结算同步失败(忽略) task_id={task_id}: {e}")
+
+        return {
+            "task_id": task_id,
+            "task_status": new_status,
+            "scored": True,
+            "reason": None,
+            "days_remaining": None,
+            "task": self._to_out(doc).model_dump(),
+        }
+
+    # ── 人工审核 ──────────────────────────────────────────────────────
+
+    async def review_task(
+        self,
+        task_id: str,
+        review: Any,
+        reviewer: str = "",
+        owner_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """提交/更新人工审核（verdict 枚举校验 + review_status 流转 pending/reviewed）。"""
+        doc = await self._load_task(task_id, owner_id)
+        if isinstance(review, ReviewRequest):
+            req = review
+        elif isinstance(review, dict):
+            try:
+                req = ReviewRequest.model_validate(review)
+            except ValidationError as e:
+                raise VerificationValidationError(f"验证任务 {task_id} 审核参数非法: {e}") from e
+        else:
+            raise VerificationValidationError(
+                f"验证任务 {task_id} 审核参数非法: 期望 ReviewRequest/dict，收到 {type(review).__name__}"
+            )
+
+        status = doc.get("status")
+        if status not in ("scored", "reviewed"):
+            raise VerificationStateError(
+                f"验证任务 {task_id} 当前状态为 {status}，需先完成初步评分（scored）后才能审核"
+            )
+
+        now_iso = now_tz().isoformat()
+        review_doc: Dict[str, Any] = {
+            "verdict": req.verdict,
+            "reason": req.reason,
+            "controllable_factors": list(req.controllable_factors),
+            "uncontrollable_factors": list(req.uncontrollable_factors),
+            "review_status": req.review_status,
+            "reviewer": reviewer or None,
+            "reviewed_at": now_iso if req.review_status == "reviewed" else None,
+        }
+        new_status = "reviewed" if req.review_status == "reviewed" else "scored"
+        await self._coll().update_one(
+            {"task_id": task_id},
+            {"$set": {"review": review_doc, "status": new_status, "updated_at": now_tz()}},
+        )
+        doc["review"] = review_doc
+        doc["status"] = new_status
+        return self._to_out(doc).model_dump()
+
+    async def confirm_review(
+        self, task_id: str, reviewer: str = "", owner_id: Optional[str] = None
+    ) -> Dict[str, Any]:
+        """二次确认复核：把已提交审核置为 reviewed。"""
+        doc = await self._load_task(task_id, owner_id)
+        review = doc.get("review") if isinstance(doc.get("review"), dict) else {}
+        if not review.get("verdict"):
+            raise VerificationStateError(f"验证任务 {task_id} 尚未提交审核内容，无法复核确认")
+        status = doc.get("status")
+        if status not in ("scored", "reviewed"):
+            raise VerificationStateError(
+                f"验证任务 {task_id} 当前状态为 {status}，无法复核确认"
+            )
+        review_doc = {
+            **review,
+            "review_status": "reviewed",
+            "reviewer": review.get("reviewer") or reviewer or None,
+            "reviewed_at": now_tz().isoformat(),
+        }
+        await self._coll().update_one(
+            {"task_id": task_id},
+            {"$set": {"review": review_doc, "status": "reviewed", "updated_at": now_tz()}},
+        )
+        doc["review"] = review_doc
+        doc["status"] = "reviewed"
+        return self._to_out(doc).model_dump()
+
+    # ── 统计聚合 ──────────────────────────────────────────────────────
+
+    @staticmethod
+    def _decision_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+        d = doc.get("decision")
+        return d if isinstance(d, dict) else {}
+
+    @staticmethod
+    def _prelim_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+        p = doc.get("prelim_score")
+        return p if isinstance(p, dict) else {}
+
+    @staticmethod
+    def _outcome_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+        o = doc.get("outcome")
+        return o if isinstance(o, dict) else {}
+
+    @staticmethod
+    def _review_of(doc: Dict[str, Any]) -> Dict[str, Any]:
+        r = doc.get("review")
+        return r if isinstance(r, dict) else {}
+
+    @staticmethod
+    def _hit_samples(docs: List[Dict[str, Any]], flag: str) -> List[Tuple[Dict[str, Any], bool]]:
+        out: List[Tuple[Dict[str, Any], bool]] = []
+        for d in docs:
+            sig = VerificationService._decision_of(d).get("signal")
+            val = VerificationService._prelim_of(d).get(flag)
+            if sig in ("Buy", "Sell") and val is not None:
+                out.append((d, bool(val)))
+        return out
+
+    @staticmethod
+    def _confidence_of(doc: Dict[str, Any]) -> Optional[float]:
+        prelim = VerificationService._prelim_of(doc)
+        conf = to_confidence(prelim.get("confidence"))
+        if conf is None:
+            conf = to_confidence(VerificationService._decision_of(doc).get("confidence"))
+        return conf
+
+    def _group_dim_stats(self, docs: List[Dict[str, Any]]) -> Dict[str, Any]:
+        settled = [
+            d
+            for d in docs
+            if d.get("status") in ("scored", "reviewed")
+            and self._outcome_of(d).get("settlement_status") == "settled"
+        ]
+        hit_samples = self._hit_samples(settled, "direction_hit")
+        hits = sum(1 for _, h in hit_samples if h)
+        range_samples = self._hit_samples(settled, "range_hit")
+        range_hits = sum(1 for _, h in range_samples if h)
+        returns = [
+            float(self._outcome_of(d)["return_pct"])
+            for d in settled
+            if isinstance(self._outcome_of(d).get("return_pct"), (int, float))
+        ]
+        return {
+            "total": len(docs),
+            "settled": len(settled),
+            "hit_n": len(hit_samples),
+            "hits": hits,
+            "hit_rate": round(hits / len(hit_samples), 4) if hit_samples else None,
+            "hit_ci": wilson_ci(hits, len(hit_samples)),
+            "range_n": len(range_samples),
+            "range_hit_rate": round(range_hits / len(range_samples), 4) if range_samples else None,
+            "avg_return_pct": round(sum(returns) / len(returns), 2) if returns else None,
+        }
+
+    async def get_statistics(
+        self,
+        *,
+        horizon: Optional[str] = None,
+        market: Optional[str] = None,
+        start_date: Optional[str] = None,
+        end_date: Optional[str] = None,
+        symbol: Optional[str] = None,
+        user_id: Optional[str] = None,
+    ) -> VerificationStatisticsOut:
+        """按 horizon / 市场 / 日期范围聚合统计（校验置信度校准 / Brier / ECE）。"""
+        query: Dict[str, Any] = {}
+        filters_used: Dict[str, Any] = {}
+        if horizon:
+            if horizon not in _VALID_HORIZONS:
+                raise VerificationValidationError(f"horizon 非法: {horizon!r}")
+            query["horizon"] = horizon
+            filters_used["horizon"] = horizon
+        if market:
+            if market not in _VALID_MARKETS:
+                raise VerificationValidationError(f"market 非法: {market!r}")
+            query["market"] = market
+            filters_used["market"] = market
+        if symbol:
+            query["symbol"] = symbol.strip()
+            filters_used["symbol"] = symbol.strip()
+        if user_id:
+            query["user_id"] = str(user_id)
+        start = _validate_date_str(start_date, "start_date")
+        end = _validate_date_str(end_date, "end_date")
+        if start or end:
+            dr: Dict[str, str] = {}
+            if start:
+                dr["$gte"] = start
+            if end:
+                dr["$lte"] = end
+            query["as_of_date"] = dr
+            filters_used["start_date"] = start or None
+            filters_used["end_date"] = end or None
+
+        projection = {
+            "_id": 0,
+            "task_id": 1,
+            "status": 1,
+            "market": 1,
+            "horizon": 1,
+            "symbol": 1,
+            "as_of_date": 1,
+            "decision": 1,
+            "outcome": 1,
+            "prelim_score": 1,
+            "review": 1,
+        }
+        docs = await self._coll().find(query, projection).to_list(length=None)
+
+        scored_status = ("scored", "reviewed")
+        settled = [
+            d
+            for d in docs
+            if d.get("status") in scored_status
+            and self._outcome_of(d).get("settlement_status") == "settled"
+        ]
+        unfillable = [
+            d
+            for d in docs
+            if d.get("status") in scored_status
+            and self._outcome_of(d).get("settlement_status") == "unfillable"
+        ]
+        not_due = [d for d in docs if d.get("status") == "analyzed"]
+        pending = [d for d in docs if d.get("status") in ("pending", "running")]
+        failed = [d for d in docs if d.get("status") == "failed"]
+        reviewed_docs = [
+            d
+            for d in docs
+            if self._review_of(d).get("review_status") == "reviewed" or d.get("status") == "reviewed"
+        ]
+        hold_count = sum(1 for d in settled if self._decision_of(d).get("signal") == "Hold")
+
+        hit_samples = self._hit_samples(settled, "direction_hit")
+        hit_n = len(hit_samples)
+        hits = sum(1 for _, h in hit_samples if h)
+        hit_rate = round(hits / hit_n, 4) if hit_n else None
+
+        bench_samples = self._hit_samples(settled, "direction_hit_vs_benchmark")
+        bench_n = len(bench_samples)
+        bench_hits = sum(1 for _, h in bench_samples if h)
+        range_samples = self._hit_samples(settled, "range_hit")
+        range_n = len(range_samples)
+        range_hits = sum(1 for _, h in range_samples if h)
+
+        returns = [
+            float(self._outcome_of(d)["return_pct"])
+            for d in settled
+            if isinstance(self._outcome_of(d).get("return_pct"), (int, float))
+        ]
+        alphas = [
+            float(self._outcome_of(d)["alpha_pct"])
+            for d in settled
+            if isinstance(self._outcome_of(d).get("alpha_pct"), (int, float))
+        ]
+
+        # 置信度校准（仅非 Hold、已结算、置信度与 direction_hit 均可用）
+        calib_samples: List[Tuple[float, int]] = []
+        for d, hit in hit_samples:
+            conf = self._confidence_of(d)
+            if conf is not None:
+                calib_samples.append((conf, 1 if hit else 0))
+        bucket_acc: Dict[str, Dict[str, float]] = {
+            b: {"n": 0.0, "hits": 0.0, "conf_sum": 0.0} for b in _CALIBRATION_BUCKETS
+        }
+        for conf, y in calib_samples:
+            acc = bucket_acc[_bucket_of(conf)]
+            acc["n"] += 1
+            acc["hits"] += y
+            acc["conf_sum"] += conf
+        calibration = []
+        for b in _CALIBRATION_BUCKETS:
+            acc = bucket_acc[b]
+            n = int(acc["n"])
+            calibration.append(
+                CalibrationBucketOut(
+                    bucket=b,
+                    count=n,
+                    avg_confidence=round(acc["conf_sum"] / n, 1) if n else None,
+                    hit_rate=round(acc["hits"] / n, 4) if n else None,
+                    avg_probability=round(acc["conf_sum"] / n / 100, 4) if n else None,
+                )
+            )
+        calib_n = len(calib_samples)
+        brier_score = None
+        ece = None
+        if calib_n:
+            brier_score = round(
+                sum((conf / 100.0 - y) ** 2 for conf, y in calib_samples) / calib_n, 4
+            )
+            ece_val = 0.0
+            for b in _CALIBRATION_BUCKETS:
+                acc = bucket_acc[b]
+                n = int(acc["n"])
+                if not n:
+                    continue
+                ece_val += (n / calib_n) * abs(acc["conf_sum"] / n / 100.0 - acc["hits"] / n)
+            ece = round(ece_val, 4)
+
+        # 按期限 / 市场分组
+        by_horizon_groups: Dict[str, List[Dict[str, Any]]] = {}
+        by_market_groups: Dict[str, List[Dict[str, Any]]] = {}
+        for d in docs:
+            hz = d.get("horizon") or "unknown"
+            mk = d.get("market") or "unknown"
+            by_horizon_groups.setdefault(hz, []).append(d)
+            by_market_groups.setdefault(mk, []).append(d)
+        by_horizon = []
+        for hz, group in sorted(
+            by_horizon_groups.items(), key=lambda kv: (_HORIZON_ORDER.get(kv[0], 99), kv[0])
+        ):
+            g = self._group_dim_stats(group)
+            by_horizon.append(
+                HorizonVerificationStatOut(
+                    horizon=hz,
+                    total=g["total"],
+                    settled=g["settled"],
+                    hit_n=g["hit_n"],
+                    hit_rate=g["hit_rate"],
+                    hit_ci=g["hit_ci"],
+                    range_n=g["range_n"],
+                    range_hit_rate=g["range_hit_rate"],
+                    avg_return_pct=g["avg_return_pct"],
+                )
+            )
+        by_market = []
+        for mk, group in sorted(
+            by_market_groups.items(), key=lambda kv: (_MARKET_ORDER.get(kv[0], 99), kv[0])
+        ):
+            g = self._group_dim_stats(group)
+            by_market.append(
+                MarketVerificationStatOut(
+                    market=mk,
+                    total=g["total"],
+                    settled=g["settled"],
+                    hit_n=g["hit_n"],
+                    hit_rate=g["hit_rate"],
+                    range_n=g["range_n"],
+                    range_hit_rate=g["range_hit_rate"],
+                )
+            )
+
+        # 按审核判定分组
+        verdict_groups: Dict[str, List[Dict[str, Any]]] = {v: [] for v in _VALID_VERDICTS}
+        for d in docs:
+            verdict = self._review_of(d).get("verdict")
+            if verdict in verdict_groups:
+                verdict_groups[verdict].append(d)
+        reviewed_total = sum(len(g) for g in verdict_groups.values())
+        by_verdict = []
+        for v in _VALID_VERDICTS:
+            group = verdict_groups[v]
+            g_settled = [
+                d
+                for d in group
+                if d.get("status") in scored_status
+                and self._outcome_of(d).get("settlement_status") == "settled"
+            ]
+            hs = self._hit_samples(g_settled, "direction_hit")
+            h_hits = sum(1 for _, h in hs if h)
+            by_verdict.append(
+                VerdictStatOut(
+                    verdict=v,
+                    count=len(group),
+                    ratio=round(len(group) / reviewed_total, 4) if reviewed_total else None,
+                    hit_n=len(hs),
+                    hit_rate=round(h_hits / len(hs), 4) if hs else None,
+                )
+            )
+
+        return VerificationStatisticsOut(
+            filters=filters_used,
+            total=len(docs),
+            settled_count=len(settled),
+            not_due_count=len(not_due),
+            pending_count=len(pending),
+            unfillable_count=len(unfillable),
+            failed_count=len(failed),
+            hold_count=hold_count,
+            reviewed_count=len(reviewed_docs),
+            hit_n=hit_n,
+            hit_rate=hit_rate,
+            hit_ci=wilson_ci(hits, hit_n),
+            benchmark_hit_n=bench_n,
+            benchmark_hit_rate=round(bench_hits / bench_n, 4) if bench_n else None,
+            range_n=range_n,
+            range_hit_rate=round(range_hits / range_n, 4) if range_n else None,
+            avg_return_pct=round(sum(returns) / len(returns), 2) if returns else None,
+            median_return_pct=round(statistics.median(returns), 2) if returns else None,
+            avg_alpha_pct=round(sum(alphas) / len(alphas), 2) if alphas else None,
+            alpha_n=len(alphas),
+            calibration=calibration,
+            brier_score=brier_score,
+            ece=ece,
+            calibration_n=calib_n,
+            by_horizon=by_horizon,
+            by_market=by_market,
+            by_verdict=by_verdict,
+        )
+
+    # ── 导出 ──────────────────────────────────────────────────────────
+
+    @staticmethod
+    def _fmt_val(v: Any) -> str:
+        if v is None:
+            return "—"
+        if isinstance(v, bool):
+            return "是" if v else "否"
+        return str(v)
+
+    @staticmethod
+    def _flatten_task(out: VerificationTaskOut) -> Dict[str, Any]:
+        dec = out.decision or DecisionOut()
+        outcome = out.outcome or OutcomeOut()
+        prelim = out.prelim_score or PrelimScoreOut()
+        review = out.review or ReviewOut()
+        return {
+            "task_id": out.task_id,
+            "user_id": out.user_id,
+            "symbol": out.symbol,
+            "market": out.market,
+            "as_of_date": out.as_of_date,
+            "horizon": out.horizon,
+            "horizon_days": out.horizon_days,
+            "status": out.status,
+            "analysis_task_id": out.analysis_task_id,
+            "report_id": out.report_id,
+            "data_cutoff": out.data_cutoff,
+            "signal": dec.signal,
+            "confidence": dec.confidence,
+            "target_price": dec.target_price,
+            "stop_loss": dec.stop_loss,
+            "summary": dec.summary,
+            "settlement_status": outcome.settlement_status,
+            "entry_date": outcome.entry_date,
+            "entry_price": outcome.entry_price,
+            "exit_date": outcome.exit_date,
+            "exit_price": outcome.exit_price,
+            "return_pct": outcome.return_pct,
+            "benchmark_symbol": outcome.benchmark_symbol,
+            "benchmark_return_pct": outcome.benchmark_return_pct,
+            "alpha_pct": outcome.alpha_pct,
+            "max_drawdown_pct": outcome.max_drawdown_pct,
+            "actual_direction": outcome.actual_direction,
+            "direction_hit": prelim.direction_hit,
+            "direction_hit_vs_benchmark": prelim.direction_hit_vs_benchmark,
+            "range_hit": prelim.range_hit,
+            "confidence_calibrated": prelim.confidence_calibrated,
+            "verdict": review.verdict,
+            "review_status": review.review_status,
+            "reviewer": review.reviewer,
+            "reviewed_at": review.reviewed_at,
+            "review_reason": review.reason,
+            "controllable_factors": ",".join(review.controllable_factors),
+            "uncontrollable_factors": ",".join(review.uncontrollable_factors),
+            "events_count": len(outcome.events),
+            "created_at": out.created_at.isoformat() if out.created_at else None,
+            "updated_at": out.updated_at.isoformat() if out.updated_at else None,
+        }
+
+    def _render_markdown(self, out: VerificationTaskOut) -> str:
+        dec = out.decision or DecisionOut()
+        outcome = out.outcome or OutcomeOut()
+        prelim = out.prelim_score or PrelimScoreOut()
+        review = out.review or ReviewOut()
+        lines: List[str] = [
+            f"# 预测验证任务 {out.task_id}",
+            "",
+            "## 基本信息",
+            f"- 标的：{out.symbol}（{out.market}）",
+            f"- 历史分析截止日：{out.as_of_date}",
+            f"- 投资期限：{out.horizon}（{out.horizon_days} 个交易日）",
+            f"- 状态：{out.status}",
+            f"- 分析任务：{self._fmt_val(out.analysis_task_id)}",
+            f"- 报告引用：{self._fmt_val(out.report_id)}",
+            f"- 数据截止：{self._fmt_val(out.data_cutoff)}",
+            f"- 通道：{out.channel}",
+            "",
+            "## 当时视角结论",
+            f"- 信号：{self._fmt_val(dec.signal)}",
+            f"- 置信度：{self._fmt_val(dec.confidence)}",
+            f"- 目标价：{self._fmt_val(dec.target_price)}",
+            f"- 止损价：{self._fmt_val(dec.stop_loss)}",
+            f"- 摘要：{self._fmt_val(dec.summary)}",
+            "",
+            "## 真实结果对照",
+            f"- 结算状态：{self._fmt_val(outcome.settlement_status)}",
+            f"- 入场：{self._fmt_val(outcome.entry_date)} @ {self._fmt_val(outcome.entry_price)}",
+            f"- 出场：{self._fmt_val(outcome.exit_date)} @ {self._fmt_val(outcome.exit_price)}",
+            f"- 持有期收益：{self._fmt_val(outcome.return_pct)}%",
+            f"- 基准（{self._fmt_val(outcome.benchmark_symbol)}）收益：{self._fmt_val(outcome.benchmark_return_pct)}%",
+            f"- 超额收益 alpha：{self._fmt_val(outcome.alpha_pct)}%",
+            f"- 最大回撤：{self._fmt_val(outcome.max_drawdown_pct)}%",
+            f"- 实际方向：{self._fmt_val(outcome.actual_direction)}",
+        ]
+        if outcome.failure_reason:
+            lines.append(f"- 不可成交原因：{outcome.failure_reason}")
+        lines.extend(["", "## 区间事件"])
+        if outcome.events:
+            for ev in outcome.events:
+                lines.append(
+                    f"- {self._fmt_val(ev.get('date'))} [{self._fmt_val(ev.get('type'))}] "
+                    f"{self._fmt_val(ev.get('title'))}"
+                )
+        else:
+            lines.append("- 无")
+        lines.extend(
+            [
+                "",
+                "## 初步评分",
+                f"- 方向命中：{self._fmt_val(prelim.direction_hit)}",
+                f"- 超额方向命中：{self._fmt_val(prelim.direction_hit_vs_benchmark)}",
+                f"- 区间命中（{self._fmt_val(prelim.range_mode)}）：{self._fmt_val(prelim.range_hit)}",
+                f"- 置信度校准：{self._fmt_val(prelim.confidence_calibrated)}",
+                "",
+                "## 人工审核",
+                f"- 判定：{self._fmt_val(review.verdict)}",
+                f"- 审核状态：{self._fmt_val(review.review_status)}",
+                f"- 审核人：{self._fmt_val(review.reviewer)}",
+                f"- 审核时间：{self._fmt_val(review.reviewed_at)}",
+                f"- 理由：{self._fmt_val(review.reason or None)}",
+                "- 可控因素："
+                + (
+                    "、".join(
+                        CONTROLLABLE_FACTOR_LABELS.get(f, f) for f in review.controllable_factors
+                    )
+                    or "—"
+                ),
+                f"- 不可控因素：{('、'.join(review.uncontrollable_factors)) or '—'}",
+                "",
+            ]
+        )
+        return "\n".join(lines)
+
+    def _render_csv(self, out: VerificationTaskOut) -> str:
+        row = self._flatten_task(out)
+        buf = io.StringIO(newline="")
+        writer = csv.DictWriter(buf, fieldnames=list(row.keys()), lineterminator="\n")
+        writer.writeheader()
+        writer.writerow({k: ("" if v is None else v) for k, v in row.items()})
+        return buf.getvalue()
+
+    async def export_task(
+        self, task_id: str, fmt: str = "md", owner_id: Optional[str] = None
+    ) -> Tuple[str, str]:
+        """导出验证任务（md/csv/json），返回 (内容字符串, content-type)。"""
+        doc = await self._load_task(task_id, owner_id)
+        out = self._to_out(doc)
+        fmt_norm = str(fmt or "md").strip().lower()
+        if fmt_norm not in _EXPORT_MEDIA_TYPES:
+            raise VerificationValidationError(
+                f"不支持的导出格式 {fmt!r}（验证任务 {task_id} 支持 md/csv/json）"
+            )
+        if fmt_norm == "md":
+            content = self._render_markdown(out)
+        elif fmt_norm == "csv":
+            content = self._render_csv(out)
+        else:
+            content = json.dumps(out.model_dump(), ensure_ascii=False, indent=2)
+        return content, _EXPORT_MEDIA_TYPES[fmt_norm]
+
+
+_verification_service: Optional[VerificationService] = None
+
+
+def get_verification_service() -> VerificationService:
+    global _verification_service
+    if _verification_service is None:
+        _verification_service = VerificationService()
+    return _verification_service
