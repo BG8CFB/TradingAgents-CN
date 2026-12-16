@@ -85,5 +85,5 @@
 | 统一排除规则与 data_status | `app/models/screening_dsl.py`（规则纯函数）、`app/services/screening/status_service.py`、`routers/screening.py` | 已落地（DSL 后端提交） |
 | 结果存储/导出 | `app/services/screening/run_service.py`、`app/data/storage/mongo/repositories/screening_runs_repo.py`、`routers/screening.py`（/runs、/runs/{id}/export、/daily/export） | 已落地（DSL 后端提交） |
 | 自定义策略模板 | `app/services/screening/strategy_service.py`、`app/data/storage/mongo/repositories/screening_strategy_templates_repo.py`、`config/screening/strategies.yaml` | 已落地（DSL 后端提交） |
-| 前端条件构造器/排序/导出 | `frontend/src/views/Screening/*` | TODO |
+| 前端条件构造器/排序/导出 | `frontend/src/components/Screening/*`（ConditionBuilder/ConditionLeafRow/ScreeningResultMeta/RunHistory）、`frontend/src/constants/screening.ts`、`frontend/src/api/screening.ts`、`views/Screening/{index,StrategyTab,DailyTab}.vue` | 已落地（type-check/lint/build 通过；浏览器走查 0 控制台错误） |
 | 策略说明文档 | `docs/design/07-screening-strategies.md`（6 策略含义/适用场景/风险/依赖 + 权重 + 自定义策略说明） | 已落地 |

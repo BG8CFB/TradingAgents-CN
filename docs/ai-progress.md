@@ -63,7 +63,7 @@
 | 方向四/五 | 学习闭环端到端验收 | 验证→结算→审核→复盘→promote→审核→检索注入→在线结算→get_eval→as_of 防泄漏 | impl-learning-loop-demo | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 指挥官复跑 40 passed（含知识/验证回归），ruff 通过 | DONE | 见 git log |
 | 方向一 | 数据更正审计 | data_revisions 字段级留痕 + 仓储接入 + 配置开关 | 指挥官 | `revisions.py`、`base.py`、`update_strategy.*`、测试 | 15 passed，ruff 通过 | DONE | 5ef62cda |
 | 方向七 | 选股筛选引擎增强 | 嵌套条件 DSL、排序分页、排除规则、字段元数据、结果存储导出、自定义策略 | impl-screening | models/screening_dsl.py、screening_query.py、services/screening/*、routers/screening.py、strategies.yaml + 测试 | 复核 91 passed（含 lint），ruff/lint-imports 通过 | DONE | c5c1ab75 |
-| 方向七 | 筛选前端增强 | 嵌套条件构造器、排序分页、排除/新鲜度/解释展示、导出、运行历史、自定义策略、策略说明 | impl-screening-ui | frontend/src/views/Screening/*、api/screening.ts | 待验收 | WIP | - |
+| 方向七 | 筛选前端增强 | 嵌套条件构造器、排序分页、排除/新鲜度/解释展示、导出、运行历史、自定义策略、策略说明 | impl-screening-ui | components/Screening/*、constants/screening.ts、api/screening.ts、views/Screening/* | 指挥官复核 type-check/lint 通过；无头 Chromium 页面 200、0 控制台错误 | DONE | 见 git log |
 | 方向七 | 策略说明文档 | 6 策略含义/场景/风险/依赖/权重/自定义策略 | 指挥官 | docs/design/07-screening-strategies.md | 已写入 | DONE | 见 git log |
 | 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | 16 扩展用例通过、核心回归 116 passed、ruff/lint-imports 通过；golden 指挥官重跑中 | DONE | cae2f8d5 |
 | 方向六 | 工作流管理增强 | 版本历史/回滚/克隆/启停/试运行/运行记录 + 前端 API 客户端 | impl-workflow-mgmt | spec.py/store.py/seeder.py、routers/workflows.py、workflow_run_service.py、api/workflows.ts、测试 | 复核 70 passed（workflows_api + store），ruff/前端通过 | DONE | 70e4847c |

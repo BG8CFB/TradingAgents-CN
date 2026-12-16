@@ -1,16 +1,26 @@
 <template>
   <div class="strategy-tab">
-    <!-- 策略选择 -->
+    <!-- 内置策略模板 -->
     <el-card shadow="never" class="strategy-panel">
       <template #header>
         <div class="card-header">
-          <span>策略模板</span>
+          <span>内置策略模板（{{ strategies.length }} 个）</span>
           <span v-if="asOf" class="as-of">数据截至 {{ asOf }}</span>
         </div>
       </template>
 
       <div v-loading="strategiesLoading">
-        <div v-if="strategies.length === 0 && !strategiesLoading" class="empty-hint">
+        <el-alert
+          v-if="strategiesError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`加载策略模板失败：${strategiesError}`"
+          class="block-gap"
+        >
+          <el-button size="small" @click="loadStrategies">重试</el-button>
+        </el-alert>
+        <div v-if="strategies.length === 0 && !strategiesLoading && !strategiesError" class="empty-hint">
           暂无策略模板
         </div>
         <div class="strategy-cards">
@@ -19,8 +29,8 @@
             :key="s.id"
             shadow="hover"
             class="strategy-card"
-            :class="{ active: selectedStrategyId === s.id }"
-            @click="selectStrategy(s.id)"
+            :class="{ active: selectedStrategyId === strategyKey(s) }"
+            @click="selectStrategy(s)"
           >
             <div class="strategy-card-title">
               <span>{{ s.name }}</span>
@@ -28,8 +38,102 @@
               <el-tag :type="styleTagType(s.style)" size="small" effect="plain">
                 {{ styleLabel(s.style) }}
               </el-tag>
+              <el-tag type="info" size="small" effect="plain">Top {{ s.top_n }}</el-tag>
             </div>
-            <p class="strategy-card-desc">{{ s.description }}</p>
+            <p class="strategy-card-desc">{{ s.description || '暂无描述' }}</p>
+            <div v-if="s.applicable_scene" class="strategy-card-line">
+              <span class="line-label">适用场景</span>{{ s.applicable_scene }}
+            </div>
+            <div v-if="s.risks" class="strategy-card-line risk">
+              <span class="line-label">风险提示</span>{{ s.risks }}
+            </div>
+            <div v-if="s.data_domains && s.data_domains.length" class="strategy-card-line">
+              <span class="line-label">数据依赖</span>
+              <span class="domain-tags">
+                <el-tooltip
+                  v-for="d in s.data_domains"
+                  :key="d.domain"
+                  placement="top"
+                  :content="d.freshness || d.domain"
+                >
+                  <el-tag size="small" type="info" effect="plain">{{ domainLabel(d.domain) }}</el-tag>
+                </el-tooltip>
+              </span>
+            </div>
+            <div v-if="strategyConditionText(s)" class="strategy-card-line">
+              <span class="line-label">筛选条件</span>{{ strategyConditionText(s) }}
+            </div>
+          </el-card>
+        </div>
+      </div>
+    </el-card>
+
+    <!-- 自定义策略模板 -->
+    <el-card shadow="never" class="strategy-panel">
+      <template #header>
+        <div class="card-header">
+          <span>自定义策略模板（{{ customStrategies.length }} 个）</span>
+          <el-button type="primary" size="small" @click="openCreate">
+            <el-icon><Plus /></el-icon>
+            新建自定义策略
+          </el-button>
+        </div>
+      </template>
+
+      <div v-loading="customLoading">
+        <el-alert
+          v-if="customError"
+          type="error"
+          :closable="false"
+          show-icon
+          :title="`加载自定义策略失败：${customError}`"
+          class="block-gap"
+        >
+          <el-button size="small" @click="loadCustomStrategies">重试</el-button>
+        </el-alert>
+        <div v-if="customStrategies.length === 0 && !customLoading && !customError" class="empty-hint">
+          暂无自定义策略，点击右上角「新建自定义策略」创建自己的条件模板
+        </div>
+        <div class="strategy-cards">
+          <el-card
+            v-for="s in customStrategies"
+            :key="s.id"
+            shadow="hover"
+            class="strategy-card"
+            :class="{ active: selectedStrategyId === strategyKey(s) }"
+            @click="selectStrategy(s)"
+          >
+            <div class="strategy-card-title">
+              <span>{{ s.name }}</span>
+              <el-tag type="success" size="small" effect="plain">自定义</el-tag>
+              <el-tag :type="styleTagType(s.style)" size="small" effect="plain">
+                {{ styleLabel(s.style) }}
+              </el-tag>
+              <el-tag type="info" size="small" effect="plain">Top {{ s.top_n }}</el-tag>
+            </div>
+            <p class="strategy-card-desc">{{ s.description || '暂无描述' }}</p>
+            <div v-if="s.applicable_scene" class="strategy-card-line">
+              <span class="line-label">适用场景</span>{{ s.applicable_scene }}
+            </div>
+            <div v-if="s.risks" class="strategy-card-line risk">
+              <span class="line-label">风险提示</span>{{ s.risks }}
+            </div>
+            <div v-if="strategyConditionText(s)" class="strategy-card-line">
+              <span class="line-label">筛选条件</span>{{ strategyConditionText(s) }}
+            </div>
+            <div class="custom-actions">
+              <el-button size="small" type="primary" link @click.stop="selectStrategy(s)">运行</el-button>
+              <el-button size="small" link @click.stop="openEdit(s)">编辑</el-button>
+              <el-button
+                size="small"
+                type="danger"
+                link
+                :loading="deletingKey === (s.id || s.slug)"
+                @click.stop="removeCustom(s)"
+              >
+                删除
+              </el-button>
+            </div>
           </el-card>
         </div>
       </div>
@@ -39,11 +143,29 @@
     <el-card shadow="never" class="results-panel">
       <template #header>
         <div class="card-header">
-          <span>策略结果（{{ items.length }} 只）</span>
+          <span>
+            策略结果（共 {{ total }} 只，当前显示 {{ items.length }} 只）
+            <template v-if="currentStrategy"> · {{ currentStrategy.name }}</template>
+          </span>
           <div class="header-actions">
             <el-button type="primary" :loading="runLoading" @click="runSelected">
               <el-icon><Search /></el-icon>
               重新运行
+            </el-button>
+            <el-button
+              :disabled="items.length === 0"
+              :loading="exporting === 'csv'"
+              @click="exportResult('csv')"
+            >
+              <el-icon><Download /></el-icon>
+              导出 CSV
+            </el-button>
+            <el-button
+              :disabled="items.length === 0"
+              :loading="exporting === 'json'"
+              @click="exportResult('json')"
+            >
+              导出 JSON
             </el-button>
             <el-button
               type="warning"
@@ -67,9 +189,26 @@
         class="quota-alert"
       />
 
+      <el-alert
+        v-if="runError"
+        type="error"
+        :closable="false"
+        show-icon
+        :title="`策略运行失败：${runError}`"
+        class="block-gap"
+      >
+        <el-button size="small" @click="runSelected">重试</el-button>
+      </el-alert>
+
+      <ScreeningResultMeta
+        v-if="hasRun && !runError"
+        :exclusions="exclusions"
+        :data-status="dataStatus"
+      />
+
       <!-- 运行后空结果：展示策略自身的数据依赖说明，并引导去数据中心补数 -->
       <el-empty
-        v-if="hasRun && !runLoading && items.length === 0"
+        v-if="hasRun && !runLoading && !runError && items.length === 0"
         :image-size="160"
       >
         <template #description>
@@ -106,6 +245,32 @@
               <div v-if="row.signals.length || row.signal_items?.length" class="expand-signals">
                 入选信号：{{ formatSignals(row.signal_items, row.signals) }}
               </div>
+              <div v-if="row.hits && row.hits.length" class="expand-signals">
+                <span class="expand-label">命中解释：</span>
+                <el-tag
+                  v-for="(h, i) in formatHits(row.hits, fields)"
+                  :key="i"
+                  size="small"
+                  type="success"
+                  effect="plain"
+                  class="factor-tag"
+                >
+                  {{ h }}
+                </el-tag>
+              </div>
+              <div v-if="row.missing_fields && row.missing_fields.length" class="expand-signals">
+                <span class="expand-label">缺失字段：</span>
+                <el-tag
+                  v-for="f in row.missing_fields"
+                  :key="f"
+                  size="small"
+                  type="warning"
+                  effect="plain"
+                  class="factor-tag"
+                >
+                  {{ fieldLabel(f, fields) }}
+                </el-tag>
+              </div>
               <div v-if="insights[row.symbol]" class="expand-insight">
                 <el-icon><MagicStick /></el-icon>
                 {{ insights[row.symbol] }}
@@ -131,6 +296,22 @@
             <span v-else class="text-gray-400">-</span>
           </template>
         </el-table-column>
+        <el-table-column label="命中/缺失" width="120">
+          <template #default="{ row }">
+            <el-tag size="small" type="success" effect="plain" class="factor-tag">
+              {{ row.hits?.length || 0 }} 条命中
+            </el-tag>
+            <el-tag
+              v-if="row.missing_fields?.length"
+              size="small"
+              type="warning"
+              effect="plain"
+              class="factor-tag"
+            >
+              缺失 {{ row.missing_fields.length }}
+            </el-tag>
+          </template>
+        </el-table-column>
         <el-table-column label="AI 研判" min-width="200">
           <template #default="{ row }">
             <span v-if="insights[row.symbol]" class="insight-cell">{{ insights[row.symbol] }}</span>
@@ -145,80 +326,281 @@
         </el-table-column>
       </el-table>
     </el-card>
+
+    <!-- 新建/编辑自定义策略对话框 -->
+    <el-dialog
+      v-model="dialogVisible"
+      :title="dialogMode === 'create' ? '新建自定义策略' : '编辑自定义策略'"
+      width="820px"
+      :close-on-click-modal="false"
+      destroy-on-close
+    >
+      <el-form label-width="110px" class="custom-form">
+        <el-row :gutter="16">
+          <el-col :span="12">
+            <el-form-item label="slug" required>
+              <el-input
+                v-model="form.slug"
+                placeholder="1-64 位字母、数字、下划线或连字符"
+                maxlength="64"
+              />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="名称" required>
+              <el-input v-model="form.name" placeholder="策略名称" maxlength="60" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="风格" required>
+              <el-select v-model="form.style" style="width: 100%">
+                <el-option label="短线" value="short_term" />
+                <el-option label="均衡" value="balanced" />
+                <el-option label="价值" value="value" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="评分风格">
+              <el-select v-model="form.score_style" placeholder="默认与策略风格一致" clearable style="width: 100%">
+                <el-option label="短线" value="short_term" />
+                <el-option label="均衡" value="balanced" />
+                <el-option label="价值" value="value" />
+              </el-select>
+            </el-form-item>
+          </el-col>
+          <el-col :span="12">
+            <el-form-item label="Top N" required>
+              <el-input-number v-model="form.top_n" :min="1" :max="500" style="width: 100%" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item label="描述">
+              <el-input v-model="form.description" placeholder="策略一句话说明" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item label="适用场景">
+              <el-input v-model="form.applicable_scene" placeholder="适合什么样的市场环境" />
+            </el-form-item>
+          </el-col>
+          <el-col :span="24">
+            <el-form-item label="风险提示">
+              <el-input v-model="form.risks" placeholder="使用该策略需要注意的风险" />
+            </el-form-item>
+          </el-col>
+        </el-row>
+
+        <el-form-item label="筛选条件">
+          <div class="builder-wrap">
+            <p class="builder-tip">
+              可用字段：因子字段（factor_scores）与行业；不设置条件时按评分排序取 Top N。
+            </p>
+            <ConditionBuilder
+              v-if="dialogVisible"
+              v-model="builder"
+              :fields="strategyFields"
+              :categories="strategyCategories"
+              :disabled="saving"
+            />
+          </div>
+        </el-form-item>
+      </el-form>
+
+      <template #footer>
+        <el-button @click="dialogVisible = false">取消</el-button>
+        <el-button type="primary" :loading="saving" @click="saveCustom">保存</el-button>
+      </template>
+    </el-dialog>
   </div>
 </template>
 
 <script setup lang="ts">
-// 策略选股 Tab：L0 因子策略运行 + L1 手动 AI 研判入口
+// 策略选股 Tab：L0 因子策略（内置 + 自定义模板）+ L1 手动 AI 研判入口
 // （研判消耗 token，须用户确认后调用，剩余额度实时展示）
-import { ref, computed, onMounted } from 'vue'
+import { computed, onMounted, reactive, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { Search, MagicStick } from '@element-plus/icons-vue'
+import { Search, MagicStick, Plus, Download } from '@element-plus/icons-vue'
 import {
+  extractApiErrorMessage,
   screeningApi,
+  unwrapScreeningData,
+  type FieldConfigResponse,
+  type FieldInfo,
+  type ScreeningExclusions,
+  type DataStatusEntry,
+  type ScreeningStyle,
   type StrategyInfo,
   type StrategyRunItem
 } from '@/api/screening'
 import { normalizeMarketForAnalysis } from '@/utils/market'
-import { FACTOR_LABELS, formatSignals } from '@/constants/screening'
+import {
+  FACTOR_LABELS,
+  buildScreeningCsv,
+  buildScreeningExportPayload,
+  builderToConditionTree,
+  conditionToBuilder,
+  createBuilderGroup,
+  describeConditionNode,
+  domainLabel,
+  downloadCsvBlob,
+  downloadCsvText,
+  downloadJsonFile,
+  fieldLabel,
+  formatHits,
+  formatSignals,
+  formatStrategyFilters,
+  styleLabel,
+  validateBuilder,
+  type BuilderGroup
+} from '@/constants/screening'
+import ConditionBuilder from '@/components/Screening/ConditionBuilder.vue'
+import ScreeningResultMeta from '@/components/Screening/ScreeningResultMeta.vue'
 
 defineOptions({ name: 'ScreeningStrategyTab' })
 
 const router = useRouter()
 
 const strategies = ref<StrategyInfo[]>([])
+const customStrategies = ref<StrategyInfo[]>([])
 const strategiesLoading = ref(false)
+const strategiesError = ref('')
+const customLoading = ref(false)
+const customError = ref('')
 const selectedStrategyId = ref<string>('')
 const items = ref<StrategyRunItem[]>([])
+const total = ref(0)
 const asOf = ref<string | null>(null)
+const runId = ref<string>('')
+const exclusions = ref<ScreeningExclusions | null>(null)
+const dataStatus = ref<DataStatusEntry[]>([])
 const runLoading = ref(false)
+const runError = ref('')
 const selectedRows = ref<StrategyRunItem[]>([])
 // 是否已完成过一次运行（区分「未运行」与「运行后空结果」两种空表展示）
 const hasRun = ref(false)
+const exporting = ref<'' | 'csv' | 'json'>('')
+
+// 字段元数据（用于中文标签/命中解释/自定义策略字段下拉）
+const fieldConfig = ref<FieldConfigResponse | null>(null)
+const fields = ref<Record<string, FieldInfo>>({})
+
+// 自定义策略对话框
+const dialogVisible = ref(false)
+const dialogMode = ref<'create' | 'edit'>('create')
+const editingKey = ref('')
+const editingOldSlug = ref('')
+const saving = ref(false)
+const deletingKey = ref('')
+const builder = ref<BuilderGroup>(createBuilderGroup('AND'))
+const form = reactive({
+  slug: '',
+  name: '',
+  description: '',
+  style: 'balanced' as ScreeningStyle,
+  risks: '',
+  applicable_scene: '',
+  score_style: '' as '' | ScreeningStyle,
+  top_n: 30
+})
 
 // L1 研判
 const quotaRemaining = ref<number | null>(null)
 const insightLoading = ref(false)
 const insights = ref<Record<string, string>>({})
 
-const STYLE_LABELS: Record<string, string> = {
-  short_term: '短线',
-  balanced: '均衡',
-  value: '价值'
-}
+const strategyKey = (s: StrategyInfo): string => (s.is_custom ? (s.slug || s.id) : s.id)
 
 // 当前选中策略（空结果时展示其 description 中的数据依赖说明）
-const currentStrategy = computed(() =>
-  strategies.value.find(s => s.id === selectedStrategyId.value)
-)
+const currentStrategy = computed<StrategyInfo | null>(() => {
+  return [...strategies.value, ...customStrategies.value]
+    .find(s => strategyKey(s) === selectedStrategyId.value) || null
+})
 
-const styleLabel = (s: string) => STYLE_LABELS[s] || s
+// 自定义策略仅允许因子字段 + 行业（与后端 _STRATEGY_ALLOWED_FIELDS 对齐）
+const strategyFields = computed<Record<string, FieldInfo>>(() => {
+  const all = fieldConfig.value?.fields || {}
+  const factorNames = fieldConfig.value?.categories?.factor || []
+  const allowed = new Set<string>([...factorNames, 'industry'])
+  const out: Record<string, FieldInfo> = {}
+  for (const key of Object.keys(all)) {
+    if (allowed.has(key)) out[key] = all[key]
+  }
+  if (!out.industry && all.industry) out.industry = all.industry
+  return out
+})
+
+const strategyCategories = computed<Record<string, string[]>>(() => {
+  const factorNames = (fieldConfig.value?.categories?.factor || [])
+    .filter(name => !!strategyFields.value[name])
+  return {
+    factor: factorNames,
+    basic: strategyFields.value.industry ? ['industry'] : []
+  }
+})
+
 const styleTagType = (s: string) =>
   s === 'short_term' ? 'danger' : s === 'value' ? 'success' : 'warning'
 const factorLabel = (k: string) => FACTOR_LABELS[k] || k
 const formatFactor = (v: number) =>
   typeof v === 'number' ? v.toFixed(2) : String(v)
 
-const selectStrategy = (id: string) => {
-  if (selectedStrategyId.value === id) return
-  selectedStrategyId.value = id
+const strategyConditionText = (s: StrategyInfo): string => {
+  if (s.conditions) return describeConditionNode(s.conditions, fields.value)
+  return formatStrategyFilters(s.filters, fields.value)
+}
+
+const selectStrategy = (s: StrategyInfo) => {
+  const key = strategyKey(s)
+  selectedStrategyId.value = key
   runSelected()
 }
 
+let runSeq = 0 // 竞态保护：丢弃过期策略运行响应
+
 const runSelected = async () => {
   if (!selectedStrategyId.value) return
+  const target = currentStrategy.value
+  if (!target) {
+    runError.value = '未找到选中的策略模板'
+    return
+  }
+  const seq = ++runSeq
   runLoading.value = true
+  runError.value = ''
   try {
-    const res = await screeningApi.runStrategy(selectedStrategyId.value)
-    const data = (res as any)?.data || res
+    const res = await screeningApi.runStrategy(selectedStrategyId.value, {
+      limit: target.top_n || 30,
+      offset: 0
+    })
+    if (seq !== runSeq) return
+    const data = unwrapScreeningData<{
+      total?: number
+      items?: StrategyRunItem[]
+      as_of?: string | null
+      run_id?: string | null
+      exclusions?: ScreeningExclusions | null
+      data_status?: DataStatusEntry[]
+    }>(res)
     items.value = data?.items || []
+    total.value = data?.total ?? items.value.length
     asOf.value = data?.as_of || null
+    runId.value = data?.run_id || ''
+    exclusions.value = data?.exclusions || null
+    dataStatus.value = data?.data_status || []
     hasRun.value = true
-  } catch (e: any) {
-    ElMessage.error(e?.message || '策略运行失败')
+  } catch (e) {
+    if (seq !== runSeq) return
+    runError.value = extractApiErrorMessage(e)
+    items.value = []
+    total.value = 0
+    runId.value = ''
+    exclusions.value = null
+    dataStatus.value = []
+    hasRun.value = true
   } finally {
-    runLoading.value = false
+    if (seq === runSeq) runLoading.value = false
   }
 }
 
@@ -253,7 +635,7 @@ const confirmInsight = async () => {
     const symbols = selectedRows.value.map(r => r.symbol).slice(0, 30)
     const res = await screeningApi.postInsights(
       symbols, selectedStrategyId.value)
-    const data = (res as any)?.data || res
+    const data = unwrapScreeningData<{ insights?: Record<string, string>; quota_remaining?: number }>(res)
     if (data?.insights) {
       insights.value = { ...insights.value, ...data.insights }
     }
@@ -261,8 +643,8 @@ const confirmInsight = async () => {
       quotaRemaining.value = data.quota_remaining
     }
     ElMessage.success('AI 研判完成，可在列表「AI 研判」列查看')
-  } catch (e: any) {
-    ElMessage.error(e?.message || 'AI 研判失败（失败不扣配额）')
+  } catch (e) {
+    ElMessage.error(e instanceof Error ? e.message : 'AI 研判失败（失败不扣配额）')
   } finally {
     insightLoading.value = false
   }
@@ -290,29 +672,243 @@ const goDataCenter = () => {
 const refreshQuota = async () => {
   try {
     const res = await screeningApi.getInsightQuota()
-    const data = (res as any)?.data || res
+    const data = unwrapScreeningData<{ quota_remaining?: number }>(res)
     quotaRemaining.value = data?.quota_remaining ?? null
   } catch {
     quotaRemaining.value = null
   }
 }
 
-onMounted(async () => {
-  refreshQuota()
+const loadFields = async () => {
+  try {
+    const res = await screeningApi.getFields()
+    const data = unwrapScreeningData<FieldConfigResponse>(res)
+    fieldConfig.value = data
+    fields.value = data?.fields || {}
+  } catch {
+    fields.value = {}
+  }
+}
+
+const loadStrategies = async () => {
   strategiesLoading.value = true
+  strategiesError.value = ''
   try {
     const res = await screeningApi.getStrategies()
-    const data = (res as any)?.data || res
+    const data = unwrapScreeningData<{ strategies?: StrategyInfo[] }>(res)
     strategies.value = data?.strategies || []
-    const def = strategies.value.find(s => s.is_default) || strategies.value[0]
-    if (def) {
-      selectedStrategyId.value = def.id
-      await runSelected()
-    }
-  } catch (e: any) {
-    ElMessage.error(e?.message || '获取策略列表失败')
+  } catch (e) {
+    strategies.value = []
+    strategiesError.value = extractApiErrorMessage(e)
   } finally {
     strategiesLoading.value = false
+  }
+}
+
+const loadCustomStrategies = async () => {
+  customLoading.value = true
+  customError.value = ''
+  try {
+    const res = await screeningApi.getCustomStrategies()
+    const data = unwrapScreeningData<{ strategies?: StrategyInfo[] }>(res)
+    customStrategies.value = data?.strategies || []
+  } catch (e) {
+    customStrategies.value = []
+    customError.value = extractApiErrorMessage(e)
+  } finally {
+    customLoading.value = false
+  }
+}
+
+const resetBuilder = (source?: StrategyInfo | null) => {
+  if (source) {
+    const rawConditions = source.conditions
+      || (source.filters && source.filters.length
+        ? { logic: 'AND', children: source.filters }
+        : null)
+    builder.value = conditionToBuilder(rawConditions)
+    return
+  }
+  builder.value = createBuilderGroup('AND')
+}
+
+const openCreate = async () => {
+  dialogMode.value = 'create'
+  editingKey.value = ''
+  editingOldSlug.value = ''
+  Object.assign(form, {
+    slug: '',
+    name: '',
+    description: '',
+    style: 'balanced',
+    risks: '',
+    applicable_scene: '',
+    score_style: '',
+    top_n: 30
+  })
+  if (!fieldConfig.value) await loadFields()
+  resetBuilder(null)
+  dialogVisible.value = true
+}
+
+const openEdit = async (s: StrategyInfo) => {
+  dialogMode.value = 'edit'
+  editingKey.value = s.id || s.slug || ''
+  editingOldSlug.value = s.slug || s.id || ''
+  Object.assign(form, {
+    slug: s.slug || s.id || '',
+    name: s.name || '',
+    description: s.description || '',
+    style: s.style || 'balanced',
+    risks: s.risks || '',
+    applicable_scene: s.applicable_scene || '',
+    score_style: (s.score_style || '') as '' | ScreeningStyle,
+    top_n: s.top_n || 30
+  })
+  if (!fieldConfig.value) await loadFields()
+  resetBuilder(s)
+  dialogVisible.value = true
+}
+
+const saveCustom = async () => {
+  const slug = form.slug.trim()
+  if (!/^[A-Za-z0-9_-]{1,64}$/.test(slug)) {
+    ElMessage.warning('slug 必须为 1-64 位字母、数字、下划线或连字符')
+    return
+  }
+  if (!form.name.trim()) {
+    ElMessage.warning('请填写策略名称')
+    return
+  }
+  if (!Number.isInteger(form.top_n) || form.top_n < 1 || form.top_n > 500) {
+    ElMessage.warning('Top N 必须为 1-500 的整数')
+    return
+  }
+  const treeError = validateBuilder(builder.value, strategyFields.value)
+  if (treeError) {
+    ElMessage.warning(`筛选条件有误：${treeError}`)
+    return
+  }
+  const payload = {
+    slug,
+    name: form.name.trim(),
+    description: form.description,
+    style: form.style,
+    risks: form.risks,
+    applicable_scene: form.applicable_scene,
+    score_style: form.score_style || null,
+    top_n: form.top_n,
+    conditions: builderToConditionTree(builder.value),
+    filters: []
+  }
+  saving.value = true
+  try {
+    if (dialogMode.value === 'create') {
+      await screeningApi.createCustomStrategy(payload)
+      ElMessage.success('自定义策略已创建')
+    } else {
+      await screeningApi.updateCustomStrategy(editingKey.value, payload)
+      ElMessage.success('自定义策略已更新')
+      if (selectedStrategyId.value === editingOldSlug.value && editingOldSlug.value !== slug) {
+        selectedStrategyId.value = slug
+      }
+    }
+    dialogVisible.value = false
+    await loadCustomStrategies()
+  } catch (e) {
+    ElMessage.error(`保存失败：${extractApiErrorMessage(e)}`)
+  } finally {
+    saving.value = false
+  }
+}
+
+const removeCustom = async (s: StrategyInfo) => {
+  const key = s.id || s.slug || ''
+  if (!key) return
+  try {
+    await ElMessageBox.confirm(
+      `确定删除自定义策略「${s.name}」吗？删除后不可恢复。`,
+      '删除自定义策略',
+      {
+        confirmButtonText: '确定删除',
+        cancelButtonText: '取消',
+        type: 'warning'
+      }
+    )
+  } catch {
+    return
+  }
+  deletingKey.value = key
+  try {
+    await screeningApi.deleteCustomStrategy(key)
+    ElMessage.success('自定义策略已删除')
+    if (selectedStrategyId.value === strategyKey(s)) {
+      selectedStrategyId.value = ''
+      items.value = []
+      total.value = 0
+      hasRun.value = false
+      runId.value = ''
+      exclusions.value = null
+      dataStatus.value = []
+    }
+    await loadCustomStrategies()
+  } catch (e) {
+    ElMessage.error(`删除失败：${extractApiErrorMessage(e)}`)
+  } finally {
+    deletingKey.value = ''
+  }
+}
+
+const exportResult = async (format: 'csv' | 'json') => {
+  if (exporting.value) return
+  exporting.value = format
+  try {
+    const meta = {
+      run_id: runId.value || null,
+      kind: 'strategy',
+      strategy_id: selectedStrategyId.value,
+      strategy_name: currentStrategy.value?.name || null,
+      created_at: new Date().toISOString(),
+      conditions: null,
+      conditions_summary: `策略 ${selectedStrategyId.value}`,
+      order_by: [],
+      universe: null,
+      rule_flags: { exclude_st: true, exclude_suspended: true, exclude_new_days: 60 },
+      exclusions: exclusions.value,
+      data_status: dataStatus.value,
+      total: total.value,
+      as_of: asOf.value
+    }
+    const rawItems = items.value as unknown as Array<Record<string, unknown>>
+    if (runId.value) {
+      if (format === 'csv') {
+        const blob = await screeningApi.exportRunCsv(runId.value)
+        await downloadCsvBlob(blob, `screening_${runId.value}.csv`)
+      } else {
+        const data = await screeningApi.exportRunJson(runId.value)
+        downloadJsonFile(data, `screening_${runId.value}.json`)
+      }
+    } else if (format === 'csv') {
+      downloadCsvText(buildScreeningCsv(meta, rawItems), `screening_${selectedStrategyId.value || 'strategy'}.csv`)
+    } else {
+      downloadJsonFile(buildScreeningExportPayload(meta, rawItems), `screening_${selectedStrategyId.value || 'strategy'}.json`)
+    }
+    ElMessage.success(`导出 ${format.toUpperCase()} 成功`)
+  } catch (e) {
+    ElMessage.error(`导出失败：${extractApiErrorMessage(e)}`)
+  } finally {
+    exporting.value = ''
+  }
+}
+
+onMounted(async () => {
+  refreshQuota()
+  loadFields()
+  await Promise.all([loadStrategies(), loadCustomStrategies()])
+  const def = strategies.value.find(s => s.is_default) || strategies.value[0]
+  if (def) {
+    selectedStrategyId.value = strategyKey(def)
+    await runSelected()
   }
 })
 </script>
@@ -335,12 +931,13 @@ onMounted(async () => {
 
 .header-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
 .strategy-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
   gap: 12px;
 }
 
@@ -357,6 +954,7 @@ onMounted(async () => {
 .strategy-card-title {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-weight: 600;
 }
@@ -366,6 +964,41 @@ onMounted(async () => {
   font-size: 13px;
   color: var(--el-text-color-secondary);
   line-height: 1.5;
+}
+
+.strategy-card-line {
+  margin-top: 6px;
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+  line-height: 1.6;
+}
+
+.strategy-card-line.risk {
+  color: var(--el-color-warning-dark-2);
+}
+
+.line-label {
+  display: inline-block;
+  margin-right: 6px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: var(--el-fill-color);
+  color: var(--el-text-color-secondary);
+  font-size: 11px;
+  line-height: 18px;
+}
+
+.domain-tags {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.custom-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
 }
 
 .empty-hint {
@@ -385,13 +1018,19 @@ onMounted(async () => {
   line-height: 1.5;
 }
 
-.quota-alert {
+.quota-alert,
+.block-gap {
   margin-bottom: 12px;
 }
 
 .score-value {
   font-weight: 600;
   color: var(--el-color-primary);
+}
+
+.factor-tag {
+  margin: 0 4px 4px 0;
+  font-size: 12px;
 }
 
 .insight-cell {
@@ -413,14 +1052,14 @@ onMounted(async () => {
   gap: 6px;
 }
 
-.factor-tag {
-  font-size: 12px;
-}
-
 .expand-signals {
   margin-top: 8px;
   font-size: 13px;
   color: var(--el-text-color-secondary);
+}
+
+.expand-label {
+  font-weight: 600;
 }
 
 .expand-insight {
@@ -436,5 +1075,15 @@ onMounted(async () => {
   vertical-align: middle;
   margin-right: 6px;
   color: var(--el-color-warning);
+}
+
+.builder-wrap {
+  width: 100%;
+}
+
+.builder-tip {
+  margin: 0 0 8px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 </style>
