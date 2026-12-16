@@ -42,7 +42,9 @@
 | 方向二 | 前端 bug #4/#7 | 本地日期格式化、成交额文案口径 | 指挥官 | `datetime.ts`、`SingleAnalysis.vue`、`Screening/index.vue` | type-check/lint 通过 | DONE | 5208fae3 |
 | 方向二 | 前端 bug #9 | 分析师加载失败错误提示 + 重试 | 指挥官 | `SingleAnalysis.vue` | type-check/lint 通过 | DONE | 0a0fcb34 |
 | 方向三 | 提示词清洗+校验扩面+输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 相关测试通过 | WIP | - |
-| 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/tools/models/services + 测试 | 容器内 pytest 通过 | WIP | - |
+| 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/as_of.py + interface/reader/refresh + tools + models | 106 passed（新+回归），ruff/lint-imports 通过 | DONE | 061b8d1f |
+| 方向四 | 预测验证系统后端 | verification 模型/服务/API/评分/审核/统计/导出 | impl-verification | models/services/routers/verification + 测试 | 新增与回归测试通过 | WIP | - |
+| 方向二 | 前端 bug #3 | 失败任务重试接口 + 前端调用 | 指挥官 | `retry.py`、`routers/analysis.py`、`TaskCenter.vue`、`api/analysis.ts` | 1 passed + tests/lint 11 passed | DONE | 3e364bc4 |
 | 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
 
 ## 3. 自主裁定与决策记录
