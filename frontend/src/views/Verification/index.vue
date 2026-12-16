@@ -427,6 +427,7 @@
 <script setup lang="ts">
 import { marketLabel } from '@/constants/market'
 import { onMounted, reactive, ref } from 'vue'
+import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
 import { formatLocalDate } from '@/utils/datetime'
@@ -693,7 +694,14 @@ const verdictTagType = (verdict: string): 'success' | 'warning' | 'danger' | 'in
   return 'info'
 }
 
+const route = useRoute()
+
 onMounted(() => {
+  // 从筛选页「验证」入口带入股票与市场，直接预填创建表单
+  const qSymbol = typeof route.query.symbol === 'string' ? route.query.symbol.trim() : ''
+  const qMarket = typeof route.query.market === 'string' ? route.query.market.toUpperCase() : ''
+  if (qSymbol) createForm.symbol = qSymbol
+  if (qMarket === 'CN' || qMarket === 'HK' || qMarket === 'US') createForm.market = qMarket
   loadTasks()
 })
 </script>

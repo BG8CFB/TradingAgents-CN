@@ -517,6 +517,7 @@
                     <el-button link size="small" @click="analyzeSingle(row)">
                       分析
                     </el-button>
+                    <el-button link size="small" @click="goVerify(row)">验证</el-button>
                     <el-button link size="small" @click="toggleFavorite(row)">
                       <el-icon><Star /></el-icon>
                       {{ isFavorited(row.symbol || row.code) ? '取消自选' : '加入自选' }}
@@ -546,6 +547,7 @@
                 </template>
                 <template #actions="{ row }">
                   <el-button link size="small" @click="analyzeSingle(row)">分析</el-button>
+                  <el-button link size="small" @click="goVerify(row)">验证</el-button>
                   <el-button link size="small" @click="toggleFavorite(row)">
                     {{ isFavorited(row.symbol || row.code) ? '取消自选' : '加入自选' }}
                   </el-button>
@@ -592,6 +594,7 @@
 // 显式组件名：BasicLayout 的 keep-alive include 名单按组件名匹配，
 // script-setup 无显式名时推断名为文件名 index，缓存永不生效
 defineOptions({ name: 'StockScreening' })
+import { normalizeMarketCode } from '@/constants/market'
 import { ref, computed, reactive, onMounted, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -1019,6 +1022,14 @@ const analyzeSingle = (stock: StockInfo) => {
   })
 }
 
+const goVerify = (stock: StockInfo) => {
+  const code = normalizeMarketCode(stock.market || filters.market) || 'CN'
+  router.push({
+    path: '/verification',
+    query: { symbol: stock.symbol || stock.code, market: code }
+  })
+}
+
 const viewStockDetail = (stock: StockInfo) => {
   // 跳转到股票详情页面
   router.push({
@@ -1380,3 +1391,4 @@ onActivated(() => {
   }
 }
 </style>
+
