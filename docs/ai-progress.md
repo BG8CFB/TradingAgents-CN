@@ -53,6 +53,9 @@
 | 方向三 | 期限锚点扩展 | risk-manager 与 summary 注入 mid/long 期限锚点（short/None 零注入） | 指挥官 | `prompts/horizon.py`、`risk_manager.py`、`summary_agent.py`、`node_types.py`、测试 | 5 新用例通过（3 个旧 pipeline 用例依赖真实数据源另跑），ruff 通过 | DONE | eeca4a1b |
 | 方向五/二 | 知识库前端 | 经验条目列表/检索 as_of/审核/合并/冲突/修订 + 复盘与改进页签 | 指挥官 | `components/Knowledge/{EntriesTab,ReviewTab}.vue`、`views/Knowledge/index.vue` | type-check/lint 通过 | DONE | db15cd45 |
 | 方向二 | bug #12 | 市场枚举统一映射常量 | 指挥官 | `frontend/src/constants/market.ts` + 4 页面 | type-check/lint 通过 | DONE | 7d14fd2b |
+| 方向二 | 单股分析向导 | 三步向导（选股与期限/分析维度/确认启动）+ 配置摘要 + 步骤校验 | 指挥官 | `frontend/src/views/Analysis/SingleAnalysis.vue` | type-check/eslint 通过（待浏览器走查） | DONE | f7c7287e |
+| 方向二 | 登录页控制台噪音 | 未登录跳过配置校验请求，消除 401 console error | 指挥官 | `frontend/src/App.vue` | 无头 Chromium 登录实测 console errors=0 | DONE | 541495ef |
+| 方向二 | 报告详情数据刷新提示 | 展示 prefetch_status 降级域/失败/跳过 | 指挥官 | `frontend/src/views/Reports/ReportDetail.vue` | type-check/lint 通过 | DONE | 453fd04a |
 | 方向一 | 更新策略配置与重试 | `update_strategy.yaml` 配置化 + `BaseSyncJob` 失败退避重试 + SYNC_RETRY 事件 | 指挥官 | `app/data/config/update_strategy.*`、`sync_job.py`、`test_update_strategy_retry.py` | 7 passed（含锁回归），ruff 通过 | DONE | bccaa696 |
 | 方向一 | 数据域规划文档 | 已落地 20 域 schema/唯一键/来源/频率/质量 + 缺失域 gap 台账 | 指挥官 | `docs/design/01-data-domains.md` | 与 schema/index_definitions 对照 | DONE | cc105850 |
 | 方向六/三 | golden 等价回归 | `tests/engine/workflow/test_golden_equivalence.py` 重跑 | 指挥官 | `/tmp/ta_golden.log` | 7 passed in 171.86s（horizon 改动前基线） | DONE | - |
