@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from bson import ObjectId
 
+from app.core.config import settings
 from app.core.database import get_mongo_db
 from app.models.config import LLMConfig, LLMProvider
 from app.utils.timezone import now_tz
@@ -36,6 +37,14 @@ _BANNED_NETWORKS = [
     ipaddress.ip_network("fc00::/7"),  # IPv6 ULA
     ipaddress.ip_network("fe80::/10"),  # IPv6 link-local
 ]
+
+
+def _get_ssrf_trusted_hosts() -> set:
+    """读取 LLM base_url SSRF 校验的可信主机白名单（LLM_SSRF_TRUSTED_HOSTS，逗号分隔）"""
+    raw = getattr(settings, "LLM_SSRF_TRUSTED_HOSTS", "")
+    if not raw:
+        return set()
+    return {h.strip().lower() for h in raw.split(",") if h.strip()}
 
 
 def _validate_llm_base_url(base_url: str) -> None:
@@ -61,6 +70,11 @@ def _validate_llm_base_url(base_url: str) -> None:
     # 拒绝 localhost
     if hostname.lower() == "localhost":
         raise ValueError("禁止使用 localhost 作为目标地址")
+
+    # 可信白名单：显式声明的主机跳过内网网段检查（内网中转场景，
+    # 如容器 extra_hosts 把 nas.aonas.cn 钉到桥接网关 172.21.0.1）
+    if hostname.lower() in _get_ssrf_trusted_hosts():
+        return
 
     # 如果 hostname 是 IP 地址，直接检查网段
     try:

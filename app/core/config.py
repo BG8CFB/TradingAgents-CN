@@ -535,7 +535,18 @@ class Settings(BaseSettings):
         default=300,
         ge=30,
         le=1800,
-        description="单次 MCP 依赖 pip install 的超时时间（秒）",
+        description="单次 MCP 依赖 pip install 超时（秒）",
+    )
+
+    # ==================== LLM 配置安全 ====================
+
+    # LLM base_url SSRF 校验的可信主机白名单（逗号分隔，默认空=不放宽）。
+    # 场景：容器经 extra_hosts 把内网中转域名钉到 RFC1918 地址（如
+    # nas.aonas.cn → 桥接网关 172.21.0.1），会被防 SSRF 校验误拒；
+    # 此处显式声明可信主机予以放行。与 SKILL_GIT_TRUSTED_HOSTS 同一模式。
+    LLM_SSRF_TRUSTED_HOSTS: str = Field(
+        default="",
+        description="LLM base_url SSRF 校验的可信主机白名单（逗号分隔；命中则跳过内网网段检查）",
     )
 
     @field_validator("ALLOWED_ORIGINS", "ALLOWED_HOSTS", mode="before")
