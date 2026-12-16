@@ -34,7 +34,7 @@
 ## 3. 标准数据域与集合（现状 + 需补全）
 
 现状 17 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 21 个业务集合（`app/data/storage/mongo/collections.py`）。
-需补全/补文档（按方向一 1.4 的完整数据域清单）：公告（独立域或 news.type=announcement 明确契约）、股东股本、分红送转、研报评级、宏观政策、概念题材、估值（daily_indicators 已含部分，明确字段）；板块/行业行情已落地为 `sector_quotes`（见 `01-data-domains.md` 与 §7 对应表）。
+已落地：`sector_quotes` 板块行情、`dividend` 分红送配、`shareholder` 股东股本、`research_reports` 研报评级、`announcements` 公告元数据的标准 schema/仓储/adapter/DataInterface 读取与按需刷新（`01-data-domains.md` §2/§4）；宏观指标、概念题材、停复牌、业绩预告仍在补齐中（同一文档 §4 台账）。
 每个域须登记：集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则、保留策略。以 `docs/design/01-data-domains.md` 子表/脚本生成待补。
 
 ### 3.1 数据源选型（汇总当前结论，v0.1）
