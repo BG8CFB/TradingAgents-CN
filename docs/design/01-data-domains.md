@@ -77,7 +77,7 @@
 | 文档条目 | 代码位置 | 状态 |
 |---|---|---|
 | 公共字段与中立命名 | `app/data/schema/base/common_fields.py:34` `CommonFields` | 已落地 |
-| 已落地 20 个数据域 schema | `app/data/schema/domains/*.py`（20 文件） | 已落地 |
+| 已落地 26 个数据域 schema | `app/data/schema/domains/*.py`（26 文件，含 sector_quotes 与 2026-12-17 新增 8 域） | 已落地 |
 | 唯一键与索引 | `app/data/storage/mongo/index_definitions.py:27-190` `INDEX_DEFINITIONS`、`get_unique_key:244` | 已落地 |
 | 新鲜度规则 | `app/data/config/freshness_rules.yaml`、`app/data/core/reader.py:_load_freshness_rules` | 已落地 |
 | 调度时间表 | `app/data/scheduler/jobs/{cn,hk,us}/schedule.yaml`、`app/data/scheduler/engine.py` | 已落地 |

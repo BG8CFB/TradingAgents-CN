@@ -114,7 +114,9 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 调度分布式锁 / 失败重试 / 更新策略配置 | 分布式锁：`app/data/scheduler/jobs/base/sync_job.py`（`lock:sync:{market}:{domain}`）；重试：`sync_job.py:_execute_unlocked/_execute_once`（SYNC_RETRY 事件）；策略配置：`app/data/config/update_strategy.yaml`、`update_strategy.py:get_update_strategy/get_retry_policy`；测试 `tests/data/test_update_strategy_retry.py` | 已落地（a8e38e31 + 本次提交） |
 | 数据版本与更正审计 | `app/data/storage/mongo/revisions.py`（`diff_records`/`record_changes`/`list_revisions`）、`repositories/base.py:_audit_revisions`（upsert_many 写入前比对）、`app/data/config/update_strategy.yaml` 各域 `revision_audit` 开关、`tests/data/test_data_revisions.py`；`basic_info` 仓储改走基类 | 已落地（daily_quotes/financial_data/adj_factors/daily_indicators/basic_info 开启；其余写入路径待按需纳入） |
 | 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/sector_quotes.py`、`app/data/storage/mongo/repositories/sector_quotes_repo.py`、`app/data/sources/cn/akshare/api/sector_quotes.py`、`app/data/sources/cn/eastmoney/direct.py`、`app/engine/tools/datasources/china_market.py`；契约 `pyproject.toml`（engine 禁 import `app.data.sources`）；测试 `tests/data/test_sector_quotes_adapter.py`、`tests/engine/test_tool_asof_isolation.py` | 已落地（`sector_quotes` 标准域 + 历史 as_of 隔离 + 唯一数据流） |
-| 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f） |
+| 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f，v1.0 含跨源对拍记录） |
+| 新增八方数据域（分红/股东/研报/公告/宏观/概念/停复牌/业绩预告） | `app/data/schema/domains/{dividend,shareholder,research_reports,announcements,macro,concepts,trading_suspensions,earnings_forecast}.py`、`app/data/storage/mongo/repositories/*_repo.py`、`app/data/sources/cn/akshare/api/*.py`、`adapter.py`、`tests/data/test_new_domains*_adapters.py` | 已落地（55119dee、cc1833be；按需刷新） |
+| 新浪日线回退口径统一与跨源对拍 | `app/data/sources/cn/akshare/api/daily_quotes.py:_prepare_sina_daily_frame`、`adapter.py:_daily_turnover_rate`、`scripts/compare_cross_source_quotes.py`、`tests/data/test_akshare_adapter_units.py` | 已落地（793d97a7；实盘 5/5 日一致） |
 
 ## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）
 

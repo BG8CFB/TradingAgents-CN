@@ -94,4 +94,4 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 | 知识库经验条目/复盘页 | `frontend/src/views/Knowledge/index.vue`、`components/Knowledge/{EntriesTab,ReviewTab}.vue` | 已落地（db15cd45） |
 | 工作流管理前端 | `frontend/src/views/Settings/Workflow*.vue`、`components/Workflow/*` | 已落地（5cc186fe） |
 | 预测验证前端 | `frontend/src/views/Verification/index.vue` | 已落地（3ad1f7cb） |
-| 走查截图 | `docs/research/screenshots/01-*.png` 至 `18-*.png` | 已保存 |
+| 走查截图 | `docs/research/screenshots/01-*.png` 至 `21-*.png`（21 张） | 已保存 |
