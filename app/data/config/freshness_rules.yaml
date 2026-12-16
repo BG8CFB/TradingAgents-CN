@@ -67,6 +67,19 @@ CN:
   announcements:
     rule_type: time_window
     threshold_hours: 4
+  macro:
+    rule_type: time_window
+    threshold_hours: 168  # 宏观指标按发布日历更新（GDP 季频、CPI/PPI/PMI 月频），周级新鲜度
+  concepts:
+    rule_type: trading_day_after_close
+    threshold_minutes: 60
+    reference_time: "15:00"  # 概念成分快照日频，盘后更新
+  trading_suspensions:
+    rule_type: time_window
+    threshold_hours: 24  # 每日停复牌列表日频
+  earnings_forecast:
+    rule_type: time_window
+    threshold_hours: 24  # 披露季每日盘后更新
 
 HK:
   daily_quotes:

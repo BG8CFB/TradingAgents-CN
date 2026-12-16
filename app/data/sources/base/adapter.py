@@ -29,6 +29,10 @@ from app.data.schema.domains.dividend import DividendSchema
 from app.data.schema.domains.shareholder import ShareholderSchema
 from app.data.schema.domains.research_reports import ResearchReportSchema
 from app.data.schema.domains.announcements import AnnouncementSchema
+from app.data.schema.domains.macro import MacroSchema
+from app.data.schema.domains.concepts import ConceptsSchema
+from app.data.schema.domains.trading_suspensions import TradingSuspensionSchema
+from app.data.schema.domains.earnings_forecast import EarningsForecastSchema
 
 
 class BaseAdapter(ABC):
@@ -115,3 +119,19 @@ class BaseAdapter(ABC):
     def adapt_announcements(self, raw: Any) -> List[AnnouncementSchema]:
         """将原始数据转换为 AnnouncementSchema 列表。"""
         raise NotImplementedError(f"{self.source_name} 不支持 announcements")
+
+    def adapt_macro(self, raw: Any) -> List[MacroSchema]:
+        """将原始数据转换为 MacroSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 macro")
+
+    def adapt_concepts(self, raw: Any) -> List[ConceptsSchema]:
+        """将原始数据转换为 ConceptsSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 concepts")
+
+    def adapt_trading_suspensions(self, raw: Any) -> List[TradingSuspensionSchema]:
+        """将原始数据转换为 TradingSuspensionSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 trading_suspensions")
+
+    def adapt_earnings_forecast(self, raw: Any) -> List[EarningsForecastSchema]:
+        """将原始数据转换为 EarningsForecastSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 earnings_forecast")

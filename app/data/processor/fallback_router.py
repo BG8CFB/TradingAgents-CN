@@ -27,7 +27,9 @@ logger = logging.getLogger(__name__)
 # （全市场行情快照）。这些域的空结果是「快照整体为空」（源故障 / 上游
 # 异常），与请求里带没带个股代码无关——单股刷新路径传入的 symbol 只是
 # 触发者，不代表「该标的在此域无数据」，不参与逐标的空结果豁免。
-_SYMBOL_INDEPENDENT_DOMAINS = frozenset({"basic_info", "market_quotes", "sector_quotes"})
+_SYMBOL_INDEPENDENT_DOMAINS = frozenset({
+    "basic_info", "market_quotes", "sector_quotes", "macro", "concepts",
+})
 
 
 def _is_batch_symbol(symbol) -> bool:
@@ -591,6 +593,18 @@ class FallbackRouter:
                 symbol=symbol, start_date=start, end_date=end
             ),
             "announcements": lambda: provider.get_announcements(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "macro": lambda: provider.get_macro(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "concepts": lambda: provider.get_concepts(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "trading_suspensions": lambda: provider.get_trading_suspensions(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "earnings_forecast": lambda: provider.get_earnings_forecast(
                 symbol=symbol, start_date=start, end_date=end
             ),
         }

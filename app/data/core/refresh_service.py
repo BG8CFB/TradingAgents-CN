@@ -49,6 +49,10 @@ _SUPPORTED_ON_DEMAND_DOMAINS = {
     "shareholder",
     "research_reports",
     "announcements",
+    "macro",
+    "concepts",
+    "trading_suspensions",
+    "earnings_forecast",
 }
 
 # 按日期增量刷新的域：{domain: (date_field, default_lookback_days)}
@@ -67,6 +71,10 @@ _INCREMENTAL_DOMAINS = {
     "shareholder": ("report_period", 365),
     "research_reports": ("publish_date", 90),
     "announcements": ("announce_date", 7),
+    "macro": ("publish_date", 365),
+    "concepts": ("trade_date", 7),
+    "trading_suspensions": ("suspend_date", 60),
+    "earnings_forecast": ("announce_date", 400),
 }
 
 # 整只替换的域：按需刷新时取全历史并替换该标的的整段序列，不按库内最新日期增量拉。

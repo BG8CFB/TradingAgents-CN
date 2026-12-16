@@ -23,6 +23,10 @@ _REQUIRED_FIELDS = {
     "shareholder": ["symbol", "report_period", "holder_type", "holder_name"],
     "research_reports": ["symbol", "report_id", "title", "publish_date"],
     "announcements": ["symbol", "announcement_id", "title", "announce_date"],
+    "macro": ["symbol", "indicator_code", "period"],
+    "concepts": ["symbol", "concept_code"],
+    "trading_suspensions": ["symbol", "suspend_date", "suspend_type"],
+    "earnings_forecast": ["symbol", "report_period", "forecast_type"],
 }
 
 # 价格字段 → 正数检查

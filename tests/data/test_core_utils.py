@@ -53,10 +53,14 @@ class TestDataDomain:
         assert DataDomain.SHAREHOLDER.value == "shareholder"
         assert DataDomain.RESEARCH_REPORTS.value == "research_reports"
         assert DataDomain.ANNOUNCEMENTS.value == "announcements"
+        assert DataDomain.MACRO.value == "macro"
+        assert DataDomain.CONCEPTS.value == "concepts"
+        assert DataDomain.TRADING_SUSPENSIONS.value == "trading_suspensions"
+        assert DataDomain.EARNINGS_FORECAST.value == "earnings_forecast"
 
     def test_domain_count(self):
-        # 2026-12：+sector_quotes 与四个 A 股投研数据域
-        assert len(DataDomain) == 27
+        # 2026-12：+sector_quotes、四个 A 股投研数据域与宏观/概念/停复牌/业绩预告四域
+        assert len(DataDomain) == 31
 
     def test_str_enum_behavior(self):
         assert DataDomain.BASIC_INFO == "basic_info"

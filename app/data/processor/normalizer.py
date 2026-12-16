@@ -27,6 +27,10 @@ DOMAIN_METHOD_MAP = {
     "shareholder": "adapt_shareholder",
     "research_reports": "adapt_research_reports",
     "announcements": "adapt_announcements",
+    "macro": "adapt_macro",
+    "concepts": "adapt_concepts",
+    "trading_suspensions": "adapt_trading_suspensions",
+    "earnings_forecast": "adapt_earnings_forecast",
 }
 
 # M1 修复：normalizer 返回空列表时的状态标记。

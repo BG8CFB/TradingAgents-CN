@@ -183,6 +183,34 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         ([("announce_date", -1)], False),
         ([("updated_at", -1)], False),
     ],
+    "macro": [
+        # 宏观指标：同一指标同一统计期唯一
+        ([("indicator_code", 1), ("period", -1)], True),
+        ([("period", -1)], False),
+        ([("publish_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "concepts": [
+        # 概念成分：同一概念同一成分股唯一（最新快照覆盖）
+        ([("concept_code", 1), ("symbol", 1)], True),
+        ([("symbol", 1), ("trade_date", -1)], False),
+        ([("concept_code", 1), ("trade_date", -1)], False),
+        ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "trading_suspensions": [
+        # 停复牌：同一标的同一日期同一类型唯一（停牌/复牌可同日并存）
+        ([("symbol", 1), ("suspend_date", -1), ("suspend_type", 1)], True),
+        ([("suspend_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "earnings_forecast": [
+        # 业绩预告：同一标的同一报告期同一预告类型唯一
+        ([("symbol", 1), ("report_period", -1), ("forecast_type", 1)], True),
+        ([("symbol", 1), ("announce_date", -1)], False),
+        ([("report_period", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
     # === 元数据集合（无市场后缀，三市场共用，market 字段区分） ===
     "sync_checkpoints": [
         ([("market", 1), ("domain", 1), ("source", 1)], True),

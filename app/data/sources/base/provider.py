@@ -234,3 +234,35 @@ class BaseProvider(ABC):
             NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
         """
         raise NotImplementedError(f"{self.name} 不支持 get_announcements")
+
+    async def get_macro(self, symbol: str = "__all__", start_date: str = "", end_date: str = "", **kwargs) -> pd.DataFrame:
+        """获取宏观指标（symbol 为 __all__ 时返回已接入的全部指标族）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_macro")
+
+    async def get_concepts(self, symbol: str = "__all__", start_date: str = "", end_date: str = "", **kwargs) -> pd.DataFrame:
+        """获取概念题材成分（symbol 为 __all__ 时全市场概念+成分，或指定概念代码/名称）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_concepts")
+
+    async def get_trading_suspensions(self, symbol: str = "__all__", start_date: str = "", end_date: str = "", **kwargs) -> pd.DataFrame:
+        """获取停复牌信息（symbol 为 __all__ 时全市场）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_trading_suspensions")
+
+    async def get_earnings_forecast(self, symbol: str = "__all__", start_date: str = "", end_date: str = "", **kwargs) -> pd.DataFrame:
+        """获取业绩预告（symbol 为 __all__ 时全市场按报告期）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_earnings_forecast")

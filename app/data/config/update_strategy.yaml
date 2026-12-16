@@ -88,6 +88,26 @@ markets:
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 300
         retry: {max_attempts: 2, backoff_seconds: [15]}
+      macro:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 300
+        retry: {max_attempts: 2, backoff_seconds: [30]}
+      concepts:
+        trading_day_only: true
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 600
+        retry: {max_attempts: 2, backoff_seconds: [30]}
+      trading_suspensions:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 180
+        retry: {max_attempts: 2, backoff_seconds: [15]}
+      earnings_forecast:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 300
+        retry: {max_attempts: 2, backoff_seconds: [30]}
   HK:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}

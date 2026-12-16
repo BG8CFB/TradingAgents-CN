@@ -36,6 +36,10 @@ from app.data.schema.domains.dividend import DividendSchema
 from app.data.schema.domains.shareholder import ShareholderSchema
 from app.data.schema.domains.research_reports import ResearchReportSchema
 from app.data.schema.domains.announcements import AnnouncementSchema
+from app.data.schema.domains.macro import MacroSchema
+from app.data.schema.domains.concepts import ConceptsSchema
+from app.data.schema.domains.trading_suspensions import TradingSuspensionSchema
+from app.data.schema.domains.earnings_forecast import EarningsForecastSchema
 
 logger = logging.getLogger(__name__)
 
@@ -1340,3 +1344,492 @@ class AKShareCNAdapter(BaseAdapter):
             ))
         _log_dropped("announcements", len(df), missing)
         return results
+
+    def adapt_macro(self, raw: Any) -> List[MacroSchema]:
+        """宏观指标原始 DataFrame → MacroSchema（中文列名归一 + 指标展开）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[MacroSchema] = []
+
+        # 标准列模式（indicator_code/period/value 已就绪，供泛化帧与测试使用）
+        if "indicator_code" in df.columns:
+            missing = {"indicator_code": 0, "period": 0, "value": 0}
+            for _, row in df.iterrows():
+                code = _clean_text(
+                    _first_not_none(row, "indicator_code", "indicator", "指标代码")
+                )
+                if not code:
+                    missing["indicator_code"] += 1
+                    continue
+                period = _parse_macro_period(
+                    _first_not_none(row, "period", "统计期", "报告期", "时间"), code
+                )
+                if not period:
+                    missing["period"] += 1
+                    continue
+                value = _safe_float(_first_not_none(row, "value", "数值"))
+                if value is None:
+                    missing["value"] += 1
+                    continue
+                name = _clean_text(
+                    _first_not_none(row, "indicator_name", "指标名称", "name")
+                ) or _MACRO_CODE_META.get(code, (code, None))[0]
+                unit = _clean_text(_first_not_none(row, "unit", "单位")) or (
+                    _MACRO_CODE_META.get(code, (code, None))[1]
+                )
+                pub = _parse_date(
+                    _first_not_none(row, "publish_date", "发布日期", "发布时间")
+                )
+                results.append(MacroSchema(
+                    symbol=code,
+                    market="CN",
+                    data_source="akshare",
+                    indicator_code=code,
+                    indicator_name=name,
+                    period=period,
+                    value=value,
+                    unit=unit,
+                    publish_date=pub,
+                ))
+            _log_dropped("macro", len(df), missing)
+            return results
+
+        # 东财中文列模式（AKShare 宏观接口输出）
+        missing = {"period": 0, "value": 0}
+        for _, row in df.iterrows():
+            family = (
+                _clean_text(row.get("_macro_indicator"))
+                if _row_has(row, "_macro_indicator") else None
+            )
+            if not family:
+                family = _infer_macro_family(df.columns)
+            period_raw = _first_not_none(
+                row, "period", "季度" if family == "gdp" else "月份", "统计期"
+            )
+            period = _parse_macro_period(period_raw, family)
+            if not period:
+                missing["period"] += 1
+                continue
+            pub = _parse_date(
+                _first_not_none(row, "publish_date", "发布日期", "发布时间")
+            )
+            emitted = 0
+            for code, name, aliases, unit in _MACRO_FAMILY_FIELDS.get(family, []):
+                value = _safe_float(_first_not_none(row, *aliases))
+                if value is None:
+                    continue
+                results.append(MacroSchema(
+                    symbol=code,
+                    market="CN",
+                    data_source="akshare",
+                    indicator_code=code,
+                    indicator_name=name,
+                    period=period,
+                    value=value,
+                    unit=unit,
+                    publish_date=pub,
+                ))
+                emitted += 1
+            if emitted == 0:
+                missing["value"] += 1
+        _log_dropped("macro", len(df), missing)
+        return results
+
+    def adapt_concepts(self, raw: Any) -> List[ConceptsSchema]:
+        """概念题材原始 DataFrame → ConceptsSchema（概念代码 + 成分股映射）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[ConceptsSchema] = []
+        missing: Dict[str, int] = {"concept_code": 0, "symbol": 0}
+        for _, row in df.iterrows():
+            concept_code = _clean_text(
+                _first_not_none(
+                    row, "concept_code", "板块代码", "概念代码", "code", "f12"
+                )
+            )
+            if not concept_code:
+                missing["concept_code"] += 1
+                continue
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "股票代码", "代码", "成分股代码", "stock_code")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            results.append(ConceptsSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                concept_code=concept_code,
+                concept_name=_clean_text(
+                    _first_not_none(
+                        row, "concept_name", "板块名称", "概念名称", "name", "f14"
+                    )
+                ),
+                trade_date=_parse_date(
+                    _first_not_none(row, "trade_date", "快照日期", "日期", "date")
+                ),
+            ))
+        _log_dropped("concepts", len(df), missing)
+        return results
+
+    def adapt_trading_suspensions(self, raw: Any) -> List[TradingSuspensionSchema]:
+        """停复牌原始 DataFrame → TradingSuspensionSchema（停牌/复牌/其他归类）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[TradingSuspensionSchema] = []
+        missing: Dict[str, int] = {"symbol": 0, "suspend_date": 0}
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "股票代码", "代码", "证券代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            suspend_date = _parse_date(
+                _first_not_none(
+                    row, "suspend_date", "停牌时间", "停牌日期", "停牌开始日期",
+                    "停牌开始时间",
+                )
+            )
+            if not suspend_date:
+                missing["suspend_date"] += 1
+                continue
+            results.append(TradingSuspensionSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                suspend_date=suspend_date,
+                resume_date=_parse_date(
+                    _first_not_none(
+                        row, "resume_date", "预计复牌时间", "复牌时间",
+                        "停牌截止时间", "复牌日期",
+                    )
+                ),
+                suspend_type=_normalize_suspend_type(
+                    _first_not_none(
+                        row, "suspend_type", "停复牌类型", "类型", "停牌类型"
+                    )
+                ),
+                reason=_clean_text(
+                    _first_not_none(row, "reason", "停牌原因", "原因")
+                ),
+            ))
+        _log_dropped("trading_suspensions", len(df), missing)
+        return results
+
+    def adapt_earnings_forecast(self, raw: Any) -> List[EarningsForecastSchema]:
+        """业绩预告原始 DataFrame → EarningsForecastSchema（净利润统一为元）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[EarningsForecastSchema] = []
+        missing: Dict[str, int] = {
+            "symbol": 0, "report_period": 0, "forecast_type": 0,
+        }
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "股票代码", "代码", "证券代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            report_period = _parse_date(
+                _first_not_none(
+                    row, "report_period", "报告期", "报告日期", "报告期日期"
+                )
+            )
+            if not report_period:
+                missing["report_period"] += 1
+                continue
+            forecast_type = _clean_text(
+                _first_not_none(row, "forecast_type", "预告类型", "类型")
+            )
+            if not forecast_type:
+                missing["forecast_type"] += 1
+                continue
+
+            unit = _clean_text(
+                _first_not_none(row, "净利润单位", "金额单位", "单位")
+            ) or "元"
+            net_min, net_max = _extract_profit_range(row, unit)
+            pct_min, pct_max = _extract_pct_range(row)
+            results.append(EarningsForecastSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                report_period=report_period,
+                forecast_type=forecast_type,
+                net_profit_min=net_min,
+                net_profit_max=net_max,
+                change_pct_min=pct_min,
+                change_pct_max=pct_max,
+                announce_date=_parse_date(
+                    _first_not_none(
+                        row, "announce_date", "公告日期", "公告日", "披露日期"
+                    )
+                ),
+                summary=_clean_text(
+                    _first_not_none(
+                        row, "summary", "业绩变动", "业绩变动原因", "预告内容"
+                    )
+                ),
+            ))
+        _log_dropped("earnings_forecast", len(df), missing)
+        return results
+
+
+_MACRO_FAMILY_FIELDS: Dict[str, List[Tuple[str, str, Tuple[str, ...], str]]] = {
+    "gdp": [
+        ("gdp", "国内生产总值(GDP)", ("国内生产总值-绝对值", "gdp"), "亿元"),
+        ("gdp_yoy", "GDP同比增长", ("国内生产总值-同比增长", "gdp_yoy"), "%"),
+    ],
+    "cpi": [
+        ("cpi", "CPI同比增长", ("全国-同比增长", "cpi"), "%"),
+        ("cpi_mom", "CPI环比增长", ("全国-环比增长", "cpi_mom"), "%"),
+        ("cpi_acc", "CPI累计", ("全国-累计", "cpi_acc"), "%"),
+    ],
+    "ppi": [
+        ("ppi", "PPI同比增长", ("当月同比增长", "ppi"), "%"),
+        ("ppi_acc", "PPI累计", ("累计", "ppi_acc"), "%"),
+    ],
+    "pmi": [
+        ("pmi", "制造业PMI", ("制造业-指数", "pmi"), "指数"),
+        ("pmi_yoy", "制造业PMI同比增长", ("制造业-同比增长", "pmi_yoy"), "%"),
+        (
+            "pmi_non_manufacturing", "非制造业PMI",
+            ("非制造业-指数", "pmi_non_manufacturing"), "指数",
+        ),
+    ],
+    "m2": [
+        (
+            "m2", "货币和准货币(M2)",
+            ("货币和准货币(M2)-数量(亿元)", "m2"), "亿元",
+        ),
+        (
+            "m2_yoy", "M2同比增长",
+            ("货币和准货币(M2)-同比增长", "m2_yoy"), "%",
+        ),
+        ("m1", "货币(M1)", ("货币(M1)-数量(亿元)", "m1"), "亿元"),
+        ("m1_yoy", "M1同比增长", ("货币(M1)-同比增长", "m1_yoy"), "%"),
+        (
+            "m0", "流通中的现金(M0)",
+            ("流通中的现金(M0)-数量(亿元)", "m0"), "亿元",
+        ),
+        (
+            "m0_yoy", "M0同比增长",
+            ("流通中的现金(M0)-同比增长", "m0_yoy"), "%",
+        ),
+    ],
+}
+
+_MACRO_CODE_META: Dict[str, Tuple[str, Optional[str]]] = {
+    code: (name, unit)
+    for _fields in _MACRO_FAMILY_FIELDS.values()
+    for code, name, _aliases, unit in _fields
+}
+
+
+_MACRO_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4}
+
+
+def _parse_macro_period(value: Any, code: Optional[str] = None) -> Optional[str]:
+    """宏观统计期归一：季度 → YYYYQn；月度 → YYYY-MM；日度 → YYYY-MM-DD。"""
+    if _is_missing(value):
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if hasattr(value, "strftime") and not isinstance(value, str):
+        try:
+            return value.strftime("%Y-%m-%d")
+        except (TypeError, ValueError):
+            pass
+    s = str(value).strip()
+    if not s:
+        return None
+    m = re.match(
+        r"^(\d{4})\s*年\s*第?\s*(?:[1-4一二三四]\s*[-~至]\s*)?([1-4一二三四])\s*季度$",
+        s,
+    )
+    if m:
+        q = _MACRO_CN_DIGITS.get(m.group(2), m.group(2))
+        return f"{int(m.group(1)):04d}Q{q}"
+    m = re.match(r"^(\d{4})\s*[Qq]\s*([1-4])$", s)
+    if m:
+        return f"{int(m.group(1)):04d}Q{m.group(2)}"
+    m = re.match(r"^(\d{4})\s*年\s*(\d{1,2})\s*月份?$", s)
+    if m:
+        month = int(m.group(2))
+        if 1 <= month <= 12:
+            return f"{int(m.group(1)):04d}-{month:02d}"
+    m = re.match(r"^(\d{4})[-/](\d{1,2})$", s)
+    if m:
+        month = int(m.group(2))
+        if 1 <= month <= 12:
+            return f"{int(m.group(1)):04d}-{month:02d}"
+    day = _parse_date(s)
+    if day and len(day) == 10:
+        return day
+    return None
+
+
+def _infer_macro_family(columns: Any) -> str:
+    """按东财数据帧列名推断指标族（GDP/CPI/PPI/PMI/M2）。"""
+    cols = set(columns)
+    if "季度" in cols or "国内生产总值-绝对值" in cols:
+        return "gdp"
+    if "全国-同比增长" in cols:
+        return "cpi"
+    if "当月同比增长" in cols:
+        return "ppi"
+    if "制造业-指数" in cols:
+        return "pmi"
+    if "货币和准货币(M2)-数量(亿元)" in cols:
+        return "m2"
+    return ""
+
+
+def _normalize_suspend_type(value: Any) -> str:
+    """停复牌类型归一为 停牌 / 复牌 / 其他；缺失按停牌处理。"""
+    if _is_missing(value):
+        return "停牌"
+    text = str(value).strip()
+    if not text:
+        return "停牌"
+    lower = text.lower()
+    if "复牌" in text or "resume" in lower:
+        return "复牌"
+    if "停牌" in text or "suspend" in lower:
+        return "停牌"
+    if text in ("停牌", "复牌", "其他"):
+        return text
+    return "其他"
+
+
+def _amount_unit_factor(unit: Optional[str]) -> float:
+    text = (unit or "").strip()
+    if "亿" in text:
+        return 1e8
+    if "万" in text:
+        return 1e4
+    return 1.0
+
+
+def _parse_amount(value: Any, unit: Optional[str] = "元") -> Optional[float]:
+    """金额解析为元：支持数值/带万/亿后缀字符串，按行单位缺省换算；0 值保真。"""
+    if _is_missing(value) or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value) * _amount_unit_factor(unit)
+    text = str(value).strip().replace(",", "").replace("人民币", "").strip()
+    if text.endswith("元"):
+        text = text[:-1].strip()
+    if not text or text.lower() in ("nan", "none", "-", "--"):
+        return None
+    factor = _amount_unit_factor(unit)
+    if text.endswith("亿"):
+        factor = 1e8
+        text = text[:-1].strip()
+    elif text.endswith("万"):
+        factor = 1e4
+        text = text[:-1].strip()
+    try:
+        return float(text) * factor
+    except ValueError:
+        return None
+
+
+def _split_range_text(value: Any) -> Optional[Tuple[str, str]]:
+    """拆分区间文本（如 '1亿~2亿' / '-30%~50%' / '50-80'），单值返回 None。"""
+    if _is_missing(value) or not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    for sep in ("~", "至", "到", "—", "–"):
+        if sep in text:
+            left, right = text.split(sep, 1)
+            left, right = left.strip(), right.strip()
+            if left and right:
+                return left, right
+    m = re.match(
+        r"^\s*(-?\d+(?:\.\d+)?%?)\s*-\s*(-?\d+(?:\.\d+)?%?)\s*$", text
+    )
+    if m:
+        return m.group(1), m.group(2)
+    return None
+
+
+def _parse_pct_value(value: Any) -> Optional[float]:
+    if _is_missing(value) or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace(",", "").replace("%", "").strip()
+    if not text or text.lower() in ("nan", "none", "-", "--"):
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _extract_profit_range(row: Any, unit: str) -> Tuple[Optional[float], Optional[float]]:
+    """从行中提取 (净利润下限, 上限)，统一为元；单值同时填充上下限。"""
+    min_raw = _first_not_none(
+        row, "net_profit_min", "净利润-下限", "净利润下限", "预告净利润下限",
+        "预测数值-下限",
+    )
+    max_raw = _first_not_none(
+        row, "net_profit_max", "净利润-上限", "净利润上限", "预告净利润上限",
+        "预测数值-上限",
+    )
+    net_min = _parse_amount(min_raw, unit)
+    net_max = _parse_amount(max_raw, unit)
+    if net_min is None and net_max is None:
+        single = _first_not_none(row, "预测数值", "净利润", "net_profit")
+        split = _split_range_text(single)
+        if split:
+            net_min = _parse_amount(split[0], unit)
+            net_max = _parse_amount(split[1], unit)
+        elif single is not None:
+            val = _parse_amount(single, unit)
+            net_min = net_max = val
+    else:
+        if net_min is not None and net_max is None:
+            net_max = net_min
+        if net_max is not None and net_min is None:
+            net_min = net_max
+    return net_min, net_max
+
+
+def _extract_pct_range(row: Any) -> Tuple[Optional[float], Optional[float]]:
+    """从行中提取 (变动幅度下限, 上限)；单值同时填充上下限，0 值保真。"""
+    min_raw = _first_not_none(
+        row, "change_pct_min", "业绩变动幅度-下限", "变动幅度下限", "业绩变动下限",
+    )
+    max_raw = _first_not_none(
+        row, "change_pct_max", "业绩变动幅度-上限", "变动上限", "业绩变动上限",
+    )
+    pct_min = _parse_pct_value(min_raw)
+    pct_max = _parse_pct_value(max_raw)
+    if pct_min is None and pct_max is None:
+        single = _first_not_none(
+            row, "change_pct", "业绩变动幅度", "变动幅度", "业绩变动"
+        )
+        split = _split_range_text(single)
+        if split:
+            pct_min = _parse_pct_value(split[0])
+            pct_max = _parse_pct_value(split[1])
+        elif single is not None:
+            val = _parse_pct_value(single)
+            pct_min = pct_max = val
+    else:
+        if pct_min is not None and pct_max is None:
+            pct_max = pct_min
+        if pct_max is not None and pct_min is None:
+            pct_min = pct_max
+    return pct_min, pct_max

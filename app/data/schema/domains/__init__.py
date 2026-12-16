@@ -26,3 +26,7 @@ from app.data.schema.domains.dividend import DividendSchema as DividendSchema
 from app.data.schema.domains.shareholder import ShareholderSchema as ShareholderSchema
 from app.data.schema.domains.research_reports import ResearchReportSchema as ResearchReportSchema
 from app.data.schema.domains.announcements import AnnouncementSchema as AnnouncementSchema
+from app.data.schema.domains.macro import MacroSchema as MacroSchema
+from app.data.schema.domains.concepts import ConceptsSchema as ConceptsSchema
+from app.data.schema.domains.trading_suspensions import TradingSuspensionSchema as TradingSuspensionSchema
+from app.data.schema.domains.earnings_forecast import EarningsForecastSchema as EarningsForecastSchema

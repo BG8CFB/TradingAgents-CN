@@ -54,6 +54,15 @@ INTERFACE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "stock_zh_a_gdhs_detail_em": ("stock_zh_a_gdhs_detail_em",),
     "stock_research_report_em": ("stock_research_report_em",),
     "stock_notice_report": ("stock_notice_report",),
+    "macro_china_gdp": ("macro_china_gdp",),
+    "macro_china_cpi": ("macro_china_cpi",),
+    "macro_china_ppi": ("macro_china_ppi",),
+    "macro_china_pmi": ("macro_china_pmi",),
+    "macro_china_money_supply_em": ("macro_china_money_supply_em",),
+    "stock_board_concept_cons_em": ("stock_board_concept_cons_em",),
+    "stock_tfp_em": ("stock_tfp_em",),
+    "stock_zh_a_stop_em": ("stock_zh_a_stop_em",),
+    "stock_yjyg_em": ("stock_yjyg_em",),
 }
 
 

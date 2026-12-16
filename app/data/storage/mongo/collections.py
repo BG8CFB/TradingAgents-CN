@@ -35,6 +35,10 @@ _BUSINESS_COLLECTIONS: Dict[str, str] = {
     "shareholder": "stock_shareholder",
     "research_reports": "stock_research_reports",
     "announcements": "stock_announcements",
+    "macro": "stock_macro",
+    "concepts": "stock_concepts",
+    "trading_suspensions": "stock_trading_suspensions",
+    "earnings_forecast": "stock_earnings_forecast",
 }
 
 # 元数据集合: 无市场后缀

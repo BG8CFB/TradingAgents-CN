@@ -39,6 +39,10 @@ coverage_exempt_domains:
   - shareholder          # 季报披露明细，覆盖率随报告期波动
   - research_reports     # 仅被机构覆盖的标的
   - announcements        # 公告为事件型数据，非全股票每日都有
+  - macro                # 市场级宏观指标（symbol 占位 indicator_code，无股票维度）
+  - concepts             # 概念成分映射，仅部分股票属于各概念，覆盖率无判定意义
+  - trading_suspensions  # 停复牌事件型稀疏域
+  - earnings_forecast    # 披露季事件型，仅发布预告的股票
 
 markets:
   HK:

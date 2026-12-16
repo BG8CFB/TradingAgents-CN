@@ -60,6 +60,14 @@ CN:
     akshare: full
   announcements:
     akshare: full
+  macro:
+    akshare: full
+  concepts:
+    akshare: full
+  trading_suspensions:
+    akshare: full
+  earnings_forecast:
+    akshare: full
 
 HK:
   basic_info:

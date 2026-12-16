@@ -20,6 +20,10 @@ CN:
   shareholder: [akshare]
   research_reports: [akshare]
   announcements: [akshare]
+  macro: [akshare]
+  concepts: [akshare]
+  trading_suspensions: [akshare]
+  earnings_forecast: [akshare]
 
 HK:
   basic_info: [tushare_hk, akshare_hk, yfinance_hk, tencent_hk]

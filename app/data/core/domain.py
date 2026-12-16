@@ -31,6 +31,10 @@ class DataDomain(str, Enum):
     SHAREHOLDER = "shareholder"
     RESEARCH_REPORTS = "research_reports"
     ANNOUNCEMENTS = "announcements"
+    MACRO = "macro"
+    CONCEPTS = "concepts"
+    TRADING_SUSPENSIONS = "trading_suspensions"
+    EARNINGS_FORECAST = "earnings_forecast"
 
 
 class SemanticType(str, Enum):
@@ -69,6 +73,10 @@ DOMAIN_SEMANTIC_TYPE = {
     DataDomain.SHAREHOLDER: SemanticType.EVENT,
     DataDomain.RESEARCH_REPORTS: SemanticType.EVENT,
     DataDomain.ANNOUNCEMENTS: SemanticType.EVENT,
+    DataDomain.MACRO: SemanticType.TIMESERIES,
+    DataDomain.CONCEPTS: SemanticType.SNAPSHOT,
+    DataDomain.TRADING_SUSPENSIONS: SemanticType.EVENT,
+    DataDomain.EARNINGS_FORECAST: SemanticType.EVENT,
 }
 
 # 行情类数据域（非交易日跳过）

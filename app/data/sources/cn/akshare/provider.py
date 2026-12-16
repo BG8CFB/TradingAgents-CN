@@ -291,3 +291,55 @@ class AKShareCNProvider(BaseProvider):
         return _filter_by_date(
             df, start_date, end_date, date_cols=["公告日期", "announce_date"],
         )
+
+    async def get_macro(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.macro import fetch_macro
+
+        indicator = None if symbol in (None, "", "__all__") else symbol
+        return await fetch_macro(
+            indicator=indicator,
+            start_date=start_date or None,
+            end_date=end_date or None,
+        )
+
+    async def get_concepts(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.concepts import fetch_concepts
+
+        target = None if symbol in (None, "", "__all__") else symbol
+        return await fetch_concepts(
+            target, trade_date=kwargs.get("trade_date"),
+        )
+
+    async def get_trading_suspensions(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.trading_suspensions import fetch_trading_suspensions
+
+        target = None if symbol in (None, "", "__all__") else symbol
+        return await fetch_trading_suspensions(
+            target,
+            start_date=start_date or None,
+            end_date=end_date or None,
+            trade_date=kwargs.get("trade_date"),
+        )
+
+    async def get_earnings_forecast(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.earnings_forecast import fetch_earnings_forecast
+
+        target = None if symbol in (None, "", "__all__") else symbol
+        return await fetch_earnings_forecast(
+            target,
+            start_date=start_date or None,
+            end_date=end_date or None,
+            report_period=kwargs.get("report_period"),
+        )

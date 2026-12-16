@@ -27,3 +27,7 @@ from app.data.storage.mongo.repositories.dividend_repo import DividendRepo as Di
 from app.data.storage.mongo.repositories.shareholder_repo import ShareholderRepo as ShareholderRepo
 from app.data.storage.mongo.repositories.research_reports_repo import ResearchReportsRepo as ResearchReportsRepo
 from app.data.storage.mongo.repositories.announcements_repo import AnnouncementsRepo as AnnouncementsRepo
+from app.data.storage.mongo.repositories.macro_repo import MacroRepo as MacroRepo
+from app.data.storage.mongo.repositories.concepts_repo import ConceptsRepo as ConceptsRepo
+from app.data.storage.mongo.repositories.trading_suspensions_repo import TradingSuspensionsRepo as TradingSuspensionsRepo
+from app.data.storage.mongo.repositories.earnings_forecast_repo import EarningsForecastRepo as EarningsForecastRepo

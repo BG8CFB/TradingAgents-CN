@@ -18,7 +18,9 @@
 
 from __future__ import annotations
 
+import calendar
 import logging
+import re
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
@@ -53,6 +55,10 @@ _VISIBILITY_FIELD: Dict[str, str] = {
     "shareholder": "announce_date",
     "research_reports": "publish_date",
     "announcements": "announce_date",
+    "macro": "publish_date",
+    "concepts": "trade_date",
+    "trading_suspensions": "suspend_date",
+    "earnings_forecast": "announce_date",
 }
 
 # 无时点字段/字段缺失时的兜底字段（仅用于 data_cutoff 与通用可见性判定）
@@ -66,6 +72,7 @@ _FALLBACK_FIELDS: Dict[str, List[str]] = {
     "corporate_actions": ["announce_date", "trade_date", "record_date"],
     "dividend": ["ex_date", "record_date"],
     "shareholder": ["report_period"],
+    "macro": ["period"],
 }
 
 # 时间型（非纯日期）字段：比较到秒
@@ -223,14 +230,53 @@ def _epoch_to_timestamp(value: Any) -> Optional[str]:
     return datetime.fromtimestamp(ts, tz=_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
 
 
+def macro_period_day(value: Any) -> Optional[str]:
+    """把宏观统计期（YYYYQn / YYYY-MM / YYYY-MM-DD）转为该期最后一天 YYYY-MM-DD。
+
+    用于 macro 域在缺少 publish_date 时的 as_of 可见性兜底：数据在统计期结束
+    后视为可见。无法解析返回 None。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    s = str(value).strip()
+    if not s:
+        return None
+    day = normalize_day(s)
+    if day:
+        return day
+    m = re.match(r"^(\d{4})\s*[Qq]\s*([1-4])$", s)
+    if m:
+        year, quarter = int(m.group(1)), int(m.group(2))
+        month = quarter * 3
+        return f"{year:04d}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}"
+    m = re.match(r"^(\d{4})[-/](\d{1,2})$", s)
+    if m:
+        year, month = int(m.group(1)), int(m.group(2))
+        if 1 <= month <= 12:
+            return f"{year:04d}-{month:02d}-{calendar.monthrange(year, month)[1]:02d}"
+    m = re.match(r"^(\d{4})$", s)
+    if m:
+        return f"{m.group(1)}-12-31"
+    return None
+
+
 def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, Any]]:
     """构造 as_of 可见性查询条件（供仓储把可见性过滤下推到 MongoDB）。
 
     与 ``is_record_visible`` 同口径：主可见性字段 <= as_of 日期；主字段缺失时
     按 ``_FALLBACK_FIELDS`` 依次兜底。返回的条件是超集，调用方查询后仍应以
     ``is_record_visible`` 做最终判定（处理空串/混杂格式）。
+
+    macro 域缺 publish_date 时按 period 推导期末日，字符串序不可与日期直接比较，
+    因此不做下推（返回 None），由调用方取回后以 ``is_record_visible`` 判定。
     """
     if not as_of:
+        return None
+    if domain == "macro":
         return None
     day = as_of_day(as_of)
     field = _VISIBILITY_FIELD.get(domain)
@@ -270,6 +316,14 @@ def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:
     if domain == "financial_data":
         announce_day = normalize_day(record.get("announce_date"))
         return announce_day is not None and announce_day <= day
+
+    if domain == "macro":
+        pub_raw = record.get("publish_date")
+        if pub_raw not in (None, ""):
+            pub_day = normalize_day(pub_raw)
+            return pub_day is not None and pub_day <= day
+        period_day = macro_period_day(record.get("period"))
+        return period_day is not None and period_day <= day
 
     if domain == "news":
         pt = record.get("publish_time")
@@ -326,6 +380,12 @@ def _cutoff_value(domain: str, doc: Dict) -> Optional[str]:
         return normalize_day(doc.get("announce_date")) or normalize_day(
             doc.get("report_period")
         )
+
+    if domain == "macro":
+        pub = normalize_day(doc.get("publish_date"))
+        if pub:
+            return pub
+        return macro_period_day(doc.get("period"))
 
     field = _VISIBILITY_FIELD.get(domain)
     raw = doc.get(field) if field else None

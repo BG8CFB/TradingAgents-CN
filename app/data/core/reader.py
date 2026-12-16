@@ -169,6 +169,7 @@ class Reader:
                 FactorScoresRepo, ScreeningRecommendationsRepo,
                 ScreeningInsightsRepo, IndexQuotesRepo, SectorQuotesRepo,
                 DividendRepo, ShareholderRepo, ResearchReportsRepo, AnnouncementsRepo,
+                MacroRepo, ConceptsRepo, TradingSuspensionsRepo, EarningsForecastRepo,
             )
 
             repo_map = {
@@ -198,6 +199,10 @@ class Reader:
                 "shareholder": ShareholderRepo,
                 "research_reports": ResearchReportsRepo,
                 "announcements": AnnouncementsRepo,
+                "macro": MacroRepo,
+                "concepts": ConceptsRepo,
+                "trading_suspensions": TradingSuspensionsRepo,
+                "earnings_forecast": EarningsForecastRepo,
             }
 
             repo_cls = repo_map.get(domain)
@@ -544,6 +549,89 @@ class Reader:
                         limit=filters.get("limit", 100), as_of=as_of_norm,
                     )
 
+        elif domain == "macro":
+            indicator_code = symbol or filters.get("indicator_code")
+            limit = filters.get("limit", 0 if indicator_code else 100)
+            period = filters.get("period")
+            start_period = filters.get("period_start", period)
+            end_period = filters.get("period_end", period)
+            if indicator_code:
+                data = await repo.get_by_indicator(
+                    indicator_code, market, start_period, end_period,
+                    limit=limit, as_of=as_of_norm,
+                )
+            else:
+                data = await repo.get_all(
+                    market,
+                    indicator_code=filters.get("indicator_code"),
+                    start_period=start_period,
+                    end_period=end_period,
+                    limit=limit,
+                    as_of=as_of_norm,
+                )
+
+        elif domain == "concepts":
+            raw_start = normalize_day(start_date) if start_date else None
+            raw_end = normalize_day(end_date) if end_date else None
+            start = raw_start
+            end = raw_end
+            if cutoff_day and (end is None or end > cutoff_day):
+                end = cutoff_day
+            concept_code = filters.get("concept_code")
+            if start and end and start > end:
+                data = []
+            elif symbol:
+                data = await repo.get_by_symbol(
+                    symbol, market, start, end, concept_code=concept_code,
+                    limit=filters.get("limit", 0), as_of=as_of_norm,
+                )
+            elif raw_start or raw_end:
+                data = await repo.get_all(
+                    market, start, end, concept_code=concept_code,
+                    limit=filters.get("limit", 0), as_of=as_of_norm,
+                )
+            else:
+                data = await repo.get_latest_snapshot(
+                    market, on_or_before=cutoff_day,
+                    concept_code=concept_code, as_of=as_of_norm,
+                )
+
+        elif domain == "trading_suspensions":
+            start = normalize_day(start_date) if start_date else None
+            end = normalize_day(end_date) if end_date else None
+            if start and end and start > end:
+                data = []
+            else:
+                suspend_type = filters.get("suspend_type")
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end, suspend_type=suspend_type,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end, suspend_type=suspend_type,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+
+        elif domain == "earnings_forecast":
+            start = normalize_day(start_date) if start_date else None
+            end = normalize_day(end_date) if end_date else None
+            if start and end and start > end:
+                data = []
+            else:
+                forecast_type = filters.get("forecast_type")
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end, forecast_type=forecast_type,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end, forecast_type=forecast_type,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+
         elif domain == "connect_status":
             limit = filters.get("limit", 100)
             start = normalize_day(start_date) or "1970-01-01"
@@ -616,6 +704,10 @@ class Reader:
         "shareholder": "report_period",
         "research_reports": "publish_date",
         "announcements": "announce_date",
+        "macro": "period",
+        "concepts": "trade_date",
+        "trading_suspensions": "suspend_date",
+        "earnings_forecast": "announce_date",
     }
 
     # read_latest_batch 单次 symbols 上限（防止超大 $in 拖垮查询计划）
