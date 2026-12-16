@@ -544,11 +544,12 @@ class ExecutorMixin:
                 update_progress_sync(10, "📊 预拉取股票数据...", "data_prefetch")
                 try:
                     _prefetch_symbol = self._normalize_symbol_for_data(request.get_symbol(), _market)
-                    prefetch_result = self._prefetch_stock_data(_market, _prefetch_symbol)
+                    prefetch_result, _refresh_result = self._prefetch_stock_data(
+                        _market, _prefetch_symbol, include_details=True
+                    )
                     logger.info(f"📊 [数据预拉取] 结果: {prefetch_result}")
                     from app.services.analysis.prefetch import summarize_prefetch_result
 
-                    _refresh_result = getattr(self, "_last_refresh_result", None)
                     prefetch_status = summarize_prefetch_result(_refresh_result, enabled=True)
                     # 预拉取后重新计算工具可用性
                     run_async(_cache.compute(_market, DATASOURCE_REGISTRY))

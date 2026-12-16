@@ -68,7 +68,9 @@ class PrefetchMixin:
         self,
         market: str,
         symbol: str,
-    ) -> Dict[str, str]:
+        *,
+        include_details: bool = False,
+    ):
         """预拉取该股票在该市场的所有支持数据域到 MongoDB。
 
         拉取 DataRefreshService 支持的全部按需刷新域（不依赖分析师选择），
@@ -84,7 +86,6 @@ class PrefetchMixin:
         from app.core.async_utils import run_async
 
         # 传入 domains=None，由 DataRefreshService 拉取全部支持的域
-        self._last_refresh_result = None
         di = DataInterface.get_instance()
         result = run_async(
             di.refresh(
@@ -95,9 +96,6 @@ class PrefetchMixin:
                 timeout=60,
             )
         )
-        # 供 executor 构建落库快照（_prefetch_stock_data 保持返回 domain→status 的原契约）
-        self._last_refresh_result = result
-
         # 记录结果摘要
         domain_statuses = {}
         for domain, dr in result.domains.items():
@@ -112,4 +110,6 @@ class PrefetchMixin:
         failed = sum(1 for s in domain_statuses.values() if s in ("failed", "timeout"))
         logger.info(f"📊 [数据预拉取] 完成: {refreshed} 个域刷新, {fresh} 个域已是最新, {failed} 个域失败")
 
+        if include_details:
+            return domain_statuses, result
         return domain_statuses
