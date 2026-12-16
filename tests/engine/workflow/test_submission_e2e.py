@@ -30,7 +30,7 @@ from app.llm.core.types import (
 )
 
 # 超集合法提交参数：覆盖全部 node_type 的必填字段（analyst/debater/judge
-# 忽略额外字段，trader/terminal 取 action，summarizer 取 7 结构化字段）
+# 忽略额外字段，trader/terminal 取 action，summarizer 取全部结构化字段）
 SUPERSET_INPUT = {
     "content": "提交的正文。",
     "action": "买入",
@@ -45,6 +45,14 @@ SUPERSET_INPUT = {
     "investment_recommendation": "建议买入",
     "analysis_reference": ["依据一"],
     "final_signal": "Buy",
+    "data_cutoff": "2024-12-31",
+    "freshness": {"daily_quotes": "fresh", "news": "missing"},
+    "uncertainty": "样本有限",
+    "non_investment_advice": True,
+    "experience_refs": [{"entry_id": "exp-1", "summary": "历史教训"}],
+    "data_sources": [
+        {"domain": "daily_quotes", "source": "akshare", "as_of": "2024-12-31"}
+    ],
 }
 
 # 最小场景（与 golden g4 一致）：市场技术 + 短线资金，辩论/风控全开
@@ -312,7 +320,18 @@ class TestStructuredSubmissionPipeline:
         assert summary["model_confidence"] == 88
         assert summary["final_signal"] == "Buy"
         assert summary["key_indicators"] == SUPERSET_INPUT["key_indicators"]
-        assert summary["analysis_reference"] == ["依据一"]
+        # 旧版字符串项归一为对象数组，与提示词/schema 契约一致
+        assert summary["analysis_reference"] == [
+            {"title": "依据一", "url": "", "summary": "依据一"}
+        ]
+        assert summary["data_cutoff"] == "2024-12-31"
+        assert summary["freshness"] == {"daily_quotes": "fresh", "news": "missing"}
+        assert summary["uncertainty"] == "样本有限"
+        assert summary["non_investment_advice"] is True
+        assert summary["experience_refs"] == [{"entry_id": "exp-1", "summary": "历史教训"}]
+        assert summary["data_sources"] == [
+            {"domain": "daily_quotes", "source": "akshare", "as_of": "2024-12-31"}
+        ]
 
     async def test_debate_rounds_use_submitted_content(self):
         """辩手提交内容落 rounds[side]（白名单提交协议的落点）"""

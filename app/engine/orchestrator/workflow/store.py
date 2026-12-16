@@ -173,11 +173,11 @@ def get_agent_spec(slug: str) -> Optional[Dict[str, Any]]:
 
 
 def _validate_analyst_entries(phase: int, entries: List[Dict[str, Any]]) -> None:
-    """phase1（分析师）条目写库前校验提示词：输出模板不得预置编造统计值。
+    """phase1（分析师）条目写库前校验提示词：不得预置无依据统计/伪回测断言。
 
-    校验规则见 validator.validate_analyst_prompt（只查 roleDefinition 的
-    ``` 围栏块，正文阈值不受限）。不通过抛 ValueError 拒绝入库——带统计值
-    的模板会让模型把无回测支撑的数字照抄进报告。
+    校验规则见 validator.validate_analyst_prompt（扫描整段 roleDefinition 正文，
+    规则阈值经白名单放行）。不通过抛 ValueError 拒绝入库——带统计断言
+    的文本会让模型把无回测支撑的数字照抄进报告。
     """
     if phase != 1:
         return

@@ -333,26 +333,64 @@ class TestValidateAnalystPrompt:
         }
         assert validate_analyst_prompt(spec) == []
 
-    def test_body_thresholds_outside_template_not_checked(self):
-        """正文规则里的阈值（如「涨幅>20%」「样本≥1000次」）不在此约束内。"""
+    def test_body_stat_claims_rejected(self):
+        """正文（代码块外）的无依据统计断言同样被拦截。"""
+        samples = [
+            "分析结论：次日上涨概率 68%。",
+            "模板：历史回测准确率：75%。",
+            "统计：该形态胜率 60%。",
+            "规则：回测样本≥1000次才可信。",
+            "预期波动+3%~+5%，建议关注。",
+        ]
+        for text in samples:
+            spec = {"slug": "s", "roleDefinition": text}
+            errors = validate_analyst_prompt(spec)
+            assert errors, text
+            assert "统计值" in errors[0]
+
+    def test_rule_thresholds_in_body_accepted(self):
+        """合法规则阈值（涨幅/量比/均线/涨跌停/回踩比例）不含统计语境，放行。"""
         spec = {
             "slug": "s",
-            "roleDefinition": "规则：业绩超预期>20% 为重大利好；回测样本≥1000次才可信。",
+            "roleDefinition": (
+                "规则：涨幅≥3% 且量比>2 且站上5日均线；涨停 10% 为上限；"
+                "回调深度浅（回撤前期涨幅 1/3-1/2 内）；随后缩量回测支撑位。"
+            ),
         }
         assert validate_analyst_prompt(spec) == []
 
     def test_current_seed_file_passes(self):
-        """仓库种子文件本身必须通过本约束（数字已占位符化）。"""
+        """仓库种子全部 14 个 roleDefinition 必须通过全文约束（已清洗无残留）。"""
         import json as _json
         from pathlib import Path
 
         seeds = _json.loads(
             (Path(__file__).parents[2] / "config" / "seeds" / "agents.json").read_text(encoding="utf-8")
         )
+        assert len(seeds["agents"]) >= 14
         for entry in seeds["agents"]:
-            if entry.get("phase") == 1:
-                errors = validate_analyst_prompt(entry["spec"])
-                assert errors == [], errors
+            errors = validate_analyst_prompt(entry["spec"])
+            assert errors == [], (entry["spec"].get("slug"), errors)
+
+    def test_cleaned_seed_removes_audit_phrases(self):
+        """审计 §2.2 点名的问题表述不得残留在种子正文中。"""
+        import json as _json
+        from pathlib import Path
+
+        seeds = _json.loads(
+            (Path(__file__).parents[2] / "config" / "seeds" / "agents.json").read_text(encoding="utf-8")
+        )
+        by_slug = {entry["spec"]["slug"]: entry["spec"]["roleDefinition"] for entry in seeds["agents"]}
+        forbidden = {
+            "china-market-analyst": ["次日高开概率高", "高开概率X%", "预期补涨5-10%"],
+            "market-analyst": ["历史回测准确率", "拉升概率大增"],
+            "social-media-analyst": ["价格预测必须给出历史回测准确率", "历史回测准确率"],
+            "short-term-capital-analyst": ["次日高开概率大", "确认为真实吸筹", "建立历史胜率数据库", "次日高开低走概率显著上升"],
+            "financial-news-analyst": ["预期波动+3%~+5%", "预期股价波动超过±5%"],
+        }
+        for slug, phrases in forbidden.items():
+            for phrase in phrases:
+                assert phrase not in by_slug[slug], (slug, phrase)
 
 
 # ============================================================

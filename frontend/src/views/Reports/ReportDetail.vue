@@ -259,6 +259,60 @@
         </div>
       </el-card>
 
+      <!-- 数据来源与不确定性（新契约字段 + analysis_reference 对象/字符串兼容） -->
+      <el-card
+        v-if="hasStructuredMeta"
+        class="summary-card"
+        shadow="never"
+      >
+        <template #header>
+          <div class="card-header">
+            <el-icon><InfoFilled /></el-icon>
+            <span>数据来源与不确定性</span>
+          </div>
+        </template>
+        <div class="summary-content">
+          <p v-if="structuredSummary?.data_cutoff">
+            <strong>数据截止时间：</strong>{{ structuredSummary.data_cutoff }}
+          </p>
+          <p v-if="structuredSummary?.uncertainty">
+            <strong>不确定性说明：</strong>{{ structuredSummary.uncertainty }}
+          </p>
+          <div v-if="reportFreshnessEntries.length" style="margin-top: 12px;">
+            <strong>数据新鲜度：</strong>
+            <ul>
+              <li v-for="entry in reportFreshnessEntries" :key="entry.key">
+                {{ entry.key }}: {{ entry.value }}
+              </li>
+            </ul>
+          </div>
+          <div v-if="reportDataSources.length" style="margin-top: 12px;">
+            <strong>数据来源清单：</strong>
+            <ul>
+              <li v-for="(src, idx) in reportDataSources" :key="idx">
+                {{ src.domain }}<span v-if="src.source">（{{ src.source }}）</span>
+                <span v-if="src.as_of"> · 截止 {{ src.as_of }}</span>
+              </li>
+            </ul>
+          </div>
+          <div v-if="reportReferences.length" style="margin-top: 12px;">
+            <strong>参考来源：</strong>
+            <ul>
+              <li v-for="(ref, idx) in reportReferences" :key="idx">
+                <a
+                  v-if="ref.url"
+                  :href="ref.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >{{ ref.title || ref.url }}</a>
+                <span v-else style="font-weight: 600;">{{ ref.title || ref.summary }}</span>
+                <span v-if="ref.summary && ref.summary !== ref.title"> — {{ ref.summary }}</span>
+              </li>
+            </ul>
+          </div>
+        </div>
+      </el-card>
+
       <!-- 报告摘要 -->
       <el-card v-if="report.summary" class="summary-card" shadow="never">
         <template #header>
@@ -410,6 +464,88 @@ const sortedReportKeys = computed(() => {
   if (!report.value?.reports) return []
   return Object.keys(report.value.reports).sort((a, b) => getModuleWeight(a) - getModuleWeight(b))
 })
+
+interface AnalysisReferenceItem {
+  title: string
+  url: string
+  summary: string
+}
+
+interface DataSourceItem {
+  domain: string
+  source: string
+  as_of: string
+}
+
+// analysis_reference 兼容对象 {title, url, summary} 与旧版字符串两种形态
+function normalizeReferences(raw: unknown): AnalysisReferenceItem[] {
+  if (!Array.isArray(raw)) return []
+  const items: AnalysisReferenceItem[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      items.push({ title: item, url: '', summary: item })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const title = obj.title == null ? '' : String(obj.title)
+      const url = obj.url == null ? '' : String(obj.url)
+      const summary = obj.summary == null ? title : String(obj.summary)
+      items.push({ title, url, summary: summary || title })
+    } else if (item != null) {
+      const text = String(item)
+      items.push({ title: text, url: '', summary: text })
+    }
+  }
+  return items.filter((r) => r.title || r.summary)
+}
+
+function formatFreshnessValue(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+      .join(', ')
+  }
+  return String(value)
+}
+
+const structuredSummary = computed<Record<string, any> | null>(() => {
+  const s = report.value?.structured_summary
+  return s && typeof s === 'object' && Object.keys(s).length ? s : null
+})
+const reportReferences = computed(() => normalizeReferences(structuredSummary.value?.analysis_reference))
+const reportFreshnessEntries = computed(() => {
+  const f = structuredSummary.value?.freshness
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return []
+  return Object.entries(f as Record<string, unknown>).map(([key, value]) => ({
+    key,
+    value: formatFreshnessValue(value),
+  }))
+})
+const reportDataSources = computed<DataSourceItem[]>(() => {
+  const raw = structuredSummary.value?.data_sources
+  if (!Array.isArray(raw)) return []
+  const items: DataSourceItem[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      items.push({ domain: item, source: '', as_of: '' })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const domain = obj.domain == null ? '' : String(obj.domain)
+      const source = obj.source == null ? '' : String(obj.source)
+      const asOf = obj.as_of ?? obj.cutoff
+      items.push({ domain, source, as_of: asOf == null ? '' : String(asOf) })
+    }
+  }
+  return items.filter((x) => x.domain || x.source)
+})
+const hasStructuredMeta = computed(() => Boolean(
+  structuredSummary.value?.data_cutoff
+  || structuredSummary.value?.uncertainty
+  || reportReferences.value.length
+  || reportFreshnessEntries.value.length
+  || reportDataSources.value.length,
+))
 
 // 获取模型配置列表
 const fetchLLMConfigs = async () => {

@@ -37,7 +37,7 @@
 | `freshness` | object | 各数据域新鲜度汇总 `{domain: fresh/stale/missing/timeout}`（缺失/失败域必须列出） |
 | `uncertainty` | str | 不确定性说明（关键未知、假设、置信度理由） |
 | `non_investment_advice` | bool | 固定 `true`；前端同时渲染静态免责声明 |
-| `experience_refs` | object[] | 引用的历史经验/规则条目 `[{entry_id, summary, score}]`（无则 `[]`） |
+| `experience_refs` | object[] | 引用的历史经验/规则条目 `[{entry_id, summary}]`（无则 `[]`） |
 | `data_sources` | object[] | 实际使用的数据域/来源清单 `[{domain, source, as_of/cutoff}]` |
 
 ### 3.2 `analysis_reference` 统一
@@ -86,9 +86,9 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py` | TODO |
-| analysis_reference 归一 | `submission.py`、`parts.py`、前端读取处 | TODO |
-| 提示词清洗 + 校验扩面 | `config/seeds/agents.json`、`validator.py` | TODO |
-| as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 实现中（impl-as-of-contract） |
+| structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py`；前端 `TaskReportPanel.vue`/`ReportDetail.vue` 展示 | 已落地（待提交） |
+| analysis_reference 归一 | `submission.py:normalize_analysis_reference`、`parts.py`、前端 `normalizeReferences` | 已落地（待提交） |
+| 提示词清洗 + 校验扩面 | `config/seeds/agents.json`（7 条 roleDefinition）、`validator.validate_analyst_prompt`（正文全文 + 规则白名单） | 已落地（待提交） |
+| as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 已落地（061b8d1f） |
 | 期限锚点扩到 risk-manager/summary | `prompts/horizon.py`、注入点 | TODO |
 | rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | TODO |

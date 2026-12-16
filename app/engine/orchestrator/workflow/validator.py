@@ -287,13 +287,62 @@ _TEMPLATE_STAT_PATTERNS = (
     re.compile(r"样本\s*[><=]?\s*\d+"),
 )
 
+# 整段 roleDefinition 正文（不限代码块）不得出现的无依据统计断言：
+# - 概率/准确率/胜率/命中率后 16 字内出现数字（「上涨概率58%」「胜率 60%」）
+# - 收益/回撤后 16 字内出现带单位的数字（「平均收益+2.1%」「回撤 15%」）
+# - 样本（量/数）后 16 字内出现数字（「回测样本≥1000次」）
+# - 置信区间 + 数字
+# - 「历史回测准确率」「回测胜率」等要求/占位（样本量带数字由上一模式拦截）
+# - 预期/预计/预测的波动或涨跌幅度带具体百分比（「预期波动+3%~+5%」）
+# 合法规则阈值（「涨幅≥3%」「量比>2」「5日均线」「涨停 10%」）不含这些统计
+# 语境，天然放行；「回测支撑位」是技术回踩（retest）语义，不命中回测统计模式。
+_BODY_STAT_PATTERNS = (
+    re.compile(r"(?:概率|准确率|胜率|命中率)[^。\n]{0,16}\d+(?:\.\d+)?"),
+    re.compile(r"(?:收益率?|回撤)[^。\n]{0,16}\d+(?:\.\d+)?\s*(?:%|％|个百分点|个点|倍)"),
+    re.compile(r"样本(?:量|数)?[^。\n]{0,16}\d+(?:\.\d+)?\s*(?:次|例|只|家|个|%|％)?"),
+    re.compile(r"置信区间[^。\n]{0,10}\d+(?:\.\d+)?"),
+    re.compile(r"(?:历史)?回测(?:准确率|胜率|命中率)"),
+    re.compile(
+        r"(?:预期|预计|预测)[^。\n]{0,12}(?:波动|上涨|下跌|涨幅|跌幅|补涨|补跌)"
+        r"[^。\n]{0,12}[+\-±]?\s*\d+(?:\.\d+)?\s*%"
+    ),
+)
+
+# 合法规则阈值/技术术语白名单：命中的文本段若完全落在这些区间内则放行
+# （如「回撤前期涨幅 1/3-1/2」是技术回踩规则，不是回撤幅度统计）。
+_RULE_THRESHOLD_PATTERNS = (
+    re.compile(r"回撤[^。\n]{0,12}\d+\s*/\s*\d+(?:\s*-\s*\d+\s*/\s*\d+)?"),
+    re.compile(r"风险收益比[^。\n]{0,8}\d+\s*[:：/]\s*\d+"),
+    re.compile(
+        r"(?:涨幅|跌幅|涨跌幅|量比|换手率|市盈率|市净率|ROE|负债率|毛利率|净利率|增长率)"
+        r"\s*(?:[≥≤><=]|超过|低于|高于|不低于|不超过)\s*\d+(?:\.\d+)?\s*%?"
+    ),
+    re.compile(r"\d+\s*日(?:均线|均量|均额)"),
+    re.compile(r"(?:涨停|跌停)\s*(?:10|20|5|30)\s*%"),
+)
+
+
+def _whitelisted_spans(text: str) -> List[Tuple[int, int]]:
+    """收集合法规则阈值的字符区间，供正文扫描排除。"""
+    spans: List[Tuple[int, int]] = []
+    for pattern in _RULE_THRESHOLD_PATTERNS:
+        spans.extend(match.span() for match in pattern.finditer(text))
+    return spans
+
+
+def _within_spans(start: int, end: int, spans: List[Tuple[int, int]]) -> bool:
+    return any(ws <= start and end <= we for ws, we in spans)
+
 
 def validate_analyst_prompt(agent_spec: Dict[str, Any]) -> List[str]:
-    """分析师提示词最小约束：输出模板（代码块）不得预置具体统计值。
+    """分析师提示词约束：不得预置或要求编造无依据统计值/回测结论。
 
-    模板里的「历史回测样本：1327次」「次日上涨概率58%」等数字没有任何回测
-    数据支撑，模型会照抄进报告充当事实。占位符（[X]次 / [X]%）合法。
-    只查 ``` 围栏代码块——正文规则里的阈值（如「涨幅>20%」）不在此约束内。
+    两道扫描：
+    1. ``` 围栏代码块：模板不得预置具体统计值（如「历史回测样本：1327次」
+       「置信度95.5%」），占位符（[X]次 / [X]%）合法；
+    2. 整段 roleDefinition 正文：拦截无依据的概率/收益/回撤/胜率/准确率/
+       样本量/置信区间断言与要求填写回测统计的表述。合法规则阈值（涨幅、
+       量比、均线周期、涨跌停幅度等）经白名单排除，不在此约束内。
     返回错误列表（空 = 通过）；供种子注入/保存入口调用。
     """
     errors: List[str] = []
@@ -309,6 +358,15 @@ def validate_analyst_prompt(agent_spec: Dict[str, Any]) -> List[str]:
                     "（须改为占位符，如 [X]次 / [X]%；无回测支撑的数字会被模型照抄）"
                 )
                 break
+    whitelist = _whitelisted_spans(rd)
+    for pattern in _BODY_STAT_PATTERNS:
+        for hit in pattern.finditer(rd):
+            if _within_spans(hit.start(), hit.end(), whitelist):
+                continue
+            errors.append(
+                f"agent '{slug}' 提示词正文含无依据统计值 {hit.group(0)!r}"
+                "（如需引用概率/回测数字，必须来自工具真实返回，否则不得给出）"
+            )
     return errors
 
 

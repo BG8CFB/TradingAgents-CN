@@ -68,6 +68,10 @@
                 <span class="label">风险评分:</span>
                 <span class="value">{{ structured?.risk_assessment?.level || formatPercentage(decision?.risk_score) }}</span>
               </div>
+              <div v-if="structured?.data_cutoff" class="metric-item">
+                <span class="label">数据截止:</span>
+                <span class="value">{{ structured.data_cutoff }}</span>
+              </div>
             </div>
           </div>
 
@@ -121,6 +125,55 @@
           <div v-if="structured?.investment_recommendation || result?.recommendation" class="overview-recommendation">
             <h5>投资建议:</h5>
             <p style="white-space: pre-wrap;">{{ structured?.investment_recommendation || result?.recommendation }}</p>
+          </div>
+          <div v-if="structured?.uncertainty" class="overview-summary">
+            <h5>不确定性说明:</h5>
+            <p style="white-space: pre-wrap;">{{ structured.uncertainty }}</p>
+          </div>
+        </div>
+      </div>
+
+      <!-- 数据来源与参考（analysis_reference 兼容对象数组与旧版字符串数组） -->
+      <div
+        v-if="references.length || freshnessEntries.length || dataSourceList.length"
+        class="overview-section"
+      >
+        <h4 class="section-title">📚 数据来源与参考</h4>
+        <div class="overview-card">
+          <div v-if="freshnessEntries.length" class="overview-summary">
+            <h5>数据新鲜度:</h5>
+            <ul>
+              <li v-for="entry in freshnessEntries" :key="entry.key">
+                <strong>{{ entry.key }}:</strong> {{ entry.value }}
+              </li>
+            </ul>
+          </div>
+          <div v-if="dataSourceList.length" class="overview-summary">
+            <h5>数据来源清单:</h5>
+            <ul>
+              <li v-for="(src, idx) in dataSourceList" :key="idx">
+                {{ src.domain }}<span v-if="src.source">（{{ src.source }}）</span>
+                <span v-if="src.as_of"> · 截止 {{ src.as_of }}</span>
+              </li>
+            </ul>
+          </div>
+          <div v-if="references.length" class="overview-summary">
+            <h5>参考来源:</h5>
+            <ul>
+              <li v-for="(ref, idx) in references" :key="idx">
+                <a
+                  v-if="ref.url"
+                  :href="ref.url"
+                  target="_blank"
+                  rel="noopener noreferrer"
+                >{{ ref.title || ref.url }}</a>
+                <strong v-else>{{ ref.title || ref.summary }}</strong>
+                <p
+                  v-if="ref.summary && ref.summary !== ref.title"
+                  style="white-space: pre-wrap;"
+                >{{ ref.summary }}</p>
+              </li>
+            </ul>
           </div>
         </div>
       </div>
@@ -199,6 +252,13 @@ interface TaskResultData {
       support_level?: string | number
       resistance_level?: string | number
     }
+    analysis_reference?: unknown[]
+    data_cutoff?: string
+    freshness?: Record<string, unknown>
+    uncertainty?: string
+    non_investment_advice?: boolean
+    experience_refs?: unknown[]
+    data_sources?: unknown[]
   } | Record<string, never>
   reports?: Record<string, string>
   report_titles?: Record<string, string>
@@ -284,6 +344,77 @@ function formatPercentage(value: number | null | undefined): string {
   if (value === null || value === undefined || Number.isNaN(value)) return '暂无'
   return `${(value * 100).toFixed(1)}%`
 }
+
+interface AnalysisReferenceItem {
+  title: string
+  url: string
+  summary: string
+}
+
+interface DataSourceItem {
+  domain: string
+  source: string
+  as_of: string
+}
+
+// analysis_reference 兼容对象 {title, url, summary} 与旧版字符串两种形态
+function normalizeReferences(raw: unknown): AnalysisReferenceItem[] {
+  if (!Array.isArray(raw)) return []
+  const items: AnalysisReferenceItem[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      items.push({ title: item, url: '', summary: item })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const title = obj.title == null ? '' : String(obj.title)
+      const url = obj.url == null ? '' : String(obj.url)
+      const summary = obj.summary == null ? title : String(obj.summary)
+      items.push({ title, url, summary: summary || title })
+    } else if (item != null) {
+      const text = String(item)
+      items.push({ title: text, url: '', summary: text })
+    }
+  }
+  return items.filter((r) => r.title || r.summary)
+}
+
+function formatFreshnessValue(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return value
+  if (typeof value === 'object') {
+    return Object.entries(value as Record<string, unknown>)
+      .map(([k, v]) => `${k}: ${typeof v === 'object' ? JSON.stringify(v) : String(v)}`)
+      .join(', ')
+  }
+  return String(value)
+}
+
+const references = computed(() => normalizeReferences(structured.value?.analysis_reference))
+const freshnessEntries = computed(() => {
+  const f = structured.value?.freshness
+  if (!f || typeof f !== 'object' || Array.isArray(f)) return []
+  return Object.entries(f as Record<string, unknown>).map(([key, value]) => ({
+    key,
+    value: formatFreshnessValue(value),
+  }))
+})
+const dataSourceList = computed<DataSourceItem[]>(() => {
+  const raw = structured.value?.data_sources
+  if (!Array.isArray(raw)) return []
+  const items: DataSourceItem[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      items.push({ domain: item, source: '', as_of: '' })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const domain = obj.domain == null ? '' : String(obj.domain)
+      const source = obj.source == null ? '' : String(obj.source)
+      const asOf = obj.as_of ?? obj.cutoff
+      items.push({ domain, source, as_of: asOf == null ? '' : String(asOf) })
+    }
+  }
+  return items.filter((x) => x.domain || x.source)
+})
 
 // ── 报告条目（标题 report_titles 驱动；缺失时 loadAgentDisplayNames 兜底；都无则用 key） ──
 // 图标/描述是纯装饰映射，不承载智能体中文显示名（名称一律来自后端）

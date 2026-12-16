@@ -254,6 +254,27 @@ class TestAnalystPromptValidationWiring:
         loaded = store.get_agent_spec("good-analyst")
         assert loaded is not None and loaded["name"] == "好模板"
 
+    def test_save_rejects_body_stat_claim_outside_code_fence(self, clean_store):
+        """正文（非代码块）的无依据统计断言同样拒绝入库。"""
+        bad_body = {
+            "slug": "bad-body-analyst",
+            "name": "正文统计",
+            "roleDefinition": "分析结论：次日上涨概率 68%。",
+            "data_tools": [],
+        }
+        with pytest.raises(ValueError, match="统计值"):
+            store.save_agent_spec(bad_body, phase=1)
+
+    def test_save_accepts_body_rule_thresholds(self, clean_store):
+        good_rules = {
+            "slug": "good-rules-analyst",
+            "name": "规则阈值",
+            "roleDefinition": "规则：涨幅≥3% 且量比>2 时关注，站上5日均线可确认。",
+            "data_tools": [],
+        }
+        store.save_agent_spec(good_rules, phase=1)
+        assert store.get_agent_spec("good-rules-analyst") is not None
+
     def test_builtin_seeds_all_pass_wiring(self, clean_store):
         """内置种子经接线后的注入路径不被校验拦截（upsert 全部成功）。"""
         for pos, entry in enumerate(seeds.load_agent_seeds()):

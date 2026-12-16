@@ -42,6 +42,24 @@ def _run_handler(tool, **input):
     return asyncio.run(tool.handler(**input))
 
 
+def _summarizer_fields(**overrides):
+    """summarizer 合法提交字段基线（含新增契约字段）。"""
+    fields = {
+        "key_indicators": {"entry_price": "10"},
+        "model_confidence": 50,
+        "risk_assessment": {"level": "Low", "score": 2.0, "description": "低风险"},
+        "analysis_summary": "s",
+        "investment_recommendation": "r",
+        "final_signal": "Hold",
+        "data_cutoff": "2024-12-31",
+        "freshness": {"daily_quotes": "fresh", "news": {"status": "missing"}},
+        "uncertainty": "关键数据存在滞后",
+        "non_investment_advice": True,
+    }
+    fields.update(overrides)
+    return fields
+
+
 class TestSchema:
     def test_content_required_for_all_types(self):
         for node_type in ("analyst", "debater", "judge", "trader", "summarizer", "terminal"):
@@ -63,16 +81,36 @@ class TestSchema:
         assert schema["properties"]["action"]["enum"] == ["买入", "持有", "卖出"]
         assert "target_price" in schema["properties"]
 
-    def test_summarizer_eight_params(self):
-        """summarizer = content + 7 结构化字段（原 structured_summary schema 前置）"""
+    def test_summarizer_schema_fields(self):
+        """summarizer = content + 结构化字段（structured_summary 契约前置）。"""
         schema = build_params_schema("summarizer")
         props = set(schema["properties"])
         assert props == {
             "content", "key_indicators", "model_confidence", "risk_assessment",
             "analysis_summary", "investment_recommendation", "analysis_reference",
-            "final_signal",
+            "final_signal", "data_cutoff", "freshness", "uncertainty",
+            "non_investment_advice", "experience_refs", "data_sources",
         }
         assert schema["properties"]["final_signal"]["enum"] == ["Buy", "Hold", "Sell"]
+        assert schema["properties"]["non_investment_advice"]["type"] == "boolean"
+
+    def test_summarizer_required_and_optional_fields(self):
+        schema = build_params_schema("summarizer")
+        required = set(schema["required"])
+        assert {
+            "content", "key_indicators", "model_confidence", "risk_assessment",
+            "analysis_summary", "investment_recommendation", "final_signal",
+            "data_cutoff", "freshness", "uncertainty", "non_investment_advice",
+        } <= required
+        # 可选数组字段不强制提交
+        assert "experience_refs" not in required
+        assert "data_sources" not in required
+
+    def test_analysis_reference_schema_is_object_array(self):
+        ref = build_params_schema("summarizer")["properties"]["analysis_reference"]
+        assert ref["type"] == "array"
+        assert ref["items"]["type"] == "object"
+        assert set(ref["items"]["properties"]) == {"title", "url", "summary"}
 
     def test_unknown_type_rejected(self):
         with pytest.raises(SubmissionError):
@@ -123,27 +161,90 @@ class TestValidation:
 
     def test_summarizer_missing_fields_listed(self):
         with pytest.raises(SubmissionError, match="model_confidence"):
-            validate_submission(
-                "summarizer", "总结",
-                {"key_indicators": {}, "risk_assessment": {}, "analysis_summary": "x",
-                 "investment_recommendation": "y", "final_signal": "Hold"},
-            )
+            raw = _summarizer_fields()
+            raw.pop("model_confidence")
+            validate_submission("summarizer", "总结", raw)
+
+    def test_summarizer_missing_new_contract_fields_rejected(self):
+        for key in ("data_cutoff", "freshness", "uncertainty", "non_investment_advice"):
+            raw = _summarizer_fields()
+            raw.pop(key)
+            with pytest.raises(SubmissionError, match=key):
+                validate_submission("summarizer", "总结", raw)
 
     def test_summarizer_signal_normalized(self):
         fields = validate_submission(
             "summarizer", "总结",
-            {"key_indicators": {"entry_price": "10"}, "model_confidence": 200,
-             "risk_assessment": {"level": "Low"}, "analysis_summary": "s",
-             "investment_recommendation": "r", "final_signal": "买入",
-             "analysis_reference": ["a", 1]},
+            _summarizer_fields(
+                model_confidence=200,
+                final_signal="买入",
+                analysis_reference=["a", {"title": "t"}],
+            ),
         )
         assert fields["final_signal"] == "Buy"
         assert fields["model_confidence"] == 100  # 裁剪到 0-100
-        assert fields["analysis_reference"] == ["a", "1"]
+        # 字符串项归一为对象；对象项补齐缺省键
+        assert fields["analysis_reference"] == [
+            {"title": "a", "url": "", "summary": "a"},
+            {"title": "t", "url": "", "summary": "t"},
+        ]
+
+    def test_summarizer_new_fields_defaults_and_loose_freshness(self):
+        fields = validate_submission("summarizer", "总结", _summarizer_fields())
+        assert fields["data_cutoff"] == "2024-12-31"
+        assert fields["freshness"] == {
+            "daily_quotes": "fresh",
+            "news": {"status": "missing"},
+        }
+        assert fields["uncertainty"] == "关键数据存在滞后"
+        assert fields["non_investment_advice"] is True
+        assert fields["experience_refs"] == []
+        assert fields["data_sources"] == []
+        assert fields["analysis_reference"] == []
+
+    def test_summarizer_experience_refs_and_data_sources_normalized(self):
+        fields = validate_submission(
+            "summarizer", "总结",
+            _summarizer_fields(
+                experience_refs=[{"entry_id": "exp-1", "summary": "教训", "score": 0.8}],
+                data_sources=[{"domain": "daily_quotes", "as_of": "2024-12-31"}],
+            ),
+        )
+        assert fields["experience_refs"] == [{"entry_id": "exp-1", "summary": "教训"}]
+        assert fields["data_sources"] == [
+            {"domain": "daily_quotes", "source": "", "as_of": "2024-12-31"}
+        ]
+
+    def test_summarizer_analysis_reference_invalid_types_rejected(self):
+        with pytest.raises(SubmissionError, match="analysis_reference"):
+            validate_submission(
+                "summarizer", "总结",
+                _summarizer_fields(analysis_reference="不是数组"),
+            )
+        with pytest.raises(SubmissionError, match="analysis_reference"):
+            validate_submission(
+                "summarizer", "总结",
+                _summarizer_fields(analysis_reference=["合法", 123]),
+            )
+
+    def test_summarizer_new_field_type_errors_readable(self):
+        with pytest.raises(SubmissionError, match="data_cutoff"):
+            validate_submission("summarizer", "总结", _summarizer_fields(data_cutoff=20241231))
+        with pytest.raises(SubmissionError, match="freshness"):
+            validate_submission("summarizer", "总结", _summarizer_fields(freshness=[]))
+        with pytest.raises(SubmissionError, match="uncertainty"):
+            validate_submission("summarizer", "总结", _summarizer_fields(uncertainty=1))
+        with pytest.raises(SubmissionError, match="non_investment_advice"):
+            validate_submission(
+                "summarizer", "总结", _summarizer_fields(non_investment_advice=False)
+            )
+        with pytest.raises(SubmissionError, match="experience_refs"):
+            validate_submission("summarizer", "总结", _summarizer_fields(experience_refs=["x"]))
+        with pytest.raises(SubmissionError, match="data_sources"):
+            validate_submission("summarizer", "总结", _summarizer_fields(data_sources={"a": 1}))
 
     def test_summarizer_object_type_enforced(self):
-        raw = {"key_indicators": "点位", "model_confidence": 50, "risk_assessment": {},
-               "analysis_summary": "s", "investment_recommendation": "r", "final_signal": "Hold"}
+        raw = _summarizer_fields(key_indicators="点位")
         with pytest.raises(SubmissionError, match="key_indicators"):
             validate_submission("summarizer", "总结", raw)
 

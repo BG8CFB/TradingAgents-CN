@@ -21,6 +21,18 @@ class TestCreateSummaryAgent:
 
         assert inspect.iscoroutinefunction(node)
 
+    def test_summary_prompt_covers_schema_contract(self):
+        """SUMMARY_SYSTEM_PROMPT 与 submit_report summarizer schema 字段一致。"""
+        from app.engine.orchestrator.workflow.submission import build_params_schema
+        from app.engine.prompts.parts import SUMMARY_SYSTEM_PROMPT
+
+        props = set(build_params_schema("summarizer")["properties"]) - {"content"}
+        for field in sorted(props):
+            assert field in SUMMARY_SYSTEM_PROMPT, f"提示词缺少契约字段: {field}"
+        assert '"title"' in SUMMARY_SYSTEM_PROMPT
+        assert '"url"' in SUMMARY_SYSTEM_PROMPT
+        assert '"summary"' in SUMMARY_SYSTEM_PROMPT
+
 
 def _chat_response(text: str) -> ChatResponse:
     return ChatResponse(
@@ -261,6 +273,77 @@ class TestInputHealthCheck:
         assert structured["analysis_summary"] == "数据获取失败，无法生成报告"
         assert structured["model_confidence"] == 0
         assert structured["risk_assessment"]["description"] == "数据获取失败，无法生成报告"
+        # 新契约字段在兜底结构中也必须齐全
+        assert structured["data_cutoff"] == ""
+        assert structured["freshness"] == {}
+        assert structured["uncertainty"] == ""
+        assert structured["non_investment_advice"] is True
+        assert structured["experience_refs"] == []
+        assert structured["data_sources"] == []
+
+    @pytest.mark.asyncio
+    async def test_fallback_json_fills_new_contract_fields(self):
+        """模型返回旧版 JSON（缺新字段）时补齐默认值，data_cutoff 回退 state.trade_date。"""
+        llm = RecordingLLM(
+            json.dumps(
+                {
+                    "key_indicators": {},
+                    "model_confidence": 60,
+                    "risk_assessment": {"level": "Medium", "score": 5.0, "description": "test"},
+                    "analysis_summary": "摘要",
+                    "investment_recommendation": "持有",
+                    "analysis_reference": ["依据一"],
+                    "final_signal": "Hold",
+                }
+            )
+        )
+        node = create_summary_agent(llm)
+        state = _summary_state({"market_report": "有效市场报告内容" * 20})
+        state["trade_date"] = "2024-12-31"
+        result = await node(state)
+
+        structured = result["structured_summary"]
+        assert structured["data_cutoff"] == "2024-12-31"
+        assert structured["freshness"] == {}
+        assert structured["uncertainty"] == ""
+        assert structured["non_investment_advice"] is True
+        assert structured["experience_refs"] == []
+        assert structured["data_sources"] == []
+        # 旧版字符串引用在降级 JSON 路径也归一为对象数组
+        assert structured["analysis_reference"] == [
+            {"title": "依据一", "url": "", "summary": "依据一"}
+        ]
+
+    @pytest.mark.asyncio
+    async def test_fallback_json_preserves_new_contract_field_values(self):
+        llm = RecordingLLM(
+            json.dumps(
+                {
+                    "key_indicators": {},
+                    "model_confidence": 60,
+                    "risk_assessment": {"level": "Medium", "score": 5.0, "description": "test"},
+                    "analysis_summary": "摘要",
+                    "investment_recommendation": "持有",
+                    "analysis_reference": [],
+                    "final_signal": "Hold",
+                    "data_cutoff": "2024-11-30",
+                    "freshness": {"daily_quotes": "fresh"},
+                    "uncertainty": "财务数据滞后",
+                    "non_investment_advice": False,
+                    "experience_refs": [{"entry_id": "e1", "summary": "教训"}],
+                    "data_sources": [{"domain": "daily_quotes", "source": "akshare", "as_of": "2024-11-30"}],
+                }
+            )
+        )
+        node = create_summary_agent(llm)
+        result = await node(_summary_state({"market_report": "有效市场报告内容" * 20}))
+        structured = result["structured_summary"]
+        assert structured["data_cutoff"] == "2024-11-30"
+        assert structured["freshness"] == {"daily_quotes": "fresh"}
+        assert structured["uncertainty"] == "财务数据滞后"
+        assert structured["non_investment_advice"] is True  # 固定 true
+        assert structured["experience_refs"] == [{"entry_id": "e1", "summary": "教训"}]
+        assert structured["data_sources"][0]["domain"] == "daily_quotes"
 
 
 class TestSummaryWithRealLLM:

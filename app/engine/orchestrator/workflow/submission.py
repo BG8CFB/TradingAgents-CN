@@ -114,6 +114,55 @@ def _clamp(value: float, lo: float, hi: float) -> float:
     return max(lo, min(hi, value))
 
 
+def normalize_analysis_reference(value: Any) -> List[Dict[str, str]]:
+    """analysis_reference 归一为对象数组 [{title, url, summary}]。
+
+    兼容历史字符串项：字符串 s → {title: s, url: "", summary: s}；
+    对象项保留并补齐缺省键；其它类型抛 SubmissionError（错误信息指明项序号）。
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise SubmissionError(
+            "analysis_reference 必须是对象数组 [{title, url, summary}]（或旧版字符串数组），"
+            f"收到: {type(value).__name__}"
+        )
+    refs: List[Dict[str, str]] = []
+    for idx, item in enumerate(value):
+        if isinstance(item, str):
+            refs.append({"title": item, "url": "", "summary": item})
+        elif isinstance(item, dict):
+            title = item.get("title")
+            url = item.get("url")
+            summary = item.get("summary")
+            title_s = "" if title is None else str(title)
+            url_s = "" if url is None else str(url)
+            summary_s = title_s if summary is None else str(summary)
+            refs.append({"title": title_s, "url": url_s, "summary": summary_s or title_s})
+        else:
+            raise SubmissionError(
+                f"analysis_reference 第 {idx + 1} 项必须是对象 {{title, url, summary}} 或字符串"
+                f"（收到: {type(item).__name__}）"
+            )
+    return refs
+
+
+def _normalize_object_list(value: Any, label: str, fields: tuple) -> List[Dict[str, str]]:
+    """对象数组字段归一：缺失 → []；每项须为对象，缺省键补空字符串。"""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise SubmissionError(f"{label} 必须是对象数组（收到: {type(value).__name__}）")
+    items: List[Dict[str, str]] = []
+    for idx, item in enumerate(value):
+        if not isinstance(item, dict):
+            raise SubmissionError(
+                f"{label} 第 {idx + 1} 项必须是对象（收到: {type(item).__name__}）"
+            )
+        items.append({f: "" if item.get(f) is None else str(item.get(f)) for f in fields})
+    return items
+
+
 # ── type × schema（§4.7 表：结构化输出契约从提示词迁移为工具参数 schema）────
 
 
@@ -146,7 +195,7 @@ _DECISION_PROPS: Dict[str, Any] = {
     },
 }
 
-# summarizer：structured_summary 的 7 个结构化字段（+ content 共 8 参数）
+# summarizer：structured_summary 的结构化字段（+ content）
 _SUMMARIZER_PROPS: Dict[str, Any] = {
     "key_indicators": {
         "type": "object",
@@ -170,13 +219,62 @@ _SUMMARIZER_PROPS: Dict[str, Any] = {
     },
     "analysis_reference": {
         "type": "array",
-        "items": {"type": "string"},
-        "description": "分析依据条目列表",
+        "items": {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "description": "参考来源标题"},
+                "url": {"type": "string", "description": "链接（无则留空）"},
+                "summary": {"type": "string", "description": "关键信息摘要"},
+            },
+            "required": ["title", "summary"],
+        },
+        "description": "分析依据/参考来源列表 [{title, url, summary}]（旧版字符串项会被归一为对象）",
     },
     "final_signal": {
         "type": "string",
         "enum": list(_SIGNAL_CANONICAL),
         "description": "最终信号（Buy/Hold/Sell）",
+    },
+    "data_cutoff": {
+        "type": "string",
+        "description": "数据截止时间/分析基准日（ISO 日期或时间；使用分析基准日或报告中的数据截止时间）",
+    },
+    "freshness": {
+        "type": "object",
+        "description": "各数据域新鲜度汇总，键为数据域/状态，值为字符串或对象（如 fresh/stale/missing/timeout；缺失/失败域必须列出）",
+    },
+    "uncertainty": {
+        "type": "string",
+        "description": "不确定性说明（关键未知、假设与置信度理由）",
+    },
+    "non_investment_advice": {
+        "type": "boolean",
+        "description": "固定为 true（本报告不构成投资建议）",
+    },
+    "experience_refs": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "entry_id": {"type": "string", "description": "历史经验/规则条目 ID"},
+                "summary": {"type": "string", "description": "引用要点摘要"},
+            },
+            "required": ["entry_id", "summary"],
+        },
+        "description": "引用的历史经验/规则条目 [{entry_id, summary}]（无则 []）",
+    },
+    "data_sources": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "domain": {"type": "string", "description": "数据域"},
+                "source": {"type": "string", "description": "实际来源"},
+                "as_of": {"type": "string", "description": "该来源数据截止时间"},
+            },
+            "required": ["domain"],
+        },
+        "description": "实际使用的数据域/来源清单 [{domain, source, as_of}]（无则 []）",
     },
 }
 
@@ -187,6 +285,10 @@ _SUMMARIZER_REQUIRED = (
     "analysis_summary",
     "investment_recommendation",
     "final_signal",
+    "data_cutoff",
+    "freshness",
+    "uncertainty",
+    "non_investment_advice",
 )
 
 # 各 type 的结构化附加参数（analyst/debater/judge 仅 content，见模块 docstring）
@@ -271,6 +373,14 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
             raise SubmissionError("key_indicators 必须是对象（点位键值）")
         if not isinstance(fields["risk_assessment"], dict):
             raise SubmissionError("risk_assessment 必须是对象（level/score/description）")
+        if not isinstance(fields["data_cutoff"], str):
+            raise SubmissionError("data_cutoff 必须是字符串（数据截止时间/分析基准日）")
+        if not isinstance(fields["freshness"], dict):
+            raise SubmissionError("freshness 必须是对象（键为数据域/状态，值为字符串或对象）")
+        if not isinstance(fields["uncertainty"], str):
+            raise SubmissionError("uncertainty 必须是字符串（不确定性说明）")
+        if fields["non_investment_advice"] is not True:
+            raise SubmissionError("non_investment_advice 必须为 true（本报告不构成投资建议）")
         normalized = {
             "key_indicators": fields["key_indicators"],
             "model_confidence": _clamp(_coerce_number(fields["model_confidence"], "model_confidence"), 0, 100),
@@ -278,12 +388,14 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
             "analysis_summary": str(fields["analysis_summary"]),
             "investment_recommendation": str(fields["investment_recommendation"]),
             "final_signal": _normalize_enum(fields["final_signal"], _SIGNAL_ALIASES, _SIGNAL_CANONICAL, "final_signal"),
+            "analysis_reference": normalize_analysis_reference(fields.get("analysis_reference")),
+            "data_cutoff": fields["data_cutoff"],
+            "freshness": fields["freshness"],
+            "uncertainty": fields["uncertainty"],
+            "non_investment_advice": True,
+            "experience_refs": _normalize_object_list(fields.get("experience_refs"), "experience_refs", ("entry_id", "summary")),
+            "data_sources": _normalize_object_list(fields.get("data_sources"), "data_sources", ("domain", "source", "as_of")),
         }
-        reference = fields.get("analysis_reference")
-        if reference is not None:
-            if not isinstance(reference, list):
-                raise SubmissionError("analysis_reference 必须是字符串数组")
-            normalized["analysis_reference"] = [str(item) for item in reference]
         return normalized
     raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
 

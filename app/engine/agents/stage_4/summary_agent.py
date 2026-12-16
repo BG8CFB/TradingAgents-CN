@@ -1,3 +1,4 @@
+import copy
 import json
 import logging
 from app.engine.orchestrator.invoker import run_node_turn
@@ -9,7 +10,7 @@ logger = logging.getLogger("default")
 from app.engine.prompts.parts import SUMMARY_SYSTEM_PROMPT as SYSTEM_PROMPT  # noqa: E402
 
 
-# 结构完整性兜底默认值
+# 结构完整性兜底默认值（与 submit_report summarizer schema 的 structured_summary 契约一致）
 _DEFAULT_STRUCTURED_DATA = {
     "key_indicators": {
         "entry_price": "N/A",
@@ -24,6 +25,12 @@ _DEFAULT_STRUCTURED_DATA = {
     "investment_recommendation": "暂无建议",
     "analysis_reference": [],
     "final_signal": "Hold",
+    "data_cutoff": "",
+    "freshness": {},
+    "uncertainty": "",
+    "non_investment_advice": True,
+    "experience_refs": [],
+    "data_sources": [],
 }
 
 # 输入体检：占位/失败报告的确定性识别（不依赖 LLM 判断）
@@ -49,11 +56,45 @@ def _is_invalid_report(text: str) -> bool:
     return False
 
 
-def _ensure_required_fields(data: dict) -> dict:
-    """补齐 LLM 返回 JSON 中缺失的必需字段，已有字段保留 LLM 值。"""
-    for key, default_val in _DEFAULT_STRUCTURED_DATA.items():
-        if key not in data:
+def _default_structured_data(state: dict | None = None) -> dict:
+    """构造一份独立的兜底结构；data_cutoff 回退 state 的 trade_date。"""
+    data = copy.deepcopy(_DEFAULT_STRUCTURED_DATA)
+    trade_date = (state or {}).get("trade_date")
+    if trade_date:
+        data["data_cutoff"] = str(trade_date)
+    return data
+
+
+def _ensure_required_fields(data: dict, state: dict | None = None) -> dict:
+    """补齐 LLM 返回 JSON 中缺失的字段，已有字段保留 LLM 值。
+
+    新契约字段（data_cutoff/freshness/uncertainty/non_investment_advice/
+    experience_refs/data_sources）缺失时回退默认值；data_cutoff 为空时回退
+    state 的 trade_date；non_investment_advice 恒为 True。
+    """
+    defaults = _default_structured_data(state)
+    for key, default_val in defaults.items():
+        if key not in data or data.get(key) is None:
             data[key] = default_val
+    if not isinstance(data.get("data_cutoff"), str) or not data.get("data_cutoff"):
+        trade_date = (state or {}).get("trade_date")
+        data["data_cutoff"] = str(trade_date) if trade_date else ""
+    if not isinstance(data.get("freshness"), dict):
+        data["freshness"] = {}
+    if not isinstance(data.get("uncertainty"), str):
+        data["uncertainty"] = ""
+    if not isinstance(data.get("experience_refs"), list):
+        data["experience_refs"] = []
+    if not isinstance(data.get("data_sources"), list):
+        data["data_sources"] = []
+    if "analysis_reference" in data:
+        try:
+            from app.engine.orchestrator.workflow.submission import normalize_analysis_reference
+
+            data["analysis_reference"] = normalize_analysis_reference(data.get("analysis_reference"))
+        except Exception as e:  # noqa: BLE001 - 兜底解析路径不因字段归一中断
+            logger.warning(f"⚠️ [Summary Agent] analysis_reference 归一失败，保留原值: {e}")
+    data["non_investment_advice"] = True
     return data
 
 
@@ -80,13 +121,17 @@ def _build_user_message(
     risk_debate_history: str,
     other_reports: dict,
     missing_labels: list[str] | None = None,
+    trade_date: str = "",
 ) -> str:
     """构建用户消息：可控内容用 XML 边界符包裹，便于 LLM 区分指令与数据。
 
     占位/失败的输入已在调用前替换为 _MISSING_PLACEHOLDER，missing_labels
     记录缺失项名称，作为元信息随消息传递（避免 LLM 自行判定输入有效性）。
+    trade_date 为分析基准日，供模型填写 data_cutoff。
     """
     parts = [f"请为以下公司生成结构化总结数据：{company_name}\n"]
+    if trade_date:
+        parts.append(f"分析基准日：{trade_date}（data_cutoff 请使用该日期或报告中的数据截止时间）\n")
     if missing_labels:
         parts.append(
             f"注：以下输入数据缺失：{'、'.join(missing_labels)}。"
@@ -196,7 +241,7 @@ def create_summary_agent(llm):
             logger.warning(f"⚠️ [Summary Agent] 全部输入无效（{missing_labels}），跳过 LLM 调用，直接返回失败结构")
             return {
                 "structured_summary": {
-                    **_DEFAULT_STRUCTURED_DATA,
+                    **_default_structured_data(state),
                     "analysis_summary": "数据获取失败，无法生成报告",
                     "investment_recommendation": "无建议",
                     "risk_assessment": {
@@ -222,6 +267,7 @@ def create_summary_agent(llm):
             risk_debate_history=risk_debate_s,
             other_reports=other_reports_s,
             missing_labels=missing_labels,
+            trade_date=str(state.get("trade_date") or ""),
         )
 
         # 3. 调用 LLM（submit_report 提交协议：structured_summary 的 8 字段
@@ -243,8 +289,7 @@ def create_summary_agent(llm):
 
             if submission.fields:
                 # structured 提交：字段经工具 schema 校验并规范化（§4.7 表）
-                structured_data = dict(submission.fields)
-                structured_data.setdefault("analysis_reference", [])
+                structured_data = _ensure_required_fields(dict(submission.fields), state)
             else:
                 # fallback_text 提交：解析正文 JSON（原兜底链的唯一存留分支）
                 content = submission.content.strip()
@@ -267,11 +312,15 @@ def create_summary_agent(llm):
                     "analysis_summary",
                     "investment_recommendation",
                     "final_signal",
+                    "data_cutoff",
+                    "freshness",
+                    "uncertainty",
+                    "non_investment_advice",
                 }
                 missing = required_keys - set(structured_data.keys())
                 if missing:
                     logger.warning(f"⚠️ [Summary Agent] LLM 返回 JSON 缺少必需字段: {missing}，使用兜底值补齐")
-                    structured_data = _ensure_required_fields(structured_data)
+                structured_data = _ensure_required_fields(structured_data, state)
 
             logger.info(f"✅ [Summary Agent] 成功生成结构化数据（{submission.source}）: {list(structured_data.keys())}")
             # 成功路径显式打标（含 fallback_text 解析与缺字段补齐），保证下游恒有该键
@@ -283,38 +332,17 @@ def create_summary_agent(llm):
             # 回退默认值（口径与其他兜底一致：confidence=0 / risk=High，
             # 不再给 50/Medium 的"看似正常"数值）
             structured_data = {
-                "key_indicators": {
-                    "entry_price": "N/A",
-                    "target_price": "N/A",
-                    "stop_loss": "N/A",
-                    "support_level": "N/A",
-                    "resistance_level": "N/A",
-                },
-                "model_confidence": 0,
+                **_default_structured_data(state),
                 "risk_assessment": {"level": "High", "score": 10.0, "description": "解析失败，无法生成分析摘要"},
                 "analysis_summary": "JSON解析失败，无法生成分析摘要",
-                "investment_recommendation": "暂无建议",
-                "analysis_reference": [],
-                "final_signal": "Hold",
                 "degraded": True,
             }
         except Exception as e:
             logger.error(f"❌ [Summary Agent] 生成失败: {e}", exc_info=True)
             # 即使失败也要返回空字典，防止图执行中断
             structured_data = {
-                "key_indicators": {
-                    "entry_price": "N/A",
-                    "target_price": "N/A",
-                    "stop_loss": "N/A",
-                    "support_level": "N/A",
-                    "resistance_level": "N/A",
-                },
-                "model_confidence": 0,
-                "risk_assessment": {"level": "High", "score": 10.0, "description": "生成失败"},
+                **_default_structured_data(state),
                 "analysis_summary": "系统错误：无法生成分析摘要",
-                "investment_recommendation": "暂无建议",
-                "analysis_reference": [],
-                "final_signal": "Hold",
                 "degraded": True,
             }
 
