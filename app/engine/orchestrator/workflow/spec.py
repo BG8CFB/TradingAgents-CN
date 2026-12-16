@@ -259,6 +259,7 @@ class WorkflowSpec(BaseModel):
     """工作流拓扑定义（种子 YAML 的 schema）。
 
     version: schema 版本（当前 1）
+    revision: 修订号（1 起递增；保存/克隆/回滚/种子注入由 store 维护，旧数据缺省 1）
     nodes: 库层内置节点（P2 = 9 个非分析师节点；分析师经 pool 引 phase1）
     stages: 有序阶段列表（执行顺序 = 列表顺序）
     """
@@ -271,6 +272,7 @@ class WorkflowSpec(BaseModel):
     description: str = ""
     enabled: bool = True
     builtin: bool = True
+    revision: int = Field(default=1, ge=1)
     terminal: Optional[TerminalSpec] = None
     nodes: Tuple[NodeSpec, ...] = ()
     stages: Tuple[StageSpec, ...] = ()

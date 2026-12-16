@@ -10,11 +10,14 @@
     seed_hash(种子内容 hash，升级判据), deleted(bool, tombstone), spec({...原条目}),
     created_at, updated_at
 workflow_specs 同形（无 phase/position，_id=workflow slug，spec=WorkflowSpec dump）。
+workflow_revisions 保存每次保存/克隆/回滚/种子注入的不可变快照：
+    _id="{slug}:{revision}", slug, revision, spec, actor, created_by, note, created_at。
 
 tombstone 语义：内置条目被用户删除后 deleted=true，seeder 升级种子时不复活；
 非种子条目被删除则物理删除。builtin=false 表示用户修改过（seeder 不覆盖）。
 """
 
+import copy
 import logging
 import threading
 import time
@@ -22,7 +25,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from pymongo import UpdateOne
-from pymongo.errors import PyMongoError
+from pymongo.errors import DuplicateKeyError, PyMongoError
 
 from app.engine.orchestrator.workflow import seeds as seeds_mod
 from app.engine.orchestrator.workflow.seeds import agent_spec_hash
@@ -31,6 +34,7 @@ logger = logging.getLogger(__name__)
 
 AGENT_SPECS_COLLECTION = "agent_specs"
 WORKFLOW_SPECS_COLLECTION = "workflow_specs"
+WORKFLOW_REVISIONS_COLLECTION = "workflow_revisions"
 
 # 读缓存 TTL：跨进程（API 保存 vs worker 读取）最终一致窗口。
 # worker 任务边界会显式 invalidate（见 DynamicAnalystFactory.clear_cache 联动）。
@@ -512,14 +516,102 @@ def get_workflow_doc(slug: str) -> Optional[Dict[str, Any]]:
         return None
 
 
-def save_workflow_spec(spec: Dict[str, Any]) -> None:
+class WorkflowNotFoundError(Exception):
+    """工作流不存在（或已软删除）。"""
+
+
+class WorkflowBuiltinError(Exception):
+    """内置工作流不可执行该写操作（只读，需复制为自定义副本）。"""
+
+
+class WorkflowRevisionNotFoundError(Exception):
+    """指定修订号不存在。"""
+
+
+def _revision_doc_id(slug: str, revision: int) -> str:
+    return f"{slug}:{revision}"
+
+
+def _write_workflow_revision(
+    slug: str,
+    revision: int,
+    spec: Dict[str, Any],
+    *,
+    actor: Optional[str] = None,
+    note: str = "",
+) -> None:
+    """写入一条不可变修订快照；同 (slug, revision) 已存在时幂等跳过（种子重复同步）。"""
+    doc = {
+        "_id": _revision_doc_id(slug, revision),
+        "slug": slug,
+        "revision": revision,
+        "spec": copy.deepcopy(spec),
+        "actor": actor,
+        "created_by": actor,
+        "created_at": datetime.now(timezone.utc),
+        "note": note,
+    }
+    try:
+        _db()[WORKFLOW_REVISIONS_COLLECTION].insert_one(doc)
+    except DuplicateKeyError:
+        return
+
+
+def _next_workflow_revision(slug: str, spec: Optional[Dict[str, Any]]) -> int:
+    """下一个修订号 = max(当前 spec.revision, 历史最大 revision) + 1；无历史从 1 起。
+
+    旧数据可能缺 revision 字段（按 0 计）；读取历史表兜底，保证 tombstone
+    同名重建与回滚后的修订号严格递增、不覆盖旧快照。
+    """
+    current = int((spec or {}).get("revision") or 0)
+    try:
+        latest = _db()[WORKFLOW_REVISIONS_COLLECTION].find_one(
+            {"slug": slug}, sort=[("revision", -1)], projection={"revision": 1}
+        )
+    except PyMongoError:
+        latest = None
+    history = int((latest or {}).get("revision") or 0)
+    return max(current, history) + 1
+
+
+def record_workflow_revision(
+    slug: str,
+    revision: int,
+    spec: Dict[str, Any],
+    *,
+    actor: Optional[str] = None,
+    note: str = "",
+) -> None:
+    """seeder 首次迁移等外部路径登记修订快照（同修订号幂等）。"""
+    _write_workflow_revision(slug, revision, spec, actor=actor, note=note)
+
+
+def save_workflow_spec(
+    spec: Dict[str, Any],
+    *,
+    actor: Optional[str] = None,
+    note: Optional[str] = None,
+) -> Dict[str, Any]:
     """新建/更新用户自定义工作流（builtin 恒 false；内置条目由 seeder 管理）。
 
     同名 tombstone 文档被覆盖复活（用户显式重建，非 seed 复活路径）。
+    每次保存（含内容未变化的重复 PUT、启停、回滚落地）都分配新修订号并写入
+    workflow_revisions 快照；内容去重不做，历史按保存动作线性递增，返回落库 spec
+    （含新 revision）。
     """
     now = datetime.now(timezone.utc)
     slug = spec["slug"]
-    _db()[WORKFLOW_SPECS_COLLECTION].update_one(
+    coll = _db()[WORKFLOW_SPECS_COLLECTION]
+    existing = coll.find_one({"_id": slug}, {"spec": 1})
+    existing_spec = (existing or {}).get("spec")
+    if existing is None:
+        revision = 1
+    else:
+        revision = _next_workflow_revision(slug, existing_spec)
+
+    stored = dict(spec)
+    stored["revision"] = revision
+    coll.update_one(
         {"_id": slug},
         {
             "$set": {
@@ -527,14 +619,73 @@ def save_workflow_spec(spec: Dict[str, Any]) -> None:
                 "builtin": False,
                 "seed_hash": None,
                 "deleted": False,
-                "spec": spec,
+                "spec": stored,
                 "updated_at": now,
             },
             "$setOnInsert": {"created_at": now},
         },
         upsert=True,
     )
+    _write_workflow_revision(slug, revision, stored, actor=actor, note=note or "")
     invalidate_store_cache()
+    return stored
+
+
+def list_workflow_revisions(slug: str) -> List[Dict[str, Any]]:
+    """某工作流全部修订快照（revision 倒序：最新在前）。"""
+    cursor = _db()[WORKFLOW_REVISIONS_COLLECTION].find({"slug": slug}).sort("revision", -1)
+    out: List[Dict[str, Any]] = []
+    for doc in cursor:
+        out.append(
+            {
+                "slug": doc.get("slug"),
+                "revision": doc.get("revision"),
+                "spec": doc.get("spec"),
+                "actor": doc.get("actor"),
+                "created_by": doc.get("created_by"),
+                "created_at": doc.get("created_at"),
+                "note": doc.get("note", ""),
+            }
+        )
+    return out
+
+
+def get_workflow_revision(slug: str, revision: int) -> Optional[Dict[str, Any]]:
+    """按修订号取快照；不存在返回 None。"""
+    doc = _db()[WORKFLOW_REVISIONS_COLLECTION].find_one(
+        {"_id": _revision_doc_id(slug, revision)}
+    )
+    if doc is None:
+        return None
+    return {
+        "slug": doc.get("slug"),
+        "revision": doc.get("revision"),
+        "spec": doc.get("spec"),
+        "actor": doc.get("actor"),
+        "created_by": doc.get("created_by"),
+        "created_at": doc.get("created_at"),
+        "note": doc.get("note", ""),
+    }
+
+
+def rollback_workflow(slug: str, revision: int, *, actor: Optional[str] = None) -> Dict[str, Any]:
+    """把目标修订的 spec 内容恢复为当前版本：生成新修订并保留全部历史。
+
+    内置工作流不可回滚（WorkflowBuiltinError）；工作流或目标修订不存在分别抛
+    WorkflowNotFoundError / WorkflowRevisionNotFoundError。
+    """
+    doc = get_workflow_doc(slug)
+    if doc is None or doc.get("deleted"):
+        raise WorkflowNotFoundError(slug)
+    if doc.get("builtin"):
+        raise WorkflowBuiltinError(slug)
+    target = get_workflow_revision(slug, revision)
+    if target is None:
+        raise WorkflowRevisionNotFoundError(f"{slug}@{revision}")
+    spec = copy.deepcopy(target.get("spec") or {})
+    spec["slug"] = slug
+    spec["builtin"] = False
+    return save_workflow_spec(spec, actor=actor, note=f"rollback to revision {revision}")
 
 
 def delete_workflow_spec(slug: str) -> None:
@@ -618,33 +769,39 @@ def upsert_workflow_spec_from_seed(seed_spec: Dict[str, Any]) -> str:
 
     doc = coll.find_one({"_id": slug})
     if doc is None:
+        stored = {**seed_spec, "revision": 1}
         coll.insert_one(
             {
                 "_id": slug,
                 "builtin": True,
                 "seed_hash": new_hash,
                 "deleted": False,
-                "spec": seed_spec,
+                "spec": stored,
                 "created_at": now,
                 "updated_at": now,
             }
         )
+        _write_workflow_revision(slug, 1, stored, note="seed")
         invalidate_store_cache()
         return "inserted"
     if doc.get("deleted"):
+        stored = {**seed_spec, "revision": 1}
         coll.update_one(
             {"_id": slug},
-            {"$set": {"seed_hash": new_hash, "spec": seed_spec, "updated_at": now}},
+            {"$set": {"seed_hash": new_hash, "spec": stored, "updated_at": now}},
         )
         invalidate_store_cache()
         return "tombstoned"
     if doc.get("builtin"):
         if doc.get("seed_hash") == new_hash:
             return "kept"
+        revision = _next_workflow_revision(slug, doc.get("spec"))
+        stored = {**seed_spec, "revision": revision}
         coll.update_one(
             {"_id": slug},
-            {"$set": {"seed_hash": new_hash, "spec": seed_spec, "updated_at": now}},
+            {"$set": {"seed_hash": new_hash, "spec": stored, "updated_at": now}},
         )
+        _write_workflow_revision(slug, revision, stored, note="seed upgrade")
         invalidate_store_cache()
         return "upgraded"
     return "kept"

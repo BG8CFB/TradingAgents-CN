@@ -3,7 +3,8 @@ import { request, type ApiResponse } from './request'
 /**
  * 工作流通用化前端契约（设计文档 §5.5）：
  * - workflows 半区：列表（内置+自定义，带校验/默认标记）/ 详情 / 新建 / 更新 / 软删除 /
- *   设默认 / validate（保存前）/ validate-run（分析页裁剪可行性）
+ *   设默认 / validate（保存前）/ validate-run（分析页裁剪可行性）/
+ *   修订历史 / 回滚 / 克隆 / 启停 / 试运行 / 按工作流运行记录
  * - agents 半区：智能体库列表（builtin/引用计数）/ 单条 CRUD / fork（内置定制唯一路径）
  *
  * 两层模型：agent_specs = prompt/契约层；执行属性（type/execution/memory）在
@@ -72,6 +73,7 @@ export interface WorkflowSpecDto {
   version?: number
   enabled?: boolean
   builtin?: boolean
+  revision?: number
   nodes: NodeSpecDto[]
   stages: StageSpecDto[]
   terminal: { decision_field: string; signal_fallback?: string[]; summary_node: string }
@@ -96,6 +98,90 @@ export interface ValidateRunResult {
   plan?: {
     stages: { stage_id: string; kind: string; nodes: string[] }[]
     total_units: number
+  }
+}
+
+export interface WorkflowRevision {
+  slug: string
+  revision: number
+  spec: WorkflowSpecDto
+  actor?: string | null
+  created_by?: string | null
+  created_at?: string | null
+  note: string
+}
+
+export interface CloneWorkflowPayload {
+  slug: string
+  name: string
+}
+
+export interface DryRunPayload {
+  selected_nodes?: string[]
+  stage_overrides?: Record<string, { enabled?: boolean; rounds?: number; concurrency?: number }>
+  /** legacy 配置映射（selected_analysts / phaseN_enabled 等） */
+  params?: Record<string, unknown>
+}
+
+export interface DryRunStageSummary {
+  stage_id: string
+  kind: string
+  nodes: string[]
+  concurrency?: number
+  rounds?: number
+}
+
+export interface DryRunPlan {
+  stages: DryRunStageSummary[]
+  total_units: number
+  workflow_slug: string
+  spec_hash: string
+  revision: number
+}
+
+export interface DryRunResult {
+  valid: boolean
+  errors: string[]
+  plan?: DryRunPlan
+}
+
+export interface WorkflowRunItem {
+  task_id: string
+  user_id?: string | null
+  symbol?: string | null
+  stock_code?: string | null
+  status: string
+  created_at?: string | null
+  started_at?: string | null
+  completed_at?: string | null
+  duration_ms?: number | null
+  error?: string | null
+  status_message?: string | null
+}
+
+export interface WorkflowRunsSummary {
+  total: number
+  running: number
+  completed: number
+  failed: number
+  cancelled: number
+}
+
+export interface WorkflowRunsQuery {
+  status?: string
+  page?: number
+  page_size?: number
+}
+
+export interface WorkflowRunsResult {
+  slug: string
+  runs: WorkflowRunItem[]
+  summary: WorkflowRunsSummary
+  pagination: {
+    page: number
+    page_size: number
+    total: number
+    total_pages: number
   }
 }
 
@@ -125,6 +211,33 @@ export const workflowApi = {
   },
   validateRun(payload: ValidateRunPayload): Promise<ApiResponse<ValidateRunResult>> {
     return request.post(`${WF_BASE}/validate-run`, payload)
+  },
+  listRevisions(slug: string): Promise<ApiResponse<{ slug: string; revisions: WorkflowRevision[] }>> {
+    return request.get(`${WF_BASE}/${slug}/revisions`)
+  },
+  rollback(slug: string, revision: number): Promise<ApiResponse<{ workflow: WorkflowSpecDto; revision: number }>> {
+    return request.post(`${WF_BASE}/${slug}/rollback/${revision}`)
+  },
+  clone(slug: string, payload: CloneWorkflowPayload): Promise<ApiResponse<{ workflow: WorkflowSpecDto }>> {
+    return request.post(`${WF_BASE}/${slug}/clone`, payload)
+  },
+  enable(slug: string): Promise<ApiResponse<{ workflow: WorkflowSpecDto }>> {
+    return request.post(`${WF_BASE}/${slug}/enable`)
+  },
+  disable(slug: string): Promise<ApiResponse<{ workflow: WorkflowSpecDto }>> {
+    return request.post(`${WF_BASE}/${slug}/disable`)
+  },
+  dryRun(slug: string, payload?: DryRunPayload): Promise<ApiResponse<DryRunResult>> {
+    return request.post(`${WF_BASE}/${slug}/dry-run`, payload ?? {})
+  },
+  listRuns(slug: string, query: WorkflowRunsQuery = {}): Promise<ApiResponse<WorkflowRunsResult>> {
+    return request.get(`${WF_BASE}/${slug}/runs`, {
+      params: {
+        status: query.status,
+        page: query.page,
+        page_size: query.page_size,
+      },
+    })
   },
 }
 

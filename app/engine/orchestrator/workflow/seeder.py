@@ -209,6 +209,7 @@ def _first_time_migrate_workflows() -> Optional[Dict[str, int]]:
 
     yaml_matched = False
     for seed_spec in load_workflow_seeds():
+        stored_seed = {**seed_spec, "revision": 1}
         if yaml_spec["slug"] != seed_spec["slug"]:
             # 与 YAML 无关的种子条目：正常注入
             coll.insert_one(
@@ -217,41 +218,46 @@ def _first_time_migrate_workflows() -> Optional[Dict[str, int]]:
                     "builtin": True,
                     "seed_hash": agent_spec_hash(seed_spec),
                     "deleted": False,
-                    "spec": seed_spec,
+                    "spec": stored_seed,
                     "created_at": now,
                     "updated_at": now,
                 }
             )
+            store.record_workflow_revision(seed_spec["slug"], 1, stored_seed, note="seed migration")
             stats["inserted_builtin"] += 1
             continue
         yaml_matched = True
         same = yaml_hash == agent_spec_hash(seed_spec)
+        stored_spec = stored_seed if same else {**yaml_spec, "revision": 1}
         coll.insert_one(
             {
                 "_id": seed_spec["slug"],
                 "builtin": same,
                 "seed_hash": agent_spec_hash(seed_spec),
                 "deleted": False,
-                "spec": seed_spec if same else yaml_spec,
+                "spec": stored_spec,
                 "created_at": now,
                 "updated_at": now,
             }
         )
+        store.record_workflow_revision(seed_spec["slug"], 1, stored_spec, note="seed migration")
         stats["inserted_builtin" if same else "migrated_user_modified"] += 1
 
     # YAML 独有工作流（用户自建，种子没有）→ builtin=false
     if not yaml_matched:
+        stored_yaml = {**yaml_spec, "revision": 1}
         coll.insert_one(
             {
                 "_id": yaml_spec["slug"],
                 "builtin": False,
                 "seed_hash": None,
                 "deleted": False,
-                "spec": yaml_spec,
+                "spec": stored_yaml,
                 "created_at": now,
                 "updated_at": now,
             }
         )
+        store.record_workflow_revision(yaml_spec["slug"], 1, stored_yaml, note="yaml migration")
         stats["migrated_user_modified"] += 1
 
     store.invalidate_store_cache()

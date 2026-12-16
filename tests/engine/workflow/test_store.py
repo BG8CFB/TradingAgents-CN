@@ -62,10 +62,12 @@ def clean_store(mongodb_available):
     db = store._db()
     db[store.AGENT_SPECS_COLLECTION].delete_many({})
     db[store.WORKFLOW_SPECS_COLLECTION].delete_many({})
+    db[store.WORKFLOW_REVISIONS_COLLECTION].delete_many({})
     store.invalidate_store_cache()
     yield store
     db[store.AGENT_SPECS_COLLECTION].delete_many({})
     db[store.WORKFLOW_SPECS_COLLECTION].delete_many({})
+    db[store.WORKFLOW_REVISIONS_COLLECTION].delete_many({})
     store.invalidate_store_cache()
 
 
@@ -326,3 +328,97 @@ class TestWorkflowSpecsStore:
     def test_absent_after_injected(self, clean_store):
         store.upsert_workflow_spec_from_seed(seeds.load_workflow_seeds()[0])
         assert store.get_workflow_spec("not-exist") is None
+
+    def test_seed_insert_writes_single_revision_idempotently(self, clean_store):
+        seed_spec = copy.deepcopy(seeds.load_workflow_seeds()[0])
+        assert store.upsert_workflow_spec_from_seed(seed_spec) == "inserted"
+        revisions = store.list_workflow_revisions("default-4stage")
+        assert len(revisions) == 1
+        assert revisions[0]["revision"] == 1
+        assert revisions[0]["note"] == "seed"
+        assert revisions[0]["spec"]["revision"] == 1
+        assert store.get_workflow_spec("default-4stage")["revision"] == 1
+        # 重复同步（kept）不重复写修订快照
+        assert store.upsert_workflow_spec_from_seed(seed_spec) == "kept"
+        assert len(store.list_workflow_revisions("default-4stage")) == 1
+
+    def test_seed_upgrade_appends_revision(self, clean_store):
+        seed_spec = copy.deepcopy(seeds.load_workflow_seeds()[0])
+        store.upsert_workflow_spec_from_seed(seed_spec)
+        changed = copy.deepcopy(seed_spec)
+        changed["name"] = "升级后的内置工作流"
+        assert store.upsert_workflow_spec_from_seed(changed) == "upgraded"
+        assert store.get_workflow_spec("default-4stage")["name"] == "升级后的内置工作流"
+        revisions = store.list_workflow_revisions("default-4stage")
+        assert [r["revision"] for r in revisions] == [2, 1]
+        assert revisions[0]["spec"]["name"] == "升级后的内置工作流"
+        assert revisions[1]["spec"]["name"] == seed_spec["name"]
+
+
+class TestWorkflowRevisionsStore:
+    def _custom(self, slug="rev-flow", description="初始描述"):
+        spec = copy.deepcopy(seeds.load_workflow_seeds()[0])
+        spec["slug"] = slug
+        spec["name"] = "修订测试工作流"
+        spec["builtin"] = False
+        spec["description"] = description
+        return spec
+
+    def test_save_assigns_incrementing_revisions(self, clean_store):
+        saved1 = store.save_workflow_spec(self._custom(description="v1"), actor="admin", note="create")
+        assert saved1["revision"] == 1
+        saved2 = store.save_workflow_spec(self._custom(description="v2"), actor="admin", note="update")
+        assert saved2["revision"] == 2
+        # 内容未变化的重复保存也生成新修订（按保存动作线性递增）
+        saved3 = store.save_workflow_spec(self._custom(description="v2"), actor="admin", note="update")
+        assert saved3["revision"] == 3
+
+        assert store.get_workflow_spec("rev-flow")["revision"] == 3
+        revisions = store.list_workflow_revisions("rev-flow")
+        assert [r["revision"] for r in revisions] == [3, 2, 1]
+        by_rev = {r["revision"]: r for r in revisions}
+        assert by_rev[1]["spec"]["description"] == "v1"
+        assert by_rev[2]["spec"]["description"] == "v2"
+        assert by_rev[2]["actor"] == "admin"
+        assert by_rev[2]["created_by"] == "admin"
+        assert by_rev[2]["note"] == "update"
+        assert by_rev[2]["created_at"] is not None
+        fetched = store.get_workflow_revision("rev-flow", 1)
+        assert fetched is not None and fetched["spec"]["description"] == "v1"
+        assert store.get_workflow_revision("rev-flow", 99) is None
+
+    def test_tombstone_recreate_continues_revision_numbering(self, clean_store):
+        store.save_workflow_spec(self._custom(description="v1"))
+        store.delete_workflow_spec("rev-flow")
+        recreated = store.save_workflow_spec(self._custom(description="recreated"))
+        assert recreated["revision"] == 2
+        assert [r["revision"] for r in store.list_workflow_revisions("rev-flow")] == [2, 1]
+
+    def test_rollback_restores_content_as_new_revision(self, clean_store):
+        store.save_workflow_spec(self._custom(description="v1"), actor="admin")
+        store.save_workflow_spec(self._custom(description="v2"), actor="admin")
+        restored = store.rollback_workflow("rev-flow", 1, actor="owner")
+        assert restored["revision"] == 3
+        assert restored["description"] == "v1"
+        assert restored["slug"] == "rev-flow"
+        assert restored["builtin"] is False
+        assert store.get_workflow_spec("rev-flow")["description"] == "v1"
+
+        revisions = store.list_workflow_revisions("rev-flow")
+        assert [r["revision"] for r in revisions] == [3, 2, 1]
+        by_rev = {r["revision"]: r for r in revisions}
+        assert by_rev[2]["spec"]["description"] == "v2"
+        assert by_rev[3]["spec"]["description"] == "v1"
+        assert by_rev[3]["note"] == "rollback to revision 1"
+        assert by_rev[3]["actor"] == "owner"
+
+    def test_rollback_errors(self, clean_store):
+        seed_spec = copy.deepcopy(seeds.load_workflow_seeds()[0])
+        store.upsert_workflow_spec_from_seed(seed_spec)
+        with pytest.raises(store.WorkflowBuiltinError):
+            store.rollback_workflow("default-4stage", 1)
+        with pytest.raises(store.WorkflowNotFoundError):
+            store.rollback_workflow("ghost-flow", 1)
+        store.save_workflow_spec(self._custom())
+        with pytest.raises(store.WorkflowRevisionNotFoundError):
+            store.rollback_workflow("rev-flow", 99)

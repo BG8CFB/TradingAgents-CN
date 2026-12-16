@@ -32,8 +32,10 @@ def workflow_env(real_mongo_db):
     from app.engine.orchestrator.workflow.seeder import sync_agent_specs, sync_workflow_specs
 
     def _purge_test_artifacts():
-        """清自定义工作流与默认设置残留（builtin 文档归 seeder 管理）"""
+        """清自定义工作流、其修订历史与默认设置残留（builtin 文档归 seeder 管理）"""
+        builtin_slugs = [d["_id"] for d in store._seed_workflow_docs()]
         store._db()[store.WORKFLOW_SPECS_COLLECTION].delete_many({"builtin": {"$ne": True}})
+        store._db()[store.WORKFLOW_REVISIONS_COLLECTION].delete_many({"slug": {"$nin": builtin_slugs}})
         store.clear_default_workflow_slug()
         store.invalidate_store_cache()
 
@@ -313,3 +315,462 @@ async def test_validate_run_unknown_workflow(authed_client, workflow_env):
     data = resp.json()["data"]
     assert data["valid"] is False
     assert data["errors"]
+
+# ── 修订历史 / 回滚 ──────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_revisions_created_on_create_and_update(authed_client, workflow_env):
+    created = await _create_custom(authed_client)
+    assert created["revision"] == 1
+
+    resp = await authed_client.get("/api/workflows/my-custom-flow/revisions")
+    assert resp.status_code == 200
+    revs = resp.json()["data"]["revisions"]
+    assert len(revs) == 1
+    assert revs[0]["revision"] == 1
+    assert revs[0]["note"] == "create"
+    assert revs[0]["spec"]["description"] == created["description"]
+    assert revs[0]["created_at"]
+
+    payload = _custom_spec("my-custom-flow")
+    payload["description"] = "第二版描述"
+    resp = await authed_client.put("/api/workflows/my-custom-flow", json=payload)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["workflow"]["revision"] == 2
+
+    revs = (await authed_client.get("/api/workflows/my-custom-flow/revisions")).json()["data"]["revisions"]
+    assert [r["revision"] for r in revs] == [2, 1]
+    assert revs[0]["spec"]["description"] == "第二版描述"
+    assert revs[0]["note"] == "update"
+    assert revs[1]["spec"]["description"] == created["description"]
+
+    # 相同内容再次 PUT 也按保存动作递增
+    resp = await authed_client.put("/api/workflows/my-custom-flow", json=payload)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["workflow"]["revision"] == 3
+
+
+@pytest.mark.asyncio
+async def test_revisions_unknown_workflow_404(authed_client, workflow_env):
+    resp = await authed_client.get("/api/workflows/no-such-flow/revisions")
+    assert resp.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_and_creates_new_revision(authed_client, workflow_env):
+    created = await _create_custom(authed_client)
+    payload = _custom_spec("my-custom-flow")
+    payload["description"] = "改坏了"
+    resp = await authed_client.put("/api/workflows/my-custom-flow", json=payload)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["workflow"]["revision"] == 2
+
+    resp = await authed_client.post("/api/workflows/my-custom-flow/rollback/1")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["revision"] == 3
+    assert data["workflow"]["description"] == created["description"]
+    assert data["workflow"]["revision"] == 3
+    assert workflow_env.get_workflow_spec("my-custom-flow")["description"] == created["description"]
+
+    revs = (await authed_client.get("/api/workflows/my-custom-flow/revisions")).json()["data"]["revisions"]
+    assert [r["revision"] for r in revs] == [3, 2, 1]
+    assert revs[0]["note"] == "rollback to revision 1"
+    # 历史快照不可变：rev2 仍是改坏后的内容
+    assert revs[1]["spec"]["description"] == "改坏了"
+
+
+@pytest.mark.asyncio
+async def test_rollback_errors(authed_client, workflow_env):
+    # 内置不可回滚
+    resp = await authed_client.post(f"/api/workflows/{BUILTIN_SLUG}/rollback/1")
+    assert resp.status_code == 403
+    # 工作流不存在
+    resp = await authed_client.post("/api/workflows/no-such-flow/rollback/1")
+    assert resp.status_code == 404
+    # 修订不存在
+    await _create_custom(authed_client)
+    resp = await authed_client.post("/api/workflows/my-custom-flow/rollback/99")
+    assert resp.status_code == 404
+
+
+# ── 克隆 ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_clone_builtin_to_custom(authed_client, workflow_env):
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/clone",
+        json={"slug": "cloned-flow", "name": "克隆工作流"},
+    )
+    assert resp.status_code == 200, resp.text
+    wf = resp.json()["data"]["workflow"]
+    assert wf["slug"] == "cloned-flow"
+    assert wf["name"] == "克隆工作流"
+    assert wf["builtin"] is False
+    assert wf["revision"] == 1
+    assert [s["id"] for s in wf["stages"]] == [s["id"] for s in _custom_spec()["stages"]]
+
+    doc = workflow_env.get_workflow_doc("cloned-flow")
+    assert doc is not None and doc["builtin"] is False
+    revs = workflow_env.list_workflow_revisions("cloned-flow")
+    assert len(revs) == 1 and revs[0]["revision"] == 1
+    assert revs[0]["note"] == f"clone from {BUILTIN_SLUG}"
+
+    # 新工作流可正常加载/编译/试运行
+    resp = await authed_client.post(
+        "/api/workflows/cloned-flow/dry-run",
+        json={"selected_nodes": list(PHASE1_SLUGS)},
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    assert data["plan"]["workflow_slug"] == "cloned-flow"
+
+
+@pytest.mark.asyncio
+async def test_clone_conflicts_and_invalid_slug(authed_client, workflow_env):
+    await _create_custom(authed_client)
+    # 已存在（自定义）
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/clone",
+        json={"slug": "my-custom-flow", "name": "重复"},
+    )
+    assert resp.status_code == 409
+    # 与内置 slug 冲突
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/clone",
+        json={"slug": BUILTIN_SLUG, "name": "重复"},
+    )
+    assert resp.status_code == 409
+    # 非法 slug
+    for bad in ("Bad Slug", "UPPER", "-leading", "中文", "a/b"):
+        resp = await authed_client.post(
+            f"/api/workflows/{BUILTIN_SLUG}/clone",
+            json={"slug": bad, "name": "坏 slug"},
+        )
+        assert resp.status_code == 400, (bad, resp.status_code, resp.text)
+    # 源不存在
+    resp = await authed_client.post(
+        "/api/workflows/no-such-flow/clone",
+        json={"slug": "new-flow", "name": "新流"},
+    )
+    assert resp.status_code == 404
+
+
+# ── 启停 ───────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_enable_disable_custom_and_default_interaction(authed_client, workflow_env):
+    await _create_custom(authed_client)
+    resp = await authed_client.post("/api/workflows/my-custom-flow/disable")
+    assert resp.status_code == 200
+    wf = resp.json()["data"]["workflow"]
+    assert wf["enabled"] is False
+    assert wf["revision"] == 2
+    assert workflow_env.get_workflow_spec("my-custom-flow")["enabled"] is False
+
+    items = {w["slug"]: w for w in (await authed_client.get("/api/workflows")).json()["data"]["workflows"]}
+    assert items["my-custom-flow"]["enabled"] is False
+
+    # 停用后不可设为默认
+    resp = await authed_client.post("/api/workflows/my-custom-flow/default")
+    assert resp.status_code == 400
+
+    resp = await authed_client.post("/api/workflows/my-custom-flow/enable")
+    assert resp.status_code == 200
+    wf = resp.json()["data"]["workflow"]
+    assert wf["enabled"] is True
+    assert wf["revision"] == 3
+
+    resp = await authed_client.post("/api/workflows/my-custom-flow/default")
+    assert resp.status_code == 200
+
+    revs = workflow_env.list_workflow_revisions("my-custom-flow")
+    assert [(r["revision"], r["note"]) for r in revs] == [(3, "enable"), (2, "disable"), (1, "create")]
+
+
+@pytest.mark.asyncio
+async def test_disable_current_default_clears_default(authed_client, workflow_env):
+    await _create_custom(authed_client)
+    assert (await authed_client.post("/api/workflows/my-custom-flow/default")).status_code == 200
+    assert workflow_env.get_default_workflow_slug() == "my-custom-flow"
+
+    resp = await authed_client.post("/api/workflows/my-custom-flow/disable")
+    assert resp.status_code == 200
+    assert workflow_env.get_default_workflow_slug() is None
+    assert default_workflow_slug() == BUILTIN_SLUG
+
+
+@pytest.mark.asyncio
+async def test_enable_disable_builtin_403(authed_client, workflow_env):
+    assert (await authed_client.post(f"/api/workflows/{BUILTIN_SLUG}/enable")).status_code == 403
+    assert (await authed_client.post(f"/api/workflows/{BUILTIN_SLUG}/disable")).status_code == 403
+
+
+# ── 试运行 ─────────────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_dry_run_builtin_valid_and_plan_shape(authed_client, workflow_env):
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/dry-run",
+        json={"selected_nodes": list(PHASE1_SLUGS)},
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    plan = data["plan"]
+    assert plan["workflow_slug"] == BUILTIN_SLUG
+    assert plan["revision"] == 1
+    assert plan["spec_hash"]
+    assert plan["total_units"] > 0
+    stages = {s["stage_id"]: s for s in plan["stages"]}
+    assert stages["analysts"]["kind"] == "batch"
+    assert stages["analysts"]["nodes"] == list(PHASE1_SLUGS)
+    assert stages["analysts"]["concurrency"] == 5
+    assert stages["research_debate"]["kind"] == "debate"
+    assert stages["research_debate"]["rounds"] == 1
+    assert stages["research_debate"]["nodes"][-1] == "research-manager"
+
+
+@pytest.mark.asyncio
+async def test_dry_run_stage_overrides_and_params(authed_client, workflow_env):
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/dry-run",
+        json={
+            "selected_nodes": list(PHASE1_SLUGS),
+            "stage_overrides": {"research_debate": {"enabled": False}, "analysts": {"concurrency": 2}},
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    stages = {s["stage_id"]: s for s in data["plan"]["stages"]}
+    assert "research_debate" not in stages
+    assert stages["analysts"]["concurrency"] == 2
+
+    # legacy params 映射：关闭 phase2、调整并发
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/dry-run",
+        json={
+            "selected_nodes": list(PHASE1_SLUGS),
+            "params": {"phase2_enabled": False, "phase3_enabled": True, "analyst_concurrency": 3},
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    stages = {s["stage_id"]: s for s in data["plan"]["stages"]}
+    assert "research_debate" not in stages
+    assert "risk_debate" in stages
+    assert stages["analysts"]["concurrency"] == 3
+
+
+@pytest.mark.asyncio
+async def test_dry_run_required_conflict_and_no_body(authed_client, workflow_env):
+    selected = [s for s in PHASE1_SLUGS if s != "market-analyst"]
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/dry-run",
+        json={"selected_nodes": selected},
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is False
+    assert any("market_report" in e for e in data["errors"])
+
+    # 无 body：缺省 CompileParams（selected_nodes 为空）→ pool 阶段未选分析师，
+    # required 输入检查按约定报缺（200 + valid=false）
+    resp = await authed_client.post(f"/api/workflows/{BUILTIN_SLUG}/dry-run")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is False
+    assert any("必需输入" in e for e in data["errors"])
+    assert data["plan"]["workflow_slug"] == BUILTIN_SLUG
+
+
+@pytest.mark.asyncio
+async def test_dry_run_unknown_workflow_404_and_broken_spec(authed_client, workflow_env):
+    resp = await authed_client.post("/api/workflows/no-such-flow/dry-run", json={})
+    assert resp.status_code == 404
+
+    coll = workflow_env._db()[workflow_env.WORKFLOW_SPECS_COLLECTION]
+    coll.insert_one(
+        {
+            "_id": "broken-dry-flow",
+            "builtin": False,
+            "deleted": False,
+            "spec": {"slug": "broken-dry-flow", "name": "坏工作流"},
+        }
+    )
+    workflow_env.invalidate_store_cache()
+    resp = await authed_client.post("/api/workflows/broken-dry-flow/dry-run", json={})
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is False
+    assert data["errors"]
+
+
+@pytest.mark.asyncio
+async def test_dry_run_does_not_create_tasks(authed_client, workflow_env):
+    coll = workflow_env._db()["analysis_tasks"]
+    before = coll.count_documents({})
+    resp = await authed_client.post(
+        f"/api/workflows/{BUILTIN_SLUG}/dry-run",
+        json={"selected_nodes": list(PHASE1_SLUGS)},
+    )
+    assert resp.status_code == 200
+    assert coll.count_documents({}) == before
+
+
+# ── 按工作流运行记录 ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_workflow_runs_aggregation_filter_and_pagination(authed_client, workflow_env):
+    from datetime import datetime, timedelta, timezone
+
+    slug = "runs-test-flow"
+    payload = _custom_spec(slug)
+    resp = await authed_client.post("/api/workflows", json=payload)
+    assert resp.status_code == 200, resp.text
+
+    coll = workflow_env._db()["analysis_tasks"]
+    task_ids = [f"wf-runs-test-{i}" for i in range(6)]
+    coll.delete_many({"task_id": {"$in": task_ids + ["wf-runs-other-1", "wf-runs-legacy-1"]}})
+    base = datetime(2026, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
+
+    def snap(s):
+        return {"workflow_slug": s}
+
+    docs = [
+        {
+            "task_id": task_ids[0],
+            "user_id": "user-1",
+            "symbol": "000001",
+            "stock_code": "000001",
+            "status": "completed",
+            "created_at": base,
+            "started_at": base + timedelta(seconds=1),
+            "completed_at": base + timedelta(seconds=61),
+            "workflow_snapshot": snap(slug),
+        },
+        {
+            "task_id": task_ids[1],
+            "user_id": "user-2",
+            "symbol": "000002",
+            "status": "running",
+            "created_at": base + timedelta(minutes=1),
+            "started_at": base + timedelta(minutes=1, seconds=2),
+            "workflow_snapshot": snap(slug),
+        },
+        {
+            "task_id": task_ids[2],
+            "user_id": "user-1",
+            "symbol": "000003",
+            "status": "failed",
+            "created_at": base + timedelta(minutes=2),
+            "started_at": base + timedelta(minutes=2, seconds=1),
+            "completed_at": base + timedelta(minutes=2, seconds=6),
+            "last_error": "LLM 调用超时",
+            "workflow_snapshot": snap(slug),
+        },
+        {
+            "task_id": task_ids[3],
+            "user_id": "user-2",
+            "symbol": "000004",
+            "status": "cancelled",
+            "created_at": base + timedelta(minutes=3),
+            "workflow_snapshot": snap(slug),
+        },
+        {
+            "task_id": task_ids[4],
+            "user_id": "user-3",
+            "symbol": "000005",
+            "status": "pending",
+            "created_at": base + timedelta(minutes=4),
+            "workflow_snapshot": snap(slug),
+        },
+        # 其他工作流的任务：不应计入
+        {
+            "task_id": "wf-runs-other-1",
+            "user_id": "user-1",
+            "symbol": "000006",
+            "status": "completed",
+            "created_at": base + timedelta(minutes=5),
+            "workflow_snapshot": snap("other-flow"),
+        },
+        # 旧任务没有 workflow_snapshot：不应计入也不报错
+        {
+            "task_id": "wf-runs-legacy-1",
+            "user_id": "user-1",
+            "symbol": "000007",
+            "status": "completed",
+            "created_at": base + timedelta(minutes=6),
+        },
+    ]
+    coll.insert_many(docs)
+    try:
+        resp = await authed_client.get(f"/api/workflows/{slug}/runs")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        assert data["summary"] == {
+            "total": 5,
+            "running": 2,
+            "completed": 1,
+            "failed": 1,
+            "cancelled": 1,
+        }
+        assert data["pagination"]["total"] == 5
+        assert data["pagination"]["total_pages"] == 1
+        runs = data["runs"]
+        assert len(runs) == 5
+        assert [r["task_id"] for r in runs] == list(reversed(task_ids[:5]))
+        by_id = {r["task_id"]: r for r in runs}
+        completed = by_id[task_ids[0]]
+        assert completed["user_id"] == "user-1"
+        assert completed["symbol"] == "000001"
+        assert completed["stock_code"] == "000001"
+        assert completed["status"] == "completed"
+        assert completed["created_at"]
+        assert completed["started_at"]
+        assert completed["completed_at"]
+        assert completed["duration_ms"] == 60000
+        failed = by_id[task_ids[2]]
+        assert failed["error"] == "LLM 调用超时"
+        assert failed["status_message"] == "LLM 调用超时"
+        assert failed["duration_ms"] == 5000
+        assert by_id[task_ids[1]]["duration_ms"] is None
+
+        # status 过滤：汇总仍为全量，分页 total 为过滤后结果
+        resp = await authed_client.get(f"/api/workflows/{slug}/runs", params={"status": "failed"})
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert [r["task_id"] for r in data["runs"]] == [task_ids[2]]
+        assert data["pagination"]["total"] == 1
+        assert data["summary"]["total"] == 5
+
+        # 分页
+        resp = await authed_client.get(f"/api/workflows/{slug}/runs", params={"page": 2, "page_size": 2})
+        assert resp.status_code == 200
+        data = resp.json()["data"]
+        assert data["pagination"] == {"page": 2, "page_size": 2, "total": 5, "total_pages": 3}
+        assert [r["task_id"] for r in data["runs"]] == [task_ids[2], task_ids[1]]
+    finally:
+        coll.delete_many({"task_id": {"$in": task_ids + ["wf-runs-other-1", "wf-runs-legacy-1"]}})
+
+
+@pytest.mark.asyncio
+async def test_workflow_runs_empty_and_unknown(authed_client, workflow_env):
+    await _create_custom(authed_client)
+    resp = await authed_client.get("/api/workflows/my-custom-flow/runs")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["runs"] == []
+    assert data["summary"] == {"total": 0, "running": 0, "completed": 0, "failed": 0, "cancelled": 0}
+    assert data["pagination"] == {"page": 1, "page_size": 20, "total": 0, "total_pages": 0}
+
+    resp = await authed_client.get("/api/workflows/no-such-flow/runs")
+    assert resp.status_code == 404

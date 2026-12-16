@@ -5,12 +5,15 @@
 - validate：编辑器保存前校验（schema + 结构规则，错误定位字段路径，恒 200）
 - validate-run：分析页裁剪的轻量编译校验（selected_nodes/stage_overrides 可行性）
 - 设为默认：system_configs.system_settings.default_workflow_slug（任务创建缺省工作流）
+- 版本历史/回滚、克隆、启停、试运行、按工作流运行记录（设计文档 06-workflow-engine §3.4/§3.5）
 """
 
+import copy
 import logging
+import re
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, Path as FastAPIPath
+from fastapi import APIRouter, Depends, HTTPException, Path as FastAPIPath, Query
 from pydantic import BaseModel, Field, ValidationError
 
 from app.core.response import safe_error_message
@@ -27,6 +30,16 @@ from app.routers.auth_db import get_current_user, require_admin
 logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/workflows", tags=["Workflows"])
+
+# 工作流 slug 合法格式：小写字母/数字起头，仅含小写字母、数字、连字符、下划线
+_SLUG_PATTERN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+
+
+def _actor(user: Optional[dict]) -> Optional[str]:
+    """审计记录的操作者标识（用户名优先，回退用户 id）。"""
+    if not isinstance(user, dict):
+        return None
+    return user.get("username") or user.get("id")
 
 
 def _parse_spec(payload: Dict[str, Any]) -> WorkflowSpec:
@@ -73,23 +86,60 @@ class ValidateRunPayload(BaseModel):
     stage_overrides: Dict[str, StageOverride] = Field(default_factory=dict)
 
 
+class ClonePayload(BaseModel):
+    """克隆工作流入参：目标新 slug 与名称。"""
+
+    slug: str = Field(..., min_length=1, max_length=64)
+    name: str = Field(..., min_length=1, max_length=200)
+
+
+class DryRunPayload(BaseModel):
+    """试运行入参（全部可选）：编译裁剪参数，缺省用默认 CompileParams。"""
+
+    selected_nodes: Optional[List[str]] = None
+    stage_overrides: Dict[str, StageOverride] = Field(default_factory=dict)
+    params: Optional[Dict[str, Any]] = None
+
+
 def _stage_summary(spec: WorkflowSpec) -> List[Dict[str, Any]]:
     return [{"id": s.id, "mode": s.mode, "optional": bool(s.optional)} for s in spec.stages]
 
 
+def _plan_stage_entry(s) -> Dict[str, Any]:
+    """单个编译阶段 → 摘要条目（nodes = 实际会执行的节点 slug）。"""
+    kind = type(s).__name__.replace("Planned", "").lower()
+    if kind == "batch":
+        nodes = list(s.slugs)
+    elif kind == "debate":
+        nodes = [n.slug for n in s.sides] + [s.judge.slug]
+    else:
+        nodes = [s.node.slug]
+    return {"stage_id": s.stage_id, "kind": kind, "nodes": nodes}
+
+
 def _plan_summary(plan) -> Dict[str, Any]:
-    """编译计划摘要（validate-run 返回；nodes = 实际会执行的节点 slug）"""
+    """编译计划摘要（validate-run 返回；保持既有响应形状不变）"""
+    return {"stages": [_plan_stage_entry(s) for s in plan.stages], "total_units": plan.total_units()}
+
+
+def _dry_run_plan_summary(plan, spec: WorkflowSpec, spec_hash: str) -> Dict[str, Any]:
+    """dry-run 计划摘要：阶段条目补充并发/轮数 + 工作流标识与修订号。"""
     stages = []
     for s in plan.stages:
-        kind = type(s).__name__.replace("Planned", "").lower()
+        entry = _plan_stage_entry(s)
+        kind = entry["kind"]
         if kind == "batch":
-            nodes = list(s.slugs)
+            entry["concurrency"] = s.concurrency
         elif kind == "debate":
-            nodes = [n.slug for n in s.sides] + [s.judge.slug]
-        else:
-            nodes = [s.node.slug]
-        stages.append({"stage_id": s.stage_id, "kind": kind, "nodes": nodes})
-    return {"stages": stages, "total_units": plan.total_units()}
+            entry["rounds"] = s.rounds
+        stages.append(entry)
+    return {
+        "stages": stages,
+        "total_units": plan.total_units(),
+        "workflow_slug": plan.workflow_slug,
+        "spec_hash": spec_hash,
+        "revision": spec.revision,
+    }
 
 
 @router.get("")
@@ -142,11 +192,13 @@ async def create_workflow(payload: Dict[str, Any], user: dict = Depends(require_
         raise HTTPException(status_code=409, detail=f"工作流 slug 已存在: {spec.slug}")
 
     try:
-        store.save_workflow_spec(spec.model_dump(mode="json"))
+        saved = store.save_workflow_spec(
+            spec.model_dump(mode="json"), actor=_actor(user), note="create"
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入工作流失败"))
-    logger.info(f"✅ [workflows] 新建自定义工作流: {spec.slug}")
-    return {"success": True, "data": {"workflow": spec.model_dump(mode="json")}, "message": "created"}
+    logger.info(f"✅ [workflows] 新建自定义工作流: {spec.slug} (revision={saved.get('revision')})")
+    return {"success": True, "data": {"workflow": saved}, "message": "created"}
 
 
 @router.get("/{slug}")
@@ -181,11 +233,13 @@ async def update_workflow(
     _validate_or_400(spec)
 
     try:
-        store.save_workflow_spec(spec.model_dump(mode="json"))
+        saved = store.save_workflow_spec(
+            spec.model_dump(mode="json"), actor=_actor(user), note="update"
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入工作流失败"))
-    logger.info(f"✅ [workflows] 更新自定义工作流: {slug}")
-    return {"success": True, "data": {"workflow": spec.model_dump(mode="json")}, "message": "updated"}
+    logger.info(f"✅ [workflows] 更新自定义工作流: {slug} (revision={saved.get('revision')})")
+    return {"success": True, "data": {"workflow": saved}, "message": "updated"}
 
 
 @router.delete("/{slug}")
@@ -257,4 +311,233 @@ async def validate_run(payload: ValidateRunPayload, user: dict = Depends(get_cur
     data: Dict[str, Any] = {"valid": not errors, "errors": errors}
     if plan is not None:
         data["plan"] = _plan_summary(plan)
+    return {"success": True, "data": data}
+
+# ── 版本历史 / 回滚 ──────────────────────────────────────────────────────────
+
+
+@router.get("/{slug}/revisions")
+async def list_workflow_revisions(
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(get_current_user),
+):
+    """工作流修订历史（revision 倒序，含完整 spec 快照）。"""
+    _require_doc(slug)
+    try:
+        revisions = store.list_workflow_revisions(slug)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "读取修订历史失败"))
+    return {"success": True, "data": {"slug": slug, "revisions": revisions}}
+
+
+@router.post("/{slug}/rollback/{revision}")
+async def rollback_workflow(
+    slug: str = FastAPIPath(..., min_length=1),
+    revision: int = FastAPIPath(..., ge=1),
+    user: dict = Depends(require_admin),
+):
+    """回滚自定义工作流到指定修订（生成新修订，历史不可变；内置 403）。"""
+    _require_custom(slug)
+    target = store.get_workflow_revision(slug, revision)
+    if target is None:
+        raise HTTPException(status_code=404, detail=f"修订不存在: {slug}@{revision}")
+    try:
+        spec = WorkflowSpec.model_validate(target.get("spec") or {})
+    except ValidationError as e:
+        errors = ["{}: {}".format(".".join(str(p) for p in err["loc"]) or "<root>", err["msg"]) for err in e.errors()]
+        raise HTTPException(status_code=400, detail={"errors": errors}) from e
+    _validate_or_400(spec)
+    try:
+        saved = store.rollback_workflow(slug, revision, actor=_actor(user))
+    except store.WorkflowBuiltinError as e:
+        raise HTTPException(status_code=403, detail=str(e)) from e
+    except store.WorkflowNotFoundError as e:
+        raise HTTPException(status_code=404, detail=f"工作流不存在: {slug}") from e
+    except store.WorkflowRevisionNotFoundError as e:
+        raise HTTPException(status_code=404, detail=f"修订不存在: {slug}@{revision}") from e
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "回滚工作流失败"))
+    logger.info(f"↩️ [workflows] 回滚工作流 {slug} → revision {revision} (新 revision={saved.get('revision')})")
+    return {
+        "success": True,
+        "data": {"workflow": saved, "revision": saved.get("revision")},
+        "message": "rolled_back",
+    }
+
+
+# ── 克隆 / 启停 ───────────────────────────────────────────────────────────────
+
+
+@router.post("/{slug}/clone")
+async def clone_workflow(
+    payload: ClonePayload,
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(require_admin),
+):
+    """克隆工作流为新 slug（复制源 spec，builtin=false，revision 重置 1）。"""
+    source_doc = _require_doc(slug)
+    new_slug = payload.slug.strip()
+    new_name = payload.name.strip()
+    if not _SLUG_PATTERN.fullmatch(new_slug):
+        raise HTTPException(
+            status_code=400,
+            detail="非法 slug：须以小写字母/数字开头，仅含小写字母、数字、连字符或下划线，最长 64 字符",
+        )
+    if not new_name:
+        raise HTTPException(status_code=400, detail="name 不能为空")
+    if store.get_workflow_spec(new_slug) is not None:
+        raise HTTPException(status_code=409, detail=f"工作流 slug 已存在: {new_slug}")
+    existing = store.get_workflow_doc(new_slug)
+    if existing is not None and not existing.get("deleted"):
+        raise HTTPException(status_code=409, detail=f"工作流 slug 已存在: {new_slug}")
+
+    cloned = copy.deepcopy(source_doc.get("spec") or {})
+    cloned["slug"] = new_slug
+    cloned["name"] = new_name
+    cloned["builtin"] = False
+    cloned["revision"] = 1
+    try:
+        spec = WorkflowSpec.model_validate(cloned)
+    except ValidationError as e:
+        errors = ["{}: {}".format(".".join(str(p) for p in err["loc"]) or "<root>", err["msg"]) for err in e.errors()]
+        raise HTTPException(status_code=400, detail={"errors": errors}) from e
+    _validate_or_400(spec)
+    try:
+        saved = store.save_workflow_spec(
+            spec.model_dump(mode="json"), actor=_actor(user), note=f"clone from {slug}"
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "克隆工作流失败"))
+    logger.info(f"🧬 [workflows] 克隆工作流: {slug} → {new_slug}")
+    return {"success": True, "data": {"workflow": saved}, "message": "cloned"}
+
+
+def _set_workflow_enabled(slug: str, enabled: bool, user: Optional[dict]) -> Dict[str, Any]:
+    """启停自定义工作流（修改 enabled 并生成新修订）。"""
+    doc = _require_custom(slug)
+    raw = copy.deepcopy(doc.get("spec") or {})
+    raw["enabled"] = enabled
+    try:
+        spec = WorkflowSpec.model_validate(raw)
+    except ValidationError as e:
+        errors = ["{}: {}".format(".".join(str(p) for p in err["loc"]) or "<root>", err["msg"]) for err in e.errors()]
+        raise HTTPException(status_code=400, detail={"errors": errors}) from e
+    _validate_or_400(spec)
+    try:
+        return store.save_workflow_spec(
+            spec.model_dump(mode="json"),
+            actor=_actor(user),
+            note="enable" if enabled else "disable",
+        )
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "更新工作流状态失败"))
+
+
+@router.post("/{slug}/enable")
+async def enable_workflow(
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(require_admin),
+):
+    """启用自定义工作流（内置 403）。"""
+    saved = _set_workflow_enabled(slug, True, user)
+    logger.info(f"✅ [workflows] 启用工作流: {slug}")
+    return {"success": True, "data": {"workflow": saved}, "message": "enabled"}
+
+
+@router.post("/{slug}/disable")
+async def disable_workflow(
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(require_admin),
+):
+    """停用自定义工作流（内置 403；停用后不可设为默认；当前默认为它时清默认回落内置）。"""
+    saved = _set_workflow_enabled(slug, False, user)
+    try:
+        if (store.get_default_workflow_slug() or "") == slug:
+            store.clear_default_workflow_slug()
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "清理默认工作流失败"))
+    logger.info(f"⏸️ [workflows] 停用工作流: {slug}")
+    return {"success": True, "data": {"workflow": saved}, "message": "disabled"}
+
+
+# ── 试运行 ────────────────────────────────────────────────────────────────────
+
+
+def _dry_run_params(payload: Optional[DryRunPayload]):
+    """试运行请求体 → CompileParams（缺省默认；params 按 legacy 配置映射）。"""
+    from app.engine.orchestrator.workflow.compiler import params_from_legacy_config
+    from app.engine.orchestrator.workflow.spec import CompileParams
+
+    if payload is None:
+        return CompileParams()
+    if payload.params:
+        config = dict(payload.params)
+        selected = (
+            payload.selected_nodes
+            if payload.selected_nodes is not None
+            else list(config.get("selected_analysts") or config.get("selected_nodes") or ())
+        )
+        params = params_from_legacy_config(config, selected)
+        if payload.stage_overrides:
+            overrides = dict(params.stage_overrides)
+            for stage_id, override in payload.stage_overrides.items():
+                base = overrides[stage_id].model_dump() if stage_id in overrides else {}
+                base.update(override.model_dump(exclude_none=True))
+                overrides[stage_id] = StageOverride.model_validate(base)
+            params = params.model_copy(update={"stage_overrides": overrides})
+        return params
+    return CompileParams(
+        selected_nodes=tuple(payload.selected_nodes or ()),
+        stage_overrides=dict(payload.stage_overrides),
+    )
+
+
+@router.post("/{slug}/dry-run")
+async def dry_run_workflow(
+    payload: Optional[DryRunPayload] = None,
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(get_current_user),
+):
+    """试运行：加载 + 校验 + 编译 + required 检查，返回计划摘要（不执行 LLM、不落任务）。"""
+    from app.engine.orchestrator.workflow.compiler import CompileError, compile_workflow
+    from app.engine.orchestrator.workflow.loader import load_workflow_by_slug
+
+    _require_doc(slug)
+    errors: List[str] = []
+    plan = None
+    spec = None
+    spec_hash = ""
+    try:
+        spec, spec_hash = load_workflow_by_slug(slug)
+        params = _dry_run_params(payload)
+        plan = compile_workflow(spec, params, spec_hash=spec_hash)
+        errors.extend(check_required_inputs(spec, plan))
+    except (WorkflowLoadError, CompileError, WorkflowValidationError) as e:
+        errors.append(str(e))
+
+    data: Dict[str, Any] = {"valid": not errors, "errors": errors}
+    if plan is not None and spec is not None:
+        data["plan"] = _dry_run_plan_summary(plan, spec, spec_hash)
+    return {"success": True, "data": data}
+
+
+# ── 按工作流运行记录 ──────────────────────────────────────────────────────────
+
+
+@router.get("/{slug}/runs")
+async def list_workflow_runs(
+    slug: str = FastAPIPath(..., min_length=1),
+    status: Optional[str] = Query(default=None),
+    page: int = Query(default=1, ge=1),
+    page_size: int = Query(default=20, ge=1, le=100),
+    user: dict = Depends(get_current_user),
+):
+    """某工作流的分析任务运行记录（分页 + 状态过滤 + 汇总计数）。"""
+    from app.services.workflow_run_service import list_workflow_runs as _list_runs
+
+    _require_doc(slug)
+    try:
+        data = await _list_runs(slug, status=status, page=page, page_size=page_size)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "读取工作流运行记录失败"))
     return {"success": True, "data": data}
