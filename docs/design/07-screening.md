@@ -57,7 +57,7 @@
 
 - 与数据层：全部字段经 `DataInterface`/`screening_query` 标准库读取；`date`（基准日）与 `adj`（复权）参数在 DB 路径生效。
 - 与工作流/预测验证：筛选结果行提供「验证」入口跳转 `/verification?symbol=&market=` 并预填历史时点验证表单（`frontend/src/views/Screening/index.vue:goVerify`、`Verification/index.vue` onMounted 预填）；「分析」入口沿用既有跳转。
-- 与知识库：策略结果页展示相关经验条目为可选增强（未实现，列为后续建议；知识与复盘闭环已在 `/knowledge` 与 `/verification` 打通）。
+- 与知识库：`GET /api/screening/knowledge`（`app/routers/screening.py::get_screening_knowledge`）按策略名称/描述/关键词检索已审核经验条目（as_of 防前视；无命中时可回退同市场已审核条目并标记 `fallback`）；策略选股页结果下方展示「相关复盘经验与规则」面板并可跳转 `/knowledge`（`frontend/src/views/Screening/StrategyTab.vue:loadKnowledge`、`frontend/src/api/screening.ts:getKnowledge`）；测试 `tests/routers/test_screening_knowledge_api.py`。
 - 筛选流程注册为工作流定义：种子工作流 `flow-screening`（节点 `screening-run`，service 类型）在 `config/seeds/workflows.json`，处理器 `app/services/workflow_service_nodes.py::screening_run_handler`，可经 `POST /api/workflows/flow-screening/run`（`service_params` 传 `strategy_id` 或 `conditions` DSL）执行；验收测试 `tests/engine/workflow/test_service_workflow_nodes.py`。
 
 ## 7. API 变更摘要（`app/routers/screening.py`）
@@ -87,3 +87,5 @@
 | 自定义策略模板 | `app/services/screening/strategy_service.py`、`app/data/storage/mongo/repositories/screening_strategy_templates_repo.py`、`config/screening/strategies.yaml` | 已落地（DSL 后端提交） |
 | 前端条件构造器/排序/导出 | `frontend/src/components/Screening/*`（ConditionBuilder/ConditionLeafRow/ScreeningResultMeta/RunHistory）、`frontend/src/constants/screening.ts`、`frontend/src/api/screening.ts`、`views/Screening/{index,StrategyTab,DailyTab}.vue` | 已落地（type-check/lint/build 通过；浏览器走查 0 控制台错误） |
 | 策略说明文档 | `docs/design/07-screening-strategies.md`（6 策略含义/适用场景/风险/依赖 + 权重 + 自定义策略说明） | 已落地 |
+| 筛选→预测验证入口 | `frontend/src/views/Screening/index.vue:goVerify`、`views/Verification/index.vue`（读取 route.query 预填）、`docs/design/07-screening.md` §6 | 已落地（abfd5874，浏览器实测预填 600519 控制台 0 错误） |
+| 筛选→知识库打通 | `app/routers/screening.py::get_screening_knowledge`（`GET /api/screening/knowledge`）、`frontend/src/views/Screening/StrategyTab.vue`（相关复盘经验与规则面板）、`frontend/src/api/screening.ts:getKnowledge`、`tests/routers/test_screening_knowledge_api.py` | 已落地（1 passed；前端 type-check/lint/build 通过） |

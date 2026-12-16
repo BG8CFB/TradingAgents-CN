@@ -82,6 +82,7 @@
 | 方向一 | 新浪日线回退口径统一 + 跨源对拍 | pre_close 由前一日补齐（回看 20 日）、change/pct_chg 计算、换手率小数×100；`scripts/compare_cross_source_quotes.py` | 指挥官 | `api/daily_quotes.py`、`adapter.py`、`tests/data/test_akshare_adapter_units.py`、`scripts/compare_cross_source_quotes.py` | 26 passed；实盘对拍 000001 2026-12-10~16 AKShare(Sina 回退) vs BaoStock 5/5 日一致 | DONE | 793d97a7 |
 | 方向六 | 服务节点工作流与流程迁移 | service 节点类型 + 5 个 handler + runner/API + `flow-screening`/`flow-verification`/`flow-review-learning` 种子 | 指挥官 | `workflow/service_nodes.py`、`services/workflow_service_nodes.py`、`services/workflow_runner_service.py`、`routers/workflows.py`、`config/seeds/workflows.json`、`test_service_workflow_nodes.py`、`test_workflows_api.py` | 6 新用例 + 37 API 用例 passed，ruff/lint-imports/tests/lint 通过；doc 06/07/04/05 与 how-to-add-workflow 已更新 | DONE | 0cb2806d |
 | 方向二 | 筛选→验证入口 & 报告经验引用展示 | 筛选行「验证」预填 `/verification`；任务报告/报告详情展示 `experience_refs` | 指挥官 | `Screening/index.vue`、`Verification/index.vue`、`TaskReportPanel.vue`、`ReportDetail.vue` | 浏览器实测预填 600519 console 0；type-check/lint/build 通过 | DONE | abfd5874 / adbe6cc6 |
+| 方向七/五 | 筛选与知识库打通 | `GET /api/screening/knowledge` 检索已审核经验（as_of、fallback）+ 策略页「相关复盘经验与规则」面板 | 指挥官 | `routers/screening.py`、`views/Screening/StrategyTab.vue`、`api/screening.ts`、`test_screening_knowledge_api.py`、`07-screening.md` | 1 passed；ruff；前端 type-check/lint/build 通过 | DONE | 见 git log |
 ## 3. 自主裁定与决策记录
 
 | 日期 | 事项 | 裁定 | 理由 |

@@ -381,6 +381,25 @@ export interface StrategyRunOptions {
   exclude_new_days?: number
 }
 
+export interface ScreeningKnowledgeEntry {
+  entry_id: string
+  lesson?: string
+  summary?: string
+  category?: string
+  tags?: string[]
+  score?: number
+  source?: Record<string, unknown>
+}
+
+export interface ScreeningKnowledgeResp {
+  entries: ScreeningKnowledgeEntry[]
+  count: number
+  query: string
+  semantic: boolean
+  fallback: boolean
+  injected_text?: string
+}
+
 export const screeningApi = {
   run: (payload: ScreeningRunReq, options?: { timeout?: number }) =>
     ApiClient.post<ScreeningRunResp>('/api/screening/run', payload, { timeout: options?.timeout ?? 120000 }),
@@ -446,5 +465,8 @@ export const screeningApi = {
       conditions_digest: conditionsDigest ?? null
     }),
   getInsightQuota: () =>
-    ApiClient.get<InsightQuotaResp>('/api/screening/insights/quota')
+    ApiClient.get<InsightQuotaResp>('/api/screening/insights/quota'),
+  // 知识库→筛选：检索与策略相关的已审核复盘经验
+  getKnowledge: (params: { strategy_id?: string; q?: string; market?: string; limit?: number }) =>
+    ApiClient.get<ScreeningKnowledgeResp>('/api/screening/knowledge', params)
 }

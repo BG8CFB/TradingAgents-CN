@@ -206,6 +206,42 @@
         :data-status="dataStatus"
       />
 
+      <!-- 知识库→筛选：展示与本策略相关的已审核复盘经验与规则 -->
+      <el-card v-if="hasRun" shadow="never" class="knowledge-panel">
+        <template #header>
+          <div class="card-header">
+            <span>
+              相关复盘经验与规则（{{ knowledgeEntries.length }}）
+              <el-tag v-if="knowledgeFallback" size="small" type="info" effect="plain">同市场已审核经验</el-tag>
+            </span>
+            <el-button link type="primary" size="small" @click="goKnowledge">前往知识库</el-button>
+          </div>
+        </template>
+        <div v-loading="knowledgeLoading">
+          <el-alert
+            v-if="knowledgeError"
+            type="warning"
+            :closable="false"
+            show-icon
+            :title="`相关经验加载失败：${knowledgeError}`"
+          >
+            <el-button size="small" @click="loadKnowledge">重试</el-button>
+          </el-alert>
+          <div v-else-if="knowledgeEntries.length === 0 && !knowledgeLoading" class="knowledge-empty">
+            知识库暂无已审核的复盘经验；在验证任务完成人工复盘并沉淀知识条目后，这里会自动展示相关教训。
+          </div>
+          <ul v-else class="knowledge-list">
+            <li v-for="k in knowledgeEntries" :key="k.entry_id" class="knowledge-item">
+              <div class="knowledge-meta">
+                <el-tag v-if="k.category" size="small" effect="plain">{{ k.category }}</el-tag>
+                <span v-for="t in (k.tags || []).slice(0, 3)" :key="t" class="knowledge-tag">#{{ t }}</span>
+              </div>
+              <div class="knowledge-text">{{ k.lesson || k.summary || '（无正文）' }}</div>
+            </li>
+          </ul>
+        </div>
+      </el-card>
+
       <!-- 运行后空结果：展示策略自身的数据依赖说明，并引导去数据中心补数 -->
       <el-empty
         v-if="hasRun && !runLoading && !runError && items.length === 0"
@@ -431,6 +467,8 @@ import {
   type ScreeningExclusions,
   type DataStatusEntry,
   type ScreeningStyle,
+  type ScreeningKnowledgeEntry,
+  type ScreeningKnowledgeResp,
   type StrategyInfo,
   type StrategyRunItem
 } from '@/api/screening'
@@ -481,6 +519,11 @@ const selectedRows = ref<StrategyRunItem[]>([])
 // 是否已完成过一次运行（区分「未运行」与「运行后空结果」两种空表展示）
 const hasRun = ref(false)
 const exporting = ref<'' | 'csv' | 'json'>('')
+// 知识库→筛选：当前策略相关的已审核复盘经验
+const knowledgeEntries = ref<ScreeningKnowledgeEntry[]>([])
+const knowledgeLoading = ref(false)
+const knowledgeError = ref('')
+const knowledgeFallback = ref(false)
 
 // 字段元数据（用于中文标签/命中解释/自定义策略字段下拉）
 const fieldConfig = ref<FieldConfigResponse | null>(null)
@@ -551,6 +594,27 @@ const strategyConditionText = (s: StrategyInfo): string => {
   return formatStrategyFilters(s.filters, fields.value)
 }
 
+const loadKnowledge = async () => {
+  knowledgeLoading.value = true
+  knowledgeError.value = ''
+  try {
+    const res = await screeningApi.getKnowledge({
+      strategy_id: selectedStrategyId.value || undefined,
+      market: 'CN',
+      limit: 5
+    })
+    const data = unwrapScreeningData<ScreeningKnowledgeResp>(res)
+    knowledgeEntries.value = data?.entries || []
+    knowledgeFallback.value = Boolean(data?.fallback)
+  } catch (e) {
+    knowledgeError.value = extractApiErrorMessage(e)
+    knowledgeEntries.value = []
+    knowledgeFallback.value = false
+  } finally {
+    knowledgeLoading.value = false
+  }
+}
+
 const selectStrategy = (s: StrategyInfo) => {
   const key = strategyKey(s)
   selectedStrategyId.value = key
@@ -590,6 +654,7 @@ const runSelected = async () => {
     exclusions.value = data?.exclusions || null
     dataStatus.value = data?.data_status || []
     hasRun.value = true
+    void loadKnowledge()
   } catch (e) {
     if (seq !== runSeq) return
     runError.value = extractApiErrorMessage(e)
@@ -668,6 +733,7 @@ const viewDetail = (row: StrategyRunItem) => {
 const goDataCenter = () => {
   router.push('/data')
 }
+const goKnowledge = () => router.push('/knowledge')
 
 const refreshQuota = async () => {
   try {
@@ -1087,3 +1153,40 @@ onMounted(async () => {
   color: var(--el-text-color-secondary);
 }
 </style>
+
+.knowledge-panel {
+  margin-top: 12px;
+}
+.knowledge-empty {
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+  line-height: 1.6;
+}
+.knowledge-list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.knowledge-item {
+  border-left: 3px solid var(--el-color-primary-light-5);
+  padding: 6px 10px;
+  background: var(--el-fill-color-lighter);
+  border-radius: 4px;
+}
+.knowledge-meta {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.knowledge-text {
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  word-break: break-word;
+}

@@ -630,3 +630,60 @@ async def get_industries(user: dict = Depends(get_current_user)):
     except Exception as e:
         logger.error(f"[get_industries] 获取行业列表失败: {e}", exc_info=True)
         raise HTTPException(status_code=500, detail=safe_error_message(e, "获取行业列表失败"))
+
+
+@router.get("/knowledge")
+async def get_screening_knowledge(
+    strategy_id: Optional[str] = Query(default=None, description="策略模板 id/slug"),
+    q: Optional[str] = Query(default=None, description="检索关键词"),
+    market: str = Query(default="CN", description="市场"),
+    as_of: Optional[str] = Query(default=None, description="as_of 历史时点"),
+    limit: int = Query(default=5, ge=1, le=20),
+    user: dict = Depends(get_current_user),
+):
+    """检索与筛选策略相关的已审核经验条目（知识库→筛选打通）。
+
+    先按策略名称/描述/关键词检索；语义/关键词无命中时回退为同市场最近已审核条目，
+    响应带 fallback 标记。只返回已审核通过且未过期条目（as_of 防前视由检索层保证）。
+    """
+    try:
+        from app.services.knowledge_entry_service import KnowledgeEntryService
+
+        query = str(q or "").strip()
+        if not query and strategy_id:
+            svc = StrategyService()
+            candidates = await svc.list_strategies() + await svc.list_custom_strategies()
+            hit = next(
+                (s for s in candidates if strategy_id in (s.get("id"), s.get("slug"))),
+                None,
+            )
+            if hit:
+                query = " ".join(
+                    p for p in (hit.get("name"), hit.get("description"), "复盘 经验") if p
+                )
+            else:
+                query = f"{strategy_id} 筛选 经验"
+
+        knowledge_svc = KnowledgeEntryService()
+        result = await knowledge_svc.search_entries(
+            query=query, as_of=as_of, market=market.upper(), top_k=limit
+        )
+        fallback = False
+        entries = result.get("entries") or []
+        if not entries and query:
+            result = await knowledge_svc.search_entries(
+                query="", as_of=as_of, market=market.upper(), top_k=limit
+            )
+            entries = result.get("entries") or []
+            fallback = bool(entries)
+        return ok({
+            "entries": entries,
+            "count": len(entries),
+            "query": query,
+            "semantic": bool(result.get("semantic")),
+            "fallback": fallback,
+            "injected_text": result.get("injected_text", ""),
+        })
+    except Exception as e:  # noqa: BLE001
+        logger.error(f"[screening] 检索相关知识失败: {e}", exc_info=True)
+        raise HTTPException(status_code=500, detail=safe_error_message(e, "检索相关知识失败"))
