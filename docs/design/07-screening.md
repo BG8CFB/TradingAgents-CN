@@ -56,9 +56,9 @@
 ## 6. 打通
 
 - 与数据层：全部字段经 `DataInterface`/`screening_query` 标准库读取；`date`（基准日）与 `adj`（复权）参数在 DB 路径生效。
-- 与工作流/预测验证：提供「选出的股票 → 创建验证任务/批量分析」入口（已有前端跳转，补验证入口）。
-- 与知识库：策略结果页展示「该行业/场景相关经验条目」摘要（可选）。
-- 筛选流程可选注册为工作流定义（方向六迁移项）。
+- 与工作流/预测验证：筛选结果行提供「验证」入口跳转 `/verification?symbol=&market=` 并预填历史时点验证表单（`frontend/src/views/Screening/index.vue:goVerify`、`Verification/index.vue` onMounted 预填）；「分析」入口沿用既有跳转。
+- 与知识库：策略结果页展示相关经验条目为可选增强（未实现，列为后续建议；知识与复盘闭环已在 `/knowledge` 与 `/verification` 打通）。
+- 筛选流程注册为工作流定义：当前以服务节点形态可经 `register_node_type` 扩展接入（见 `docs/how-to-add-workflow.md` 示例二），未作为内置种子规格迁移；列为方向六迁移遗留项。
 
 ## 7. API 变更摘要（`app/routers/screening.py`）
 
