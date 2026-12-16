@@ -363,8 +363,40 @@ const deleteReport = async (report: any) => {
   }
 }
 
-const exportSelected = () => {
-  ElMessage.info('批量导出功能开发中...')
+const exportSelected = async () => {
+  if (selectedReports.value.length === 0) return
+  const loadingMsg = ElMessage({
+    message: `正在导出 ${selectedReports.value.length} 份报告...`,
+    type: 'info',
+    duration: 0
+  })
+  let successCount = 0
+  const failures: string[] = []
+  for (const report of selectedReports.value) {
+    try {
+      const blob = await reportsApi.download(report.id, 'markdown')
+      const url = window.URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = `${report.stock_code || report.symbol || report.id}_分析报告_${report.analysis_date || ''}.md`
+      document.body.appendChild(a)
+      a.click()
+      window.URL.revokeObjectURL(url)
+      document.body.removeChild(a)
+      successCount += 1
+    } catch (error: any) {
+      failures.push(`${report.stock_code || report.id}: ${error?.message || '未知错误'}`)
+    }
+    // 连续触发浏览器下载需要间隔，否则部分浏览器会忽略后续下载
+    await new Promise((resolve) => setTimeout(resolve, 200))
+  }
+  loadingMsg.close()
+  if (successCount > 0) {
+    ElMessage.success(`已导出 ${successCount} 份报告`)
+  }
+  if (failures.length > 0) {
+    ElMessage.warning(`部分报告导出失败（${failures.length}）：${failures[0]}`)
+  }
 }
 
 const refreshReports = () => {
