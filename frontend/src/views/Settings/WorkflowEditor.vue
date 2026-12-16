@@ -15,6 +15,8 @@
           <el-radio-button value="form">表单</el-radio-button>
           <el-radio-button value="canvas">画布</el-radio-button>
         </el-radio-group>
+        <el-button size="small" :disabled="!slug" @click="historyVisible = true">版本历史</el-button>
+        <el-button size="small" :disabled="!slug" @click="dryRunVisible = true">试运行</el-button>
         <el-button size="small" :loading="loading" @click="fetchDetail">
           <el-icon><Refresh /></el-icon>&nbsp;刷新
         </el-button>
@@ -408,6 +410,15 @@
         </template>
       </template>
     </div>
+
+    <RevisionDrawer
+      v-model="historyVisible"
+      :slug="slug"
+      :workflow-name="spec?.name || slug"
+      :builtin="isBuiltin"
+      @rolled-back="onRolledBack"
+    />
+    <DryRunDialog v-model="dryRunVisible" :slug="slug" :workflow-name="spec?.name || slug" />
   </div>
 </template>
 
@@ -420,6 +431,8 @@ import { workflowApi, agentApi, type InputBinding, type NodeSpecDto, type StageS
 import BindingEditor from '@/components/Workflow/BindingEditor.vue'
 import AgentPalette from '@/components/Workflow/Canvas/AgentPalette.vue'
 import CanvasStage from '@/components/Workflow/Canvas/CanvasStage.vue'
+import RevisionDrawer from '@/components/Workflow/RevisionDrawer.vue'
+import DryRunDialog from '@/components/Workflow/DryRunDialog.vue'
 import { agentMetaFromList, stageMemberSlugs, type AgentMeta } from '@/components/Workflow/Canvas/edgeRules'
 import { addAgentToStage, removeSelectionInteractive, reorderStageInteractive } from '@/components/Workflow/Canvas/stageAddInteraction'
 import {
@@ -453,6 +466,8 @@ const spec = ref<WorkflowSpecDto | null>(null)
 const isBuiltin = ref(false)
 const dirty = ref(false)
 const validationErrors = ref<string[]>([])
+const historyVisible = ref(false)
+const dryRunVisible = ref(false)
 
 // 双视图（P6）：表单 / 画布编辑同一份 spec draft；画布优先（默认入口）
 const viewMode = ref<'form' | 'canvas'>('canvas')
@@ -610,6 +625,11 @@ const fetchDetail = async () => {
   } finally {
     loading.value = false
   }
+}
+
+/** 版本回滚后重新加载最新 spec（抽屉已提示回滚结果） */
+const onRolledBack = async () => {
+  await fetchDetail()
 }
 
 // ── 阶段操作 ──

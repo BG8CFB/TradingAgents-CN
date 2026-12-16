@@ -71,7 +71,7 @@
             </el-button>
             <el-button v-else size="small" text type="primary" @click="goView(item.slug)">查看</el-button>
             <el-button
-              v-if="!item.is_default && item.valid"
+              v-if="!item.is_default && item.valid && item.enabled"
               size="small"
               text
               :loading="defaultPending === item.slug"
@@ -79,6 +79,20 @@
             >
               设为默认
             </el-button>
+            <el-button size="small" text @click="openClone(item)">克隆</el-button>
+            <el-button
+              v-if="!item.builtin"
+              size="small"
+              text
+              :type="item.enabled ? 'warning' : 'success'"
+              :loading="enabledPending === item.slug"
+              @click="toggleEnabled(item)"
+            >
+              {{ item.enabled ? '停用' : '启用' }}
+            </el-button>
+            <el-button size="small" text @click="openHistory(item)">版本历史</el-button>
+            <el-button size="small" text @click="openDryRun(item)">试运行</el-button>
+            <el-button size="small" text @click="openRuns(item)">运行记录</el-button>
             <el-button size="small" text @click="openCopy(item)">复制</el-button>
             <el-button
               v-if="!item.builtin"
@@ -129,6 +143,36 @@
         <el-button type="primary" :loading="creating" @click="createWorkflow">创建</el-button>
       </template>
     </el-dialog>
+
+    <!-- 克隆对话框 -->
+    <el-dialog v-model="cloneVisible" title="克隆工作流" width="480px" :close-on-click-modal="false">
+      <el-form label-width="90px" label-position="left">
+        <el-form-item label="源工作流">
+          <span class="clone-source">{{ cloneForm.sourceName }}（{{ cloneForm.sourceSlug }}）</span>
+        </el-form-item>
+        <el-form-item label="新 slug" required>
+          <el-input v-model="cloneForm.slug" placeholder="小写字母/数字开头，可含 - 和 _" />
+        </el-form-item>
+        <el-form-item label="名称" required>
+          <el-input v-model="cloneForm.name" placeholder="显示名称" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="cloning" @click="cloneVisible = false">取消</el-button>
+        <el-button type="primary" :loading="cloning" @click="submitClone">克隆</el-button>
+      </template>
+    </el-dialog>
+
+    <!-- 版本历史 / 试运行 / 运行记录 -->
+    <RevisionDrawer
+      v-model="historyVisible"
+      :slug="historySlug"
+      :workflow-name="historyName"
+      :builtin="historyBuiltin"
+      @rolled-back="onRolledBack"
+    />
+    <DryRunDialog v-model="dryRunVisible" :slug="dryRunSlug" :workflow-name="dryRunName" />
+    <RunsDrawer v-model="runsVisible" :slug="runsSlug" :workflow-name="runsName" />
   </div>
 </template>
 
@@ -138,6 +182,10 @@ import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Refresh, Plus } from '@element-plus/icons-vue'
 import { workflowApi, type WorkflowListItem, type WorkflowSpecDto } from '@/api/workflows'
+import RevisionDrawer from '@/components/Workflow/RevisionDrawer.vue'
+import DryRunDialog from '@/components/Workflow/DryRunDialog.vue'
+import RunsDrawer from '@/components/Workflow/RunsDrawer.vue'
+import { extractApiError } from '@/components/Workflow/workflowFeedback'
 
 const MODE_LABEL: Record<string, string> = {
   parallel_batch: '并行批',
@@ -150,10 +198,29 @@ const loading = ref(false)
 const items = ref<WorkflowListItem[]>([])
 const defaultPending = ref('')
 const deletePending = ref('')
+const enabledPending = ref('')
 
 const dialogVisible = ref(false)
 const creating = ref(false)
 const createForm = reactive({ source: 'copy' as 'copy' | 'blank', fromSlug: '', slug: '', name: '' })
+
+const cloneVisible = ref(false)
+const cloning = ref(false)
+const cloneForm = reactive({ sourceSlug: '', sourceName: '', slug: '', name: '' })
+const CLONE_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+const historyVisible = ref(false)
+const historySlug = ref('')
+const historyName = ref('')
+const historyBuiltin = ref(false)
+
+const dryRunVisible = ref(false)
+const dryRunSlug = ref('')
+const dryRunName = ref('')
+
+const runsVisible = ref(false)
+const runsSlug = ref('')
+const runsName = ref('')
 
 const builtinSlugs = computed(() => items.value.filter((i) => i.valid).map((i) => i.slug))
 const copyableItems = computed(() => items.value.filter((i) => i.valid))
@@ -191,9 +258,89 @@ const setDefault = async (slug: string) => {
     await fetchList()
   } catch (error) {
     console.error('设为默认失败', error)
+    ElMessage.error(extractApiError(error, '设为默认失败'))
   } finally {
     defaultPending.value = ''
   }
+}
+
+const toggleEnabled = async (item: WorkflowListItem) => {
+  const disabling = item.enabled
+  enabledPending.value = item.slug
+  try {
+    if (disabling) await workflowApi.disable(item.slug)
+    else await workflowApi.enable(item.slug)
+    await fetchList()
+    const updated = items.value.find((i) => i.slug === item.slug)
+    let message = disabling ? `已停用工作流：${item.slug}` : `已启用工作流：${item.slug}`
+    if (disabling && item.is_default && updated && !updated.is_default) {
+      message += '（原为默认工作流，默认已回落内置工作流）'
+    }
+    ElMessage.success(message)
+  } catch (error) {
+    console.error(disabling ? '停用工作流失败' : '启用工作流失败', error)
+    ElMessage.error(extractApiError(error, disabling ? '停用工作流失败' : '启用工作流失败'))
+  } finally {
+    enabledPending.value = ''
+  }
+}
+
+const openClone = (item: WorkflowListItem) => {
+  const suffix = '-clone'
+  const base = item.slug.slice(0, 64 - suffix.length)
+  cloneForm.sourceSlug = item.slug
+  cloneForm.sourceName = item.name || item.slug
+  cloneForm.slug = `${base}${suffix}`
+  cloneForm.name = `${item.name || item.slug}（副本）`
+  cloneVisible.value = true
+}
+
+const submitClone = async () => {
+  const slug = cloneForm.slug.trim()
+  const name = cloneForm.name.trim()
+  if (!CLONE_SLUG_PATTERN.test(slug)) {
+    ElMessage.warning('slug 须以小写字母/数字开头，仅含小写字母、数字、连字符或下划线，最长 64 字符')
+    return
+  }
+  if (!name) {
+    ElMessage.warning('名称为必填')
+    return
+  }
+  cloning.value = true
+  try {
+    await workflowApi.clone(cloneForm.sourceSlug, { slug, name })
+    ElMessage.success(`已克隆为工作流：${slug}`)
+    cloneVisible.value = false
+    await fetchList()
+  } catch (error) {
+    console.error('克隆工作流失败', error)
+    ElMessage.error(extractApiError(error, '克隆工作流失败'))
+  } finally {
+    cloning.value = false
+  }
+}
+
+const openHistory = (item: WorkflowListItem) => {
+  historySlug.value = item.slug
+  historyName.value = item.name || item.slug
+  historyBuiltin.value = item.builtin
+  historyVisible.value = true
+}
+
+const onRolledBack = async () => {
+  await fetchList()
+}
+
+const openDryRun = (item: WorkflowListItem) => {
+  dryRunSlug.value = item.slug
+  dryRunName.value = item.name || item.slug
+  dryRunVisible.value = true
+}
+
+const openRuns = (item: WorkflowListItem) => {
+  runsSlug.value = item.slug
+  runsName.value = item.name || item.slug
+  runsVisible.value = true
 }
 
 const removeWorkflow = async (item: WorkflowListItem) => {
@@ -208,6 +355,9 @@ const removeWorkflow = async (item: WorkflowListItem) => {
       await workflowApi.remove(item.slug)
       ElMessage.success('工作流已删除')
       await fetchList()
+    } catch (error) {
+      console.error('删除工作流失败', error)
+      ElMessage.error(extractApiError(error, '删除工作流失败'))
     } finally {
       deletePending.value = ''
     }
@@ -312,6 +462,10 @@ onMounted(fetchList)
   font-size: 12px;
   line-height: 1.6;
   color: var(--el-text-color-secondary);
+}
+.clone-source {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
 }
 .workflow-page {
   padding: 16px;
