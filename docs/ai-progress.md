@@ -7,15 +7,16 @@
 
 | 项 | 结果 |
 |---|---|
-| 分支 | `main` @ `8effc3ee`，领先/同步 `origin/main` |
-| 工作区 | `M docker-compose.dev.yml`（非本任务改动，保留不动）；`?? docs/任务目标.md`、`?? docs/真人投研团队参考.md`（用户提供文档，纳入提交） |
-| 运行环境 | NAS Docker 开发栈：`tradingagents-dev-{backend,frontend,mongodb,redis}` 均 Up；无宿主机 conda/pytest；测试通过 `docker exec tradingagents-dev-backend` 运行（容器内补装 pytest 9.2.0 / pytest-asyncio / pytest-timeout / import-linter 2.17，`pyproject.toml` 与 `tests/` 已复制进容器 `/app`） |
+| 分支 | `main`，本任务起始提交 `4190aeb6`（领先/同步 `origin/main`） |
+| 工作区 | `M docker-compose.dev.yml`（非本任务改动，保留不动） |
+| 运行环境 | NAS Docker 开发栈：`tradingagents-dev-{backend,frontend,mongodb,redis}` 均 Up；无宿主机 conda/pytest；测试通过 `docker exec tradingagents-dev-backend` 运行（容器内 pytest 9.2.0 / import-linter 2.17；已 `docker cp` 补入 `.env.example`、`scripts/`、`tests/`、`pyproject.toml` 到 `/app`） |
 | `ruff check app/ tests/ scripts/` | 通过（All checks passed） |
-| `lint-imports` | 2 contracts kept, 0 broken（Analyzed 556 files, 1740 dependencies） |
+| `lint-imports` | 2 contracts kept, 0 broken（容器内） |
 | `pytest tests/lint` | 11 passed |
-| 前端 `npm run type-check` | 通过（无输出错误） |
+| 前端 `npm run type-check` | 通过 |
 | 前端 `npm run lint` | 通过 |
-| 单元测试基线 | 待填（后台运行中，使用独立库 `tradingagents_test` + `REDIS_DB=15`，不写开发库） |
+| 单元测试基线（容器内，`MONGODB_DATABASE=tradingagents_test REDIS_DB=15`） | `12 failed, 2799 passed, 5 skipped, 391 deselected in 633.07s`：其中 10 个失败为容器缺 `/app/.env.example` 与 `/app/scripts/`（补文件后 `15 passed`）；2 个真实失败见下 |
+| 真实失败 2 个 | `tests/routers/test_workflows_api.py::test_validate_run_required_conflict`、`tests/engine/workflow/test_golden_equivalence.py::TestRequiredInputsFailFast::test_cut_required_analyst_rejected`。根因：`PUT /api/agent-configs/{phase}` 经 `store.replace_phase_agent_specs` 保存用户编辑后的智能体时丢弃 `template_inputs` 字段（builtin=false 后 seeder 不再覆盖），导致 `check_required_inputs` 在所有编辑过的智能体上静默失效 |
 
 ### 关于「股票预测机」
 
@@ -27,10 +28,15 @@
 
 | 方向 | 任务 | 子任务 | 负责 | 产物 | 验收方式 | 状态 | commit |
 |---|---|---|---|---|---|---|---|
-| 方向一 | 数据层与更新机制审计 | 盘点现状与缺口 | audit-data-kb 子代理 | `docs/research/2026-12-17-audit-data-kb.md` | 报告存在且逐条带证据 | WIP | - |
-| 方向五 | 学习进化与知识库审计 | 同上 | audit-data-kb 子代理 | 同上 | 同上 | WIP | - |
-| 方向二/三/四/六/七 | 引擎、回测、工作流、筛选、界面审计 | 盘点现状与缺口 | audit-engine-ui 子代理 | `docs/research/2026-12-17-audit-engine-ui.md` | 报告存在且逐条带证据 | WIP | - |
-| 全方向 | 状态文件与基线 | 建立追踪矩阵、基线记录 | 指挥官 | `docs/ai-progress.md` | 本文件 | DONE | 待提交 |
+| 全方向 | 基线 | 取基线、建进度文件 | 指挥官 | `docs/ai-progress.md` | 本文件 | DONE | 4190aeb6 |
+| 全方向 | 单元测试基线 | 容器内独立测试库实跑 | 指挥官 | 本文件 §1 | 2799 passed / 12 failed 明细 | DONE | - |
+| 全方向 | 调研（更新时点） | A 股交易时段与数据发布规律 | 指挥官 | `docs/research/2026-12-17-research-data-update-timing.md` | 99 行，带来源 | DONE | - |
+| 全方向 | 调研（方法论） | 投研/预测评估/学习闭环/工作流/选股 | 指挥官 | `docs/research/2026-12-17-research-methodology.md` | 102 行，带来源 | DONE | - |
+| 方向一/四/五 | 审计 | 数据层、调度、结算、知识库现状与缺口 | audit-data-kb | `docs/research/2026-12-17-audit-data-kb.md` | 427 行 9 项带行号证据 | DONE | - |
+| 方向二/三/六/七 | 审计 | 引擎、工作流、筛选、前端现状与缺口 | audit-engine-ui | `docs/research/2026-12-17-audit-engine-ui.md` | 603 行 7 项带行号证据 | DONE | - |
+| 全方向 | 设计文档 | 总体设计方案 + 各方向设计与文档—代码对应表 | 指挥官 | `docs/design/*.md` | 逐方向评审 | TODO | - |
+| 方向六 | 修复 required 契约丢失 | `replace_phase_agent_specs`/`save_agent_spec` 保留 `template_inputs` | 指挥官 | store.py + 测试 | 2 个基线失败用例转绿 | WIP | - |
+| 方向一 | AKShare adapter 口径 | 0 值吞掉/单位/缺键/announce_date | fix-akshare-adapter | adapter.py + 测试 | 容器内 pytest 通过 | WIP | - |
 
 ## 3. 自主裁定与决策记录
 
@@ -39,3 +45,24 @@
 | 2026-12-17 | 「股票预测机」指向 | 指本项目分析/预测流程与结算记分卡 | 工作区无独立项目 |
 | 2026-12-17 | 测试运行方式 | 在 dev 后端容器内运行 pytest，环境变量强制 `MONGODB_DATABASE=tradingagents_test`、`REDIS_DB=15` | NAS 无 conda；容器 env 默认 `MONGODB_DATABASE=tradingagents`，不覆盖会污染开发库 |
 | 2026-12-17 | 未提交的 `docker-compose.dev.yml` | 保留不动，不纳入本任务提交 | 任务目标第七节第4条：不覆盖他人未提交改动 |
+| 2026-12-17 | 子代理并发上限 | 同时最多 2 个 | AGENTS.md 项目经验：4 并发会 429 |
+| 2026-12-17 | 审计结论采信前复核 | 关键结论由指挥官抽查（如 template_inputs 丢失已实测复现） | 任务目标第九节验收硬门 |
+
+## 4. 总体路线图（按依赖顺序，滚动更新）
+
+1. **P0 地基修复**（进行中）：template_inputs 丢失；AKShare 口径（0 值/单位/缺键/公告日）。
+2. **P1 数据层 as-of 与新鲜度契约**：统一 `as_of` 读取契约、财务公告日过滤、数据截止/新鲜度 envelope、分析前刷新状态机、调度分布式锁与失败重试、更新策略配置化。
+3. **P2 工作流引擎扩展性**：agent-free 编排（DAG、注册式节点工厂、batch 连线）、版本/克隆/启停/试运行/运行记录、新增工作流开发者文档与示例。
+4. **P3 分析工作流深度化**：提示词清洗与校验器扩展、输出契约（数据截止/新鲜度/不确定性/非投资建议）、as-of 全工具覆盖、综合决策与期限贯通。
+5. **P4 预测验证系统（方向四）**：验证任务模型/执行/对照/评分/人工审核/统计/导出 + 前端。
+6. **P5 知识库与学习闭环（方向五）**：知识条目模型/治理/检索注入/复盘生成/改进项/效果对比 + 前端。
+7. **P6 选股筛选（方向七）**：嵌套条件/排序分页/导出/缺失规则/策略文档/多因子打分。
+8. **P7 Web 界面重构（方向二）**：已知 bug 修复、单股分析向导、统一加载/空态/错误、新功能页面、E2E 走查与截图对比。
+9. **P8 数据域补全与唯一数据流**：公告/股东/分红/板块等域、消除绕库直连、import-linter 契约扩展、数据版本与更正审计、数据源对比选型报告。
+10. **P9 测试整理、代码清理与最终验收**：全量测试、静态检查、文档—代码对应表核对、最终交付。
+
+## 5. 每批自省记录
+
+| 批次 | 时间 | 需求满足 | 是否打转 | 实质进展 | 下一步 |
+|---|---|---|---|---|---|
+| 批次 1 | 2026-12-17 | 完成基线、调研草稿、双路审计、2 个修复派出 | 否 | 审计 1030 行 + 调研 2 篇 + 基线量化 | 修 template_inputs；待两实现子代理回执验收；写设计文档骨架 |
