@@ -77,7 +77,7 @@
 | 2026-12-17 | 未提交的 `docker-compose.dev.yml` | 保留不动，不纳入本任务提交 | 任务目标第七节第4条：不覆盖他人未提交改动 |
 | 2026-12-17 | 子代理并发上限 | 同时最多 2 个 | AGENTS.md 项目经验：4 并发会 429 |
 | 2026-12-17 | 审计结论采信前复核 | 关键结论由指挥官抽查（如 template_inputs 丢失已实测复现） | 任务目标第九节验收硬门 |
-| 2026-12-17 | 浏览器 E2E 工具 | 当前环境 chrome-devtools 找不到 Chrome 可执行文件（/opt/google/chrome/chrome），改走「前端 type-check/lint/build + 接口冒烟 + 页面路由 200」；真实浏览器走查列为待解决项，必要时安装 headless chromium/playwright | 环境限制，非代码问题 |
+| 2026-12-17 | 浏览器 E2E 工具 | chrome-devtools MCP 缺 Chrome 可执行文件；已在 dev 前端容器安装 Alpine chromium 159 + 独立目录 `/tmp/e2e-node` 的 playwright-core 1.66（不动 frontend 依赖），用容器内 node 驱动 headless 访问 http://localhost:3000 截图；登录流程实测通过、控制台 0 错误 | 解决浏览器走查阻塞；`npm install --no-save` 曾把 element-plus 升级到 2.14.9 导致类型报错，已用 `npm ci` 恢复 lock 版本 2.14.0 |
 | 2026-12-17 | 开发库因子表误清事件 | impl-screening 一次测试命令漏传 MONGODB_DATABASE 在开发库运行用例，现有用例清空 stock_factor_scores；子代理已用 `FactorScoreEngine().compute_and_store("CN")` 恢复 2026-12-16 的 5004 行，指挥官用 `backfill_missing("CN", lookback=10, max_dates=10)` 从库内行情回算补齐最近 10 个交易日（12-03 至 12-16，各 5002–5004 行）；更早历史因子行无法确认是否曾存在，列为风险项。后续测试一律显式 `-e MONGODB_DATABASE=tradingagents_test -e REDIS_DB=15` | 测试库隔离纪律；开发库恢复以库内行情可重算 |
 
 ## 4. 总体路线图（按依赖顺序，滚动更新）

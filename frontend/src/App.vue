@@ -53,6 +53,11 @@ const checkFirstTimeSetup = async () => {
       return
     }
 
+    // 未登录时不请求需鉴权的配置校验接口（登录页会产生 401 控制台噪音）
+    if (!localStorage.getItem('auth-token')) {
+      return
+    }
+
     // 验证配置完整性
     const response = await ApiClient.get('/api/system/config/validate')
     if (response.success) {
@@ -67,7 +72,8 @@ const checkFirstTimeSetup = async () => {
       }
     }
   } catch (error) {
-    console.error('检查配置失败:', error)
+    // 配置检查失败不阻断页面（未登录/权限不足/网络错误按非致命处理）
+    console.debug('跳过配置完整性检查:', error)
   }
 }
 
