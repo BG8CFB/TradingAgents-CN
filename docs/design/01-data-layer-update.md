@@ -1,0 +1,121 @@
+# 设计：数据层、数据库中心化与数据更新机制（方向一）
+
+> 版本：v0.1（2026-12-17，设计先行，边实现边回填「文档—代码对应表」）。
+> 依据：`docs/任务目标.md` 方向一；现状证据 `docs/research/2026-12-17-audit-data-kb.md`；领域依据 `docs/research/2026-12-17-research-data-update-timing.md`。
+
+## 1. 目标与不变量
+
+1. **唯一数据流**：上游 Provider → Adapter 标准化 → 校验 → 标准库（MongoDB/Redis/缓存）→ `DataInterface` → 消费者（API/引擎/工具/MCP/Skill/验证/知识库/筛选）。
+2. **消费层不得直连上游**：任何消费代码只经数据层公开接口取数；库中无数据走数据层刷新（`read(auto_refresh=True)` / `refresh`），不得在消费层调 akshare/tushare 等 SDK。门禁：`tests/lint/test_data_access_conventions.py` + import-linter 契约。
+3. **单向依赖**：`schema ← sources.base ← sources.* ← processor ← scheduler/sync ← core ← services/engine/routers`；`storage` 只被 `app/data/` 内部、配置/运维白名单使用。禁止循环依赖与惰性反向导入（审计 §1 的 `sources→core.interface`、`core.interface↔refresh_service` 列为待拆项）。
+4. **口径统一**：标准字段中立（`symbol`/`trade_date`/`data_source` 等），0 值不得被吞，单位统一（金额=元，成交量=股，百分比保留原值），缺失行不得入库。
+5. **历史不可污染**：历史时点分析只能读取该时刻已公开的数据；更正必须可审计，不得无痕覆盖历史版本。
+6. **更新策略配置化**：更新模式、时间窗、并发、限流、重试、回溯补采写在配置（`app/data/config/*.yaml`、`app/data/scheduler/jobs/*/schedule.yaml` 或统一更新策略 YAML），不散落代码。
+
+## 2. 分层与模块职责（目标结构）
+
+| 层 | 目录 | 职责 | 允许依赖 |
+|---|---|---|---|
+| 接入 | `app/data/sources/` | `BaseProvider`/`BaseAdapter`；按市场 `cn/hk/us`；只做协议适配与字段映射 | `schema`、`processor.retry/rate_limiter` |
+| 处理 | `app/data/processor/` | `FallbackRouter` 多源回退、熔断、限流、重试、校验、归一 | `schema`、`storage`（锁/计数） |
+| 存储 | `app/data/storage/` | MongoDB 仓储/索引、Redis 锁/队列、进程内 TTL | 无（最底层） |
+| 标准模型 | `app/data/schema/` | `base/` 公共字段与市场枚举、`domains/` 各数据域模型、`markets/` 市场元数据 | 无 |
+| 统一服务 | `app/data/core/` | `DataInterface` 门面、`Reader`、`DataRefreshService`、复权、健康、能力注册 | `schema`、`storage`、`processor`、`scheduler`（只调用调度入口） |
+| 同步与调度 | `app/data/scheduler/`、`app/data/sync/` | 交易日历识别、cron 计划、检查点、依赖图、巡检、分布式锁、失败重试 | `core`、`storage`、`processor` |
+| 质量监控 | `app/data/monitoring/` | 源健康、完整度、告警 | `core`、`storage` |
+| 领域扩展 | `app/data/factors/`、`app/data/knowledge/`、`app/data/query/` | 因子、新闻向量索引、筛选查询（只读标准库） | `core` |
+| 消费入口 | `app/services/`、`app/engine/`、`app/routers/`、`app/llm/mcp/`、`app/engine/tools/skill/` | 只经 `DataInterface` 与 `app.data.knowledge` 公开接口 | `app/data/core/interface`、`app/data/query` 公开函数 |
+
+**三大消费入口边界**：
+- `DataInterface`：后端 API、分析引擎、内部工具的统一门面。
+- MCP：只包装 `DataInterface` 查询为工具，不重复实现取数。
+- Skill：能力包调 `DataInterface`/工具层，禁止直接访问上游。
+
+## 3. 标准数据域与集合（现状 + 需补全）
+
+现状 17 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 21 个业务集合（`app/data/storage/mongo/collections.py`）。
+需补全/补文档（按方向一 1.4 的完整数据域清单）：公告（独立域或 news.type=announcement 明确契约）、股东股本、分红送转、研报评级、宏观政策、概念题材、板块/行业行情、估值（daily_indicators 已含部分，明确字段）。
+每个域须登记：集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则、保留策略。以 `docs/design/01-data-domains.md` 子表/脚本生成待补。
+
+### 3.1 数据源选型（汇总当前结论，v0.1）
+
+| 源 | 类型 | 优点 | 风险 | 定位 |
+|---|---|---|---|---|
+| Tushare Pro | 付费 token | 覆盖最全、口径稳定、限频明确（按积分） | 积分/成本、依赖 token | 主源之一（需 token） |
+| AKShare | 免费爬虫封装 | 免费、覆盖广、社区活跃 | 上游页面变动、字段不统一、限频无保证 | 免费主打候选（须 adapter 守口径） |
+| BaoStock | 免费 | 日线/财务历史质量较好、免 token | 更新节奏与限流较严、登录态 | 兜底/交叉校验 |
+| EFinance | 免费爬虫 | 东方财富数据 | 稳定性依赖上游 | 未接入，候选评估 |
+| 东方财富/新浪/腾讯/通达信 | 直连 | 实时性 | 反爬、字段方言 | 仅作 adapter 内部回退，不得作为独立口径混入 |
+
+> 完整对比与最终「免费主打源」结论见 `docs/design/01-data-source-selection.md`（待补，含实测证据与选型结论）。
+
+## 4. 更新策略矩阵（设计）
+
+更新模式：`scheduled`（定时）、`on_demand`（分析前按需）、`event`（事件驱动/人工触发）、`maintenance`（非交易日维护）。
+配置载体：各市场 `app/data/scheduler/jobs/<market>/schedule.yaml`（现状）+ 新增 `app/data/config/update_strategy.yaml`（域 → 模式/时间窗/优先级/并发/重试/补采/保留）。
+调度要点（现状缺口 → 目标）：
+1. 交易日历识别：`is_trading_day` 已有；补「盘前/盘中/盘后相位」与「非交易日维护任务」显式计划（`schedule.yaml` 中标注 `trading_day_only: false` 的维护任务）。
+2. 多实例防重：`SchedulerEngine._run_job_with_dependencies` 加 `DistributedLock("lock:sync:{market}:{domain}")`（Redis 优先、进程内存降级，与 `refresh_service` 现有锁同实现）；拿不到锁跳过并记 `sync_events`。
+3. 失败重试：在 `BaseSyncJob` 单次失败后按退避重试（次数/间隔读配置），仍失败记 `SYNC_FAILED` 并进重跑队列；巡检（`freshness_patrol`）继续负责跨日补偿。
+4. 幂等：唯一键 `$set+upsert`（已有），增量检查点（已有）；回溯补采参数（`start_date`/`end_date`）由管理 API 与调度 yaml 传入。
+5. 分析前刷新状态机：`prefetch` 返回每域 `{status: refreshed|fresh|stale|failed|timeout, data_cutoff}`，写入分析结果与事件流；失败/超时不静默（报告标注受影响域）；`force=False` 冷却与新鲜度判定解耦。
+6. 可观测：看板聚合 `sync_events`/`source_health`/域健康，提供域→任务级记录、耗时、数据量、失败原因；管理界面可查看并手动触发/重刷。
+（更新频率矩阵具体 cron 见 §附录 A 与 `docs/research/2026-12-17-research-data-update-timing.md` §6。）
+
+## 5. 历史时点（as-of）契约（冻结 v1）
+
+### 5.1 数据层接口
+
+```python
+di.read(market, domain, symbol=None, start_date=None, end_date=None, *, as_of=None, ...) -> ResultEnvelope
+di.read_latest(market, domain, symbol=None, *, as_of_date=None, ...) -> ...
+di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=None)
+```
+
+`as_of` 取值：`YYYY-MM-DD` 或 ISO 8601 时间字符串（缺省 `None` = 当前行为，不做时点过滤）。
+
+语义：
+1. 有业务日期的域（`daily_quotes`、`daily_indicators`、`adj_factors`、`index_quotes`、`money_flow`、`margin_trading`、`dragon_tiger`、`block_trade`、`intraday_quotes`、`market_quotes`、`factor_scores` 等）：`trade_date/date <= as_of`；若 `end_date > as_of`，以 `as_of` 截断。
+2. `financial_data`：`announce_date <= as_of`；`as_of` 模式下 `announce_date` 缺失的行不返回（无法证明当时已披露）。
+3. `news`：`publish_time <= as_of`。
+4. `trade_calendar`、`basic_info` 等静态/低频域：`as_of` 不做时点过滤（返回当前口径），但结果须带 `data_cutoff` 供展示；basic_info 的将来若引入版本化（`data_revisions`）再按生效日期过滤。
+5. 返回 envelope 增加 `as_of`（回显）与 `data_cutoff`（该次返回可见数据的最新业务日期/发布时间，字符串），不破坏现有字段与形状不变式。
+6. `refresh(as_of=past)`：只允许写入业务日期/发布时间 `<= as_of` 的记录（在归一后按域日期过滤再写），并禁止 `as_of < today` 时写当前最新快照类数据（`market_quotes` 实时）；分析任务 `executor` 在历史基准日下传 `as_of=analysis_date`。
+7. 分析工具层：所有数据工具从执行上下文 `current_date`（`state["trade_date"]`）取基准日并传给 `read/read_with_refresh` 的 `as_of`；不得默认取「今天」。`analysis_date` 后端校验不得晚于当前日（Asia/Shanghai）。
+
+### 5.2 历史数据不可污染与版本
+
+- 业务集合新增/启用 `data_revisions` 审计集合：每次写入前比较旧值，若字段值变化记录 `{collection, natural_key, field, old_value, new_value, changed_at, source, actor, task_id}`；回滚脚本按审计恢复。保留策略随域配置。
+- `updated_at` 统一 ISO 8601 带偏移字符串（消除 datetime/字符串混型）。
+- 更正操作必须写审计；历史时点读取只受 `as_of` 约束，不直接读 `data_revisions`。
+
+## 6. 验收标准与验证命令
+
+| 验收项 | 验证 |
+|---|---|
+| as_of 过滤与财务公告日、新闻时间 | `tests/data/test_as_of_read.py` + 工具层防前视测试 |
+| 缺失公告日不得在 as_of 模式返回 | 同上 |
+| 分析日期不得晚于今天 | 模型校验测试 |
+| 调度防重（分布式锁） | `tests/data/test_scheduler_distributed_lock.py`（待建） |
+| 新鲜度/刷新失败可见 | 分析结果/prefetch 状态测试（待建） |
+| 消费层无直连上游 | `tests/lint/test_data_access_conventions.py` + `lint-imports` |
+| 数据库只读探针 | `.ai_temp/` 脚本（用后删）记录于 ai-progress |
+| 本地回滚/回归 | 容器内 pytest 相关文件通过；ruff |
+
+## 7. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| as_of 读取契约 | `app/data/core/reader.py`、`app/data/core/interface.py` | 实现中（impl-as-of-contract） |
+| financial_data 公告日字段映射 | `app/data/sources/cn/akshare/adapter.py`、`tushare/adapter.py` | 实现中（fix-akshare-adapter） |
+| 0 值/单位/缺键口径 | `app/data/sources/cn/akshare/adapter.py` | 实现中（fix-akshare-adapter） |
+| analysis_date 校验 | `app/models/analysis.py` | 实现中 |
+| 模板输入契约保留 | `app/engine/orchestrator/workflow/store.py` `_preserve_template_inputs`、`seeder.py`、`loader.py` `check_required_inputs` | 已落地（e5fc5ac6） |
+| 调度分布式锁 / 失败重试 / 更新策略配置 | `app/data/scheduler/*`、`app/data/config/update_strategy.yaml` | TODO |
+| 数据版本与更正审计 | `app/data/storage/mongo/*`、`data_revisions` | TODO |
+| 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/`、`sources/`、`china_market.py`、`agents.py` | TODO |
+| 数据源选型文档 | `docs/design/01-data-source-selection.md` | TODO |
+
+## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）
+
+`trade_calendar 00:00` / `basic_info 09:00` / `daily_quotes 16:15` / `index_quotes 16:25` / `money_flow 16:30` / `daily_indicators 16:45` / `adj_factors 17:00` / `financial_data 20:00` / `factor_scores 20:15` / `market_quotes 15:05`。缺失（待补）：龙虎榜 16:30–20:00 窗口、两融次日 09:10 等（以现状 yaml 核对为准）。

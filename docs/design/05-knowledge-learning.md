@@ -1,0 +1,86 @@
+# 设计：学习进化机制与知识库（方向五）
+
+> 版本：v0.1（2026-12-17，设计先行）。
+> 依据：`docs/任务目标.md` 方向五；`docs/research/2026-12-17-audit-data-kb.md` §8；`docs/research/2026-12-17-research-methodology.md` §3。
+
+## 1. 目标
+
+从"预测/验证结论 + 人工审核"生成结构化复盘记录，沉淀可审核、可检索、可失效、有版本的经验知识条目；后续分析/验证按场景检索并注入（带可追溯记录）；通过对照评测验证学习效果。知识检索同样受 as-of 时点隔离约束。
+
+## 2. 知识条目模型（`knowledge_entries` 集合，`app/models/knowledge_entry.py`）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | str | 主键 |
+| `source` | dict | `{type: analysis|verification|review, task_id, verification_id, review_record_id, symbol, market, as_of_date}` |
+| `scene` | dict | 场景：`market_regime`（可选）、`industry`、`horizon`、`strategy`、`tags` |
+| `attribution` | dict | 归因：`category`(枚举见下)、`sub_category`、`detail` |
+| `lesson` | str | 结论与教训（正文） |
+| `applicability` | dict | 适用范围：`markets`[]、`industries`[]、`horizons`[]、`strategies`[] |
+| `valid_from` / `valid_until` | str | 有效期（ISO 日期；过期自动失效） |
+| `confidence` | float | 置信度 0-1 |
+| `tags` | str[] | 标签 |
+| `version` | int | 条目版本（编辑递增，保留历史快照 `knowledge_entry_revisions`） |
+| `review_status` | enum | `draft` / `pending_review` / `approved` / `rejected` / `expired` / `merged` |
+| `superseded_by` | str? | 冲突裁决后被替代条目 id |
+| `conflict_with` | str[] | 冲突条目 id |
+| `origin` | enum | `auto_draft` / `human` |
+| `citation_count` | int | 被注入/引用次数 |
+| `created_at` / `updated_at` / `reviewed_by` / `reviewed_at` | str | 审计字段 |
+
+**归因分类枚举**（`ErrorCategory` / `SuccessCategory`）：`data_missing`（数据缺失）、`info_lag`（信息滞后）、`reasoning_bias`（推理偏差）、`rule_defect`（规则缺陷）、`external_event`（外部事件）、`model_limitation`（模型局限）、`other`。
+**可控因素**：`data` / `prompt` / `role` / `rule` / `flow` / `screening` / `other`；**不可控因素**：`external_event` / `market_regime` / `other`。
+
+## 3. 复盘记录与改进动作（`review_records`、`improvement_actions`）
+
+- `review_records`：由验证任务人工审核或真实分析结算后生成/编辑：
+  `{id, verification_id?, task_id?, symbol, market, as_of_date, horizon, verdict(accurate/partial/inaccurate), why_right, why_wrong, controllable_factors[], uncontrollable_factors[], summary, knowledge_entry_ids[], improvement_action_ids[], status(draft/submitted/approved), created_by, created_at}`
+- `improvement_actions`：`{id, review_record_id, type(data_gap|prompt|role|rule|flow|screening|other), target, description, acceptance, status(open/in_progress/done/rejected), linked_commit, linked_file, verified_at}`
+  - 每项改进必须有可验证落点（代码/配置变更 + 验证命令或测试），状态由人工更新。
+
+## 4. 检索与注入（`app/data/knowledge/entries.py` + `retrieval.py`）
+
+- 语义检索：Chroma 集合 `kb_entries`（与 `kb_news_*` 分开），embedding 复用 `app/data/knowledge/config.py` 配置；过滤条件：`review_status == approved`、`valid_until >= today`（或 as_of 时点）、market/industry/horizon/attribution 标签过滤。
+- **as-of 防前视**：检索时只返回 `created_at <= as_of`（且来源任务 `as_of_date <= 当前分析 as_of`）的条目；条目生效日 `valid_from <= analysis_date`。
+- 注入控制：`top_k`（默认 3，可配）+ 每域最大字符数（默认 1500）+ 相似度阈值（默认 0.35）；拼装进分析师提示词为"历史经验参考"区块，只读；命中记录写入 `knowledge_injection_logs`/分析结果字段 `{entry_ids, scores, injected_chars}`。
+- 报告展示：分析师报告与最终摘要必须列出「引用的历史经验/规则」章节（区别于新闻语料 `[n]` 引用）；报告数据契约中新增 `experience_refs`。
+- 最小化当前 `FinancialSituationMemory` 重复：新条目库为权威，现有 `trader_memory` 反思写入改为同时生成 `knowledge_entries` 草稿（方向五闭环），避免双轨割裂。
+
+## 5. 学习闭环
+
+1. 人工审核（方向四）或结算错题 → 生成 `review_records` 草稿（规则+LLM 生成，人工可改）。
+2. 高价值经验 → `knowledge_entries`（`pending_review`）→ 人工审核 `approved` → 后续分析/验证检索注入（记录命中）。
+3. 效果评估：`knowledge_effect_eval` —— 对比命中条目的任务 vs 未命中任务的方向命中率/校准/收益；提供按时间的注入命中率、命中条目有效率；`GET /api/knowledge/eval`。
+4. 闭环验收演示：构造一条"错误→复盘→入库→下次命中→指标对比"的可复现测试/脚本（`tests/services/test_learning_loop.py`）。
+
+## 6. API（`app/routers/knowledge.py` 扩展 + 新 `app/routers/review.py`）
+
+- 知识条目：`GET /api/knowledge/entries`（分页/过滤）、`POST /entries`、`GET /entries/{id}`、`PUT /entries/{id}`、`POST /entries/{id}/review`（approve/reject/reopen）、`POST /entries/{id}/expire`、`POST /entries/{id}/merge`、`GET /entries/{id}/revisions`、`POST /entries/{id}/conflict`。
+- 复盘与改进：`POST /api/review/records`、`GET /api/review/records`、`GET /api/review/records/{id}`、`PUT /api/review/records/{id}`、`POST /api/review/records/{id}/promote`（生成知识条目）、改进动作 CRUD + 状态更新。
+- 评测：`GET /api/knowledge/eval`。
+
+## 7. 前端
+
+- `/knowledge` 页新增「经验条目」与「复盘/改进」页签（列表、检索、详情编辑、审核通过/驳回、失效、合并、冲突标记、来源跳转、修订历史）。
+- `/learning` 保持静态教程但菜单改名为「学习中心（教程）」，与「投研知识库」区分。
+- 分析报告/验证详情展示引用的历史经验条目（id/摘要/评分）。
+
+## 8. 验收
+
+- 知识条目全生命周期（草稿→待审→通过/驳回→过期→合并→修订）可运行并有测试；
+- 至少一轮闭环演示（测试或脚本）并有指标对比结果；
+- as-of 检索防前视测试：历史时点不检索到之后创建/生效的条目；
+- 前端页面可用、type-check/lint 通过；
+- 文档—代码对应表完整。
+
+## 9. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| 知识条目模型 | `app/models/knowledge_entry.py` | TODO |
+| 条目存储/检索/as-of | `app/data/knowledge/entries.py`、`retrieval.py` | TODO |
+| 复盘记录/改进动作 | `app/models/review.py`、`app/services/review_service.py`、`app/routers/review.py` | TODO |
+| 注入与可追溯 | `app/engine/tools/datasources/knowledge.py`、`orchestrator` 注入台账扩展 | TODO |
+| 效果评估 | `app/services/knowledge_eval_service.py` | TODO |
+| 前端页面 | `frontend/src/views/Knowledge/`、`api/knowledge.ts` | TODO |
+| 测试 | `tests/services/test_learning_loop.py`、`tests/data/test_knowledge_entries.py` | TODO |

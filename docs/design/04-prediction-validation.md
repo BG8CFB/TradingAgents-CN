@@ -1,0 +1,104 @@
+# 设计：预测验证与复盘系统（方向四）
+
+> 版本：v0.1（2026-12-17，设计先行）。
+> 依据：`docs/任务目标.md` 方向四；`docs/research/2026-12-17-audit-data-kb.md` §7、`2026-12-17-audit-engine-ui.md` §6；方法依据 `docs/research/2026-12-17-research-methodology.md` §2。
+
+## 1. 目标与流程
+
+选一个历史时点 → AI 只用该时点之前已公开的数据完成分析并出报告 → 对照真实结果 → 人工审核并评价准确性 → 复盘沉淀（方向五）。
+
+```
+创建验证任务(股票,市场,as_of_date,horizon)
+  → 时点隔离分析（analysis_date=as_of_date, as_of 读取, 不写未来数据）
+  → 生成当时视角报告 + 冻结数据截止时间/快照引用
+  → 到期后对照真实走势/事件，自动初步评分（复用 settlement_service 规则）
+  → 人工审核（准确/部分准确/不准确 + 理由 + 可控因素归类 + 复核状态）
+  → 形成最终评测结论 → 复盘记录（方向五）
+```
+
+## 2. 数据模型（MongoDB）
+
+### 2.1 `verification_tasks`（Pydantic 模型 `app/models/verification.py`）
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | str (ObjectId) | 主键 |
+| `user_id` | str | 创建人 |
+| `symbol` / `market` | str | 标的与市场（CN/HK/US） |
+| `as_of_date` | date | 历史分析截止日（不得晚于今天-1 或今天；建议要求 `<= today`，未来日期拒绝） |
+| `horizon` | str | short/mid/long（→ horizon_days 7/20/60） |
+| `parameters` | dict | workflow_slug、selected_nodes、stage_overrides 等分析参数 |
+| `status` | enum | `pending` / `running` / `analyzed` / `scored` / `reviewed` / `failed` |
+| `analysis_task_id` | str | 关联分析任务（隔离上下文执行） |
+| `report_id` | str | 报告引用 |
+| `decision` | dict | 当时视角结论（signal/target_price/confidence/…） |
+| `data_cutoff` | str | 分析数据截止时间 |
+| `outcome` | dict | 真实结果对照：entry_date/entry_price/exit_date/exit_price/return_pct/benchmark_return_pct/alpha_pct/max_drawdown_pct/actual_direction；`events`：区间内公告/新闻/除权节点摘要 |
+| `prelim_score` | dict | 自动初步评分：direction_hit、direction_hit_vs_benchmark、range_hit、confidence_calibrated |
+| `review` | dict | 人工审核：`verdict`(accurate/partial/inaccurate)、`reason`、`controllable_factors`(str[] 枚举)、`uncontrollable_factors`(str[])、`review_status`(pending/reviewed)、`reviewer`、`reviewed_at` |
+| `channel` | str | 固定 `backtest`（同步写一条 `decision_settlements` 记录供记分卡复用） |
+| `created_at`/`updated_at` | str | ISO 时间 |
+
+### 2.2 评分指标口径（调研结论）
+
+- 方向命中率：非 Hold 且已结算样本中，预测方向（Buy/Sell）与持有期真实收益方向一致的比例；附 Wilson 95% 置信区间（复用 `settlement_service`）。
+- 超额方向命中：相对基准（沪深300/中证500/对应市场基准，见 `core/index_universe`）的超额收益方向一致。
+- 区间命中率：`range_hit` 定义（二选一，按任务参数 `range_mode`）：
+  - `target_based`：实际持有期最高价/最低价是否触及 `target_price`（Buy）或 `stop_loss`（Sell）；缺目标价时不参与分母；
+  - `return_band`：实际收益是否落在任务声明区间（±X%，默认 ±5%）。
+  分母与缺失处理写入报告模板。
+- 置信度校准：按置信度分桶（<60/60-70/70-80/80+）实际命中率 vs 平均置信度；Brier Score（`p = confidence/100`, `y = direction_hit`）；ECE。
+- 样本汇总：总数/已结算/未到期/不可成交/Hold/已审核；样本选取规则记录于任务参数（禁止只挑命中案例：列表展示全部任务）。
+- 止损/目标价/交易规则保持与 `settlement_service.py` 一致（T+1 开盘入场、N 交易日收盘出场、涨跌停不可成交、停牌顺延、复权收益）。
+
+## 3. 时点隔离约束（硬要求）
+
+1. 创建任务时 `as_of_date <= today`（Asia/Shanghai），后端校验。
+2. 分析执行复用分析管线，`analysis_date = as_of_date`，强制 `prefetch` 不得写入 `> as_of` 的数据（依赖方向一 as_of 契约 §5.1）。
+3. 所有工具按 `current_date` 传 `as_of`；知识库/记忆检索按 `as_of` 过滤（`publish_ts <= as_of`、`created_at <= as_of`）。
+4. 系统提示词注入截止日声明：只能使用 ≤ 截止日公开信息。
+5. 时间字段时区统一：计划时间戳 `publish_time`/`announce_date` 以带偏移的 Asia/Shanghai 或 UTC 存储；方向一 §5.2 修复知识库 UTC 截断缺口（`data/knowledge/util.py`）。
+6. **测试**：`tests/services/test_verification_isolation.py` —— 构造已知可核算样本（固定 K 线/财务/公告/新闻，含未来行），断言：
+   - 历史 as_of 任务报告/工具调用输出不出现未来数据（财务未披露、未来行情、未来新闻、未来知识条目、未来结算教训）；
+   - 自动评分数值与手工核算一致；
+   - 人工审核状态流转与统计口径正确。
+
+## 4. API（`app/routers/verification.py`，prefix `/api/verification`，tags=["Verification"]）
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| POST | `/tasks` | 创建验证任务（symbol/market/as_of_date/horizon/parameters），创建后排队执行 |
+| GET | `/tasks` | 列表（分页/状态筛选/股票/日期范围） |
+| GET | `/tasks/{id}` | 详情（报告摘要、对照结果、初步评分、审核） |
+| POST | `/tasks/{id}/score` | 到期后对照真实结果+初步评分（亦可由调度自动执行） |
+| POST | `/tasks/{id}/review` | 提交人工审核（verdict/reason/factors/review_status） |
+| POST | `/tasks/{id}/review/confirm` | 复核（可选，二次确认） |
+| GET | `/statistics` | 统计看板（方向命中率/区间命中率/校准/样本汇总；按期限/置信度/判定） |
+| GET | `/tasks/{id}/export?format=md|csv|json` | 导出报告/对照数据 |
+
+调度：每日结算任务后，对到期 `analyzed` 任务的 `scored` 自动执行对照评分（复用 `settlement_service.run_settlement_job` 或独立 job）。
+与结算页关系：`decision_settlements.channel="backtest"` 写入路径打通；`/settlement` 页显示记录。
+
+## 5. 前端（方向二联动）
+
+- 路由 `/verification`：创建表单（选股/市场/历史日期/期限/工作流参数）→ 任务列表与状态 → 详情页（当时报告、数据截止时间、真实走势对照图、事件对照、初步评分、人工审核表单）→ 统计看板页签 + 导出按钮。
+- 审核字段：判定（准确/部分准确/不准确单选框）、理由文本域、可控因素多选（数据缺失/信息滞后/推理偏差/规则缺陷/外部事件/模型局限/其他）、复核状态。
+- 复现要求：页面可完整完成「创建 → 查看进度 → 读报告 → 审核 → 统计」。
+
+## 6. 验收
+
+- 已知可核算样本验证时点隔离与评分正确（测试）；
+- 未来数据泄漏测试通过；
+- 端到端通过界面完成一次历史时点分析 → 对照 → 人工审核全流程（浏览器走查 + 截图）；
+- 报告可复现（同参数重跑一致）、可追溯（任务→报告→结算→审核→复盘记录 id 链）。
+
+## 7. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| verification 数据模型 | `app/models/verification.py` | TODO |
+| verification 服务与路由 | `app/services/verification_service.py`、`app/routers/verification.py` | TODO |
+| 时点隔离执行 | 依赖 `app/data/core/*` as_of 契约 + `executor` | 实现中（方向一） |
+| 自动评分/对照 | `app/services/verification_service.py`（复用 `settlement_service`） | TODO |
+| 前端页面 | `frontend/src/views/Verification/`、`api/verification.ts` | TODO |
+| 泄漏与评分测试 | `tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | TODO |

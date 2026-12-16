@@ -1,0 +1,89 @@
+# 设计：选股与筛选体系（方向七）
+
+> 版本：v0.1（2026-12-17，设计先行）。
+> 依据：`docs/任务目标.md` 方向七；审计 `docs/research/2026-12-17-audit-engine-ui.md` §4；方法 `docs/research/2026-12-17-research-methodology.md` §5。
+
+## 1. 目标
+
+把专业投研选股方法产品化：条件表达式 + 多因子打分 + 预设策略 + 自定义筛选 + 排序解释 + 存储导出；明确每个条件依赖的数据域与更新时效；明确新股/停牌/ST/缺失处理；与数据层、工作流、预测验证、知识库、前端打通。
+
+## 2. 条件筛选 DSL 契约（冻结 v1）
+
+```json
+{
+  "logic": "AND",
+  "children": [
+    {"field": "pe_ttm", "operator": "between", "value": [5, 30]},
+    {"logic": "OR", "children": [
+      {"field": "roe", "operator": ">=", "value": 15},
+      {"field": "industry", "operator": "in", "value": ["银行", "公用事业"]}
+    ]},
+    {"field": "close", "operator": ">", "target_field": "ma20"}
+  ]
+}
+```
+
+- 节点类型：条件叶子 `{field, operator, value}` 或字段比较 `{field, operator, target_field}`；组合节点 `{logic: AND|OR|NOT, children: [...]}`（可嵌套任意层，限制最大深度 5、最大叶子数 100，超限 400）。
+- 操作符：`>` `>=` `<` `<=` `==` `!=` `in` `not_in` `contains` `between` `cross_up` `cross_down`（传统 K 线路径）。
+- 路径语义：字段全部来自 `BASIC_FIELDS_INFO` 与因子字段；同时依赖 `daily_indicators`/`market_quotes`/`financial_data`/`factor_scores` 的字段走 DB 四阶段聚合路径（`app/data/query/screening_query.py`），技术形态类字段走传统 K 线路径（`screening_service.py`）；嵌套逻辑在 DB 路径下用 MongoDB `$and/$or/$nor` 等价表达，传统路径用已有 `eval_utils`；两路径结果一致（同一组条件写对拍测试）。
+- 字段元数据 `GET /api/screening/fields` 增：`data_domain`（依赖数据域）、`freshness`（该域更新频率/时效说明）、`unit`（单位）、`label`（中文标签，修正「成交量」→「成交额」口径错误）。
+
+## 3. 排序、分页、解释、导出
+
+- `POST /api/screening/run` 请求增加：`sort: [{field, direction: asc|desc}]`、`offset`、`limit`（上限 500）、`conditions`（DSL 树）、`universe`（可选：全市场/指定行业/指定市场）、`exclude_st`（默认 true）、`exclude_suspended`（默认 true）、`exclude_new_days`（默认 60）。
+- 策略路径补 `offset` 支持。
+- 解释：每条结果返回 `hits: [{field, operator, value, actual}]`（自定义条件）与 `factors`/`score`/`signal_items`（策略）；前端可展开查看。
+- 结果存储：`screening_runs` 集合记录 `{id, user_id, conditions, sort, universe, rule_flags, result_summary, result_symbols, created_at}`；`GET /api/screening/runs`、`GET /api/screening/runs/{id}`。
+- 导出：`GET /api/screening/runs/{id}/export?format=csv|json`（自定义与策略、每日推荐通用导出）。
+
+## 4. 多因子打分
+
+- 复用 `app/data/factors/scoring.py`（行业内百分位 + 三风格权重，配置 `config/screening/strategies.yaml`）；自定义筛选可选 `score_style`（short_term/balanced/value）返回综合得分与分组分。
+- 自定义策略模板：`screening_strategy_templates` 集合（或 `strategies.yaml` 用户扩展），支持保存/克隆/编辑/删除自定义策略（字段：id,name,style,description,risks,applicable_scene,conditions,filters,score_style,top_n）；预设策略保持 YAML 内置只读。
+- 策略文档：`docs/design/07-screening-strategies.md` 写每个预设策略的含义、适用场景、风险提示、依赖数据域与更新时效，前端页面展示。
+
+## 5. 缺失/新股/停牌/ST/异常规则（统一）
+
+| 情形 | 规则 | 返回说明 |
+|---|---|---|
+| ST/*ST | 默认剔除（可由 `exclude_st=false` 包含） | `exclusions.st = N` |
+| 停牌 | 默认剔除（当日无成交/停牌标志） | `exclusions.suspended = N` |
+| 新股（上市不足 60 交易日） | 策略/因子路径剔除；自定义筛选默认剔除（`exclude_new_days`） | `exclusions.new = N` |
+| 字段缺失 | 该条件不满足（AND 语义下不命中）；OR 分支按布尔求值 | 结果项标注 `missing_fields` |
+| 数据域过期/缺失 | 响应 `data_status: [{domain, freshness, latest_date}]` | 前端提示 |
+| 后端异常 | 路由返回非 200 明确错误，禁止 `{total:0, source:"error"}` 伪成功 | 前端展示错误 + 重试 |
+
+## 6. 打通
+
+- 与数据层：全部字段经 `DataInterface`/`screening_query` 标准库读取；`date`（基准日）与 `adj`（复权）参数在 DB 路径生效。
+- 与工作流/预测验证：提供「选出的股票 → 创建验证任务/批量分析」入口（已有前端跳转，补验证入口）。
+- 与知识库：策略结果页展示「该行业/场景相关经验条目」摘要（可选）。
+- 筛选流程可选注册为工作流定义（方向六迁移项）。
+
+## 7. API 变更摘要（`app/routers/screening.py`）
+
+- `POST /run`：支持 `conditions` DSL 树、`sort`、`offset`/`limit`、`universe`、`rule flags`、`score_style`；响应 `{total, items, exclusions, data_status, run_id}`。
+- `GET /fields`：增 `data_domain`/`freshness`/`unit`。
+- `GET /runs`、`GET /runs/{id}`、`GET /runs/{id}/export`。
+- `GET/POST/PUT/DELETE /strategies/custom`（自定义策略模板）。
+- `GET /strategies`：返回策略含 `risks`/`applicable_scene`。
+
+## 8. 验收
+
+- 规则边界测试完整：嵌套 AND/OR/NOT、字段-字段比较、各操作符、缺失/停牌/ST/新股、排序分页、导出、自定义策略 CRUD、异常响应（`tests/services/test_screening_dsl.py`、`tests/routers/test_screening_api.py` 扩展）。
+- 两路径（DB/传统）同条件对拍一致。
+- 筛选结果可复现（同参数同数据 → 同结果）可解释（hits/factors）。
+- 前端可用（条件构造器、排序分页、导出、缺失说明、策略文档展示），`type-check`/`lint` 通过。
+- 预设策略说明文档完整。
+
+## 9. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| DSL 解析/校验（嵌套/字段比较/深度限制） | `app/models/screening.py`、`app/services/screening/dsl.py` | TODO |
+| DB 路径嵌套 $and/$or/$nor 与 sort/offset | `app/data/query/screening_query.py` | TODO |
+| 统一排除规则与 data_status | `app/services/screening/*`、`routers/screening.py` | TODO |
+| 结果存储/导出 | `app/services/screening/run_service.py`、`routers/screening.py` | TODO |
+| 自定义策略模板 | `app/services/screening/strategy_service.py`、`config/screening/` | TODO |
+| 前端条件构造器/排序/导出 | `frontend/src/views/Screening/*` | TODO |
+| 策略说明文档 | `docs/design/07-screening-strategies.md` | TODO |

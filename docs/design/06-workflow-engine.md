@@ -1,0 +1,95 @@
+# 设计：工作流模块化与可扩展性（方向六）
+
+> 版本：v0.1（2026-12-17，设计先行，回填对应表）。
+> 依据：`docs/任务目标.md` 方向六；`docs/research/2026-12-17-audit-engine-ui.md` §1、§3；`docs/research/2026-12-17-research-methodology.md` §4；既有设计 `docs/superpowers/specs/2026-09-14-workflow-generalization-design.md`、`2026-09-15-agent-free-orchestration-design.md`。
+
+## 1. 目标
+
+工作流由声明式规格（MongoDB `workflow_specs` 为运行时权威，`config/seeds/workflows.json` 仅初始注入）定义；核心编排器只做通用执行。新增一个完整工作流**只改规格/注册/配置**，不改 `spec.py/compiler.py/executor.py/validator.py`。现有 `default-4stage` 迁移后行为等价（golden 等价测试保持通过）。
+
+## 2. 现状与缺口（来自审计）
+
+已落地：spec 模型、store（缓存/降级/builtin/tombstone）、seeder、loader、validator、纯函数 compiler → `CompiledPlan`、executor 按计划遍历、registry 身份表、workflows API（CRUD/validate/validate-run/set-default）、前端管理页/编辑器/画布、N 方辩论端到端测试。
+缺口：
+1. 执行器物化硬编码：`_materialize_node` 仅 `trader`/`summary`；辩手/judge 仅内置 slug（`executor.py:42-87,101-175`）。
+2. `ParallelBatchStage` 丢弃成员 `NodeRef.inputs`（`compiler.py:213-225`），不能表达 batch 内依赖。
+3. 校验器禁止 phase1 分析师进入辩论组（`validator.py:230-240`）。
+4. 摘要节点固定读取 4 个报告槽（`summary_agent.py:120-150`）。
+5. 新工作流强制 `terminal` 写入者与 `summary_node`（`validator.py:253-277`）。
+6. 无版本历史/回滚/克隆/启停独立 API、无试运行、无按工作流运行记录、无新增工作流开发者文档与扩展性测试。
+7. `template_inputs` 丢失导致 required fail-fast 静默失效（已修复，e5fc5ac6）。
+8. 筛选/预测验证/复盘学习未迁入工作流体系。
+
+## 3. 规格契约 v2（冻结）
+
+### 3.1 `NodeSpec` / `NodeRef`
+
+- `NodeSpec` 保持 `slug/type/execution/memory/node_name/event_key/report_keys/terminal/tools_enabled`。
+- `NodeRef` 新增 `disabled: bool = False`；`inputs` 对 `parallel_batch` 成员**生效**。
+- `NodeType` 扩展点：保留 6 日内置类型（analyst/debater/judge/trader/summarizer/terminal）；新增类型通过 `app/engine/orchestrator/workflow/node_types.py` 注册表登记（`NodeTypeSpec(type, execution, materializer, schema_builder)`），`spec.py` 的枚举校验改为「内置 ∪ 注册表」，`submission.SUPPORTED_NODE_TYPES` 由注册表派生。
+- `Execution`: `tool_loop` / `single_turn`，校验改为与节点类型默认执行一致但不强制互斥（由节点类型注册项声明）。
+
+### 3.2 节点物化（agent-free）
+
+- `executor` 不再按 slug if/else：按 `node.type` 查注册表 → `materializer(node, spec, deps, context)`；内置 9 节点由注册表条目实现，行为与现状字节等价。
+- 通用智能体工厂（`generic_agent.py`）：任意 `agent_specs` 条目可被物化为单节点（`single`）或辩论成员（`debate`），按 `type` 选择提交 schema 与报告键；工具能力由 `tools_enabled` 控制。
+- `parallel_batch` 支持成员 `inputs`：编译器按依赖拓扑排序（Kahn），无依赖成员并行，有依赖的在依赖完成后执行，输入取自阶段内已完成成员的报告快照。
+
+### 3.3 阶段与终端
+
+- `terminal` 对非分析类工作流可缺省：`TerminalSpec` 变为可选；无终端时结果 `decision` 为空并标记 `terminal=none`。
+- `summary_node` 可缺省；摘要节点输入槽由 spec 声明（支持任意 `report_keys`），不再固定 4 键。
+- 辩论 sides 允许任何节点（含 phase1 分析师），校验只要求 sides≥2、judge 必填且类型合法。
+
+### 3.4 版本、克隆、启停、试运行、运行记录
+
+- `WorkflowSpec` 增加 `revision: int = 1`；`workflow_revisions` 集合保存每次保存/新建的 spec 快照（`{slug, revision, spec, actor, created_at, note}`）；PUT 保存生成新 revision；支持 `GET /api/workflows/{slug}/revisions`、`POST /api/workflows/{slug}/rollback/{revision}`。
+- `POST /api/workflows/{slug}/clone`（新版 slug），`POST /api/workflows/{slug}/enable`、`/disable`。
+- `POST /api/workflows/{slug}/dry-run`：用编译校验 + 轻量执行（不建 analysis_task，不写正式结果/不产生结算；可使用 stub LLM 客户端与空 toolkit 或「仅编译」模式参数）返回事件序列/错误，不持久化正式运行记录。
+- 运行记录：`GET /api/workflows/{slug}/runs` 聚合 `analysis_tasks`（`workflow_snapshot.workflow_slug`）的状态/起止时间/耗时/失败原因；扩展新流程执行表同理。
+
+### 3.5 管理 API 与前端
+
+| API | 状态 |
+|---|---|
+| `GET/POST /api/workflows`、`GET/PUT/DELETE /{slug}`、`POST /{slug}/default`、`POST /validate`、`POST /validate-run` | 已有 |
+| `GET /{slug}/revisions`、`POST /{slug}/rollback/{revision}` | 新增 |
+| `POST /{slug}/clone`、`POST /{slug}/enable`、`POST /{slug}/disable` | 新增 |
+| `POST /{slug}/dry-run`、`GET /{slug}/runs` | 新增 |
+
+前端 `/settings/workflows`：列表加启停/克隆/版本历史/回滚/干跑/运行记录入口；编辑器加试运行面板。
+
+## 4. 新增工作流接入方式与示例
+
+- 开发者文档：`docs/how-to-add-workflow.md`（规格字段说明、节点类型注册、示例一：两节点自定义分析流；示例二：非分析流程如「复盘生成」），并配可运行测试。
+- 现有流程迁移：预测验证任务（方向四）、筛选（方向七）、复盘（方向五）以工作流定义/服务节点方式注册，不新增核心硬编码。
+- 扩展性验收测试：`tests/engine/workflow/test_new_workflow_by_spec_only.py` —— 仅以 JSON 规格 + 已注册节点类型（不改核心代码）创建一个新工作流并完整执行，断言事件/输出。
+
+## 5. 兼容与红线
+
+- golden 等价：`tests/engine/workflow/test_golden_equivalence.py` 必须继续通过（事件序列/state 形状/reports 键集不漂移）。
+- `horizon` 不进 spec/state（见 `docs/投资期限贯通.md` §8）。
+- 内置工作流只读（PUT/DELETE 403）；内置由种子 hash 升级，用户版本不被覆盖；tombstone 不复活（现有 seeder 语义保持）。
+- `template_inputs` 契约必须持久存在（e5fc5ac6）。
+
+## 6. 验收与验证命令
+
+```bash
+# 容器内（宿主机无 conda）
+docker exec -e MONGODB_DATABASE=tradingagents_test -e REDIS_DB=15 -e AGENT_CONFIG_DIR=/app/config_clean/_ \
+  tradingagents-dev-backend sh -c 'cd /app && python -m pytest tests/engine/workflow tests/routers/test_workflows_api.py tests/routers/test_agents_api.py -q --timeout=120'
+~/.local/bin/ruff check app/engine/orchestrator tests/engine/workflow
+docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
+```
+
+## 7. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| template_inputs 契约保留 | `store._preserve_template_inputs`、`seeder._first_time_migrate_agents`、`loader.check_required_inputs` | 已落地（e5fc5ac6） |
+| NodeType 注册表 / 节点物化去硬编码 | `workflow/node_types.py`、`executor.py` | TODO |
+| batch 成员 inputs / DAG 拓扑 | `compiler.py`、`plan.py`、`executor.py`、`validator.py` | TODO |
+| 分析师进辩论组 / 摘要槽位泛化 / 终端可选 | `validator.py`、`summary_agent.py` | TODO |
+| 版本历史 / 回滚 / 克隆 / 启停 | `store.py`、`routers/workflows.py`、前端 | TODO |
+| 试运行 / 运行记录 | `routers/workflows.py`、`services/`、前端 | TODO |
+| 新增工作流文档与示例测试 | `docs/how-to-add-workflow.md`、`tests/engine/workflow/test_new_workflow_by_spec_only.py` | TODO |

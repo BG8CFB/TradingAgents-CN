@@ -1,0 +1,72 @@
+# 设计：Web 界面与交互重构（方向二）
+
+> 版本：v0.1（2026-12-17，设计先行）。
+> 依据：`docs/任务目标.md` 方向二；审计 `docs/research/2026-12-17-audit-engine-ui.md` §5、§6。
+
+## 1. 目标
+
+Web 界面清晰、可靠、好操作：新手能完成单股分析全流程；页面状态统一、错误明确可重试；全部已发现 bug 修复；方向四/五/六/七的新能力有对应界面；视觉/组件统一，适配不同屏幕；真实浏览器走查 + 截图对比 + `type-check`/`lint`/`build` 通过 + 控制台零错误。
+
+## 2. 已知 bug / 契约不一致清单（关闭台账）
+
+来源：审计 §5.5（逐条在 ai-progress 或本表登记修复 commit）：
+
+| # | 问题 | 定位 | 修复方案 | 状态 |
+|---|---|---|---|---|
+| 1 | 自定义筛选「导出结果」占位提示 | `Screening/index.vue:251-254,738-741` | 后端导出端点（CSV/JSON）+ 按钮真实调用 | TODO |
+| 2 | 报告页「批量导出」占位 | `Reports/index.vue:53-56,366-368` | 后端批量导出（zip 或逐个下载合流） | TODO |
+| 3 | 任务中心失败任务「重试」占位、无 retry API | `Tasks/TaskCenter.vue:112,138,328` | 新增 `POST /api/analysis/tasks/{id}/retry` + 前端调用 | TODO |
+| 4 | 分析日期 UTC 偏移（UTC+8 早一天） | `SingleAnalysis.vue:481,869-880` | 用本地日期格式化（`YYYY-MM-DD` 本地构造）替代 `toISOString()` | TODO |
+| 5 | 筛选异常被吞成「0 条成功」 | `enhanced_screening_service.py:164-175`、`routers/screening.py:220`、前端 `:619` | 异常返回明确错误响应并前端展示 | TODO |
+| 6 | 任务详情执行计划用当前 spec 而非 `workflow_snapshot`；overview 不返回快照 | `TaskDetailSidebar.vue:241-264`、`tasks.py:594-645` | overview 返回冻结快照并前端优先用快照 | TODO |
+| 7 | 筛选表单「成交量」映射成交额 `amount` | `Screening/index.vue:188-192,548-557` | 改标签为成交额或改映射为成交量字段，口径统一 | TODO |
+| 8 | 自定义条件只支持扁平 AND（logic/嵌套被忽略）；策略忽略 offset | `Screening/index.vue:556-569`、`routers/screening.py:87-166,182-184` | 方向七条件构造器 + 后端嵌套支持 + offset | TODO |
+| 9 | 单股分析师加载失败静默清空 | `SingleAnalysis.vue:449-455` | 显示错误 + 重试 | TODO |
+| 10 | 任务详情「最新价」对历史分析日显示当前价 | `routers/analysis.py:1035-1040`、`TaskDetailSidebar.vue:349-350` | 按任务分析日期取价并标日期 | TODO |
+| 11 | `analysis_reference` 提示词与 schema 类型不一致 | `parts.py:31-35` vs `submission.py:171-176,282-286` | 统一为对象数组并兼容归一（见方向三 §3.2） | TODO |
+| 12 | `market` 中文/英文枚举靠字符串比对硬编码 | 多处 | 统一映射常量与类型 | TODO |
+
+## 3. 信息架构与关键流程
+
+### 3.1 单股分析向导（`/analysis/single`）
+
+Step 1 选股（代码/市场/快捷从筛选/自选带入，格式校验、示例提示）
+Step 2 分析设置（历史日期默认今天、投资期限三档含说明、工作流、分析师选择、阶段开关）
+Step 3 数据与模型（prefetch 开关说明、模型选择，折叠高级项）
+Step 4 确认并启动（运行计划预览、校验结果、预计耗时提示）
+→ 任务详情：实时进度（阶段/节点状态）→ 结果报告（结论摘要优先：信号/置信度/核心依据 → 分层展开：关键指标、数据引用与来源、风险、不确定性、辩论过程、最终决策、历史经验引用、数据截止/新鲜度、非投资建议）。
+
+### 3.2 统一样式规范
+
+- 统一 Loading 骨架/空状态/错误提示+重试/表单校验提示；统一 `el-empty`/`el-alert`/`ElMessage` 用法；错误消息提取统一（兼容 `request.ts` 与 `ApiClient` 两种错误结构）。
+- 去占位按钮：全部按钮要么真实可用，要么移除。
+- 响应式：1280 / 1024 / 768 宽度下无横向滚动溢出（关键页面走查）。
+
+## 4. 新增功能页面（依赖各方向后端）
+
+| 页面 | 路由 | 依赖 |
+|---|---|---|
+| 预测验证 | `/verification`（列表/创建/详情/审核/统计） | 方向四 API |
+| 经验知识库 | `/knowledge` 增「经验条目」「复盘与改进」页签；`/learning` 改名「学习中心（教程）」 | 方向五 API |
+| 工作流管理增强 | `/settings/workflows` 版本历史/回滚/克隆/启停/试运行/运行记录 | 方向六 API |
+| 数据更新状态 | `/data` 增各域最近更新时间/新鲜度/数据版本/手动重刷 | 方向一 API |
+| 筛选增强 | `/screening` 嵌套条件/排序分页/导出/缺失说明/策略文档 | 方向七 |
+| 报告审核/详情增强 | `/reports/view/:id`、任务详情增数据截止/新鲜度/不确定性/证据引用 | 方向三 |
+
+## 5. 验收
+
+1. 真实浏览器走通关键端到端路径（chrome-devtools 驱动）：登录 → 单股分析向导 → 任务详情/报告/下载；筛选 → 跳转分析；工作流编辑/校验/保存 → 运行；验证任务创建 → 审核；知识库条目审核。
+2. 改动前后截图对比存入 `docs/research/screenshots/`（或 `.ai_temp` 清理后只留必要截图）。
+3. `cd frontend && npm run type-check && npm run lint && npm run build` 通过；页面无控制台错误。
+4. 以「第一次使用的新手」视角做可用性走查并记录结论（`docs/research/2026-12-17-ui-walkthrough.md`）。
+5. 全部已知 bug 清单关闭（有修复 commit）。
+
+## 6. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| bug #1–#12 修复 | 见 §2 表 | TODO |
+| 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue`（拆分组件） | TODO |
+| 统一状态组件 | `frontend/src/components/common/*` | TODO |
+| 新功能页面 | `frontend/src/views/{Verification,Knowledge,Settings,Data,Screening}` | TODO |
+| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md` | TODO |

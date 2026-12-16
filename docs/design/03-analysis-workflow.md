@@ -1,0 +1,94 @@
+# 设计：股票分析工作流深度化（方向三）
+
+> 版本：v0.1（2026-12-17，设计先行）。
+> 依据：`docs/任务目标.md` 方向三；`docs/真人投研团队参考.md`；审计 `docs/research/2026-12-17-audit-engine-ui.md` §2；方法 `docs/research/2026-12-17-research-methodology.md` §1。
+> 参考现状：`docs/智能体工作流程.md`、`docs/投资期限贯通.md`、`docs/superpowers/specs/2026-09-14-workflow-generalization-design.md`。
+
+## 1. 目标
+
+依据真实买方投研流程重构多智能体分析体系：每个角色职责清晰、只通过数据层工具取数、输出结构有机器契约、结论有证据链、带数据截止时间/不确定性/非投资建议；按指定截止时间只读此前公开数据（as_of）；投资期限贯通；建立质量 rubric 与独立交叉评审。
+
+## 2. 角色与阶段（对照真人投研团队）
+
+| 阶段 | 节点 | 投研对应 | 输入（只经数据层工具/上游报告） | 输出契约 |
+|---|---|---|---|---|
+| 分析师（parallel_batch） | financial-news-analyst 财经新闻 | 新闻/事件研究 | news、knowledge_base | `content` Markdown + 数据来源声明表 + 引用标记 |
+| | china-market-analyst 中国市场 | 主题/市场结构 | daily_quotes、china_market、market_quotes、dragon_tiger、block_trade、money_flow、margin_trade、basic_info | 同上 |
+| | market-analyst 市场技术 | 交易/技术面 | daily_quotes、intraday_quotes、market_quotes、daily_indicators | 同上 |
+| | social-media-analyst 新闻舆情情绪 | 情绪/舆情 | sentiment、news、knowledge_base | 同上 |
+| | fundamentals-analyst 基本面 | 行业/财务研究 | daily_quotes、fundamentals、financial_data、daily_indicators、basic_info | 同上 |
+| | short-term-capital-analyst 短线资金 | 资金/交易行为 | daily_quotes、intraday_quotes、money_flow、margin_trade、dragon_tiger、block_trade、china_market | 同上 |
+| 研究辩论（debate） | bull-researcher / bear-researcher / research-manager | 多空研究员 + 研究部主管复核 | 分析师报告快照 | 辩手 content；研究经理裁决 content + 建议 |
+| 交易 | trader | 主研究员/投资经理 | 研究裁决 + 分析师报告 | content + action(买入/持有/卖出) + target_price/confidence(0-1)/risk_score(0-1)/reasoning |
+| 风险辩论（debate） | risky/safe/neutral-analyst + risk-manager | 风险管理部评审 | 交易计划 + 报告 | 首席风控裁决 content + 最终信号 |
+| 总结（single） | summary | 投研汇总报告 | 全部报告 | structured_summary（见 §3） |
+
+角色定义在 DB `agent_specs`（种子 `config/seeds/agents.json`）；工作流拓扑在 `workflow_specs`（种子 `config/seeds/workflows.json`）。
+
+## 3. 输出契约（冻结 v1）
+
+### 3.1 结构化摘要 `structured_summary`（`submission.py` summarizer schema）
+
+保留现有字段：`key_indicators`(entry_price/target_price/stop_loss/support_level/resistance_level)、`model_confidence`(0-100)、`risk_assessment`(level/score/description)、`analysis_summary`、`investment_recommendation`、`analysis_reference`、`final_signal`(Buy/Hold/Sell)。
+**新增必填/可选字段：**
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `data_cutoff` | str | 数据截止时间（ISO 日期/时间；来自数据层 envelope） |
+| `freshness` | object | 各数据域新鲜度汇总 `{domain: fresh/stale/missing/timeout}`（缺失/失败域必须列出） |
+| `uncertainty` | str | 不确定性说明（关键未知、假设、置信度理由） |
+| `non_investment_advice` | bool | 固定 `true`；前端同时渲染静态免责声明 |
+| `experience_refs` | object[] | 引用的历史经验/规则条目 `[{entry_id, summary, score}]`（无则 `[]`） |
+| `data_sources` | object[] | 实际使用的数据域/来源清单 `[{domain, source, as_of/cutoff}]` |
+
+### 3.2 `analysis_reference` 统一
+
+现状不一致：`SUMMARY_SYSTEM_PROMPT`（`app/engine/prompts/parts.py:31-35`）要求对象数组 `{"title","url","summary"}`，而 `submission.py` schema 为字符串数组并 `[str(item) for item in reference]`。**统一为对象数组** `[{title, url, summary}]`；提交校验接受字符串并归一为 `{"title": s, "summary": s, "url": ""}`（兼容旧模型输出），提示词由同一 schema 生成；前后端读取处兼容两种形态（序列化前已归一）。
+
+### 3.3 报告内容要求（所有节点）
+
+- 关键数值必须带来源（工具名/数据域/日期）；引用历史经验用 `experience_refs`；引用新闻语料沿用 `[n]` 引用校验。
+- 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。
+- 投资期限锚点（`app/engine/prompts/horizon.py`）：mid/long 扩展到 risk-manager 与 summary（不注入风险组辩手）；short/None 保持零注入（golden 红线）。
+
+## 4. 提示词清理与校验
+
+1. 清除 `config/seeds/agents.json` 正文中无依据概率/伪回测表述（审计 §2.2 点名 4 处 + 全量正则扫描）：概率加百分比、平均/超额收益与回撤、胜率、样本量、置信区间断言、要求填写「历史回测准确率」的占位。规则阈值、评分加减分、信号阈值保留（属分析规则）。
+2. `validator.validate_analyst_prompt` 从「只查 ``` 围栏代码块」扩展到**整段 roleDefinition 正文**；对合法规则阈值设白名单/排除规则（如「≥3%」「>12%」这类无概率语义的阈值不算违规），并补测试覆盖种子全部 6 个分析师与 `/api/agents`、`/api/agent-configs` 保存入口。
+3. 测试 `tests/engine/test_tool_layer_states.py` 中「种子全部通过校验」继续通过。
+
+## 5. 历史时点隔离（as_of）
+
+- 依赖方向一 §5.1 契约：数据层 `as_of`、财务 `announce_date`、新闻 `publish_time`、refreshed 不写未来数据。
+- 工具层统一从 `current_date`（`state["trade_date"]`）取基准日：`financial_data`、`fundamentals`、`money_flow`、`margin_trade`、`block_trade`、`basic_info`、`sentiment`、`china_market` 全部接入 as_of 过滤；`get_china_market_overview` 不再使用实时板块抓取（历史基准日）。
+- `AnalysisParameters.analysis_date` 后端校验不得晚于当日；统一校验测试。
+- 泄漏测试套件：`tests/services/test_asof_leakage.py` 覆盖行情/财务/公告/新闻/资金/两融/大宗/知识库/记忆在历史基准日下无未来数据。
+
+## 6. 质量评审（rubric + 交叉评审）
+
+- 文档 `docs/design/03-analysis-quality-rubric.md`：维度与 1–5 分锚点：
+  1. 数据与证据充分性（是否调用并引用真实数据、有无无来源断言）；
+  2. 引用可追溯（来源表/`[n]`/`experience_refs` 有效）；
+  3. 逻辑一致性（结论与数据、期限一致）；
+  4. 风险与不确定性披露；
+  5. 可执行性（交易计划明确、价格锚点完整）；
+  6. 合规（非投资建议提示、无收益承诺/概率保证）；
+  7. 期限贯通（horizon 锚点在结论中体现）。
+- 独立审查：由独立子代理按 rubric 评审真实分析报告（至少 1 个完整端到端报告与 1 个历史时点报告），评审结论与修复记录写入 `docs/research/2026-12-17-analysis-review.md`。
+
+## 7. 验收
+
+- 端到端真实分析覆盖代表性标的（大市值主板、创业板/科创板、北交所、ST/停牌边界各一），输出结构完整、可读、可追溯；
+- 事件流与结果可复现（golden 等价测试通过；重跑同样输入一致）；
+- rubric 交叉评审通过并闭环（问题已修或记录）；
+- 提示词校验器全量通过；泄漏测试通过。
+
+## 8. 文档—代码对应表（滚动回填）
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py` | TODO |
+| analysis_reference 归一 | `submission.py`、`parts.py`、前端读取处 | TODO |
+| 提示词清洗 + 校验扩面 | `config/seeds/agents.json`、`validator.py` | TODO |
+| as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 实现中（impl-as-of-contract） |
+| 期限锚点扩到 risk-manager/summary | `prompts/horizon.py`、注入点 | TODO |
+| rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | TODO |
