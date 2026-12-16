@@ -40,6 +40,7 @@
 | 16 | 任务中心 | `/tasks` | 200 | 任务中心 - TradingAgents-CN | 0 | `screenshots/16-tasks.png` |
 | 17 | 分析报告 | `/reports` | 200 | 分析报告 - TradingAgents-CN | 0 | `screenshots/17-reports.png` |
 | 18 | 知识库·新建条目对话框 | 同上交互 | 200 | 知识库 - TradingAgents-CN | 0 | `screenshots/18-knowledge-entry-dialog.png` |
+| 19 | 知识库·条目创建→提交审核→通过 | `/knowledge?tab=entries` 交互 | 200 | 知识库 - TradingAgents-CN | 0 | `screenshots/19-knowledge-entry-approved.png` |
 
 交互结果摘要（脚本真实输出）：
 
@@ -48,6 +49,7 @@
 - 工作流管理打开「试运行 · 默认四阶段分析」成功，显示分析师留空默认、可选阶段开关、试运行说明与「开始试运行」按钮。
 - 单股分析三步向导可前进：第 1 步填代码校验后进入第 2 步（分析师网格 + 阶段配置 + 预拉取开关），再进入第 3 步（配置确认描述表 + 运行计划预览 + 开始按钮）。
 - 知识库经验条目页展示过滤栏（语义/关键词检索、as_of、状态、归因分类、新建条目）与空态；点击「新建条目」弹出完整表单对话框。
+- 知识库真实交互闭环（`/tmp/ta_knowledge_ui.cjs`）：新建条目（填写教训）→ 保存后列表出现该条目 → 点击「提交审核」状态变「待审核」→ 点击「通过」状态变「已通过」，全程控制台 0 错误；走查数据随后从开发库清理，不污染后续知识注入。
 
 ## 3. 静态与构建验证
 
