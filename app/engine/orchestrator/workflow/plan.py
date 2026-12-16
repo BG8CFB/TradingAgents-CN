@@ -133,6 +133,8 @@ class CompiledPlan:
     terminal: Optional[TerminalSpec]
     params: CompileParams
     memory_reflections: Tuple[MemoryReflection, ...] = ()
+    # 编译时的 WorkflowSpec 冻结副本（供历史任务按当时拓扑回放执行计划）
+    spec_snapshot: Optional[Dict[str, Any]] = None
     compiled_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
 
     def total_units(self, analyst_count: Optional[int] = None) -> int:
@@ -163,6 +165,7 @@ class CompiledPlan:
             "spec_version": self.spec_version,
             "spec_hash": self.spec_hash,
             "params": self.params.model_dump(mode="json"),
+            "spec": self.spec_snapshot,
             "terminal": self.terminal.model_dump(mode="json") if self.terminal is not None else None,
             "terminal_mode": "declared" if self.terminal is not None else "none",
             "memory_reflections": [

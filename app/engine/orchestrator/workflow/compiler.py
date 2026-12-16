@@ -369,4 +369,5 @@ def compile_workflow(
         terminal=spec.terminal,
         params=params,
         memory_reflections=_memory_reflections(tuple(stages_out)),
+        spec_snapshot=spec.model_dump(mode="json"),
     )

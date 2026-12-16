@@ -95,6 +95,32 @@ class TestTaskParametersPersist:
             await db.analysis_tasks.delete_many({"task_id": task_id})
             await svc.memory_manager.remove_task(task_id)
 
+    async def test_overview_returns_workflow_snapshot(self):
+        """get_task_overview 返回 task.workflow_snapshot（历史任务执行计划冻结快照）"""
+        from app.core.database import get_mongo_db
+
+        svc = get_analysis_service()
+        params = AnalysisParameters(
+            market_type="A股",
+            selected_analysts=["market_analyst"],
+            phase2_enabled=True,
+        )
+        req = SingleAnalysisRequest(symbol="000001", parameters=params)
+        created = await svc.create_analysis_task(TEST_USER_ID, req)
+        task_id = created["task_id"]
+        db = get_mongo_db()
+        snap = {"workflow_slug": "default-4stage", "spec": {"slug": "default-4stage", "stages": []}}
+        try:
+            await db.analysis_tasks.update_one(
+                {"task_id": task_id}, {"$set": {"workflow_snapshot": snap}}
+            )
+            overview = await svc.get_task_overview(task_id, user_id=TEST_USER_ID)
+            assert overview is not None
+            assert overview["workflow_snapshot"] == snap
+        finally:
+            await db.analysis_tasks.delete_many({"task_id": task_id})
+            await svc.memory_manager.remove_task(task_id)
+
     async def test_empty_parameters_persisted_as_empty_dict(self):
         """无 parameters 时也写入空 dict（与内存任务行为一致）"""
         from app.core.database import get_mongo_db

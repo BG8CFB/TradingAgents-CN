@@ -288,3 +288,6 @@ class TestSnapshot:
         assert snap["params"]["stage_overrides"]["research_debate"]["rounds"] == 2
         assert snap["params"]["selected_nodes"] == ["market-analyst"]
         assert "compiled_at" in snap
+        # 冻结的 WorkflowSpec 副本：供历史任务按当时拓扑回放执行计划
+        assert snap["spec"]["slug"] == "default-4stage"
+        assert isinstance(snap["spec"]["stages"], list) and snap["spec"]["stages"]

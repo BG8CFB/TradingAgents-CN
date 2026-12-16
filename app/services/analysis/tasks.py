@@ -642,6 +642,7 @@ class TasksMixin:
             "created_at": record.get("created_at"),
             "started_at": record.get("started_at") or status_info.get("start_time"),
             "completed_at": record.get("completed_at") or status_info.get("end_time"),
+            "workflow_snapshot": record.get("workflow_snapshot"),
         }
 
     async def get_task_result_data(

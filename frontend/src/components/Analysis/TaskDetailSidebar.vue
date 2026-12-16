@@ -238,10 +238,18 @@ const planRows = computed<PlanRow[]>(() => {
   })
 })
 
-// overview 异步到达后 slug 才可用：watch 而非 onMounted 一次性读取
+// 执行计划优先使用任务冻结的 workflow_snapshot.spec（历史任务不受后续 spec 编辑影响）；
+// 旧任务没有快照时回退按 workflow_slug 拉取当前定义。
 watch(
-  workflowSlugParam,
-  async (slug) => {
+  [workflowSlugParam, () => props.overview?.task.workflow_snapshot ?? null],
+  async ([slug, snapshot]) => {
+    const snapSpec = snapshot?.spec || null
+    if (snapSpec) {
+      planSpec.value = snapSpec
+      planSpecFailed.value = false
+      planLoading.value = false
+      return
+    }
     if (!slug) {
       planSpec.value = null
       planSpecFailed.value = false

@@ -126,6 +126,12 @@ export interface TaskOverview {
     created_at?: string
     started_at?: string
     completed_at?: string
+    workflow_snapshot?: {
+      workflow_slug?: string
+      spec_hash?: string
+      spec?: import('./workflows').WorkflowSpecDto
+      params?: Record<string, unknown>
+    } | null
   }
   stock_info: {
     symbol: string
