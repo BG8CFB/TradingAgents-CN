@@ -21,6 +21,7 @@ from app.data.sources.base.exceptions import (
 )
 
 from app.data.sources.cn.stock_name_utils import get_stock_name, get_stock_name_sync
+from app.data.sources.cn.akshare.api.compat import call_akshare
 # 直连通道实现收拢在 cn/shared，本模块只做策略编排
 from app.data.sources.cn.shared.news_channels import (
     fetch_em_notices as _fetch_em_notices,
@@ -127,17 +128,16 @@ async def fetch_news(
 async def fetch_market_news(limit: int = 100) -> List[Dict[str, Any]]:
     """获取全市场财经快讯（市场级新闻，不依赖逐 symbol）。
 
-    数据源：东方财富全球财经直播 stock_info_global_em，返回 A 股/港股/美股
-    全球财经快讯，字段为中文列名（标题/摘要/发布时间/链接），由 adapter 统一映射。
+    数据源：东方财富全球财经快讯（旧名 stock_info_global_em，1.20.78 为
+    stock_news_global_em），返回 A 股/港股/美股全球财经快讯，字段为中文列名
+    （标题/摘要/发布时间/链接），由 adapter 统一映射。
 
     Raises:
         EmptyResultError: 接口成功但无快讯
         DataSourceUnavailableError: 接口调用失败（网络/解析异常）
     """
-    import akshare as ak
-
     def _fetch_global() -> List[Dict[str, Any]]:
-        df = ak.stock_info_global_em()
+        df = call_akshare("stock_info_global_em")
         if df is None or df.empty:
             return []
         items = []

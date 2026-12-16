@@ -8,7 +8,7 @@ AKShare 复权因子 API — 新浪三接口合并为「逐交易日」累计复
   直接入库会让窗口内无除权的股票整列缺因子（引擎等值合并 + ffill 填
   不出首值），必须先按该股不复权日线的交易日序列展开（merge_asof
   backward，哨兵 1 作为最初基准；停牌日与 daily_quotes 域天然对齐）。
-- 东财 stock_zh_a_hist 在本机 akshare（1.18.60）不支持 hfq-factor，且
+- 东财 stock_zh_a_hist / stock_zh_a_hist_em 不支持 hfq-factor，且
   东财接口在部分网络环境被整体拒绝，故不走东财路。
 """
 import asyncio
@@ -22,6 +22,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -85,15 +86,15 @@ async def fetch_adj_factors(
     （含基准 1.0），不会因过滤丢掉基准行。
     """
     try:
-        import akshare as ak
-
         from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
 
         sina_code = _to_sina_symbol(symbol)
 
         def _fetch(adjust: str):
             wait_rate_limit()
-            df = ak.stock_zh_a_daily(symbol=sina_code, adjust=adjust)
+            # 旧名 stock_zh_a_daily，1.20.78 为 stock_zh_a_hist_sina；
+            # 两个版本都支持 adjust=qfq-factor / hfq-factor
+            df = call_akshare("stock_zh_a_daily", symbol=sina_code, adjust=adjust)
             if df is None:
                 return None
             if df.index.name == "date":

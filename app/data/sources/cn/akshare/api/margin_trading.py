@@ -10,6 +10,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +32,6 @@ async def fetch_margin_trading(
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
@@ -41,13 +40,13 @@ async def fetch_margin_trading(
             for date in _recent_trade_dates(4):
                 if code.startswith("6"):
                     # akshare >= 1.18: 签名为 date=<交易日>，返回全市场当日明细后按代码过滤
-                    df = ak.stock_margin_detail_sse(date=date)
+                    df = call_akshare("stock_margin_detail_sse", date=date)
                     if df is not None and not df.empty:
                         return df[
                             df["标的证券代码"].astype(str).str.zfill(6) == code
                         ]
                 elif code.startswith("0") or code.startswith("3"):
-                    df = ak.stock_margin_detail_szse(date=date)
+                    df = call_akshare("stock_margin_detail_szse", date=date)
                     if df is not None and not df.empty:
                         # 深市明细无日期列，注入查询日期供 adapter 取唯一键
                         df = df.copy()

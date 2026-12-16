@@ -12,6 +12,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +34,14 @@ async def fetch_money_flow_by_symbol(
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_individual_fund_flow(stock=symbol, market="sh" if symbol.startswith("6") else "sz")
+            # 旧名 stock_individual_fund_flow(stock=...)，1.20.78 更名
+            # stock_fund_flow_individual_hist_em(symbol=...)；两者首个位置参数
+            # 都是代码、第二个是市场，位置传参兼容两个版本
+            market = "sh" if symbol.startswith("6") else "sz"
+            return call_akshare("stock_individual_fund_flow", symbol, market)
 
         df = await asyncio.to_thread(_fetch)
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
@@ -56,12 +59,18 @@ async def fetch_money_flow_by_symbol(
         logger.warning(f"AKShare 资金流向返回空: symbol={symbol}")
         raise EmptyResultError("akshare", _DOMAIN, f"symbol={symbol} 无资金流向数据")
 
+    # 逐股资金流接口返回列不含代码（日期/收盘价/各单净额…），adapter 按
+    # symbol / 股票代码 / 代码 取唯一键，这里与 daily_quotes 一致注入 symbol 列
+    df = df.copy()
+    df["symbol"] = str(symbol).zfill(6)
+
     logger.debug(f"AKShare 资金流向: {symbol} {len(df)} 条")
     return df
 
 
 async def fetch_money_flow_rank(trade_date: str) -> pd.DataFrame:
-    """全市场资金流排名（东财 ak.stock_individual_fund_flow_rank）。
+    """全市场资金流排名（东财 stock_individual_fund_flow_rank /
+    stock_fund_flow_individual_rank_em）。
 
     该接口只提供「今日」快照且不含日期列，历史日期不可查：调用方传入
     trade_date，非当日直接抛 NOT_SUPPORTED（本地能力判断、请求未发出，
@@ -82,12 +91,10 @@ async def fetch_money_flow_rank(trade_date: str) -> pd.DataFrame:
         )
 
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_individual_fund_flow_rank(indicator="今日")
+            return call_akshare("stock_individual_fund_flow_rank", indicator="今日")
 
         df = await asyncio.to_thread(_fetch)
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:

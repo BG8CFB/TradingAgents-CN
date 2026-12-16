@@ -17,6 +17,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare, resolve_callable
 
 logger = logging.getLogger(__name__)
 
@@ -134,9 +135,9 @@ async def _fetch_valuation_safe(
 
         def _fetch():
             wait_rate_limit()
-            return ak_module.stock_zh_valuation_baidu(
-                symbol=code, indicator=indicator, period=period,
-            )
+            return resolve_callable(
+                "stock_zh_valuation_baidu", ak_module=ak_module
+            )(symbol=code, indicator=indicator, period=period)
 
         df = await asyncio.to_thread(_fetch)
         if df is None or df.empty:
@@ -167,7 +168,9 @@ async def _fetch_turnover_from_quotes(
 
         def _fetch():
             wait_rate_limit()
-            return ak_module.stock_zh_a_hist(
+            return call_akshare(
+                "stock_zh_a_hist",
+                ak_module=ak_module,
                 symbol=code, period="daily",
                 start_date=start, end_date=end, adjust="",
             )
@@ -176,7 +179,7 @@ async def _fetch_turnover_from_quotes(
         if df is None or df.empty:
             return None
 
-        # stock_zh_a_hist 返回中文字段名
+        # 东财日线接口返回中文字段名
         result = df[["日期", "换手率"]].copy()
         result.columns = ["date", "turnover_rate"]
         return result

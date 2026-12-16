@@ -13,6 +13,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -38,12 +39,10 @@ async def fetch_stock_list() -> pd.DataFrame:
         return _stock_list_cache
 
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_info_a_code_name()
+            return call_akshare("stock_info_a_code_name")
 
         df = await asyncio.to_thread(_fetch)
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
@@ -77,12 +76,10 @@ async def fetch_stock_basic_info(code: str) -> dict:
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_individual_info_em(symbol=code)
+            return call_akshare("stock_individual_info_em", symbol=code)
 
         df = await asyncio.to_thread(_fetch)
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:

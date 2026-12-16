@@ -12,6 +12,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -37,8 +38,6 @@ async def fetch_daily_quotes(
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         period_map = {"daily": "daily", "weekly": "weekly", "monthly": "monthly"}
         ak_period = period_map.get(period, "daily")
 
@@ -46,16 +45,18 @@ async def fetch_daily_quotes(
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
             try:
-                return ak.stock_zh_a_hist(
+                return call_akshare(
+                    "stock_zh_a_hist",
                     symbol=code, period=ak_period,
                     start_date=start_date.replace("-", ""),
                     end_date=end_date.replace("-", ""),
                     adjust=adjust,
                 )
             except Exception as exc:
-                # 东财 stock_zh_a_hist 在部分网络环境被整体拒绝
-                # （RemoteDisconnected）；回退到新浪 stock_zh_a_daily（仅日线，
-                # 列名 date/open/... 与 adapter 的英文字段映射兼容）。
+                # 东财 stock_zh_a_hist / stock_zh_a_hist_em 在部分网络环境被
+                # 整体拒绝（RemoteDisconnected）；回退到新浪历史行情
+                # （旧名 stock_zh_a_daily，1.20.78 为 stock_zh_a_hist_sina；
+                # 仅日线，列名 date/open/... 与 adapter 的英文字段映射兼容）。
                 # 注意 requests.ConnectionError 不是内置 ConnectionError 子类，
                 # 这里按异常名判定网络族错误
                 if period != "daily" or not isinstance(
@@ -66,11 +67,13 @@ async def fetch_daily_quotes(
                     "ReadTimeout",
                     "ChunkedEncodingError",
                     "ProtocolError",
+                    "Push2RateLimitError",
                 ):
                     raise
                 from app.data.sources.cn.akshare.api.adj_factors import _to_sina_symbol
                 wait_rate_limit()
-                sina_df = ak.stock_zh_a_daily(
+                sina_df = call_akshare(
+                    "stock_zh_a_daily",
                     symbol=_to_sina_symbol(code), adjust=adjust,
                     start_date=start_date.replace("-", ""),
                     end_date=end_date.replace("-", ""),

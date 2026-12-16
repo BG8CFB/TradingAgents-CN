@@ -10,6 +10,7 @@ from app.data.sources.base.exceptions import (
     EmptyResultError,
 )
 from app.data.sources.base.mappers import is_empty_result, map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -33,12 +34,12 @@ async def fetch_dragon_tiger(
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_lhb_detail_em(start_date=start_date, end_date=end_date)
+            return call_akshare(
+                "stock_lhb_detail_em", start_date=start_date, end_date=end_date
+            )
 
         df = await asyncio.to_thread(_fetch)
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:

@@ -6,6 +6,7 @@ import logging
 from typing import Dict, List, Optional, Any
 
 from app.data.sources.base.exceptions import DataSourceUnavailableError
+from app.data.sources.cn.akshare.api.compat import call_akshare
 
 logger = logging.getLogger(__name__)
 
@@ -91,12 +92,10 @@ async def _fetch_tencent_batch(codes: List[str]) -> Optional[Dict[str, Dict[str,
 async def _fetch_ak_spot(codes: List[str]) -> Optional[Dict[str, Dict[str, Any]]]:
     """策略 3: AKShare API"""
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_zh_a_spot_em()
+            return call_akshare("stock_zh_a_spot_em")
 
         df = await asyncio.to_thread(_fetch)
         if df is None or df.empty:
@@ -121,14 +120,13 @@ async def _fetch_ak_spot(codes: List[str]) -> Optional[Dict[str, Dict[str, Any]]
 
 
 async def _fetch_sina_spot(codes: List[str]) -> Optional[Dict[str, Dict[str, Any]]]:
-    """策略 4: 新浪全市场快照（stock_zh_a_spot，分页较慢 ~25s，但不受东财封禁影响）"""
+    """策略 4: 新浪全市场快照（旧名 stock_zh_a_spot，1.20.78 为 stock_zh_a_spot_sina；
+    分页较慢 ~25s，但不受东财封禁影响）"""
     try:
-        import akshare as ak
-
         def _fetch():
             from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
             wait_rate_limit()
-            return ak.stock_zh_a_spot()
+            return call_akshare("stock_zh_a_spot")
 
         df = await asyncio.to_thread(_fetch)
         if df is None or df.empty:

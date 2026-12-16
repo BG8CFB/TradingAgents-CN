@@ -14,6 +14,7 @@ from app.data.sources.base.exceptions import (
     DataSourceUnavailableError,
 )
 from app.data.sources.base.mappers import map_network_exception
+from app.data.sources.cn.akshare.api.compat import call_akshare, resolve_interface
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +74,15 @@ def _safe_float(value) -> Optional[float]:
         return None
 
 
+def _first_number(*values) -> Optional[float]:
+    """按顺序返回第一个可解析为数值的非空值（跳过 None / NaN / 空白串）。"""
+    for value in values:
+        parsed = _safe_float(value)
+        if parsed is not None:
+            return parsed
+    return None
+
+
 def _extract_report_period(raw_row: Dict) -> Optional[str]:
     """从多种可能的字段中提取报告期。"""
     for key in ("报告期", "end_date", "ANN_DATE", "report_date"):
@@ -85,9 +95,9 @@ def _extract_report_period(raw_row: Dict) -> Optional[str]:
 def _normalize_report_period(raw) -> Optional[str]:
     """报告期归一为 YYYY-MM-DD。
 
-    THS 按年度摘要返回年份值（2025 / int），东财报表返回
-    "2025-06-30 00:00:00"——前者归一为年报期 YYYY-12-31（否则入库后
-    引擎 YoY 同期匹配断裂），后者截断时间部分。
+    旧版 THS 年度摘要返回年份值（2025 / int），东财报表与新浪摘要返回
+    "2025-06-30 00:00:00" / "20250630"——前者归一为年报期 YYYY-12-31
+    （否则入库后引擎 YoY 同期匹配断裂），后者截断时间部分。
     """
     if not raw:
         return None
@@ -128,35 +138,48 @@ def _build_financial_row(code: str, tables: Dict[str, pd.DataFrame]) -> Dict[str
             break
     announce_date = _normalize_report_period(announce_raw) if announce_raw is not None else None
 
-    # 收入 / 利润 — 优先从 abstract（摘要）提取，再从 income（利润表）提取
-    revenue = _safe_float(
-        a.get("营业收入") or a.get("revenue")
-        or i.get("营业收入") or i.get("revenue") or i.get("total_revenue")
+    # 收入 / 利润 — 优先从 abstract（摘要）提取，再从 income（利润表）提取；
+    # 东财 *_by_report_em 报表使用英文列名（TOTAL_OPERATE_INCOME / NETPROFIT 等）
+    revenue = _first_number(
+        a.get("营业收入"), a.get("revenue"),
+        i.get("营业收入"), i.get("revenue"), i.get("total_revenue"),
+        i.get("TOTAL_OPERATE_INCOME"), i.get("OPERATE_INCOME"),
     )
-    net_profit = _safe_float(
-        a.get("净利润") or a.get("net_profit")
-        or i.get("净利润") or i.get("net_profit") or i.get("n_income_attr_p")
+    net_profit = _first_number(
+        a.get("净利润"), a.get("net_profit"),
+        i.get("净利润"), i.get("net_profit"), i.get("n_income_attr_p"),
+        i.get("NETPROFIT"), i.get("PARENT_NETPROFIT"),
     )
-    total_assets = _safe_float(b.get("总资产") or b.get("total_assets"))
-    total_equity = _safe_float(
-        b.get("所有者权益合计") or b.get("total_equity")
-        or b.get("total_hldr_eqy_exc_min_int")
+    total_assets = _first_number(
+        b.get("总资产"), b.get("total_assets"), b.get("TOTAL_ASSETS")
     )
-    total_liab = _safe_float(b.get("总负债") or b.get("total_liab"))
+    total_equity = _first_number(
+        b.get("所有者权益合计"), b.get("total_equity"),
+        b.get("total_hldr_eqy_exc_min_int"),
+        b.get("TOTAL_EQUITY"), b.get("TOTAL_PARENT_EQUITY"),
+    )
+    total_liab = _first_number(
+        b.get("总负债"), b.get("total_liab"), b.get("TOTAL_LIABILITIES")
+    )
     # 资产负债率 %：东财资产负债表无直接比率列，由总负债/总资产推导
     debt_ratio = None
     if total_liab is not None and total_assets:
         debt_ratio = round(total_liab / total_assets * 100.0, 4)
-    roe = _safe_float(a.get("净资产收益率") or a.get("roe"))
-    gross_margin = _safe_float(a.get("毛利率") or a.get("grossprofit_margin") or a.get("gross_margin"))
-    net_margin = _safe_float(a.get("净利率") or a.get("netprofit_margin") or a.get("net_margin"))
-    eps = _safe_float(a.get("每股收益") or a.get("基本每股收益") or a.get("eps"))
-    bps = _safe_float(a.get("每股净资产") or a.get("bps"))
-    operating_cashflow = _safe_float(
-        c.get("经营活动产生的现金流量净额") or c.get("n_cashflow_act")
+    roe = _first_number(a.get("净资产收益率"), a.get("roe"))
+    gross_margin = _first_number(
+        a.get("毛利率"), a.get("grossprofit_margin"), a.get("gross_margin")
     )
-    revenue_ttm = _safe_float(a.get("营业收入TTM") or a.get("revenue_ttm"))
-    net_profit_ttm = _safe_float(a.get("净利润TTM") or a.get("net_profit_ttm"))
+    net_margin = _first_number(
+        a.get("净利率"), a.get("netprofit_margin"), a.get("net_margin")
+    )
+    eps = _first_number(a.get("每股收益"), a.get("基本每股收益"), a.get("eps"))
+    bps = _first_number(a.get("每股净资产"), a.get("bps"))
+    operating_cashflow = _first_number(
+        c.get("经营活动产生的现金流量净额"), c.get("n_cashflow_act"),
+        c.get("NETCASH_OPERATE"), a.get("经营活动产生的现金流量净额"),
+    )
+    revenue_ttm = _first_number(a.get("营业收入TTM"), a.get("revenue_ttm"))
+    net_profit_ttm = _first_number(a.get("净利润TTM"), a.get("net_profit_ttm"))
 
     return {
         "symbol": code,
@@ -184,6 +207,93 @@ def _build_financial_row(code: str, tables: Dict[str, pd.DataFrame]) -> Dict[str
     }
 
 
+_SINA_ABSTRACT_COMMON_SECTION = "常用指标"
+_SINA_ABSTRACT_METRIC_MAP = {
+    "营业总收入": "营业收入",
+    "归母净利润": "归母净利润",
+    "净利润": "净利润",
+    "股东权益合计(净资产)": "股东权益合计",
+    "经营现金流量净额": "经营活动产生的现金流量净额",
+    "基本每股收益": "每股收益",
+    "每股净资产": "每股净资产",
+    "净资产收益率(ROE)": "净资产收益率",
+    "毛利率": "毛利率",
+    "销售净利率": "净利率",
+    "资产负债率": "资产负债率",
+}
+
+
+def _to_em_symbol(symbol: str) -> str:
+    """标准代码 → 东财财务接口要求的带市场前缀大写格式（SH600519 / SZ000001 / BJ430001）。"""
+    s = str(symbol).strip().upper()
+    if s.startswith(("SH", "SZ", "BJ")):
+        return s
+    code = s.zfill(6)
+    if code.startswith(("60", "68", "90")):
+        return f"SH{code}"
+    if code.startswith(("0", "3", "20")):
+        return f"SZ{code}"
+    if code.startswith(("4", "8", "92")):
+        return f"BJ{code}"
+    return f"SH{code}"
+
+
+def _normalize_sina_financial_abstract(df: pd.DataFrame) -> pd.DataFrame:
+    """新浪关键指标宽表 → 行式财务摘要（报告期倒序，每期一行）。
+
+    stock_financial_abstract 返回 (选项, 指标) + 报告期列（如 20260930），
+    取「常用指标」分节转置为 _build_financial_row 读取的列名；NaN 字段不写入，
+    让上层回落到东财报表。
+    """
+    if df is None or df.empty:
+        return pd.DataFrame()
+    if "指标" not in df.columns:
+        raise ValueError("新浪财务摘要缺少「指标」列")
+
+    metrics = df
+    if "选项" in df.columns:
+        common = df[df["选项"] == _SINA_ABSTRACT_COMMON_SECTION]
+        if not common.empty:
+            metrics = common
+    metrics = metrics.drop_duplicates(subset=["指标"], keep="first")
+
+    date_cols = []
+    for col in df.columns:
+        if col in ("选项", "指标"):
+            continue
+        raw = str(col).replace("-", "")
+        if len(raw) == 8 and raw.isdigit():
+            date_cols.append((col, f"{raw[:4]}-{raw[4:6]}-{raw[6:]}"))
+
+    rows = []
+    for col, period in sorted(date_cols, key=lambda item: item[1], reverse=True):
+        row: Dict[str, Any] = {"报告期": period}
+        for _, metric_row in metrics.iterrows():
+            out_col = _SINA_ABSTRACT_METRIC_MAP.get(str(metric_row["指标"]).strip())
+            if out_col is None:
+                continue
+            value = metric_row[col]
+            if pd.isna(value):
+                continue
+            row[out_col] = value
+        if len(row) > 1:
+            rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def _fetch_financial_abstract(code: str) -> pd.DataFrame:
+    """获取单股财务摘要并统一为行式结构。
+
+    旧版 akshare 提供同花顺年度摘要 stock_financial_abstract_ths（行式，按
+    年度）；1.20.41 起该接口被移除，回退新浪关键指标 stock_financial_abstract
+    （宽表，按报告期），经 _normalize_sina_financial_abstract 转置为行式。
+    """
+    name, fn = resolve_interface("stock_financial_abstract_ths")
+    if name == "stock_financial_abstract_ths":
+        return fn(symbol=code, indicator="按年度")
+    return _normalize_sina_financial_abstract(fn(symbol=code))
+
+
 async def fetch_financial_data(
     code: str,
     start_date: str = None,
@@ -201,17 +311,16 @@ async def fetch_financial_data(
         DataSourceUnavailableError: 其他未知异常
     """
     try:
-        import akshare as ak
-
         tables: Dict[str, Optional[pd.DataFrame]] = {}
 
         from app.data.sources.cn.akshare.api.anti_scraping import wait_rate_limit
 
+        em_symbol = _to_em_symbol(code)
         fetch_tasks = [
-            ("abstract", lambda: (wait_rate_limit(), ak.stock_financial_abstract_ths(symbol=code, indicator="按年度"))[1]),
-            ("balance", lambda: (wait_rate_limit(), ak.stock_balance_sheet_by_report_em(symbol=code))[1]),
-            ("income", lambda: (wait_rate_limit(), ak.stock_profit_sheet_by_report_em(symbol=code))[1]),
-            ("cashflow", lambda: (wait_rate_limit(), ak.stock_cash_flow_sheet_by_report_em(symbol=code))[1]),
+            ("abstract", lambda: (wait_rate_limit(), _fetch_financial_abstract(code))[1]),
+            ("balance", lambda: (wait_rate_limit(), call_akshare("stock_balance_sheet_by_report_em", symbol=em_symbol))[1]),
+            ("income", lambda: (wait_rate_limit(), call_akshare("stock_profit_sheet_by_report_em", symbol=em_symbol))[1]),
+            ("cashflow", lambda: (wait_rate_limit(), call_akshare("stock_cash_flow_sheet_by_report_em", symbol=em_symbol))[1]),
         ]
 
         table_errors: list = []
@@ -234,7 +343,7 @@ async def fetch_financial_data(
                 # 单个子表数据格式异常（AKShare 返回结构变化或缺字段）：跳过该表，不影响其他表
                 # TypeError 也按子表级异常处理：东财系报表接口（*_by_report_em）
                 # 在页面结构变化/网络被拒时 akshare 内部抛 'NoneType' object is
-                # not subscriptable；单表降级跳过，不影响 THS 摘要等其他子表
+                # not subscriptable；单表降级跳过，不影响财务摘要等其他子表
                 logger.warning(f"AKShare获取财务数据 {name} 格式异常: {e}")
                 table_errors.append((name, e))
                 continue
@@ -289,7 +398,7 @@ def _filter_df_by_report_period(
         if v is None:
             return ""
         s = str(v).replace("-", "")
-        # THS 摘要（stock_financial_abstract_ths 按年度）的报告期列是年份 int
+        # 旧版 THS 摘要（stock_financial_abstract_ths 按年度）的报告期列是年份 int
         # （1989、1990…），直接字符串比较会被任何日期范围过滤光；按年报期
         # Y1231 归一
         if len(s) == 4 and s.isdigit():
@@ -337,13 +446,11 @@ async def fetch_financial_data_by_period(period: str) -> pd.DataFrame:
         wait_rate_limit()
         return fetch_fn()
 
-    import akshare as ak
-
     try:
         yjbb = await asyncio.to_thread(
-            _fetch_em, lambda: ak.stock_yjbb_em(date=date_str))
+            _fetch_em, lambda: call_akshare("stock_yjbb_em", date=date_str))
         zcfz = await asyncio.to_thread(
-            _fetch_em, lambda: ak.stock_zcfz_em(date=date_str))
+            _fetch_em, lambda: call_akshare("stock_zcfz_em", date=date_str))
     except (asyncio.TimeoutError, ConnectionError, TimeoutError) as exc:
         raise map_network_exception(exc, "akshare", _DOMAIN)
     except (KeyError, IndexError, AttributeError, ValueError) as exc:
