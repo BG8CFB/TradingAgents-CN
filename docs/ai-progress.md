@@ -48,7 +48,8 @@
 | 方向二 | 前端 bug #10 | 任务概览按基准日取价并显示价格日期 | 指挥官 | `routers/analysis.py`、`TaskDetailSidebar.vue`、`api/analysis.ts` | type-check/lint 通过 | DONE | 8f25afd9 |
 | 方向二 | 前端 bug #2 | 报告批量导出真实下载 | 指挥官 | `Reports/index.vue` | type-check/lint 通过 | DONE | 021f16f7 |
 | 方向四/五 | 知识库时间语义修正 | naive 时间按北京时间、as_of 北京时间日终 | 指挥官 | `app/data/knowledge/util.py`、测试 | 25 passed | DONE | c562674f |
-| 方向三 | 提示词清洗 + 输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 291 passed（agent 报告）；指挥官复核中 | WIP | - |
+| 方向三 | 提示词清洗 + 输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 136 passed + 1 skipped（复核），ruff/前端通过 | DONE | 20f71f0c |
+| 方向五 | 知识库条目 + 学习闭环后端 | 知识条目模型/治理/as_of 检索注入、复盘记录、改进动作、效果评估、API | impl-knowledge-loop | models/knowledge_entry|review、data/knowledge/entries、services、routers、测试 | 新增与回归测试通过 | WIP | - |
 | 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | tests/engine/workflow 全通过含 golden | WIP | - |
 | 方向二 | 前端 bug #3 | 失败任务重试接口 + 前端调用 | 指挥官 | `retry.py`、`routers/analysis.py`、`TaskCenter.vue`、`api/analysis.ts` | 1 passed + tests/lint 11 passed | DONE | 3e364bc4 |
 | 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
