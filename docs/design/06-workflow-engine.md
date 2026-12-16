@@ -87,9 +87,9 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
 | template_inputs 契约保留 | `store._preserve_template_inputs`、`seeder._first_time_migrate_agents`、`loader.check_required_inputs` | 已落地（e5fc5ac6） |
-| NodeType 注册表 / 节点物化去硬编码 | `workflow/node_types.py`、`executor.py` | TODO |
-| batch 成员 inputs / DAG 拓扑 | `compiler.py`、`plan.py`、`executor.py`、`validator.py` | TODO |
-| 分析师进辩论组 / 摘要槽位泛化 / 终端可选 | `validator.py`、`summary_agent.py` | TODO |
-| 版本历史 / 回滚 / 克隆 / 启停 | `store.py`、`routers/workflows.py`、前端 | TODO |
-| 试运行 / 运行记录 | `routers/workflows.py`、`services/`、前端 | TODO |
-| 新增工作流文档与示例测试 | `docs/how-to-add-workflow.md`、`tests/engine/workflow/test_new_workflow_by_spec_only.py` | TODO |
+| NodeType 注册表 / 节点物化去硬编码 | `workflow/node_types.py`（NodeTypeSpec L44、register_node_type L106）、`spec.py:27,42`、`submission.py:90`、`executor.py:75,121`、`app/engine/agents/generic_node.py` | 已落地（cae2f8d5） |
+| batch 成员 inputs / DAG 拓扑 | `plan.py:49,58,71`、`compiler.py:129,296,310`、`executor.py:335`、`validator.py:127`、`inputs.py:152` | 已落地（cae2f8d5） |
+| 分析师进辩论组 / 摘要槽位泛化 / 终端可选 | `validator.py:301,323`、`compiler.py:168`、`executor.py:461,584`、`debaters/generic.py`、`summary_agent.py:113,164,173`、`spec.py:244,274`、`plan.py:154` | 已落地（cae2f8d5） |
+| 版本历史 / 回滚 / 克隆 / 启停 | `store.py`、`routers/workflows.py`、`frontend/src/api/workflows.ts` | 实现中（impl-workflow-mgmt） |
+| 试运行 / 运行记录 | `routers/workflows.py`、`app/services/workflow_run_service.py`、前端 | 实现中（impl-workflow-mgmt） |
+| 新增工作流文档与示例测试 | `docs/how-to-add-workflow.md`、`tests/engine/workflow/test_new_workflow_by_spec_only.py`（16 用例） | 已落地（cae2f8d5） |

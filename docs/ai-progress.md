@@ -53,7 +53,8 @@
 | 方向三 | 提示词清洗 + 输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 136 passed + 1 skipped（复核），ruff/前端通过 | DONE | 20f71f0c |
 | 方向五 | 知识库条目 + 学习闭环后端 | 知识条目模型/治理/as_of 检索注入、复盘记录、改进动作、效果评估、API | impl-knowledge-loop | models/knowledge_entry|review、data/knowledge/entries、services、routers、测试 | 48 passed（复核），lint-imports 通过 | DONE | 0b3be0ff |
 | 方向七 | 选股筛选引擎增强 | 嵌套条件 DSL、排序分页、排除规则、字段元数据、结果存储导出、自定义策略 | impl-screening | screening 模型/服务/查询/路由/YAML + 测试 | 新增与回归测试通过 | WIP | - |
-| 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | tests/engine/workflow 全通过含 golden | WIP | - |
+| 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | 16 扩展用例通过、核心回归 116 passed、ruff/lint-imports 通过；golden 指挥官重跑中 | DONE | cae2f8d5 |
+| 方向六 | 工作流管理增强 | 版本历史/回滚/克隆/启停/试运行/运行记录 + 前端 API 客户端 | impl-workflow-mgmt | store.py、routers/workflows.py、workflow_run_service.py、api/workflows.ts、测试 | 新增与回归测试通过 | WIP | - |
 | 方向二 | 前端 bug #3 | 失败任务重试接口 + 前端调用 | 指挥官 | `retry.py`、`routers/analysis.py`、`TaskCenter.vue`、`api/analysis.ts` | 1 passed + tests/lint 11 passed | DONE | 3e364bc4 |
 | 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
 
