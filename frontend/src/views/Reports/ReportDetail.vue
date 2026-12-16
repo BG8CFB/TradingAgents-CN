@@ -295,6 +295,23 @@
               </li>
             </ul>
           </div>
+          <el-alert
+            v-if="report.prefetch_status && (report.prefetch_status.status !== 'completed' || (report.prefetch_status.degraded_domains || []).length)"
+            :type="report.prefetch_status.status === 'failed' ? 'error' : 'warning'"
+            :closable="false"
+            show-icon
+            style="margin-top: 12px;"
+            :title="prefetchAlertTitle"
+          >
+            <template #default>
+              <div>
+                <span v-if="report.prefetch_status.error">错误：{{ report.prefetch_status.error }}</span>
+                <span v-if="(report.prefetch_status.degraded_domains || []).length">
+                  降级数据域：{{ (report.prefetch_status.degraded_domains || []).join('、') }}（分析使用库内已有数据或缺失）
+                </span>
+              </div>
+            </template>
+          </el-alert>
           <div v-if="reportReferences.length" style="margin-top: 12px;">
             <strong>参考来源：</strong>
             <ul>
@@ -418,6 +435,14 @@ interface ReportData {
   recommendation?: string
   summary?: string
   structured_summary?: any
+  prefetch_status?: {
+    enabled?: boolean
+    status?: string
+    error?: string | null
+    checked_at?: string
+    domains?: Record<string, { status?: string; record_count?: number; error?: string | null }>
+    degraded_domains?: string[]
+  } | null
   reports?: Record<string, any>
   risk_level?: string
   confidence_score?: number | string
@@ -522,6 +547,15 @@ const reportFreshnessEntries = computed(() => {
     value: formatFreshnessValue(value),
   }))
 })
+const prefetchAlertTitle = computed(() => {
+  const st = report.value?.prefetch_status
+  if (!st) return ''
+  if (st.status === 'failed') return '分析前数据刷新失败'
+  if (st.status === 'skipped') return '分析前未执行数据刷新（使用库内现有数据）'
+  const n = (st.degraded_domains || []).length
+  return n ? `分析前数据刷新有 ${n} 个数据域降级` : '分析前数据刷新状态提示'
+})
+
 const reportDataSources = computed<DataSourceItem[]>(() => {
   const raw = structuredSummary.value?.data_sources
   if (!Array.isArray(raw)) return []
