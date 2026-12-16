@@ -36,7 +36,7 @@ docker compose -f docker-compose.dev.yml up -d mongodb redis
 
 echo "[预检] 等待容器健康检查..."
 for i in $(seq 1 30); do
-    unhealthy=$(docker ps --filter "name=tradingagents-mongodb" --filter "name=tradingagents-redis" \
+    unhealthy=$(docker ps --filter "name=tradingagents-dev-mongodb" --filter "name=tradingagents-dev-redis" \
         --filter "health=healthy" --format '{{.Names}}' | wc -l)
     [[ "$unhealthy" -eq 2 ]] && break
     sleep 2

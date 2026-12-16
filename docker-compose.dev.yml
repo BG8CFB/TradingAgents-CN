@@ -1,32 +1,31 @@
-# TradingAgents-CN 开发环境 Docker Compose
+# TradingAgents-CN 开发环境
 # 后端：挂载 ./app + uvicorn --reload，修改 Python 文件自动重载
 # 前端：挂载 ./frontend + Vite dev server，修改前端代码 HMR 即时更新
+# 运行状态（数据库、缓存、日志、运行配置）全部放在开发专用 Docker 卷中，
+# 不写生产 data/，也不在仓库根目录生成 runtime/。
 #
 # 使用方法：
-#   docker compose -f docker-compose.dev.yml up --build -d   # 首次/改依赖后
-#   docker compose -f docker-compose.dev.yml up -d           # 日常启动
-#   docker compose -f docker-compose.dev.yml up -d mongodb redis  # 仅基础设施（测试用）
+#   docker compose -f docker-compose.dev.yml up --build -d
+#   docker compose -f docker-compose.dev.yml up -d mongodb redis   # 仅基础设施（测试用）
 #
 # 访问地址：
 #   前端（Vite HMR）：http://localhost:3000
 #   后端 API：http://localhost:8000/docs
 
+name: tradingagents-dev
+
 services:
   mongodb:
     image: docker.m.daocloud.io/library/mongo:7.0
-    container_name: tradingagents-mongodb
+    container_name: tradingagents-dev-mongodb
     restart: unless-stopped
     volumes:
-      - tradingagents_mongodb_data:/data/db
+      - dev_mongodb:/data/db
     environment:
       MONGO_INITDB_ROOT_USERNAME: ${MONGO_ROOT_USERNAME:-admin}
       MONGO_INITDB_ROOT_PASSWORD: ${MONGODB_PASSWORD:-tradingagents123}
       MONGO_INITDB_DATABASE: tradingagents
       TZ: "Asia/Shanghai"
-    # WiredTiger 缓存默认取宿主内存 50%（本机 3.39GB）。2026-11-01 实测库内
-    # dataSize 212MB + 索引 43MB，压到 512MB 已留足余量（工作集远小于此）：
-    # 容器内存上限可预测，代价是重查询多读磁盘（SSD 下可接受）。
-    # 全市场数据接入后（预计 GB 级）需回调至 1.0。
     command: ["mongod", "--wiredTigerCacheSizeGB", "0.5"]
     ports:
       - "127.0.0.1:27017:27017"
@@ -45,14 +44,13 @@ services:
 
   redis:
     image: docker.m.daocloud.io/library/redis:7-alpine
-    container_name: tradingagents-redis
+    container_name: tradingagents-dev-redis
     restart: unless-stopped
     volumes:
-      - tradingagents_redis_data:/data
+      - dev_redis:/data
     environment:
       TZ: "Asia/Shanghai"
       REDISCLI_AUTH: ${REDIS_PASSWORD:-tradingagents123}
-    # maxmemory 256MB + LRU：缓存场景无需更大；防无上限增长
     command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-tradingagents123} --maxmemory 256mb --maxmemory-policy allkeys-lru
     ports:
       - "127.0.0.1:6379:6379"
@@ -69,22 +67,18 @@ services:
     build:
       context: .
       dockerfile: docker/Dockerfile.backend
-    container_name: tradingagents-backend
+    container_name: tradingagents-dev-backend
     restart: unless-stopped
     ports:
       - "8000:8000"
     volumes:
-      # 源码热重载
+      # 仅源码热重载；运行产物与运行配置放开发专用卷
       - ./app:/app/app
-      # 运行时产物持久化
-      - ./runtime:/app/runtime
-      # 用户配置持久化
-      - ./config:/app/config
-      # 依赖声明变更后需重新构建镜像
-      - ./pyproject.toml:/app/pyproject.toml:ro
-      - ./README.md:/app/README.md:ro
+      - dev_runtime:/app/runtime
+      - dev_config:/app/config
     env_file:
-      - .env
+      - path: ./.env
+        required: false
     environment:
       TZ: "Asia/Shanghai"
       TRADINGAGENTS_LOG_LEVEL: "DEBUG"
@@ -132,23 +126,22 @@ services:
 
   frontend:
     image: docker.m.daocloud.io/library/node:22-alpine
-    container_name: tradingagents-frontend
+    container_name: tradingagents-dev-frontend
     restart: unless-stopped
     working_dir: /app/frontend
     ports:
       - "3000:3000"
     volumes:
-      # 源码 HMR 热更新
+      # 前端源码 HMR
       - ./frontend:/app/frontend
-      # 使用匿名卷保护 node_modules，防止宿主机覆盖
-      - frontend_node_modules:/app/frontend/node_modules
+      # 容器内依赖卷，防止宿主机覆盖
+      - dev_node_modules:/app/frontend/node_modules
     environment:
       TZ: "Asia/Shanghai"
-      # Docker 内 Vite 代理目标（使用 Docker 服务名）
       API_PROXY_TARGET: "http://backend:8000"
       CHOKIDAR_USEPOLLING: "true"
-    # Vite dev server + HMR；node_modules 缺失（首启/卷被清）时自动安装。
-    # 修改 package.json 后需执行：docker compose -f docker-compose.dev.yml exec frontend npm install
+    # Vite dev server + HMR；node_modules 缺失时自动安装。
+    # 修改 package.json 后执行：docker compose -f docker-compose.dev.yml exec frontend npm install
     command: ["sh", "-c", "npm config set registry https://registry.npmmirror.com && ([ -d node_modules ] && echo 'node_modules exists, skip install' || npm install) && npx vite --host 0.0.0.0 --port 3000"]
     depends_on:
       - backend
@@ -156,11 +149,16 @@ services:
       - tradingagents-network
 
 volumes:
-  tradingagents_mongodb_data:
-    driver: local
-  tradingagents_redis_data:
-    driver: local
-  frontend_node_modules:
+  dev_mongodb:
+    name: tradingagents-dev-mongodb-data
+  dev_redis:
+    name: tradingagents-dev-redis-data
+  dev_runtime:
+    name: tradingagents-dev-runtime
+  dev_config:
+    name: tradingagents-dev-config
+  dev_node_modules:
+    name: tradingagents-dev-node-modules
 
 networks:
   tradingagents-network:

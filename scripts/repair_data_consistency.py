@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 
 # mongodump 所在容器（凭据保存在容器环境变量 MONGO_INITDB_ROOT_USERNAME /
 # MONGO_INITDB_ROOT_PASSWORD 中，只在使用处由容器内 shell 展开，不进入日志）
-MONGODB_CONTAINER = "tradingagents-mongodb"
+MONGODB_CONTAINER = "tradingagents-dev-mongodb"
 BACKUP_TIMEOUT_SECONDS = 3600
 
 CATEGORIES = ("adj-factors", "daily-quotes", "news", "factor-scores")

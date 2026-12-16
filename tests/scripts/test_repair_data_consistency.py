@@ -533,7 +533,7 @@ def test_check_mongodump_available_on_real_container():
     module = _load_repair_module()
     if shutil.which("docker") is None:
         pytest.skip("本机无 docker CLI")
-    ok, reason = module.check_mongodump_available("tradingagents-mongodb")
+    ok, reason = module.check_mongodump_available("tradingagents-dev-mongodb")
     assert ok is True, f"运行中的容器内应有 mongodump: {reason}"
 
 

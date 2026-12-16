@@ -120,40 +120,31 @@
 
 ## 快速部署
 
-仓库只保留 3 个 Compose 文件，按场景选择：
+仓库根目录提供 3 个 Compose 文件，按场景选择：
 
-| 场景 | 文件 | 使用位置 |
-|------|------|----------|
-| 开发（前后端热更新） | `docker-compose.dev.yml` | 仓库根目录 |
-| 生产 · 预构建镜像拉取 | `deploy/docker-compose.hub.yml` | `deploy/` |
-| 生产 · 本地源码构建 | `deploy/docker-compose.yml` | `deploy/` |
+| 场景 | 文件 | 说明 |
+|------|------|------|
+| 生产 · 预构建镜像拉取 | `docker-compose.yml` | 默认生产入口，只需 `data/` + 本文件即可迁移 |
+| 生产 · 本地源码构建 | `docker-compose.build.yml` | 需要完整源码与 `docker/` 目录 |
+| 开发 · 前后端热更新 | `docker-compose.dev.yml` | 仅映射 `app/`、`frontend/` 源码 |
 
-生产数据全部落盘在 `deploy/data/`（MongoDB、Redis、runtime、config），**停止服务后完整复制 `deploy/` 目录**即可在新机器还原原状态。详细迁移、备份、升级说明见 [deploy/README.md](./deploy/README.md)。
+生产数据全部在根目录 `data/` 下（含 `.env`、MongoDB、Redis、runtime、config），**停止服务后复制 `data/` 文件夹 + `docker-compose.yml` 即可在新机器还原**。完整说明见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 生产部署（预构建镜像，推荐）
 
-无需完整代码仓库，只需要 `deploy/` 目录和目标机器能拉取镜像。
-
-#### 1. 进入部署目录
+#### 1. 准备生产配置
 
 ```bash
-cd deploy
+mkdir -p data
+cp .env.example data/.env
+vi data/.env
 ```
 
-#### 2.（可选）创建 .env
-
-`deploy/docker-compose.hub.yml` 内置了所有默认值，不创建 `.env` 也能启动。如需自定义密码、Token 或端口：
-
-```bash
-cp .env.example .env
-vi .env
-```
-
-最常用的自定义项：
+常用自定义项：
 
 ```env
-# 对外端口（默认 8080）
-NGINX_PORT=8080
+# 对外端口（默认 8080，映射到前端容器 80）
+WEB_PORT=8080
 
 # 镜像版本（默认 latest，可固定到指定 tag）
 TA_VERSION=latest
@@ -167,7 +158,6 @@ INITIAL_ADMIN_USERNAME=admin
 INITIAL_ADMIN_PASSWORD=change-me-immediately
 
 # 安全密钥（留空则首次启动自动生成并持久化到数据库）
-# 生产环境建议显式设置，生成方式：python -c "import secrets; print(secrets.token_urlsafe(32))"
 JWT_SECRET=
 CSRF_SECRET=
 
@@ -175,23 +165,15 @@ CSRF_SECRET=
 TUSHARE_TOKEN=
 ```
 
-> **配置加载优先级（高 → 低）**：
-> 1. `deploy/.env`（用户显式配置）
-> 2. `deploy/docker-compose*.yml` 的 `${VAR:-default}` 内联默认值
-> 3. 应用代码默认值
->
-> LLM API Key（DeepSeek、通义千问等）请在系统启动后通过 Web UI 的"配置中心"配置，无需写入 `.env`。
-> AkShare 和 BaoStock 数据源默认启用，无需密钥。
-
-#### 3. 启动服务
+#### 2. 启动服务
 
 ```bash
-docker compose -f docker-compose.hub.yml up -d
+docker compose --env-file data/.env up -d
 ```
 
-Docker 自动拉取预构建镜像（后端 + 前端 + MongoDB + Redis + Nginx），无需编译。
+Docker 自动拉取后端、前端、MongoDB、Redis 四个镜像，无需编译。前端镜像内置 Nginx 提供静态页面并代理 `/api`，只暴露前端端口；无需额外 Nginx 容器。
 
-#### 4. 访问系统
+#### 3. 访问系统
 
 - **地址**: http://localhost:8080
 - **默认管理员**: `admin` / `admin123`（首次登录后请修改密码）
@@ -200,54 +182,47 @@ Docker 自动拉取预构建镜像（后端 + 前端 + MongoDB + Redis + Nginx�
 
 ```bash
 # 查看服务状态
-docker compose -f docker-compose.hub.yml ps
+docker compose --env-file data/.env ps
 
 # 查看后端日志
-docker compose -f docker-compose.hub.yml logs -f backend
+docker compose --env-file data/.env logs -f backend
 
 # 停止服务（保留 data/ 数据）
-docker compose -f docker-compose.hub.yml down
+docker compose --env-file data/.env down
 
 # 更新到最新版本
-docker compose -f docker-compose.hub.yml pull && docker compose -f docker-compose.hub.yml up -d
-```
-
-#### 自定义端口
-
-默认 `8080`，可在 `.env` 中修改 `NGINX_PORT`，或临时覆盖：
-
-```bash
-NGINX_PORT=9090 docker compose -f docker-compose.hub.yml up -d
+docker compose --env-file data/.env pull && docker compose --env-file data/.env up -d
 ```
 
 #### 数据目录与迁移
 
 ```text
-deploy/data/
+data/
+├── .env        # 生产环境配置
 ├── mongodb/    # MongoDB 数据
 ├── redis/      # Redis 数据
 ├── runtime/    # 后端运行时产物（日志、缓存、结果）
-└── config/     # 用户配置（MCP、模型/系统配置、技能等）
+└── config/     # 运行配置（MCP、模型/系统配置、技能等）
 ```
 
-- **复制迁移**：先 `docker compose -f docker-compose.hub.yml down` 停服务，再把整个 `deploy/` 目录（包含 `.env` 和 `data/`）复制到新机器，在目标机器 `cd deploy && docker compose -f docker-compose.hub.yml up -d`。目标机需能拉取镜像，离线环境提前 `docker save` / `docker load`。
-- **备份**：停止服务后复制 `deploy/data/` 或整个 `deploy/`，不要在运行中直接复制 MongoDB 数据文件。
+- **复制迁移**：先 `docker compose --env-file data/.env down` 停服务，再把 `data/` 文件夹和 `docker-compose.yml` 复制到新机器；在新机器执行 `docker compose --env-file data/.env up -d`。目标机需能拉取镜像，离线环境提前 `docker save` / `docker load`。
+- **备份**：停止服务后复制 `data/`，不要在运行中直接复制 MongoDB 数据文件。
 - **升级**：重新构建或 `pull` 镜像后 `up -d`，不会清空 `data/`；首次启动镜像会自动补齐空的 `data/config` 静态配置并刷新内置 seeds。
+- **旧版迁移**：旧部署的命名卷与根目录 `runtime/`、`config/` 数据迁移步骤见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 生产部署（本地源码构建）
 
-需要完整仓库源码构建镜像，数据目录同样是 `deploy/data/`：
+需要完整仓库源码与 `docker/` 目录，数据目录同样是根目录 `data/`：
 
 ```bash
-cd deploy
-docker compose up -d --build
+docker compose -f docker-compose.build.yml --env-file data/.env up -d --build
 ```
 
 修改依赖/Dockerfile/前端后重新执行 `--build`。与预构建方式共用同一项目名与数据目录，切换前先停掉另一种启动方式。
 
 > **注意**: 分析股票前，请先完成数据同步（系统内"数据管理"页面），否则可能导致分析结果异常。
 >
-> 完整部署、旧命名卷迁移、备份与故障排查见 [deploy/README.md](./deploy/README.md)。
+> 完整部署、旧命名卷迁移、备份与故障排查见 [docs/deployment.md](./docs/deployment.md)。
 
 ### 本地开发（前后端热更新）
 
@@ -262,7 +237,7 @@ docker compose up -d --build
 #### 启动开发环境
 
 ```bash
-# 1. 按需准备根目录配置
+# 1. 按需准备开发环境配置
 cp .env.example .env
 
 # 2. 启动全部开发服务（后端热重载 + 前端 HMR + MongoDB + Redis）
@@ -274,9 +249,10 @@ docker compose -f docker-compose.dev.yml up -d mongodb redis
 
 - 修改后端 `app/` 下 Python 文件：uvicorn 自动重载，无需重建镜像。
 - 修改前端 `frontend/` 源码：Vite HMR 即时更新。
-- 修改 `pyproject.toml` 依赖：执行 `docker compose -f docker-compose.dev.yml up --build -d backend`。
+- 修改 `config/` 默认配置或种子、`pyproject.toml` 依赖：执行 `docker compose -f docker-compose.dev.yml up --build -d backend`。
 - 修改 `frontend/package.json` 依赖：执行 `docker compose -f docker-compose.dev.yml exec frontend npm install`。
-- 停止：`docker compose -f docker-compose.dev.yml down`。
+- 开发运行产物与配置都在开发专用 Docker 卷中，不在仓库根目录生成 `runtime/`，也不写入生产 `data/`；查看日志用 `docker compose -f docker-compose.dev.yml logs -f backend`。
+- 停止：`docker compose -f docker-compose.dev.yml down`；彻底清理开发数据卷用 `down -v`（不影响生产 `data/`）。
 
 #### 访问地址
 
@@ -322,16 +298,17 @@ TradingAgents-CN/
 │       ├── stores/             # Pinia 状态管理
 │       ├── router/             # 路由配置
 │       └── api/                # API 请求封装
-├── config/                     # 运行时配置
-│   ├── agents/                 # 智能体 YAML 配置
-│   ├── defaults/               # 默认配置
+├── config/                     # 内置默认配置与种子（镜像构建用）
+│   ├── logging*.toml           # 日志配置
+│   ├── pricing.json            # 模型计价
+│   ├── screening/              # 筛选策略
+│   ├── seeds/                  # 内置智能体/工作流种子
 │   └── skills/                 # 技能定义
 ├── tests/                      # 测试套件
-├── deploy/                     # 生产部署目录（两个生产 compose + nginx + data/）
 ├── docker/                     # Docker 构建文件（Dockerfile、entrypoint、前端 Nginx）
-├── docs/                       # 文档
+├── docs/                       # 文档（含部署指南）
 ├── scripts/                    # 辅助脚本
-└── runtime/                    # 运行时产物（日志、缓存、结果）
+└── data/                       # 生产持久化数据（git 忽略）
 ```
 
 ---

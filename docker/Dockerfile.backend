@@ -144,7 +144,7 @@ RUN sed -i 's/\r$//' /app/docker-entrypoint.sh && chmod +x /app/docker-entrypoin
 # 敏感配置应通过 compose 的 environment 注入，
 # 或使用 Docker secrets / Vault 等安全机制。
 # 开发环境使用 docker-compose.dev.yml
-# 生产环境使用 deploy/docker-compose.yml 或 deploy/docker-compose.hub.yml
+# 生产环境使用根目录 docker-compose.yml 或 docker-compose.build.yml（配置在 data/.env）
 
 # 暴露后端端口
 EXPOSE 8000

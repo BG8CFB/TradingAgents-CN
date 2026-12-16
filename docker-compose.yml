@@ -1,19 +1,16 @@
 # TradingAgents-CN 生产环境（预构建镜像拉取）
 #
-# 使用方法（必须在 deploy/ 目录执行，使相对路径与 .env 解析一致）：
-#   cd deploy
-#   cp .env.example .env   # 可选，不创建也可启动
-#   docker compose -f docker-compose.hub.yml up -d
+# 迁移/运行方式：
+#   1. 生产数据全部位于 data/ 目录（含 .env、mongodb、redis、runtime、config）
+#   2. 首次部署创建配置：
+#        mkdir -p data && cp .env.example data/.env
+#   3. 启动：
+#        docker compose --env-file data/.env up -d
+#   4. 复制 data/ 文件夹和本文件到新机器即可还原实例：
+#        docker compose --env-file data/.env up -d
 #
-# 访问地址：
-#   http://localhost:8080（端口由 NGINX_PORT 控制）
-#
-# 持久化数据全部位于本目录 data/ 下：
-#   data/mongodb  -> /data/db
-#   data/redis    -> /data
-#   data/runtime  -> /app/runtime
-#   data/config   -> /app/config
-# 完整复制 deploy/ 目录即可在新机器恢复原状态（目标机需能拉取镜像）。
+# 访问地址：http://localhost:8080（端口由 data/.env 的 WEB_PORT 控制）
+# 前端镜像内置 Nginx 提供页面与 /api 代理，仅需暴露前端 80 端口。
 
 name: tradingagents-prod
 
@@ -75,6 +72,9 @@ services:
     volumes:
       - ./data/runtime:/app/runtime
       - ./data/config:/app/config
+    env_file:
+      - path: ./data/.env
+        required: false
     environment:
       TZ: "Asia/Shanghai"
       DOCKER_CONTAINER: "true"
@@ -159,36 +159,13 @@ services:
       resources:
         limits:
           memory: 256M
-    expose:
-      - "80"
+    ports:
+      - "${WEB_PORT:-8080}:80"
     environment:
       TZ: "Asia/Shanghai"
-      VITE_API_BASE_URL: "/api"
     depends_on:
-      - backend
-    networks:
-      - tradingagents-network
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:80"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  nginx:
-    image: docker.1ms.run/library/nginx:alpine
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: 128M
-    ports:
-      - "${NGINX_PORT:-8080}:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      - frontend
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - tradingagents-network
     healthcheck:

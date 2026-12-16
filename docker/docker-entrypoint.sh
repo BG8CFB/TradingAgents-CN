@@ -13,8 +13,8 @@ if [ -z "$JWT_SECRET" ] && [ -z "$CSRF_SECRET" ]; then
     echo "═══════════════════════════════════════════════════════════"
     echo "  ℹ️  Security secrets not provided via environment"
     echo "      SecretService will auto-generate and persist them on first start."
-    echo "      To customize, create a .env file in the deploy directory."
-    echo "      Template: deploy/.env.example"
+    echo "      To customize, copy .env.example to data/.env (production)."
+    echo "      Template: .env.example"
     echo "═══════════════════════════════════════════════════════════"
 fi
 

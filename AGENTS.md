@@ -85,23 +85,23 @@ cd frontend && npm install
 
 ## Docker Reference
 
-**Container Selection Rule**: 默认始终使用 `docker-compose.dev.yml`（开发模式）。仅在用户明确要求"生产部署"时，才使用 `deploy/` 下两个生产文件之一。
+**Container Selection Rule**: 默认始终使用根目录 `docker-compose.dev.yml`（开发模式）。仅在用户明确要求"生产部署"时，才使用根目录两个生产文件之一。
 
 | Compose File | Mode | Use When |
 |--------------|------|----------|
 | `docker-compose.dev.yml` | Development (backend reload, frontend HMR) | **默认** — 始终优先使用 |
-| `deploy/docker-compose.hub.yml` | Production（预构建镜像拉取） | 用户明确说"生产部署"，且无需本地构建；`deploy/` 目录可独立迁移，数据全部绑定到 `deploy/data/` |
-| `deploy/docker-compose.yml` | Production（本地源码构建 + Nginx） | 用户明确说"生产部署"且需从源码构建镜像；数据同样在 `deploy/data/`，构建上下文为仓库根目录 |
+| `docker-compose.yml` | Production（预构建镜像拉取） | 用户明确说"生产部署"，且无需本地构建；复制 `data/` + 本文件即可迁移，数据全部绑定到根目录 `data/` |
+| `docker-compose.build.yml` | Production（本地源码构建） | 用户明确说"生产部署"且需从源码构建镜像；数据同样在根目录 `data/`，构建上下文为仓库根目录 |
 
-生产两个文件共用项目名 `tradingagents-prod` 与 `deploy/data/{mongodb,redis,runtime,config}`，可切换但不可同时启动。命令必须在 `deploy/` 目录执行（`.env` 与相对路径解析）；切换/迁移/备份说明见 `deploy/README.md`。
+生产两个文件共用项目名 `tradingagents-prod` 与 `data/{mongodb,redis,runtime,config}`，可切换但不可同时启动；生产配置位于 `data/.env`，命令必须在仓库根目录执行：`docker compose --env-file data/.env up -d`（预构建）或 `docker compose -f docker-compose.build.yml --env-file data/.env up -d --build`（本地构建）。前端镜像内置 Nginx 提供页面与 `/api` 代理，无独立 Nginx 容器。切换/迁移/备份说明见 `docs/deployment.md`。
 
 ### 开发模式热重载机制（重要）
 
-`docker-compose.dev.yml` 的后端服务通过 volume 挂载 + uvicorn `--reload` 实现代码热重载：
+`docker-compose.dev.yml` 只挂载源码并用开发专用卷保存运行状态：
 
 - **`./app:/app/app`** — Python 源码卷挂载，修改后 uvicorn 自动检测并重启
-- **`./config:/app/config`** — 配置文件挂载
 - **`./frontend:/app/frontend`** — 前端源码挂载，Vite HMR 热更新
+- **`dev_runtime`、`dev_config`、`dev_mongodb`、`dev_redis`、`dev_node_modules`** — 开发运行产物/配置/数据库/依赖卷，不写入生产 `data/`，也不在根目录生成 `runtime/`
 
 **因此：修改 Python 代码后不需要重新构建容器镜像。** 只需要保存文件，uvicorn 会自动重载。只有在以下场景才需要重新构建：
 - 修改了 `pyproject.toml` 中新增/删除了依赖包（首次 `--build` 时安装）
@@ -120,14 +120,14 @@ docker compose -f docker-compose.dev.yml up --build -d
 docker compose -f docker-compose.dev.yml restart backend
 
 # ── Production (ONLY when user requests) ──
-# 必须先进入 deploy/ 目录（项目名 tradingagents-prod，数据绑定 deploy/data/）
-cd deploy
-# 预构建镜像（推荐，目录可独立迁移）
-docker compose -f docker-compose.hub.yml up -d
+# 在仓库根目录执行（项目名 tradingagents-prod，数据绑定根目录 data/）
+# 首次：mkdir -p data && cp .env.example data/.env
+# 预构建镜像（推荐，复制 data/ + docker-compose.yml 即可迁移）
+docker compose --env-file data/.env up -d
 # 本地源码构建
-docker compose up -d --build
-# Access: http://localhost:8080 (Nginx 统一入口) | API: http://localhost:8080/api
-# 切换前先对旧方式执行 down；停止服务不删除 deploy/data/
+docker compose -f docker-compose.build.yml --env-file data/.env up -d --build
+# Access: http://localhost:8080（前端内置 Nginx 统一入口）| API: http://localhost:8080/api
+# 切换前先对旧方式执行 down；停止服务不删除 data/
 
 # ── Infrastructure Only (for testing) ──
 docker compose -f docker-compose.dev.yml up -d mongodb redis

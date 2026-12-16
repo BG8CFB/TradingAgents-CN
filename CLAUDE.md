@@ -7,9 +7,13 @@
 ## 快速命令
 
 ```bash
-# 开发环境（默认，热重载）
+# 开发环境（默认，热重载；仅映射 app/、frontend/ 源码）
 docker compose -f docker-compose.dev.yml up --build -d   # 首次/改依赖后
 docker compose -f docker-compose.dev.yml up -d mongodb redis  # 只起基础设施（测试用）
+
+# 生产（用户明确要求时；数据全部在根目录 data/，配置在 data/.env）
+docker compose --env-file data/.env up -d                         # 预构建默认
+docker compose -f docker-compose.build.yml --env-file data/.env up -d --build  # 本地构建
 
 # 测试（宿主机 Miniconda tradingagents 环境，禁 venv）
 conda activate tradingagents

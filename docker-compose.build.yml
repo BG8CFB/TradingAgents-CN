@@ -1,19 +1,16 @@
 # TradingAgents-CN 生产环境（本地源码构建）
 #
-# 使用方法（必须在 deploy/ 目录执行，使相对路径与 .env 解析一致）：
-#   cd deploy
-#   cp .env.example .env   # 可选，不创建也可启动
-#   docker compose up -d --build
+# 使用方法（在仓库根目录执行，需要完整源码与 docker/ 目录）：
+#   mkdir -p data && cp .env.example data/.env
+#   docker compose -f docker-compose.build.yml --env-file data/.env up -d --build
 #
-# 访问地址：
-#   http://localhost:8080（端口由 NGINX_PORT 控制）
-#
-# 持久化数据全部位于本目录 data/ 下：
+# 持久化数据全部位于根目录 data/ 下：
 #   data/mongodb  -> /data/db
 #   data/redis    -> /data
 #   data/runtime  -> /app/runtime
 #   data/config   -> /app/config
-# 完整复制 deploy/ 目录即可保留数据；镜像需重新构建或从镜像仓库拉取。
+# 与 docker-compose.yml 共用同一项目名与 data/ 目录，可切换但不可同时启动。
+# 访问地址：http://localhost:8080（端口由 data/.env 的 WEB_PORT 控制）
 
 name: tradingagents-prod
 
@@ -65,7 +62,7 @@ services:
 
   backend:
     build:
-      context: ..
+      context: .
       dockerfile: docker/Dockerfile.backend
     image: tradingagents-backend:local
     restart: unless-stopped
@@ -78,6 +75,9 @@ services:
     volumes:
       - ./data/runtime:/app/runtime
       - ./data/config:/app/config
+    env_file:
+      - path: ./data/.env
+        required: false
     environment:
       TZ: "Asia/Shanghai"
       DOCKER_CONTAINER: "true"
@@ -157,7 +157,7 @@ services:
 
   frontend:
     build:
-      context: ..
+      context: .
       dockerfile: docker/Dockerfile.frontend
     image: tradingagents-frontend:local
     restart: unless-stopped
@@ -165,36 +165,13 @@ services:
       resources:
         limits:
           memory: 256M
-    expose:
-      - "80"
+    ports:
+      - "${WEB_PORT:-8080}:80"
     environment:
       TZ: "Asia/Shanghai"
-      VITE_API_BASE_URL: "/api"
     depends_on:
-      - backend
-    networks:
-      - tradingagents-network
-    healthcheck:
-      test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:80"]
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 10s
-
-  nginx:
-    image: docker.1ms.run/library/nginx:alpine
-    restart: unless-stopped
-    deploy:
-      resources:
-        limits:
-          memory: 128M
-    ports:
-      - "${NGINX_PORT:-8080}:80"
-    volumes:
-      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      - frontend
-      - backend
+      backend:
+        condition: service_healthy
     networks:
       - tradingagents-network
     healthcheck:
