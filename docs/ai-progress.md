@@ -2,6 +2,7 @@
 
 > 起始：2026-12-17。规则来源：`docs/任务目标.md`（指挥官模式 + 全权模式）。
 > 本文件是追踪矩阵与决策记录的唯一事实源；每完成一步更新状态并登记 commit。
+> **上下文压缩/丢失后：先立即重读 `docs/任务目标.md` 与 `docs/design/*.md`，再按本文件矩阵与路线图继续推进。**
 
 ## 1. 基线（2026-12-17）
 
@@ -36,9 +37,10 @@
 | 方向二/三/六/七 | 审计 | 引擎、工作流、筛选、前端现状与缺口 | audit-engine-ui | `docs/research/2026-12-17-audit-engine-ui.md` | 603 行 7 项带行号证据 | DONE | - |
 | 全方向 | 设计文档 | 总体设计方案 + 各方向设计与文档—代码对应表 | 指挥官 | `docs/design/*.md` | 逐方向评审 | TODO | - |
 | 方向六 | 修复 required 契约丢失 | `replace_phase_agent_specs`/`save_agent_spec` 保留 `template_inputs`；旧 YAML 迁移补契约；loader 回落种子契约 | 指挥官 | store.py + seeder.py + loader.py + test_store.py | 2 个基线失败用例转绿（21 passed） | DONE | e5fc5ac6 |
-| 方向一 | AKShare adapter 口径 | 0 值吞掉/单位/缺键/announce_date | fix-akshare-adapter | adapter.py + 测试 | 容器内 pytest 通过 | WIP | - |
+| 方向一 | AKShare adapter 口径 | 0 值吞掉/单位/缺键/announce_date | fix-akshare-adapter | adapter.py + api/* + 测试 | 56 passed，ruff 通过 | DONE | ab2c2984 |
+| 方向一 | AKShare 1.20.78 接口兼容 | 旧接口改名/移除兼容层 + 测试 | fix-akshare-compat | api/compat.py + 测试 | 容器内 pytest 通过 | WIP | - |
 | 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/tools/models/services + 测试 | 容器内 pytest 通过 | WIP | - |
-| 全方向 | 设计文档 | 方向一/四/五/六设计文档 | 指挥官 | `docs/design/{01,04,05,06}-*.md` | 含契约/验收/对应表 | DONE（v0.1） | - |
+| 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
 
 ## 3. 自主裁定与决策记录
 
