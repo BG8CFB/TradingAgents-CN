@@ -217,27 +217,35 @@
           </div>
         </div>
       </el-tab-pane>
+      <el-tab-pane label="经验条目" name="entries">
+        <EntriesTab v-if="activeTab === 'entries'" />
+      </el-tab-pane>
+      <el-tab-pane label="复盘与改进" name="review">
+        <ReviewTab v-if="activeTab === 'review'" />
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
 
 <script setup lang="ts">
 /**
- * 知识库页 — 三 tab：语料概览 / 索引状态 / 检索测试。
+ * 知识库页 — 五个 tab：语料概览 / 索引状态 / 检索测试 / 经验条目 / 复盘与改进。
  *
- * 与「学习中心」的区别：学习中心是使用文档；本页是 stock_news 语料的
- * 向量索引运维与检索验证入口（对应后端 /api/knowledge/*）。
+ * 前三个是 stock_news 语料的向量索引运维与检索验证（/api/knowledge/*）；
+ * 经验条目与复盘对应方向五的 /api/knowledge/entries 与 /api/review/*。
  */
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Collection, Cpu, RefreshRight, Delete } from '@element-plus/icons-vue'
 import { knowledgeApi, type KbOverview, type KbSearchResult } from '@/api/knowledge'
+import EntriesTab from '@/components/Knowledge/EntriesTab.vue'
+import ReviewTab from '@/components/Knowledge/ReviewTab.vue'
 
 const route = useRoute()
 const router = useRouter()
 
-const VALID_TABS = ['overview', 'index', 'search'] as const
+const VALID_TABS = ['overview', 'index', 'search', 'entries', 'review'] as const
 type KbTab = typeof VALID_TABS[number]
 
 const activeTab = ref<KbTab>('overview')
