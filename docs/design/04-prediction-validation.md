@@ -102,5 +102,4 @@
 | 自动评分/对照 | `verification_service.score_task` 复用 `settlement_service.evaluate_outcome`（L565）/`register_backtest`（L591）与 `_compute_settlement`；结算 SSE 已有基准/复权/涨跌停/停牌规则 | 已落地（a13a8399） |
 | 前端页面 | `frontend/src/views/Verification/index.vue`、`frontend/src/api/verification.ts`、路由 `/verification`、侧栏/移动导航入口 | 已落地（3ad1f7cb） |
 | 泄漏与评分测试 | `tests/services/test_verification_service.py`、`tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | 已落地（a13a8399） |
-
 | 验证→复盘→知识→评估闭环演示 | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 已落地 |
