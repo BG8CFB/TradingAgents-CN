@@ -162,17 +162,9 @@ class EnhancedScreeningService:
             }
 
         except Exception as e:
+            # 不把故障伪装成「0 条结果」：异常上抛，由路由返回明确的错误响应
             logger.error(f"❌ 股票筛选失败: {e}", exc_info=True)
-            took_ms = int((time.time() - start_time) * 1000)
-
-            return {
-                "total": 0,
-                "items": [],
-                "took_ms": took_ms,
-                "optimization_used": "none",
-                "source": "error",
-                "error": str(e)
-            }
+            raise
 
     def _analyze_conditions(self, conditions: List[ScreeningCondition]) -> Dict[str, Any]:
         """Delegate condition analysis to utils."""

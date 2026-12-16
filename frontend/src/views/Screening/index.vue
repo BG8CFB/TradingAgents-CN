@@ -618,7 +618,9 @@ const performScreening = async () => {
 
     ElMessage.success(`筛选完成，找到 ${screeningResults.value.length} 只股票`)
   } catch (error) {
-    ElMessage.error('筛选失败，请重试')
+    const msg = (error as { response?: { data?: { detail?: string } }; message?: string })?.response?.data?.detail
+      || (error as Error)?.message
+    ElMessage.error(msg ? `筛选失败：${msg}` : '筛选失败，请重试')
   } finally {
     screeningLoading.value = false
   }
