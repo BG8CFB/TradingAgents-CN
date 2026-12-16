@@ -13,14 +13,14 @@ Web 界面清晰、可靠、好操作：新手能完成单股分析全流程；�
 
 | # | 问题 | 定位 | 修复方案 | 状态 |
 |---|---|---|---|---|
-| 1 | 自定义筛选「导出结果」占位提示 | `Screening/index.vue:251-254,738-741` | 后端导出端点（CSV/JSON）+ 按钮真实调用 | TODO |
+| 1 | 自定义筛选「导出结果」占位提示 | `Screening/index.vue:251-254,738-741` | 后端导出端点（CSV/JSON）+ 按钮真实调用 | 已修复（656c5c1c） |
 | 2 | 报告页「批量导出」占位 | `Reports/index.vue:53-56,366-368` | 前端逐个下载合流 | 已修复（021f16f7） |
 | 3 | 任务中心失败任务「重试」占位、无 retry API | `Tasks/TaskCenter.vue:112,138,328` | 新增 `POST /api/analysis/tasks/{id}/retry` + 前端调用 | 已修复（3e364bc4） |
 | 4 | 分析日期 UTC 偏移（UTC+8 早一天） | `SingleAnalysis.vue:481,869-880` | 用本地日期格式化（`YYYY-MM-DD` 本地构造）替代 `toISOString()` | 已修复（5208fae3） |
 | 5 | 筛选异常被吞成「0 条成功」 | `enhanced_screening_service.py:164-175`、`routers/screening.py:220`、前端 `:619` | 异常返回明确错误响应并前端展示 | 已修复（c6512a81） |
 | 6 | 任务详情执行计划用当前 spec 而非 `workflow_snapshot`；overview 不返回快照 | `TaskDetailSidebar.vue:241-264`、`tasks.py:594-645` | 快照冻结 spec（`plan.py:CompiledPlan.spec_snapshot`/`compiler.py`），overview 返回 `workflow_snapshot`（`tasks.py:get_task_overview`），前端优先用快照反之回退拉取 | 已修复 |
 | 7 | 筛选表单「成交量」映射成交额 `amount` | `Screening/index.vue:188-192,548-557` | 改标签为成交额或改映射为成交量字段，口径统一 | 已修复（5208fae3） |
-| 8 | 自定义条件只支持扁平 AND（logic/嵌套被忽略）；策略忽略 offset | `Screening/index.vue:556-569`、`routers/screening.py:87-166,182-184` | 方向七条件构造器 + 后端嵌套支持 + offset | TODO |
+| 8 | 自定义条件只支持扁平 AND（logic/嵌套被忽略）；策略忽略 offset | `Screening/index.vue:556-569`、`routers/screening.py:87-166,182-184` | 方向七条件构造器 + 后端嵌套支持 + offset | 已修复（c5c1ab75 + 656c5c1c） |
 | 9 | 单股分析师加载失败静默清空 | `SingleAnalysis.vue:449-455` | 显示错误 + 重试 | 已修复（0a0fcb34） |
 | 10 | 任务详情「最新价」对历史分析日显示当前价 | `routers/analysis.py:1035-1040`、`TaskDetailSidebar.vue:349-350` | 按任务分析日期取价并标日期 | 已修复（8f25afd9） |
 | 11 | `analysis_reference` 提示词与 schema 类型不一致 | `parts.py:31-35` vs `submission.py:171-176,282-286` | 统一为对象数组并兼容归一（见方向三 §3.2） | 已修复（20f71f0c） |

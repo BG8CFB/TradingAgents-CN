@@ -47,6 +47,6 @@
 |---|---|---|
 | 优先级配置 | `app/data/config/default_priorities.yaml` | 已有（沿用） |
 | AKShare 口径统一 | `app/data/sources/cn/akshare/adapter.py` | 已落地（ab2c2984） |
-| AKShare 接口兼容层 | `app/data/sources/cn/akshare/api/compat.py` | 实现中（fix-akshare-compat） |
+| AKShare 接口兼容层 | `app/data/sources/cn/akshare/api/compat.py` | 已落地（bc6a7f52，`tests/data/test_akshare_compat.py`） |
 | 接口健康检查 | `app/data/monitoring/source_health.py` + `tests/data/test_akshare_compat.py` | 部分（测试由 compat 任务落地） |
 | 交叉一致性测试（东财/新浪/腾讯/baostock 同行对拍） | `tests/data/test_akshare_adapter_units.py` | 已有单位换算依据，跨源对拍 TODO |
