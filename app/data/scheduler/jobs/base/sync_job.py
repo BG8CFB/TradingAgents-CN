@@ -64,7 +64,23 @@ class BaseSyncJob(ABC):
         self._metadata = MetadataRepo()
 
     async def execute(self) -> dict:
-        """执行同步任务。"""
+        """执行同步任务（跨进程分布式互斥，避免 Web/Worker 多实例重复同步）。"""
+        from app.data.storage.redis.locks import DistributedLock
+
+        lock = DistributedLock(
+            f"lock:sync:{self.market}:{self.domain}",
+            ttl=int(getattr(settings, "SYNC_LOCK_TTL_SECONDS", 3600)),
+        )
+        if not await lock.acquire():
+            logger.info(f"⏭️ 跳过 {self.market}/{self.domain}：同类同步任务正在其他实例执行")
+            return {"status": "skipped", "reason": "locked"}
+        try:
+            return await self._execute_unlocked()
+        finally:
+            await lock.release()
+
+    async def _execute_unlocked(self) -> dict:
+        """执行同步任务主体（调用方已持有分布式锁）。"""
         start = time.time()
         event = {
             "event_type": "SYNC_START",
