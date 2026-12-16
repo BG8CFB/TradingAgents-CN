@@ -90,5 +90,5 @@
 | analysis_reference 归一 | `submission.py:normalize_analysis_reference`、`parts.py`、前端 `normalizeReferences` | 已落地（待提交） |
 | 提示词清洗 + 校验扩面 | `config/seeds/agents.json`（7 条 roleDefinition）、`validator.validate_analyst_prompt`（正文全文 + 规则白名单） | 已落地（待提交） |
 | as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 已落地（061b8d1f） |
-| 期限锚点扩到 risk-manager/summary | `prompts/horizon.py`、注入点 | TODO |
+| 期限锚点扩到 risk-manager/summary | `app/engine/prompts/horizon.py`（risk_manager/summary 角色）、`stage_3/risk_manager.py:build_risk_manager_system_prompt`、`stage_4/summary_agent.py:build_summary_system_prompt`、`workflow/node_types.py` 透传 horizon；测试 `tests/engine/workflow/test_horizon_prompt.py` | 已落地 |
 | rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | TODO |

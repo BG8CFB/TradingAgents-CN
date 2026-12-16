@@ -5,7 +5,7 @@
 - 锚点置于 system 尾部（最高显著位），逐条点名 trader/bull/bear 角色定义中
   写死的「未来 3 天买入 / 未来 7 天卖出 / 未来 7 天协同性」等周期条款，
   要求一律按本次分析持有期重新解读
-- 风险组 / risk-manager / summary 不注入：它们评估的对象（交易计划）已带期限
+- risk-manager / summary 仅在 mid/long 注入（复核并落款期限）；风险组辩手不注入
 
 行业参照：ai-hedge-fund 的期限不进 prompt（人格语言天然对齐），我们因
 seeds 角色定义存在硬文案而需要此锚点线；见 docs/投资期限贯通.md。
@@ -14,7 +14,7 @@ from typing import Literal, Optional
 
 from app.core.horizons import HORIZON_DAYS, HORIZON_LABELS, horizon_days_of
 
-HorizonRole = Literal["analyst", "debater", "judge", "trader"]
+HorizonRole = Literal["analyst", "debater", "judge", "trader", "risk_manager", "summary"]
 
 _HEADER = (
     "【投资期限指令｜优先级高于角色定义中的一切周期表述】\n"
@@ -43,6 +43,17 @@ _DEBATER_OVERRIDE = """
 「短期协同性分析（未来 7 天）」「7 个交易日内上行/下行至[价格区间]」等周期表述，
 一律按 {n} 个交易日窗口重新解读：协同性证据与上行/下行目标区间必须以 {n} 个交易日为评估期；
 在{label}窗口内不可兑现的论据应降权（隔日资金异动仅作节奏参考，不作核心论据）。"""
+
+_RISK_MANAGER_OVERRIDE = """
+本次风控裁决的服务对象是 {n} 个交易日（{label}）持有期的交易计划：
+- 复核交易计划的止损位、目标位与仓位节奏是否与 {n} 个交易日窗口匹配；
+  以更短周期（3~7 日盘口）为依据的止损或目标必须按 {n} 日级别波动重新校准（{stop_anchor}）。
+- 风控裁决摘要与执行指令中明确写出 {n} 个交易日持有期，不得继续沿用角色定义中
+  「短线」「未来 7 天」等默认周期表述。"""
+
+_SUMMARY_OVERRIDE = """
+本次分析的投资期限为 {n} 个交易日（{label}口径）：投资建议与风险描述必须与该持有期一致，
+不得在结论中给出与之矛盾的短线或超长期限建议。"""
 
 _ANALYST_OVERRIDE = """
 你的报告将服务于一个持有期 {n} 个交易日（{label}）的投资决策，
@@ -81,6 +92,12 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
         )
     elif role in ("debater", "judge"):
         body = _DEBATER_OVERRIDE.format(n=n, label=label)
+    elif role == "risk_manager":
+        body = _RISK_MANAGER_OVERRIDE.format(
+            n=n, label=label, stop_anchor=_STOP_ANCHOR.get(n, "20 日均线破位")
+        )
+    elif role == "summary":
+        body = _SUMMARY_OVERRIDE.format(n=n, label=label)
     else:
         body = _ANALYST_OVERRIDE.format(n=n, label=label, focus=_TIER_FOCUS.get(n, ""))
     return f"\n\n{head}{body}"

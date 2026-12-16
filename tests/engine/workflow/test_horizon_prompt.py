@@ -119,3 +119,36 @@ class TestPipelineInjection:
         base_state, _, _ = await _run_with_horizon(None)
         mid_state, _, _ = await _run_with_horizon("mid")
         assert set(base_state.keys()) == set(mid_state.keys())
+
+
+class TestRiskManagerAndSummaryInjection:
+    def test_builder_new_roles(self):
+        r = build_horizon_anchor("mid", "risk_manager")
+        s = build_horizon_anchor("long", "summary")
+        assert ANCHOR_MARK in r and "止损位" in r and "20 日均线破位" in r
+        assert ANCHOR_MARK in s and "60 个交易日" in s
+        assert build_horizon_anchor("short", "risk_manager") == ""
+        assert build_horizon_anchor(None, "summary") == ""
+
+    def test_system_prompt_builders(self):
+        from app.engine.agents.stage_3.risk_manager import build_risk_manager_system_prompt
+        from app.engine.agents.stage_4.summary_agent import build_summary_system_prompt
+
+        rm_mid = build_risk_manager_system_prompt("ctx", "角色定义", "mid")
+        assert ANCHOR_MARK in rm_mid and "20 个交易日" in rm_mid
+        rm_short = build_risk_manager_system_prompt("ctx", "角色定义", "short")
+        assert ANCHOR_MARK not in rm_short and rm_short == "ctx\n\n角色定义"
+
+        sum_long = build_summary_system_prompt("long")
+        assert ANCHOR_MARK in sum_long and "60 个交易日" in sum_long
+        sum_none = build_summary_system_prompt(None)
+        assert ANCHOR_MARK not in sum_none
+
+    def test_materializer_passes_horizon(self):
+        import inspect
+
+        from app.engine.orchestrator.workflow import node_types
+
+        src = inspect.getsource(node_types)
+        assert "create_risk_manager(\n            deps.debate_client, deps.risk_manager_memory, horizon=_horizon(deps)"
+        assert "create_summary_agent(deps.debate_client, horizon=_horizon(deps))" in src

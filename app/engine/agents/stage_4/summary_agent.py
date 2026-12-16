@@ -194,10 +194,19 @@ def _debate_state_text(value: object) -> str:
     return "\n\n".join(parts)
 
 
-def create_summary_agent(llm):
+def build_summary_system_prompt(horizon: str | None = None) -> str:
+    """结构化总结 system prompt：基础提示词 + 投资期限锚点（mid/long 注入）。"""
+    from app.engine.prompts.horizon import build_horizon_anchor
+
+    return SYSTEM_PROMPT + build_horizon_anchor(horizon, role="summary")
+
+
+def create_summary_agent(llm, horizon: str | None = None):
     """
     创建结构化总结智能体，负责生成前端展示所需的 JSON 数据
     """
+
+    summary_system_prompt = build_summary_system_prompt(horizon)
 
     async def summary_node(state):
         logger.info("📊 [Summary Agent] 开始生成结构化总结数据...")
@@ -345,7 +354,7 @@ def create_summary_agent(llm):
                 llm,
                 [],
                 user_prompt,
-                system=SYSTEM_PROMPT,
+                system=summary_system_prompt,
                 node_type="summarizer",
                 task_id=state.get("task_id") or "",
                 agent_key="summary",

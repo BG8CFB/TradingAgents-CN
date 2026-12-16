@@ -303,7 +303,9 @@ def _materialize_judge(node, deps, context: NodeMaterializeContext):
     if node.slug == "risk-manager":
         from app.engine.agents.stage_3.risk_manager import create_risk_manager
 
-        return create_risk_manager(deps.debate_client, deps.risk_manager_memory)
+        return create_risk_manager(
+            deps.debate_client, deps.risk_manager_memory, horizon=_horizon(deps)
+        )
     from app.engine.agents.debaters import create_generic_judge
     from .debate import DebateNodeBinding
 
@@ -348,7 +350,7 @@ def _materialize_summarizer(node, deps, context: NodeMaterializeContext):
     if context.role == ROLE_SINGLE and node.slug == "summary":
         from app.engine.agents.stage_4.summary_agent import create_summary_agent
 
-        return create_summary_agent(deps.debate_client)
+        return create_summary_agent(deps.debate_client, horizon=_horizon(deps))
     if context.role == ROLE_DEBATE_SIDE:
         return _materialize_debater(node, deps, context)
     if context.role == ROLE_DEBATE_JUDGE:

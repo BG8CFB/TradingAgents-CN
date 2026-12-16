@@ -18,7 +18,16 @@ from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 # 交易员计划 = trader_plan field 槽（辩论三方经辩论卷宗注入；黑名单已退役）
 
 
-def create_risk_manager(llm, memory):
+def build_risk_manager_system_prompt(
+    context_prefix: str, base_prompt: str, horizon: str | None = None
+) -> str:
+    """风控官 system prompt：上下文前缀 + 角色定义 + 投资期限锚点（mid/long 注入）。"""
+    from app.engine.prompts.horizon import build_horizon_anchor
+
+    return context_prefix + "\n\n" + base_prompt + build_horizon_anchor(horizon, role="risk_manager")
+
+
+def create_risk_manager(llm, memory, horizon: str | None = None):
     async def risk_manager_node(state) -> dict:
         logger.debug("👔 [DEBUG] ===== 首席风控官 (Risk Manager) 节点开始 =====")
 
@@ -62,7 +71,7 @@ def create_risk_manager(llm, memory):
                 raise ValueError(error_msg)
 
             context_prefix = build_context_prefix(ticker, company_name, currency)
-            system_prompt = context_prefix + "\n\n" + base_prompt
+            system_prompt = build_risk_manager_system_prompt(context_prefix, base_prompt, horizon)
             system = system_prompt
             messages = inject_report_messages(
                 all_reports,
