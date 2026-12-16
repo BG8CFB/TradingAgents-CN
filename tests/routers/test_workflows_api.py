@@ -581,14 +581,14 @@ async def test_dry_run_required_conflict_and_no_body(authed_client, workflow_env
     assert data["valid"] is False
     assert any("market_report" in e for e in data["errors"])
 
-    # 无 body：缺省 CompileParams（selected_nodes 为空）→ pool 阶段未选分析师，
-    # required 输入检查按约定报缺（200 + valid=false）
+    # 无 body / 留空分析师：使用默认选中集合（default_selected 声明项）→ 试运行合法
     resp = await authed_client.post(f"/api/workflows/{BUILTIN_SLUG}/dry-run")
     assert resp.status_code == 200
     data = resp.json()["data"]
-    assert data["valid"] is False
-    assert any("必需输入" in e for e in data["errors"])
+    assert data["valid"] is True, data["errors"]
     assert data["plan"]["workflow_slug"] == BUILTIN_SLUG
+    analysts_stage = next(s for s in data["plan"]["stages"] if s["stage_id"] == "analysts")
+    assert "market-analyst" in analysts_stage["nodes"]
 
 
 @pytest.mark.asyncio

@@ -35,7 +35,7 @@
 | 11 | 预测验证 | `/verification` | 200 | 预测验证 - TradingAgents-CN | 0 | `screenshots/11-verification.png` |
 | 12 | 工作流管理 | `/settings/workflows` | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/12-workflows.png` |
 | 13 | 工作流·版本历史抽屉 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/13-workflow-revisions.png` |
-| 14 | 工作流·试运行对话框 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/14-workflow-dryrun.png` |
+| 14 | 工作流·试运行对话框（点击「开始试运行」返回 valid=true、5 阶段、19 执行单元） | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/14-workflow-dryrun.png`、`screenshots/14b-workflow-dryrun-result.png` |
 | 15 | 工作流·运行记录抽屉 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/15-workflow-runs.png` |
 | 16 | 任务中心 | `/tasks` | 200 | 任务中心 - TradingAgents-CN | 0 | `screenshots/16-tasks.png` |
 | 17 | 分析报告 | `/reports` | 200 | 分析报告 - TradingAgents-CN | 0 | `screenshots/17-reports.png` |
@@ -68,6 +68,7 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 | 登录页未登录时调用 `/api/system/config/validate` 返回 401，浏览器控制台报 6 条 error | 首轮 `/login` 走查：`Failed to load resource: 401`、`检查配置失败: AxiosError ... /api/system/config/validate` | 修复 `frontend/src/App.vue:checkFirstTimeSetup`：无 `auth-token` 时直接返回、失败改 `console.debug` 不输出 error；修复后 `/login` 控制台错误 0（提交 `541495ef`） |
 | 首次 `npm install --no-save playwright-core` 使容器 `node_modules` 的 element-plus 升到 2.14.9，触发全站表格 slot 类型报错 | `vue-tsc` 报 `DefaultRow is not assignable to ...`（涉及 Knowledge/EntriesTab、TaskCenter、Verification 等） | 用 `npm ci` 恢复 `package-lock.json` 锁定版本（element-plus 2.14.0）；E2E 依赖改装到 `/tmp/e2e-node` 独立目录，与项目依赖隔离；恢复后 type-check 通过 |
 | 容器无 CJK 字体导致截图中文显示为空白 | 首轮截图中文全部不可见 | 在 dev 前端容器安装 `font-noto-cjk` 字体后重拍；不影响代码与构建产物 |
+| 工作流试运行留空分析师被后端判缺必需输入（12 条错误）与界面「留空 = 使用默认分析师集合」不符 | 浏览器点击「开始试运行」返回 12 条必需输入缺失 | 修复 `app/routers/workflows.py:_dry_run_params`：无 body/留空分析师时取 phase1 中 `default_selected` 默认集合；更新 `tests/routers/test_workflows_api.py`，35 passed；重跑浏览器试运行通过（valid=true） |
 | 开发后端在走查首轮期间恰逢 HK 数据补同步，选中「AI」板块时报「后端服务连接失败」 toast（请求超时） | 首轮 `/screening` 截图 toast；随后 `GET /api/screening/strategies` 200 0.017s，重拍正常 | 非页面缺陷；重拍截图正常，未改代码。列为运行期注意：后台同步抢占时前端超时提示需可重试（现有 NetworkStatus 带「重试连接」） |
 
 ## 5. 第一次使用的新手视角走查

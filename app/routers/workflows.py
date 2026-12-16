@@ -463,13 +463,25 @@ async def disable_workflow(
 # ── 试运行 ────────────────────────────────────────────────────────────────────
 
 
+def _default_selected_nodes() -> List[str]:
+    """试运行留空分析师时的默认集合：phase1 中 default_selected=true；无声明则取全部 phase1。"""
+    try:
+        specs = store.list_agent_specs(phase=1)
+    except Exception:  # noqa: BLE001 - 库不可用时回落空集合（编译期报缺）
+        return []
+    defaults = [str(s["slug"]) for s in specs if s.get("slug") and s.get("default_selected") is True]
+    if defaults:
+        return defaults
+    return [str(s["slug"]) for s in specs if s.get("slug")]
+
+
 def _dry_run_params(payload: Optional[DryRunPayload]):
-    """试运行请求体 → CompileParams（缺省默认；params 按 legacy 配置映射）。"""
+    """试运行请求体 → CompileParams（缺省/留空分析师取默认集合；params 按 legacy 配置映射）。"""
     from app.engine.orchestrator.workflow.compiler import params_from_legacy_config
     from app.engine.orchestrator.workflow.spec import CompileParams
 
     if payload is None:
-        return CompileParams()
+        return CompileParams(selected_nodes=tuple(_default_selected_nodes()))
     if payload.params:
         config = dict(payload.params)
         selected = (
@@ -477,6 +489,8 @@ def _dry_run_params(payload: Optional[DryRunPayload]):
             if payload.selected_nodes is not None
             else list(config.get("selected_analysts") or config.get("selected_nodes") or ())
         )
+        if not selected:
+            selected = _default_selected_nodes()
         params = params_from_legacy_config(config, selected)
         if payload.stage_overrides:
             overrides = dict(params.stage_overrides)
@@ -486,8 +500,9 @@ def _dry_run_params(payload: Optional[DryRunPayload]):
                 overrides[stage_id] = StageOverride.model_validate(base)
             params = params.model_copy(update={"stage_overrides": overrides})
         return params
+    selected = tuple(payload.selected_nodes or ()) or tuple(_default_selected_nodes())
     return CompileParams(
-        selected_nodes=tuple(payload.selected_nodes or ()),
+        selected_nodes=selected,
         stage_overrides=dict(payload.stage_overrides),
     )
 
