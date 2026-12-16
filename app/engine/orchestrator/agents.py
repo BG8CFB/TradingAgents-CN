@@ -467,6 +467,14 @@ async def _validate_kb_citations(
         return report
 
 
+def _read_basic_info_sync(market: str, ticker: str) -> dict:
+    """经主事件循环桥同步读取 basic_info（分析线程的 motor 跨循环会失败）。"""
+    from app.core.async_utils import run_async
+    from app.data.core.interface import DataInterface
+
+    return run_async(DataInterface.get_instance().read(market, "basic_info", symbol=ticker))
+
+
 async def _resolve_company(ticker: str) -> str:
     """解析公司名称（CN/HK/US 主路径走 DataInterface，US miss 降级 yfinance）"""
     from app.utils.stock_utils import StockUtils
@@ -474,16 +482,13 @@ async def _resolve_company(ticker: str) -> str:
     market_info = StockUtils.get_market_info(ticker)
     company_name = ticker
     try:
-        from app.data.core.interface import DataInterface
-
-        di = DataInterface.get_instance()
         if market_info["is_china"]:
             # basic_info+symbol 契约保证：data 恒为单 dict 或 None，name 键非空兜底
-            data = (await di.read("CN", "basic_info", symbol=ticker)).get("data")
+            data = (await asyncio.to_thread(_read_basic_info_sync, "CN", ticker)).get("data")
             if data and data.get("name"):
                 company_name = data["name"]
         elif market_info["is_hk"]:
-            data = (await di.read("HK", "basic_info", symbol=ticker)).get("data")
+            data = (await asyncio.to_thread(_read_basic_info_sync, "HK", ticker)).get("data")
             if data and data.get("name"):
                 company_name = data["name"]
             else:
@@ -491,7 +496,7 @@ async def _resolve_company(ticker: str) -> str:
         elif market_info["is_us"]:
             # 主路径：本地标准库 US basic_info（命中即返回）；
             # 本地缓存 miss 才降级 yfinance（网络调用放线程池）
-            data = (await di.read("US", "basic_info", symbol=ticker)).get("data")
+            data = (await asyncio.to_thread(_read_basic_info_sync, "US", ticker)).get("data")
             if data and data.get("name"):
                 company_name = data["name"]
             else:

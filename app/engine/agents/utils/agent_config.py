@@ -4,6 +4,7 @@ Agent 配置与工具函数
 从 generic_agent.py 迁出的共享工具函数，供 Stage 2-4 智能体使用。
 """
 
+import asyncio
 import os
 import re
 import tempfile
@@ -15,6 +16,14 @@ from app.utils.stock_utils import StockUtils
 logger = logging.getLogger("agents.config")
 
 
+def _read_basic_info_sync(market: str, ticker: str) -> dict:
+    """经主事件循环桥同步读取 basic_info（分析线程的 motor 跨循环会失败）。"""
+    from app.core.async_utils import run_async
+    from app.data.core.interface import DataInterface
+
+    return run_async(DataInterface.get_instance().read(market, "basic_info", symbol=ticker))
+
+
 async def resolve_company_name(ticker: str, market_info: dict) -> str:
     """统一解析公司名称，避免各阶段智能体复制脆弱逻辑。
 
@@ -23,22 +32,16 @@ async def resolve_company_name(ticker: str, market_info: dict) -> str:
     try:
         if market_info["is_china"]:
             try:
-                from app.data.core.interface import DataInterface
-                _di = DataInterface.get_instance()
-                _r = await _di.read("CN", "basic_info", symbol=ticker)
-                data = _r.get("data")
+                data = (await asyncio.to_thread(_read_basic_info_sync, "CN", ticker)).get("data")
                 if data and data.get("name"):
                     return data["name"]
             except Exception as e:
                 logger.debug(f"获取A股公司名称失败: {e}")
-                pass
             return f"股票代码{ticker}"
 
         if market_info["is_hk"]:
             try:
-                from app.data.core.interface import DataInterface
-                di = DataInterface.get_instance()
-                result = await di.read("HK", "basic_info", symbol=ticker)
+                result = await asyncio.to_thread(_read_basic_info_sync, "HK", ticker)
                 data = result.get("data")
                 if data and data.get("name"):
                     return data["name"]
@@ -49,9 +52,7 @@ async def resolve_company_name(ticker: str, market_info: dict) -> str:
 
         if market_info["is_us"]:
             try:
-                from app.data.core.interface import DataInterface
-                di = DataInterface.get_instance()
-                result = await di.read("US", "basic_info", symbol=ticker)
+                result = await asyncio.to_thread(_read_basic_info_sync, "US", ticker)
                 data = result.get("data")
                 if data and data.get("name"):
                     return data["name"]

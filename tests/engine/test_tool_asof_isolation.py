@@ -299,14 +299,15 @@ async def test_china_market_overview_uses_historical_index_and_skips_realtime_se
          "data_source": "test"},
         {"symbol": "399001.SZ", "trade_date": "2026-03-10", "close": 8888.0,
          "data_source": "test"},
+        {"symbol": "399006.SZ", "trade_date": "2026-01-05", "close": 2001.0,
+         "data_source": "test"},
     ])
     snap = tool_db[get_collection_name("market_quotes", "CN")]
     await snap.insert_many([
-        # 未来快照：历史基准日不得读到
-        {"symbol": "000001", "trade_date": "2026-03-10", "last_price": 7777.0,
+        # 个股 000001（平安银行）快照 <= 基准日：绝不能被当作上证指数兜底
+        {"symbol": "000001", "trade_date": "2026-01-10", "last_price": 11.85,
          "data_source": "test"},
-        # 快照 trade_date <= 基准日：可作为指数 399006 的兜底
-        {"symbol": "399006", "trade_date": "2026-01-10", "last_price": 2001.0,
+        {"symbol": "399006", "trade_date": "2026-01-10", "last_price": 2222.0,
          "data_source": "test"},
     ])
 
@@ -317,7 +318,8 @@ async def test_china_market_overview_uses_historical_index_and_skips_realtime_se
     assert parsed["status"] == "success", parsed
     data = parsed["data"]
     assert "3000.0" in data and "10000.0" in data and "2001.0" in data
-    assert "9999" not in data and "8888" not in data and "7777" not in data
+    assert "9999" not in data and "8888" not in data
+    assert "11.85" not in data and "2222" not in data
     assert "未使用实时板块行情" in data
 
 

@@ -685,6 +685,9 @@ class TasksMixin:
                 "updated_at": mongo_result.get("updated_at"),
                 "status": mongo_result.get("status", "completed"),
                 "decision": mongo_result.get("decision", {}),
+                "structured_summary": mongo_result.get("structured_summary", {}),
+                "detailed_analysis": mongo_result.get("detailed_analysis", {}),
+                "state": mongo_result.get("state", {}),
                 "source": "mongodb",
             }
             return result_data
@@ -730,6 +733,7 @@ class TasksMixin:
                     "updated_at": tasks_doc.get("completed_at"),
                     "status": r.get("status", "completed"),
                     "decision": r.get("decision", {}),
+                    "structured_summary": r.get("structured_summary", {}),
                     "source": "analysis_tasks",
                 }
         except Exception as e:

@@ -86,9 +86,9 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py`；前端 `TaskReportPanel.vue`/`ReportDetail.vue` 展示 | 已落地（待提交） |
-| analysis_reference 归一 | `submission.py:normalize_analysis_reference`、`parts.py`、前端 `normalizeReferences` | 已落地（待提交） |
-| 提示词清洗 + 校验扩面 | `config/seeds/agents.json`（7 条 roleDefinition）、`validator.validate_analyst_prompt`（正文全文 + 规则白名单） | 已落地（待提交） |
+| structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py`；前端 `TaskReportPanel.vue`/`ReportDetail.vue` 展示 | 已落地（20f71f0c） |
+| analysis_reference 归一 | `submission.py:normalize_analysis_reference`、`parts.py`、前端 `normalizeReferences` | 已落地（20f71f0c） |
+| 提示词清洗 + 校验扩面 | `config/seeds/agents.json`（7 条 roleDefinition）、`validator.validate_analyst_prompt`（正文全文 + 规则白名单） | 已落地（20f71f0c） |
 | as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 已落地（061b8d1f） |
-| 期限锚点扩到 risk-manager/summary | `app/engine/prompts/horizon.py`（risk_manager/summary 角色）、`stage_3/risk_manager.py:build_risk_manager_system_prompt`、`stage_4/summary_agent.py:build_summary_system_prompt`、`workflow/node_types.py` 透传 horizon；测试 `tests/engine/workflow/test_horizon_prompt.py` | 已落地 |
-| rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | TODO |
+| 期限锚点扩到 risk-manager/summary | `app/engine/prompts/horizon.py`（risk_manager/summary 角色）、`stage_3/risk_manager.py:build_risk_manager_system_prompt`、`stage_4/summary_agent.py:build_summary_system_prompt`、`workflow/node_types.py` 透传 horizon；测试 `tests/engine/workflow/test_horizon_prompt.py` | 已落地（eeca4a1b） |
+| rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | 已落地（真实端到端 000001/600519 各 1 次，独立评审 29/35、31/35 通过；修复 P0-1/P0-2/P1-1/P1-2/P1-3） |

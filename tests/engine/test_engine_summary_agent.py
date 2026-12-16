@@ -155,6 +155,40 @@ class TestSummaryNodePromptConstruction:
         assert result["structured_summary"]["model_confidence"] == 60
 
     @pytest.mark.asyncio
+    async def test_default_workflow_report_aliases_fill_core_slots(self):
+        """内置工作流报告键 financial_news_report/social_media_report 应进入核心槽，
+        不再被当作“新闻报告/情绪报告缺失”。"""
+        llm = RecordingLLM(
+            json.dumps(
+                {
+                    "key_indicators": {},
+                    "model_confidence": 60,
+                    "risk_assessment": {"level": "Medium", "score": 5.0, "description": "test"},
+                    "analysis_summary": "test",
+                    "investment_recommendation": "test",
+                    "analysis_reference": [],
+                    "final_signal": "Hold",
+                }
+            )
+        )
+        node = create_summary_agent(llm)
+        state = _summary_state(
+            {
+                "market_report": "MARKER_MARKET_CONTENT",
+                "financial_news_report": "MARKER_FINANCIAL_NEWS",
+                "social_media_report": "MARKER_SOCIAL_MEDIA",
+            },
+            trader_plan="MARKER_TRADER_PLAN",
+            final_decision="MARKER_FINAL_DECISION",
+        )
+        await node(state)
+        human_content = llm.calls[0]["messages"][0].content
+        assert "<news_report>MARKER_FINANCIAL_NEWS</news_report>" in human_content
+        assert "<sentiment_report>MARKER_SOCIAL_MEDIA</sentiment_report>" in human_content
+        assert "新闻报告" not in human_content.split("<trader_plan>")[0]
+        assert "情绪报告" not in human_content.split("<trader_plan>")[0]
+
+    @pytest.mark.asyncio
     async def test_prompt_injection_in_reports_does_not_leak_into_system(self):
         """H4 关键安全契约：上游 LLM 输出包含恶意 prompt 注入时，
         绝不能污染 system 参数（必须仅出现在 USER 消息的 XML 边界符内）。"""

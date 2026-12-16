@@ -34,6 +34,27 @@ from app.utils.timezone import format_date_short, now_config_tz, now_utc
 
 logger = logging.getLogger(__name__)
 
+_RISK_LEVEL_LABELS = {"low": "低", "medium": "中等", "high": "高"}
+
+
+def _derive_confidence_and_risk(decision: Any, structured_summary: Any) -> tuple:
+    """顶层 confidence_score / risk_level：优先旧决策字段，缺失时从结构化总结派生。
+
+    trader/terminal 结构化提交只有 confidence(0-1)/risk_score，不含旧字段
+    confidence_score/risk_level，直接读会让报告恒为 0.0 / 中等。
+    """
+    dec = decision if isinstance(decision, dict) else {}
+    ss = structured_summary if isinstance(structured_summary, dict) else {}
+    confidence = dec.get("confidence_score")
+    if confidence is None:
+        confidence = ss.get("model_confidence")
+    risk_level = dec.get("risk_level")
+    if not risk_level:
+        risk = ss.get("risk_assessment")
+        level = str((risk or {}).get("level") or "").strip().lower() if isinstance(risk, dict) else ""
+        risk_level = _RISK_LEVEL_LABELS.get(level, "中等")
+    return (float(confidence) if confidence is not None else 0.0, risk_level or "中等")
+
 
 class ExecutorMixin:
     """后台执行编排 mixin：线程池执行与同步分析主流程。"""
@@ -657,6 +678,8 @@ class ExecutorMixin:
             elif isinstance(decision, dict):
                 recommendation_text = str(decision.get("recommendation", ""))
 
+            confidence_score, risk_level = _derive_confidence_and_risk(decision, structured_summary)
+
             # 构建结果 (简化版，完整版在 _save_analysis_result_web_style 中重构)
             # 这里直接返回字典
             result = {
@@ -666,8 +689,8 @@ class ExecutorMixin:
                 "market_type": market_type,
                 "summary": summary_text,
                 "recommendation": recommendation_text,
-                "confidence_score": decision.get("confidence_score", 0.0) if isinstance(decision, dict) else 0.0,
-                "risk_level": decision.get("risk_level", "中等") if isinstance(decision, dict) else "中等",
+                "confidence_score": confidence_score,
+                "risk_level": risk_level,
                 "detailed_analysis": decision,
                 "execution_time": execution_time,
                 "state": state,

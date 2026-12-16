@@ -240,10 +240,31 @@ def create_summary_agent(llm, horizon: str | None = None):
                 extra_inputs[_slot_name] = str(_value)
 
         # 核心报告（固定四键仍在对应标签位；缺项走输入体检的缺失占位）
-        market_report = all_reports.get("market_report", "")
-        news_report = all_reports.get("news_report", "")
-        fundamentals_report = all_reports.get("fundamentals_report", "")
-        sentiment_report = all_reports.get("sentiment_report", "")
+        # 内置 default-4stage 的分析师报告键为 financial_news_report /
+        # social_media_report，旧键 news_report / sentiment_report 保留兼容。
+        _core_aliases = {
+            "market_report": (),
+            "news_report": ("financial_news_report",),
+            "fundamentals_report": (),
+            "sentiment_report": ("social_media_report",),
+        }
+        core_reports: dict = {}
+        consumed_report_keys: set = set()
+        for canonical_key, aliases in _core_aliases.items():
+            value = all_reports.get(canonical_key, "")
+            if value:
+                consumed_report_keys.add(canonical_key)
+            else:
+                for alias in aliases:
+                    if all_reports.get(alias):
+                        value = all_reports[alias]
+                        consumed_report_keys.add(alias)
+                        break
+            core_reports[canonical_key] = value
+        market_report = core_reports["market_report"]
+        news_report = core_reports["news_report"]
+        fundamentals_report = core_reports["fundamentals_report"]
+        sentiment_report = core_reports["sentiment_report"]
 
         # 交易计划与最终决策（field 槽）
         trader_plan = str(stage_inputs.get("trader_plan") or "")
@@ -254,17 +275,9 @@ def create_summary_agent(llm, horizon: str | None = None):
         legacy_history = _debate_state_text(stage_inputs.get("risk_debate_history"))
         risk_debate_history = "\n\n".join(t for t in [legacy_history, *debate_histories] if t)
 
-        # 其他报告（全部报告槽中剔除核心 4 个避免重复）
+        # 其他报告（剔除已占用核心槽的报告键，避免同一报告重复注入）
         other_reports = {
-            k: v
-            for k, v in all_reports.items()
-            if k
-            not in (
-                "market_report",
-                "news_report",
-                "fundamentals_report",
-                "sentiment_report",
-            )
+            k: v for k, v in all_reports.items() if k not in consumed_report_keys
         }
 
         # 输入体检（代码层确定性判断，不依赖 LLM）：
