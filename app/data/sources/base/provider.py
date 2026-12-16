@@ -202,3 +202,35 @@ class BaseProvider(ABC):
             NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
         """
         raise NotImplementedError(f"{self.name} 不支持 get_sector_quotes")
+
+    async def get_dividend(self, symbol: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+        """获取分红送配方案（symbol 为 __all__ 时按报告期返回全市场）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_dividend")
+
+    async def get_shareholder(self, symbol: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+        """获取股东股本（十大股东/十大流通股东/股东户数）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_shareholder")
+
+    async def get_research_reports(self, symbol: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+        """获取个股研报评级。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_research_reports")
+
+    async def get_announcements(self, symbol: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+        """获取公告元数据（symbol 为 __all__ 时为全市场按日公告）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_announcements")

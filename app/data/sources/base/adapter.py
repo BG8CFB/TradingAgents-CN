@@ -25,6 +25,10 @@ from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
 from app.data.schema.domains.sector_quotes import SectorQuotesSchema
+from app.data.schema.domains.dividend import DividendSchema
+from app.data.schema.domains.shareholder import ShareholderSchema
+from app.data.schema.domains.research_reports import ResearchReportSchema
+from app.data.schema.domains.announcements import AnnouncementSchema
 
 
 class BaseAdapter(ABC):
@@ -95,3 +99,19 @@ class BaseAdapter(ABC):
     def adapt_sector_quotes(self, raw: Any) -> List[SectorQuotesSchema]:
         """将原始数据转换为 SectorQuotesSchema 列表。"""
         raise NotImplementedError(f"{self.source_name} 不支持 sector_quotes")
+
+    def adapt_dividend(self, raw: Any) -> List[DividendSchema]:
+        """将原始数据转换为 DividendSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 dividend")
+
+    def adapt_shareholder(self, raw: Any) -> List[ShareholderSchema]:
+        """将原始数据转换为 ShareholderSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 shareholder")
+
+    def adapt_research_reports(self, raw: Any) -> List[ResearchReportSchema]:
+        """将原始数据转换为 ResearchReportSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 research_reports")
+
+    def adapt_announcements(self, raw: Any) -> List[AnnouncementSchema]:
+        """将原始数据转换为 AnnouncementSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 announcements")

@@ -66,6 +66,28 @@ markets:
         modes: [scheduled, manual, on_demand_before_analysis]
         timeout_seconds: 120
         retry: {max_attempts: 2, backoff_seconds: [15]}
+      dividend:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        revision_audit: true
+        timeout_seconds: 300
+        retry: {max_attempts: 2, backoff_seconds: [30]}
+      shareholder:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        revision_audit: true
+        timeout_seconds: 600
+        retry: {max_attempts: 2, backoff_seconds: [30]}
+      research_reports:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 180
+        retry: {max_attempts: 2, backoff_seconds: [15]}
+      announcements:
+        trading_day_only: false
+        modes: [manual, on_demand_before_analysis]
+        timeout_seconds: 300
+        retry: {max_attempts: 2, backoff_seconds: [15]}
   HK:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}

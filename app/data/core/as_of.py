@@ -49,6 +49,10 @@ _VISIBILITY_FIELD: Dict[str, str] = {
     "financial_data": "announce_date",
     "news": "publish_time",
     "sector_quotes": "trade_date",
+    "dividend": "announce_date",
+    "shareholder": "announce_date",
+    "research_reports": "publish_date",
+    "announcements": "announce_date",
 }
 
 # 无时点字段/字段缺失时的兜底字段（仅用于 data_cutoff 与通用可见性判定）
@@ -60,6 +64,8 @@ _FALLBACK_FIELDS: Dict[str, List[str]] = {
     "connect_status": ["updated_at"],
     "intraday_quotes": ["trade_date", "updated_at"],
     "corporate_actions": ["announce_date", "trade_date", "record_date"],
+    "dividend": ["ex_date", "record_date"],
+    "shareholder": ["report_period"],
 }
 
 # 时间型（非纯日期）字段：比较到秒
@@ -215,6 +221,41 @@ def _epoch_to_timestamp(value: Any) -> Optional[str]:
     except (TypeError, ValueError):
         return None
     return datetime.fromtimestamp(ts, tz=_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, Any]]:
+    """构造 as_of 可见性查询条件（供仓储把可见性过滤下推到 MongoDB）。
+
+    与 ``is_record_visible`` 同口径：主可见性字段 <= as_of 日期；主字段缺失时
+    按 ``_FALLBACK_FIELDS`` 依次兜底。返回的条件是超集，调用方查询后仍应以
+    ``is_record_visible`` 做最终判定（处理空串/混杂格式）。
+    """
+    if not as_of:
+        return None
+    day = as_of_day(as_of)
+    field = _VISIBILITY_FIELD.get(domain)
+    if not day or not field:
+        return None
+    primary = {field: {"$exists": True, "$nin": [None, ""], "$lte": day}}
+    fallbacks = _FALLBACK_FIELDS.get(domain, [])
+    if not fallbacks:
+        return primary
+    missing_primary = {
+        "$or": [
+            {field: {"$exists": False}},
+            {field: None},
+            {field: ""},
+        ]
+    }
+    terms = [primary]
+    for fb in fallbacks:
+        terms.append({
+            "$and": [
+                missing_primary,
+                {fb: {"$exists": True, "$nin": [None, ""], "$lte": day}},
+            ]
+        })
+    return {"$or": terms}
 
 
 def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:

@@ -52,6 +52,14 @@ CN:
     akshare: full
   sector_quotes:
     akshare: full
+  dividend:
+    akshare: full
+  shareholder:
+    akshare: full
+  research_reports:
+    akshare: full
+  announcements:
+    akshare: full
 
 HK:
   basic_info:

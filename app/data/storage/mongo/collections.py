@@ -31,6 +31,10 @@ _BUSINESS_COLLECTIONS: Dict[str, str] = {
     "screening_recommendations": "screening_recommendations",
     "screening_insights": "screening_insights",
     "sector_quotes": "sector_quotes",
+    "dividend": "stock_dividend",
+    "shareholder": "stock_shareholder",
+    "research_reports": "stock_research_reports",
+    "announcements": "stock_announcements",
 }
 
 # 元数据集合: 无市场后缀

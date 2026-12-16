@@ -217,3 +217,77 @@ class AKShareCNProvider(BaseProvider):
         return await fetch_sector_quotes(
             trade_date=kwargs.get("trade_date"), end_date=end_date,
         )
+
+    async def get_dividend(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.dividend import fetch_dividend
+
+        target = None if symbol in (None, "", "__all__") else symbol
+        return await fetch_dividend(
+            report_period=kwargs.get("report_period"),
+            symbol=target,
+            start_date=start_date or None,
+            end_date=end_date or None,
+        )
+
+    async def get_shareholder(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.shareholder import fetch_shareholder
+        from app.data.sources.base.exceptions import DataFormatError
+
+        if symbol in (None, "", "__all__"):
+            raise DataFormatError("akshare", "shareholder", "股东股本需指定 symbol")
+        return await fetch_shareholder(
+            symbol,
+            report_period=kwargs.get("report_period"),
+            start_date=start_date or None,
+            end_date=end_date or None,
+        )
+
+    async def get_research_reports(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.research_reports import fetch_research_reports
+        from app.data.sources.base.exceptions import DataFormatError
+
+        if symbol in (None, "", "__all__"):
+            raise DataFormatError("akshare", "research_reports", "研报需指定 symbol")
+        return await fetch_research_reports(
+            symbol, start_date=start_date or None, end_date=end_date or None,
+        )
+
+    async def get_announcements(
+        self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from datetime import datetime
+
+        from app.data.core.as_of import normalize_day
+        from app.data.core.market import get_market_timezone
+        from .api.announcements import (
+            fetch_announcements_by_date,
+            fetch_announcements_by_symbol,
+        )
+
+        if symbol not in (None, "", "__all__"):
+            df = await fetch_announcements_by_symbol(
+                symbol, limit=int(kwargs.get("limit", 50))
+            )
+            return _filter_by_date(
+                df, start_date, end_date,
+                date_cols=["announce_date", "publish_time", "公告日期"],
+            )
+
+        today = datetime.now(get_market_timezone("CN")).strftime("%Y-%m-%d")
+        day = normalize_day(end_date) if end_date else today
+        if not day or day > today:
+            day = today
+        df = await fetch_announcements_by_date(day)
+        return _filter_by_date(
+            df, start_date, end_date, date_cols=["公告日期", "announce_date"],
+        )

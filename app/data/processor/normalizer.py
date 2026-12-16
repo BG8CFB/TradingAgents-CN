@@ -23,6 +23,10 @@ DOMAIN_METHOD_MAP = {
     "dragon_tiger": "adapt_dragon_tiger",
     "block_trade": "adapt_block_trade",
     "sector_quotes": "adapt_sector_quotes",
+    "dividend": "adapt_dividend",
+    "shareholder": "adapt_shareholder",
+    "research_reports": "adapt_research_reports",
+    "announcements": "adapt_announcements",
 }
 
 # M1 修复：normalizer 返回空列表时的状态标记。

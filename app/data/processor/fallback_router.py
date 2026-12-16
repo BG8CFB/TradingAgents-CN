@@ -581,6 +581,18 @@ class FallbackRouter:
             "sector_quotes": lambda: provider.get_sector_quotes(
                 symbol=symbol, start_date=start, end_date=end
             ),
+            "dividend": lambda: provider.get_dividend(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "shareholder": lambda: provider.get_shareholder(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "research_reports": lambda: provider.get_research_reports(
+                symbol=symbol, start_date=start, end_date=end
+            ),
+            "announcements": lambda: provider.get_announcements(
+                symbol=symbol, start_date=start, end_date=end
+            ),
         }
         method = method_map.get(domain)
         if method:

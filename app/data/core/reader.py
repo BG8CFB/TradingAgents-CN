@@ -168,6 +168,7 @@ class Reader:
                 ConnectStatusRepo, SouthboundHoldingRepo, PrePostMarketRepo,
                 FactorScoresRepo, ScreeningRecommendationsRepo,
                 ScreeningInsightsRepo, IndexQuotesRepo, SectorQuotesRepo,
+                DividendRepo, ShareholderRepo, ResearchReportsRepo, AnnouncementsRepo,
             )
 
             repo_map = {
@@ -193,6 +194,10 @@ class Reader:
                 "screening_recommendations": ScreeningRecommendationsRepo,
                 "screening_insights": ScreeningInsightsRepo,
                 "sector_quotes": SectorQuotesRepo,
+                "dividend": DividendRepo,
+                "shareholder": ShareholderRepo,
+                "research_reports": ResearchReportsRepo,
+                "announcements": AnnouncementsRepo,
             }
 
             repo_cls = repo_map.get(domain)
@@ -485,6 +490,60 @@ class Reader:
                     market, on_or_before=end, sector_type=sector_type,
                 )
 
+        elif domain in ("dividend", "shareholder", "research_reports", "announcements"):
+            start = normalize_day(start_date) if start_date else None
+            end = normalize_day(end_date) if end_date else None
+            if start and end and start > end:
+                data = []
+            elif domain == "dividend":
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+            elif domain == "shareholder":
+                holder_type = filters.get("holder_type")
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end, holder_type=holder_type,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end, holder_type=holder_type,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+            elif domain == "research_reports":
+                institution = filters.get("institution")
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end, institution=institution,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+            else:  # announcements
+                announce_type = filters.get("announce_type")
+                if symbol:
+                    data = await repo.get_by_symbol(
+                        symbol, market, start, end,
+                        announce_type=announce_type,
+                        limit=filters.get("limit", 0), as_of=as_of_norm,
+                    )
+                else:
+                    data = await repo.get_all(
+                        market, start, end, announce_type=announce_type,
+                        limit=filters.get("limit", 100), as_of=as_of_norm,
+                    )
+
         elif domain == "connect_status":
             limit = filters.get("limit", 100)
             start = normalize_day(start_date) or "1970-01-01"
@@ -553,6 +612,10 @@ class Reader:
         "market_quotes": "updated_at",
         "connect_status": "updated_at",
         "sector_quotes": "trade_date",
+        "dividend": "announce_date",
+        "shareholder": "report_period",
+        "research_reports": "publish_date",
+        "announcements": "announce_date",
     }
 
     # read_latest_batch 单次 symbols 上限（防止超大 $in 拖垮查询计划）

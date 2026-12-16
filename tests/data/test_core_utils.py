@@ -48,10 +48,15 @@ class TestDataDomain:
         assert DataDomain.FACTOR_SCORES.value == "factor_scores"
         assert DataDomain.SCREENING_INSIGHTS.value == "screening_insights"
         assert DataDomain.SCREENING_RECOMMENDATIONS.value == "screening_recommendations"
+        assert DataDomain.SECTOR_QUOTES.value == "sector_quotes"
+        assert DataDomain.DIVIDEND.value == "dividend"
+        assert DataDomain.SHAREHOLDER.value == "shareholder"
+        assert DataDomain.RESEARCH_REPORTS.value == "research_reports"
+        assert DataDomain.ANNOUNCEMENTS.value == "announcements"
 
     def test_domain_count(self):
-        # 2026-09 选股三层漏斗：+factor_scores/screening_insights/screening_recommendations
-        assert len(DataDomain) == 22
+        # 2026-12：+sector_quotes 与四个 A 股投研数据域
+        assert len(DataDomain) == 27
 
     def test_str_enum_behavior(self):
         assert DataDomain.BASIC_INFO == "basic_info"

@@ -22,3 +22,7 @@ from app.data.schema.domains.block_trade import BlockTradeSchema as BlockTradeSc
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema as IntradayQuotesSchema
 from app.data.schema.domains.factor_scores import FactorScoresSchema as FactorScoresSchema
 from app.data.schema.domains.sector_quotes import SectorQuotesSchema as SectorQuotesSchema
+from app.data.schema.domains.dividend import DividendSchema as DividendSchema
+from app.data.schema.domains.shareholder import ShareholderSchema as ShareholderSchema
+from app.data.schema.domains.research_reports import ResearchReportSchema as ResearchReportSchema
+from app.data.schema.domains.announcements import AnnouncementSchema as AnnouncementSchema

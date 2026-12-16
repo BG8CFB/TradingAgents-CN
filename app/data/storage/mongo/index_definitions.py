@@ -155,6 +155,34 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         ([("trade_date", -1)], False),
         ([("updated_at", -1)], False),
     ],
+    "dividend": [
+        # 分红送配：同一标的同一报告期同一方案唯一（plan_id 缺省由方案内容派生）
+        ([("symbol", 1), ("report_period", -1), ("plan_id", 1)], True),
+        ([("symbol", 1), ("announce_date", -1)], False),
+        ([("ex_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "shareholder": [
+        # 股东股本：同一标的同一报告期同类型同股东名称唯一（户数固定 __count__）
+        ([("symbol", 1), ("report_period", -1), ("holder_type", 1), ("holder_name", 1)], True),
+        ([("symbol", 1), ("announce_date", -1)], False),
+        ([("report_period", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "research_reports": [
+        # 研报评级：同一标的同一报告 ID 唯一
+        ([("symbol", 1), ("report_id", 1)], True),
+        ([("symbol", 1), ("publish_date", -1)], False),
+        ([("publish_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
+    "announcements": [
+        # 公告元数据：同一标的同一公告 ID 唯一
+        ([("symbol", 1), ("announcement_id", 1)], True),
+        ([("symbol", 1), ("announce_date", -1)], False),
+        ([("announce_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
     # === 元数据集合（无市场后缀，三市场共用，market 字段区分） ===
     "sync_checkpoints": [
         ([("market", 1), ("domain", 1), ("source", 1)], True),

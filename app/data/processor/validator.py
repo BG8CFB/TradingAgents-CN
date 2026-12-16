@@ -19,6 +19,10 @@ _REQUIRED_FIELDS = {
     "market_quotes": ["symbol", "last_price"],
     "news": ["symbol", "title", "content_hash"],
     "sector_quotes": ["symbol", "sector_code", "trade_date"],
+    "dividend": ["symbol", "report_period", "plan_id"],
+    "shareholder": ["symbol", "report_period", "holder_type", "holder_name"],
+    "research_reports": ["symbol", "report_id", "title", "publish_date"],
+    "announcements": ["symbol", "announcement_id", "title", "announce_date"],
 }
 
 # 价格字段 → 正数检查

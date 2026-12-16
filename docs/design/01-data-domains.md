@@ -56,10 +56,10 @@
 
 | 域（建议名） | 主键/唯一键 | 关键字段 | 主源（免费优先） | 更新频率 | 优先级 | 状态 |
 |---|---|---|---|---|---|---|
-| 公告全文元数据 `announcements` | `symbol+announce_id` | title/announce_date/url/type/content_hash | AKShare 东财公告 / 巨潮 | 每日盘后 | 高 | 规划中（新闻域 `news(type=announcement)` 暂承接部分） |
-| 股东股本 `shareholder` | `symbol+report_period+holder_type` | 前十大股东/流通股东、持股数、占比、股东户数 | Tushare `top10_holders`/`stk_holdernumber`、AKShare | 季报披露期 | 中 | 规划中 |
-| 分红送配 `dividend` | `symbol+report_period+plan_id` | 分红方案、股权登记日、除权除息日、派息日 | Tushare `dividend`、AKShare | 每日盘后 | 中 | 规划中（`corporate_actions` 承接除权事件） |
-| 研报评级 `research_reports` | `symbol+report_id` | 机构、评级、目标价、发布日期、摘要 | AKShare 东财研报 | 每日 | 中 | 规划中 |
+| 公告全文元数据 `announcements` | `symbol+announcement_id` | title/announce_date/url/announce_type/summary | AKShare 东财公告 `stock_notice_report` / 共享 `fetch_em_notices` | 按需刷新（analyst 前置/手动；as_of 按 `announce_date`） | 高 | 已落地（schema `app/data/schema/domains/announcements.py`、仓储 `app/data/storage/mongo/repositories/announcements_repo.py`、源适配 `app/data/sources/cn/akshare/api/announcements.py`、adapter `adapt_announcements`；测试 `tests/data/test_new_domains_adapters.py`；未建定时 Job） |
+| 股东股本 `shareholder` | `symbol+report_period+holder_type+holder_name` | 前十大股东/流通股东、持股数、占比、变动、股东户数（holder_name=`__count__`） | AKShare `stock_gdfx_top_10_em` / `stock_gdfx_free_top_10_em` / `stock_zh_a_gdhs_detail_em` | 按需刷新（季报披露后周级新鲜度） | 中 | 已落地（schema `app/data/schema/domains/shareholder.py`、仓储 `app/data/storage/mongo/repositories/shareholder_repo.py`、源适配 `app/data/sources/cn/akshare/api/shareholder.py`、adapter `adapt_shareholder`；测试 `tests/data/test_new_domains_adapters.py`；未建定时 Job） |
+| 分红送配 `dividend` | `symbol+report_period+plan_id` | plan_text/cash_dividend/bonus_ratio/transfer_ratio/record_date/ex_date/pay_date/announce_date/progress | AKShare `stock_fhps_em`（Tushare `dividend` 留待后续 adapter） | 按需刷新（周级新鲜度；as_of 按 `announce_date`） | 中 | 已落地（schema `app/data/schema/domains/dividend.py`、仓储 `app/data/storage/mongo/repositories/dividend_repo.py`、源适配 `app/data/sources/cn/akshare/api/dividend.py`、adapter `adapt_dividend`；测试 `tests/data/test_new_domains_adapters.py`；未建定时 Job） |
+| 研报评级 `research_reports` | `symbol+report_id` | title/institution/rating/target_price/publish_date/author/url/summary | AKShare `stock_research_report_em` | 按需刷新（日级新鲜度；as_of 按 `publish_date`） | 中 | 已落地（schema `app/data/schema/domains/research_reports.py`、仓储 `app/data/storage/mongo/repositories/research_reports_repo.py`、源适配 `app/data/sources/cn/akshare/api/research_reports.py`、adapter `adapt_research_reports`；测试 `tests/data/test_new_domains_adapters.py`；未建定时 Job） |
 | 宏观指标 `macro` | `indicator+period` | GDP/CPI/PPI/PMI/M2/LPR 等 | AKShare 宏观、东财 | 按发布日历 | 中 | 规划中 |
 | 概念题材 `concepts` | `concept_code+symbol` | 概念成分映射、概念行情 | AKShare 东财概念 | 每日 | 中 | 规划中 |
 | 板块行情 `sector_quotes` | `sector_code+trade_date` | 行业/概念板块涨跌、成交额、领涨股 | AKShare 东财板块（源内东财直连兜底） | 交易日盘后（16:35，`schedule.yaml`） | 高 | 已落地（schema `app/data/schema/domains/sector_quotes.py`、仓储 `app/data/storage/mongo/repositories/sector_quotes_repo.py`、源适配 `app/data/sources/cn/akshare/api/sector_quotes.py`、工具 `app/engine/tools/datasources/china_market.py` 经 DataInterface；测试 `tests/data/test_sector_quotes_adapter.py`、`tests/engine/test_tool_asof_isolation.py`） |
@@ -82,4 +82,5 @@
 | 新鲜度规则 | `app/data/config/freshness_rules.yaml`、`app/data/core/reader.py:_load_freshness_rules` | 已落地 |
 | 调度时间表 | `app/data/scheduler/jobs/{cn,hk,us}/schedule.yaml`、`app/data/scheduler/engine.py` | 已落地 |
 | 市场扩展枚举/注册 | `app/data/core/domain.py`、`app/data/sources/{cn,hk,us}/`、`app/data/schema/domains/` | 已落地（HK/US 骨架） |
-| 缺失数据域（§4） | 见上表「状态」 | 规划中（逐项补齐并回填） |
+| 新增投研四域（`dividend`/`shareholder`/`research_reports`/`announcements`） | schema `app/data/schema/domains/{dividend,shareholder,research_reports,announcements}.py`、仓储 `app/data/storage/mongo/repositories/*_repo.py`、源适配 `app/data/sources/cn/akshare/api/{dividend,shareholder,research_reports,announcements}.py`、测试 `tests/data/test_new_domains_adapters.py` | 已落地（按需刷新接通；未建定时 Job） |
+| 缺失数据域（§4） | 见上表「状态」 | 部分已落地（逐项补齐并回填） |

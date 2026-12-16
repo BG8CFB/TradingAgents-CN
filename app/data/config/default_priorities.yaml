@@ -16,6 +16,10 @@ CN:
   dragon_tiger: [tushare, akshare]
   block_trade: [tushare, akshare]
   sector_quotes: [akshare]
+  dividend: [akshare]
+  shareholder: [akshare]
+  research_reports: [akshare]
+  announcements: [akshare]
 
 HK:
   basic_info: [tushare_hk, akshare_hk, yfinance_hk, tencent_hk]

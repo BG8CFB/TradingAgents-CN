@@ -23,3 +23,7 @@ from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresR
 from app.data.storage.mongo.repositories.screening_recommendations_repo import ScreeningRecommendationsRepo as ScreeningRecommendationsRepo
 from app.data.storage.mongo.repositories.screening_insights_repo import ScreeningInsightsRepo as ScreeningInsightsRepo
 from app.data.storage.mongo.repositories.sector_quotes_repo import SectorQuotesRepo as SectorQuotesRepo
+from app.data.storage.mongo.repositories.dividend_repo import DividendRepo as DividendRepo
+from app.data.storage.mongo.repositories.shareholder_repo import ShareholderRepo as ShareholderRepo
+from app.data.storage.mongo.repositories.research_reports_repo import ResearchReportsRepo as ResearchReportsRepo
+from app.data.storage.mongo.repositories.announcements_repo import AnnouncementsRepo as AnnouncementsRepo

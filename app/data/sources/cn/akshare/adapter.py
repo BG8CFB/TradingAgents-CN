@@ -9,7 +9,9 @@
 - 大宗交易（stock_dzjy_mrmx）：成交量单位为「股」，成交额单位为「元」。
 """
 
+import hashlib
 import logging
+import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +32,10 @@ from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
 from app.data.schema.domains.sector_quotes import SectorQuotesSchema
+from app.data.schema.domains.dividend import DividendSchema
+from app.data.schema.domains.shareholder import ShareholderSchema
+from app.data.schema.domains.research_reports import ResearchReportSchema
+from app.data.schema.domains.announcements import AnnouncementSchema
 
 logger = logging.getLogger(__name__)
 
@@ -177,6 +183,116 @@ def _scale_value(
     if factor == 1.0:
         return value
     return value * factor
+
+
+def _clean_text(value: Any) -> Optional[str]:
+    """缺失值（None/NaN/空白）→ None，其余转字符串去首尾空白。"""
+    if _is_missing(value):
+        return None
+    text = str(value).strip()
+    return text or None
+
+
+def _per_share_value(
+    row: Any, per_share_keys: Tuple[str, ...], per_ten_keys: Tuple[str, ...]
+) -> Optional[float]:
+    """读取每股指标：标准列按每股，中文东财列（每 10 股口径）除以 10。"""
+    _, per_share = _first_field(row, *per_share_keys)
+    if per_share is not None:
+        return _safe_float(per_share)
+    _, per_ten = _first_field(row, *per_ten_keys)
+    if per_ten is not None:
+        val = _safe_float(per_ten)
+        return val / 10.0 if val is not None else None
+    return None
+
+
+def _compose_plan_text(
+    cash: Optional[float], bonus: Optional[float], transfer: Optional[float]
+) -> Optional[str]:
+    """按每 10 股口径由派息/送股/转增拼出方案说明；全空返回 None。"""
+    if cash is None and bonus is None and transfer is None:
+        return None
+    parts = []
+    if bonus is not None:
+        parts.append(f"送{round(bonus * 10, 4):g}股")
+    if transfer is not None:
+        parts.append(f"转{round(transfer * 10, 4):g}股")
+    if cash is not None:
+        parts.append(f"派{round(cash * 10, 4):g}元(含税)")
+    return "每10股" + "".join(parts)
+
+
+def _derive_plan_id(
+    symbol: str,
+    report_period: str,
+    ex_date: Optional[str],
+    record_date: Optional[str],
+    announce_date: Optional[str],
+    plan_text: Optional[str],
+) -> str:
+    """上游无稳定方案 ID 时，由自然键与方案内容确定性派生 plan_id。"""
+    raw = "|".join(
+        str(v or "")
+        for v in (symbol, report_period, ex_date, record_date, announce_date, plan_text)
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def _parse_share_change(value: Any) -> Optional[float]:
+    """解析股东持股变动（股）：支持数值、中文单位（万/亿）与「不变」；0 值保真。"""
+    if _is_missing(value):
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    text = str(value).strip().replace(",", "")
+    if not text or text.lower() in ("nan", "none", "-", "--"):
+        return None
+    if text in ("不变", "持平"):
+        return 0.0
+    cleaned = text.replace("+", "").replace("股", "").strip()
+    multiplier = 1.0
+    if cleaned.endswith("亿"):
+        multiplier = 1e8
+        cleaned = cleaned[:-1]
+    elif cleaned.endswith("万"):
+        multiplier = 1e4
+        cleaned = cleaned[:-1]
+    try:
+        return float(cleaned) * multiplier
+    except ValueError:
+        return None
+
+
+def _derive_report_id(
+    symbol: str, publish_date: str, institution: Optional[str], title: str
+) -> str:
+    """上游无稳定研报 ID 时，由 symbol/发布日/机构/标题确定性派生 report_id。"""
+    raw = "|".join(str(v or "") for v in (symbol, publish_date, institution, title))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
+def _extract_announcement_code(url: Optional[str]) -> Optional[str]:
+    """从东财公告 URL 提取 art_code（/notices/detail/<symbol>/<art_code>.html）。"""
+    if not url:
+        return None
+    m = re.search(r"/detail/[^/]+/([A-Za-z0-9_-]+)", str(url))
+    if m:
+        return m.group(1)
+    path = str(url).split("?")[0].rstrip("/").rsplit("/", 1)[-1]
+    if path.endswith(".html"):
+        path = path[:-5]
+    return path or None
+
+
+def _derive_announcement_id(
+    symbol: str, announce_date: str, title: str, url: Optional[str]
+) -> str:
+    """上游无公告编码时，由 symbol/公告日期/标题/URL 确定性派生 announcement_id。"""
+    raw = "|".join(str(v or "") for v in (symbol, announce_date, title, url))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
 
 
 def _log_dropped(method: str, total: int, missing: Dict[str, int]) -> None:
@@ -930,4 +1046,297 @@ class AKShareCNAdapter(BaseAdapter):
                 ),
             ))
         _log_dropped("sector_quotes", len(df), missing)
+        return results
+
+    def adapt_dividend(self, raw: Any) -> List[DividendSchema]:
+        """分红送配原始 DataFrame → DividendSchema（每 10 股口径归一为每股）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results = []
+        missing: Dict[str, int] = {"symbol": 0, "report_period": 0}
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "代码", "股票代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            report_period = _parse_date(
+                _first_not_none(row, "report_period", "报告期")
+            )
+            if not report_period:
+                missing["report_period"] += 1
+                continue
+
+            cash_dividend = _per_share_value(
+                row,
+                ("cash_dividend", "每股派息"),
+                ("现金分红-现金分红比例", "现金分红比例", "派息比例"),
+            )
+            bonus_ratio = _per_share_value(
+                row,
+                ("bonus_ratio", "每股送红股"),
+                ("送转股份-送转比例", "送股比例"),
+            )
+            transfer_ratio = _per_share_value(
+                row,
+                ("transfer_ratio", "每股转增"),
+                ("送转股份-转股比例", "转增比例"),
+            )
+            plan_text = _clean_text(
+                _first_not_none(row, "plan_text", "方案", "分红方案说明", "方案说明")
+            ) or _compose_plan_text(cash_dividend, bonus_ratio, transfer_ratio)
+            record_date = _parse_date(
+                _first_not_none(row, "record_date", "股权登记日")
+            )
+            ex_date = _parse_date(
+                _first_not_none(row, "ex_date", "ex_dividend_date", "除权除息日")
+            )
+            pay_date = _parse_date(
+                _first_not_none(row, "pay_date", "派息日", "现金红利发放日")
+            )
+            announce_date = _parse_date(
+                _first_not_none(
+                    row, "announce_date", "预案公告日", "预案公告日期",
+                    "公告日期", "最新公告日期",
+                )
+            )
+            explicit_id = _clean_text(
+                _first_not_none(row, "plan_id", "方案ID", "planId")
+            )
+            plan_id = explicit_id or _derive_plan_id(
+                symbol, report_period, ex_date, record_date, announce_date, plan_text
+            )
+            results.append(DividendSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                report_period=report_period,
+                plan_id=plan_id,
+                plan_text=plan_text,
+                cash_dividend=cash_dividend,
+                bonus_ratio=bonus_ratio,
+                transfer_ratio=transfer_ratio,
+                record_date=record_date,
+                ex_date=ex_date,
+                pay_date=pay_date,
+                announce_date=announce_date,
+                progress=_clean_text(_first_not_none(row, "progress", "方案进度")),
+            ))
+        _log_dropped("dividend", len(df), missing)
+        return results
+
+    def adapt_shareholder(self, raw: Any) -> List[ShareholderSchema]:
+        """股东股本原始 DataFrame → ShareholderSchema（单位：股 / %）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results = []
+        missing: Dict[str, int] = {
+            "symbol": 0, "report_period": 0, "holder_type": 0, "holder_name": 0,
+        }
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "代码", "股票代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            holder_type = _clean_text(_first_not_none(row, "holder_type"))
+            if holder_type:
+                holder_type = holder_type.lower()
+            elif _row_has(row, "股东户数-本次") or _row_has(row, "holder_count"):
+                holder_type = "holder_count"
+            elif _row_has(row, "占总流通股本持股比例"):
+                holder_type = "top10_float_holder"
+            elif _row_has(row, "占总股本持股比例"):
+                holder_type = "top10_holder"
+            if holder_type not in (
+                "top10_holder", "top10_float_holder", "holder_count"
+            ):
+                missing["holder_type"] += 1
+                continue
+            report_period = _parse_date(
+                _first_not_none(row, "report_period", "报告期", "股东户数统计截止日")
+            )
+            if not report_period:
+                missing["report_period"] += 1
+                continue
+
+            if holder_type == "holder_count":
+                holder_name = "__count__"
+                hold_ratio = _safe_float(
+                    _first_not_none(row, "hold_ratio", "持股比例")
+                )
+                holder_count = _safe_int(
+                    _first_not_none(row, "holder_count", "股东户数-本次", "股东户数")
+                )
+                announce_date = _parse_date(
+                    _first_not_none(
+                        row, "announce_date", "股东户数公告日期", "公告日期", "公告日"
+                    )
+                )
+            else:
+                holder_name = _clean_text(
+                    _first_not_none(row, "holder_name", "股东名称")
+                )
+                if not holder_name:
+                    missing["holder_name"] += 1
+                    continue
+                if holder_type == "top10_float_holder":
+                    hold_ratio = _safe_float(_first_not_none(
+                        row, "hold_ratio", "占总流通股本持股比例", "占总股本持股比例"
+                    ))
+                else:
+                    hold_ratio = _safe_float(_first_not_none(
+                        row, "hold_ratio", "占总股本持股比例", "占总流通股本持股比例"
+                    ))
+                holder_count = None
+                announce_date = _parse_date(
+                    _first_not_none(
+                        row, "announce_date", "公告日", "公告日期", "股东户数公告日期"
+                    )
+                )
+            results.append(ShareholderSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                holder_type=holder_type,
+                report_period=report_period,
+                holder_name=holder_name,
+                hold_amount=_safe_float(
+                    _first_not_none(row, "hold_amount", "持股数", "期末持股-数量")
+                ),
+                hold_ratio=hold_ratio,
+                change_amount=_parse_share_change(
+                    _first_not_none(row, "change_amount", "增减", "期末持股-数量变化")
+                ),
+                change_ratio=_safe_float(
+                    _first_not_none(
+                        row, "change_ratio", "变动比率", "期末持股-数量变化比例"
+                    )
+                ),
+                holder_count=holder_count,
+                announce_date=announce_date,
+            ))
+        _log_dropped("shareholder", len(df), missing)
+        return results
+
+    def adapt_research_reports(self, raw: Any) -> List[ResearchReportSchema]:
+        """研报评级原始 DataFrame → ResearchReportSchema。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results = []
+        missing: Dict[str, int] = {"symbol": 0, "title": 0, "publish_date": 0}
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "股票代码", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            title = _clean_text(
+                _first_not_none(row, "title", "报告名称", "标题", "报告标题")
+            )
+            if not title:
+                missing["title"] += 1
+                continue
+            publish_date = _parse_date(
+                _first_not_none(row, "publish_date", "日期", "发布日期", "publishDate")
+            )
+            if not publish_date:
+                missing["publish_date"] += 1
+                continue
+            institution = _clean_text(
+                _first_not_none(row, "institution", "机构", "机构名称", "orgSName")
+            )
+            explicit_id = _clean_text(
+                _first_not_none(row, "report_id", "报告ID", "infoCode", "编码")
+            )
+            report_id = explicit_id or _derive_report_id(
+                symbol, publish_date, institution, title
+            )
+            results.append(ResearchReportSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                report_id=report_id,
+                title=title,
+                institution=institution,
+                rating=_clean_text(
+                    _first_not_none(row, "rating", "东财评级", "评级")
+                ),
+                target_price=_safe_float(
+                    _first_not_none(row, "target_price", "目标价", "目标价格", "indvAimPriceT")
+                ),
+                publish_date=publish_date,
+                author=_clean_text(
+                    _first_not_none(row, "author", "作者", "researcher", "研究员")
+                ),
+                url=_clean_text(
+                    _first_not_none(row, "url", "报告PDF链接", "链接")
+                ),
+                summary=_clean_text(
+                    _first_not_none(row, "summary", "摘要", "报告摘要")
+                ),
+            ))
+        _log_dropped("research_reports", len(df), missing)
+        return results
+
+    def adapt_announcements(self, raw: Any) -> List[AnnouncementSchema]:
+        """公告元数据原始 DataFrame → AnnouncementSchema。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results = []
+        missing: Dict[str, int] = {"symbol": 0, "title": 0, "announce_date": 0}
+        for _, row in df.iterrows():
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "代码", "股票代码", "证券代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            title = _clean_text(
+                _first_not_none(row, "title", "公告标题", "标题")
+            )
+            if not title:
+                missing["title"] += 1
+                continue
+            announce_date = _parse_date(
+                _first_not_none(
+                    row, "announce_date", "公告日期", "publish_time", "notice_date"
+                )
+            )
+            if not announce_date:
+                missing["announce_date"] += 1
+                continue
+            url = _clean_text(_first_not_none(row, "url", "网址", "链接"))
+            explicit_id = _clean_text(
+                _first_not_none(
+                    row, "announcement_id", "公告ID", "编码", "art_code", "infoCode"
+                )
+            )
+            announcement_id = (
+                explicit_id or _extract_announcement_code(url)
+                or _derive_announcement_id(symbol, announce_date, title, url)
+            )
+            results.append(AnnouncementSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                announcement_id=announcement_id,
+                title=title,
+                announce_date=announce_date,
+                url=url,
+                announce_type=_clean_text(
+                    _first_not_none(row, "announce_type", "公告类型", "type", "category")
+                ),
+                summary=_clean_text(
+                    _first_not_none(row, "summary", "摘要")
+                ),
+            ))
+        _log_dropped("announcements", len(df), missing)
         return results

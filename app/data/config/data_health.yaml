@@ -35,6 +35,10 @@ coverage_exempt_domains:
   - financial_data       # 批量源（东财/tushare period）按报告期拉全市场快照，
                          # 含北交所与三板/两网退市股，与 basic_info 上市股票池
                          # 口径天然不一致，覆盖率恒 >100%，无判定意义
+  - dividend             # 仅分红标的覆盖，稀疏域
+  - shareholder          # 季报披露明细，覆盖率随报告期波动
+  - research_reports     # 仅被机构覆盖的标的
+  - announcements        # 公告为事件型数据，非全股票每日都有
 
 markets:
   HK:

@@ -55,6 +55,18 @@ CN:
     rule_type: trading_day_after_close
     threshold_minutes: 60
     reference_time: "15:00"
+  dividend:
+    rule_type: time_window
+    threshold_hours: 168  # 分红方案按披露节奏更新，周级新鲜度
+  shareholder:
+    rule_type: time_window
+    threshold_hours: 168  # 股东股本随季报披露，周级新鲜度
+  research_reports:
+    rule_type: time_window
+    threshold_hours: 24
+  announcements:
+    rule_type: time_window
+    threshold_hours: 4
 
 HK:
   daily_quotes:
