@@ -80,10 +80,10 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| DSL 解析/校验（嵌套/字段比较/深度限制） | `app/models/screening.py`、`app/services/screening/dsl.py` | TODO |
-| DB 路径嵌套 $and/$or/$nor 与 sort/offset | `app/data/query/screening_query.py` | TODO |
-| 统一排除规则与 data_status | `app/services/screening/*`、`routers/screening.py` | TODO |
-| 结果存储/导出 | `app/services/screening/run_service.py`、`routers/screening.py` | TODO |
-| 自定义策略模板 | `app/services/screening/strategy_service.py`、`config/screening/` | TODO |
+| DSL 解析/校验（嵌套/字段比较/深度限制） | `app/models/screening_dsl.py`、`app/models/screening.py`（FieldInfo/data_domain/freshness）、`app/services/screening/eval_utils.py` | 已落地（DSL 后端提交） |
+| DB 路径嵌套 $and/$or/$nor 与 sort/offset | `app/data/query/screening_query.py`（`translate_tree_to_mongo` 等）、`app/services/database_screening_service.py`、`enhanced_screening_service.py` | 已落地（DSL 后端提交） |
+| 统一排除规则与 data_status | `app/models/screening_dsl.py`（规则纯函数）、`app/services/screening/status_service.py`、`routers/screening.py` | 已落地（DSL 后端提交） |
+| 结果存储/导出 | `app/services/screening/run_service.py`、`app/data/storage/mongo/repositories/screening_runs_repo.py`、`routers/screening.py`（/runs、/runs/{id}/export、/daily/export） | 已落地（DSL 后端提交） |
+| 自定义策略模板 | `app/services/screening/strategy_service.py`、`app/data/storage/mongo/repositories/screening_strategy_templates_repo.py`、`config/screening/strategies.yaml` | 已落地（DSL 后端提交） |
 | 前端条件构造器/排序/导出 | `frontend/src/views/Screening/*` | TODO |
 | 策略说明文档 | `docs/design/07-screening-strategies.md` | TODO |

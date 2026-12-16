@@ -43,6 +43,9 @@ _METADATA_COLLECTIONS: Dict[str, str] = {
     # 知识库（stock_news 向量检索）：索引状态与引用校验计数
     "kb_index_state": "kb_index_state",
     "kb_citation_stats": "kb_citation_stats",
+    # 选股筛选：运行结果归档与自定义策略模板
+    "screening_runs": "screening_runs",
+    "screening_strategy_templates": "screening_strategy_templates",
 }
 
 # 市场后缀：CN 不加后缀（基础名），HK/US 加市场后缀

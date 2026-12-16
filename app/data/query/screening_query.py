@@ -1,22 +1,30 @@
 """筛选查询服务 — 四阶段跨集合聚合查询（数据层内实现）。
 
-从 app/services/database_screening_service.py 迁入，管道形状保持不变；
-统一使用 get_motor_db + get_collection_name 访问标准集合，
 消费方通过 DataInterface.screen() / DatabaseScreeningService 薄壳间接调用。
 
 四阶段架构：
-  阶段1: stock_daily_indicators — 筛选 pe/pb/total_mv/turnover_rate 等指标字段
-  阶段2: stock_basic_info       — 获取 name/industry/exchange 等基本信息
-  阶段3: market_quotes          — 获取 close/pct_chg/amount 等实时行情
-  阶段4: stock_financial_data   — 获取 roe 等财务指标（按 report_period 最新季度）
+  阶段1: stock_daily_indicators — 指标字段 pe/pb/total_mv/turnover_rate 等
+  阶段2: stock_basic_info       — name/industry/area/market 等基本信息
+  阶段3: market_quotes          — close/pct_chg/amount/volume 行情
+  阶段4: stock_financial_data   — roe/gross_margin/debt_ratio 财务指标（最新报告期）
+  可选:  stock_factor_scores    — 因子字段（按最新交易日）
+
+条件树支持：
+- 嵌套 {logic: AND|OR|NOT, children: [...]}。整棵树只引用同一集合字段时，
+  翻译为 MongoDB `$and`/`$or`/`$nor`（字段比较用 `$expr`）下推查询；
+- 跨集合 / 合并优先级字段（roe/gross_margin/debt_ratio）在合并后的
+  每股值上做等价 Python 求值（缺失字段不满足）。
+- 排除规则（ST / 停牌 / 新股）在条件求值前统一应用并计数。
 """
 
 import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
+from app.models import screening_dsl as dsl
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,15 @@ _QUOTE_FIELDS = {
     "pct_chg", "amount", "close", "volume",
 }
 
+# stock_financial_data 集合中的字段（最新报告期）
+_FINANCIAL_FIELDS = {"roe", "gross_margin", "debt_ratio"}
+
+# stock_factor_scores 集合中的字段（最新交易日）
+_FACTOR_FIELDS = set(FACTOR_FIELDS)
+
+# 需要合并优先级求值的字段（financial → indicator / factor 回退）
+_MIXED_FIELDS = {"roe", "gross_margin", "debt_ratio"}
+
 # 前端字段名 → indicators 集合字段名映射（处理别名）
 _INDICATOR_FIELD_MAP = {
     "total_mv": "total_mv",
@@ -54,12 +71,33 @@ _INDICATOR_FIELD_MAP = {
     "roe": "roe",
 }
 
+# 可下推到单集合 MongoDB 查询的字段 → 数据集
+_PUSHDOWN_DATASET: Dict[str, str] = {}
+for _f in _BASIC_INFO_FIELDS:
+    _PUSHDOWN_DATASET[_f] = "basic"
+for _f in _INDICATOR_FIELDS:
+    if _f not in _MIXED_FIELDS:
+        _PUSHDOWN_DATASET[_f] = "indicator"
+for _f in _QUOTE_FIELDS:
+    _PUSHDOWN_DATASET[_f] = "quote"
+for _f in _FACTOR_FIELDS:
+    if _f not in _MIXED_FIELDS and _f not in _PUSHDOWN_DATASET:
+        _PUSHDOWN_DATASET[_f] = "factor"
+
+# 指标集合聚合时保留的字段
+_INDICATOR_GROUP_FIELDS = [
+    "total_mv", "circ_mv", "pe_ttm", "pb", "turnover_rate", "volume_ratio", "roe",
+]
+
 
 class ScreeningQueryService:
     """筛选查询服务（四阶段跨集合聚合，数据层内实现）。"""
 
     # 合并所有支持的字段（供 can_handle_conditions 检查）
-    _ALL_SUPPORTED_FIELDS = _BASIC_INFO_FIELDS | _INDICATOR_FIELDS | _QUOTE_FIELDS
+    _ALL_SUPPORTED_FIELDS = (
+        _BASIC_INFO_FIELDS | _INDICATOR_FIELDS | _QUOTE_FIELDS
+        | _FINANCIAL_FIELDS | _FACTOR_FIELDS
+    )
 
     # 支持的操作符 → MongoDB 操作符
     _OPERATORS = {
@@ -74,6 +112,170 @@ class ScreeningQueryService:
         "contains": "$regex",
     }
 
+    # ── 对外入口 ──────────────────────────────────────────
+
+    async def query_stocks(
+        self,
+        conditions: Any = None,
+        limit: int = 50,
+        offset: int = 0,
+        order_by: Optional[List[Dict[str, str]]] = None,
+        source: Optional[str] = None,
+        market: str = "CN",
+        date: Optional[str] = None,
+        exclude_st: bool = True,
+        exclude_suspended: bool = True,
+        exclude_new_days: int = 60,
+        universe: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """筛选主入口：返回 {items, total, exclusions, source, optimization_used}。"""
+        try:
+            db = get_motor_db()
+            if not source:
+                source = await self._resolve_preferred_source(market)
+            logger.info(f"[database_screening] 使用数据源: {source}")
+
+            tree = dsl.normalize_tree(conditions) if conditions else None
+            if tree is not None:
+                dsl.validate_tree(tree)
+
+            basic_coll = db[get_collection_name("basic_info", market)]
+            indicator_coll = db[get_collection_name("daily_indicators", market)]
+            quotes_coll = db[get_collection_name("market_quotes", market)]
+            financial_coll = db[get_collection_name("financial_data", market)]
+            factor_coll = db[get_collection_name("factor_scores", market)]
+
+            # ── 候选池：basic_info（含 universe 过滤）──
+            basic_filter = self._build_basic_filter(source, universe, market)
+            basic_map = await self._fetch_basic_info(basic_coll, basic_filter, market)
+            candidates = list(basic_map.keys())
+
+            # ── 拉取各数据集最新值 ──
+            indicators_map = await self._fetch_latest_indicators(
+                indicator_coll, candidates, source
+            )
+            quotes_map = await self._fetch_quotes(quotes_coll, candidates)
+            financial_map = await self._fetch_latest_financial(
+                financial_coll, candidates, source
+            )
+            ref_fields = dsl.collect_fields(tree)
+            order_fields = [dsl.resolve_field(o.get("field", ""))
+                            for o in (order_by or []) if o.get("field")]
+            need_factor = any(
+                f in _FACTOR_FIELDS and f not in _BASIC_INFO_FIELDS
+                for f in list(ref_fields) + order_fields
+            ) or any(f in ("gross_margin", "net_profit_yoy", "debt_ratio")
+                     for f in list(ref_fields) + order_fields)
+            factor_map: Dict[str, Dict] = {}
+            if need_factor and candidates:
+                factor_map = await self._fetch_latest_factors(factor_coll, candidates)
+
+            # ── 排除规则（st → suspended → new 顺序，先命中先归类）──
+            exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
+            trade_dates: Optional[List[str]] = None
+            as_of_cutoff = self._normalize_date(date) if date else None
+            if exclude_new_days > 0:
+                if as_of_cutoff is None:
+                    as_of_cutoff = await self.get_latest_trade_date(market)
+                trade_dates = await self.get_trade_dates(market, end=as_of_cutoff)
+            eligible: List[str] = []
+            for sym in candidates:
+                bi = basic_map.get(sym, {})
+                qd = quotes_map.get(sym, {})
+                if exclude_st and self._is_st(bi.get("name")):
+                    exclusions["st"] += 1
+                    continue
+                if exclude_suspended and self._is_suspended(qd):
+                    exclusions["suspended"] += 1
+                    continue
+                if (exclude_new_days > 0
+                        and self._is_new_stock(bi.get("list_date"), trade_dates or [],
+                                               as_of_cutoff, exclude_new_days)):
+                    exclusions["new"] += 1
+                    continue
+                eligible.append(sym)
+
+            # ── 合并每股值（求值与输出共用）──
+            values_map: Dict[str, Dict[str, Any]] = {}
+            for sym in eligible:
+                values_map[sym] = self._build_values(
+                    sym, basic_map, indicators_map, quotes_map,
+                    financial_map, factor_map,
+                )
+
+            # ── 条件求值 ──
+            push_dataset = self._single_pushdown_dataset(tree) if tree else None
+            matched_set: Optional[set] = None
+            if tree is not None and eligible and push_dataset is not None:
+                matched_set = await self._push_query_expression(
+                    push_dataset, tree, eligible, source, date,
+                    basic_coll, indicator_coll, quotes_coll,
+                    financial_coll, factor_coll,
+                )
+
+            matched_symbols: List[str] = []
+            detail_map: Dict[str, Dict[str, Any]] = {}
+            for sym in eligible:
+                values = values_map[sym]
+                if tree is None:
+                    matched_symbols.append(sym)
+                    detail_map[sym] = {"matched": True, "hits": [], "missing_fields": []}
+                    continue
+                detail = dsl.evaluate_detail(tree, lambda f, _v=values: _v.get(f))
+                if push_dataset is not None and matched_set is not None:
+                    matched = sym in matched_set
+                else:
+                    matched = detail["matched"]
+                if matched:
+                    matched_symbols.append(sym)
+                    detail_map[sym] = detail
+                elif detail["missing_fields"]:
+                    exclusions["missing"] += 1
+
+            # ── 组装输出项 ──
+            extra_fields = [f for f in list(ref_fields) + order_fields
+                            if f not in ("symbol", "code")]
+            items: List[Dict[str, Any]] = []
+            for sym in matched_symbols:
+                item = self._build_item(
+                    sym, basic_map, indicators_map, quotes_map,
+                    financial_map, factor_map, source,
+                )
+                values = values_map[sym]
+                for f in extra_fields:
+                    if f not in item:
+                        item[f] = values.get(f)
+                detail = detail_map[sym]
+                item["hits"] = detail["hits"]
+                item["missing_fields"] = detail["missing_fields"]
+                items.append(item)
+
+            # ── 排序与分页 ──
+            if order_by:
+                items = dsl.sort_records(items, order_by)
+            total_count = len(items)
+            page_items = items[offset: offset + limit]
+
+            logger.info(
+                f"[database_screening] 完成: total={total_count}, "
+                f"返回={len(page_items)}, 数据源={source}, "
+                f"下推={push_dataset or 'python'}"
+            )
+            return {
+                "items": page_items,
+                "total": total_count,
+                "exclusions": exclusions,
+                "source": "mongodb",
+                "data_source": source,
+                "optimization_used": "database",
+            }
+
+        except dsl.ScreeningDSLError:
+            raise
+        except Exception as e:
+            logger.error(f"[database_screening] 筛选失败: {e}", exc_info=True)
+            raise RuntimeError(f"数据库筛选失败: {str(e)}") from e
+
     async def screen_stocks(
         self,
         conditions: List[Dict[str, Any]],
@@ -82,91 +284,12 @@ class ScreeningQueryService:
         order_by: Optional[List[Dict[str, str]]] = None,
         source: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        """四阶段跨集合筛选，返回 (page_items, total_count)。"""
-        try:
-            db = get_motor_db()
-            if not source:
-                source = await self._resolve_preferred_source()
-            logger.info(f"[database_screening] 使用数据源: {source}")
-
-            # 按集合拆分条件
-            basic_conds, indicator_conds, quote_conds = self._classify_conditions(conditions)
-            basic_coll = db[get_collection_name("basic_info", "CN")]
-            indicator_coll = db[get_collection_name("daily_indicators", "CN")]
-
-            # ── 阶段1: 按条件类型获取 symbol 列表，最后求交集 ──
-            matched_symbols: Optional[List[str]] = None
-
-            # 1a: indicator 条件过滤
-            if indicator_conds:
-                indicator_symbols = await self._query_indicators(
-                    indicator_coll, indicator_conds, source
-                )
-                matched_symbols = indicator_symbols
-                logger.info(f"[阶段1a] indicators 匹配 {len(indicator_symbols)} 只股票")
-
-            # 1b: basic_info 字符串条件过滤
-            if basic_conds:
-                basic_symbols = await self._query_basic_info(basic_coll, basic_conds, source)
-                logger.info(f"[阶段1b] basic_info 匹配 {len(basic_symbols)} 只股票")
-                if matched_symbols is not None:
-                    # 取交集
-                    basic_set = set(basic_symbols)
-                    matched_symbols = [s for s in matched_symbols if s in basic_set]
-                else:
-                    matched_symbols = basic_symbols
-
-            # 如果没有任何匹配，直接返回空
-            if matched_symbols is not None and len(matched_symbols) == 0:
-                logger.info("[database_screening] 无匹配股票，返回空")
-                return [], 0
-
-            # ── 阶段2: basic_info 批量获取基本信息 ──
-            basic_map = await self._fetch_basic_info(basic_coll, matched_symbols, source)
-            logger.info(f"[阶段2] basic_info 获取 {len(basic_map)} 条记录")
-
-            # 阶段2完成后确定最终 symbol 列表（无条件时用 basic_map 的 keys）
-            final_symbols = (
-                matched_symbols if matched_symbols is not None else list(basic_map.keys())
-            )
-
-            # ── 阶段3: market_quotes 获取行情 ──
-            quotes_coll = db[get_collection_name("market_quotes", "CN")]
-            quotes_map = await self._fetch_quotes(quotes_coll, final_symbols, quote_conds)
-            logger.info(f"[阶段3] market_quotes 获取 {len(quotes_map)} 条记录")
-
-            # ── 阶段3.5: daily_indicators 获取最新指标 ──
-            indicators_map = await self._fetch_latest_indicators(
-                indicator_coll, final_symbols, source
-            )
-            logger.info(f"[阶段3.5] daily_indicators 获取 {len(indicators_map)} 条记录")
-
-            # ── 阶段4: financial_data 获取 ROE 等财务指标 ──
-            financial_coll = db[get_collection_name("financial_data", "CN")]
-            roe_map = await self._fetch_latest_roe(financial_coll, final_symbols, source)
-            logger.info(f"[阶段4] financial_data ROE 获取 {len(roe_map)} 条记录")
-
-            # ── 合并结果 ──
-            results = self._merge_results(
-                final_symbols, basic_map, indicators_map, quotes_map, source, roe_map
-            )
-
-            # ── 排序 ──
-            results = self._sort_results(results, order_by)
-
-            # ── 分页 ──
-            total_count = len(results)
-            page_items = results[offset: offset + limit]
-
-            logger.info(
-                f"[database_screening] 完成: total={total_count}, "
-                f"返回={len(page_items)}, 数据源={source}"
-            )
-            return page_items, total_count
-
-        except Exception as e:
-            logger.error(f"[database_screening] 筛选失败: {e}", exc_info=True)
-            raise RuntimeError(f"数据库筛选失败: {str(e)}") from e
+        """兼容入口：返回 (page_items, total_count)。"""
+        result = await self.query_stocks(
+            conditions=conditions, limit=limit, offset=offset,
+            order_by=order_by, source=source,
+        )
+        return result["items"], result["total"]
 
     async def screen(
         self,
@@ -178,17 +301,7 @@ class ScreeningQueryService:
         skip: int = 0,
         limit: int = 100,
     ) -> Dict:
-        """单阶段通用筛选查询（DataInterface.screen 的底层实现）。
-
-        Args:
-            market: 市场 (CN/HK/US)
-            stage: 数据域（basic_info/daily_quotes/market_quotes/...，
-                   即 get_collection_name 支持的 domain）
-            filters: MongoDB 查询过滤
-            projection: 投影（默认排除 _id）
-            sort: [(field, direction)] 排序
-            skip/limit: 分页
-        """
+        """单阶段通用筛选查询（DataInterface.screen 的底层实现）。"""
         db = get_motor_db()
         coll = db[get_collection_name(stage, market)]
 
@@ -209,386 +322,582 @@ class ScreeningQueryService:
         total = await coll.count_documents(query)
         return {"items": items, "total": total}
 
-    async def _resolve_preferred_source(self) -> str:
+    async def _resolve_preferred_source(self, market: str = "CN") -> str:
         from app.data.core.registry.priority import PriorityConfig
         pc = PriorityConfig()
-        enabled_sources = await pc.get_priority("CN", "basic_info")
+        enabled_sources = await pc.get_priority(market, "basic_info")
         return enabled_sources[0] if enabled_sources else "tushare"
 
-    async def can_handle_conditions(self, conditions: List[Dict[str, Any]]) -> bool:
-        for condition in conditions:
-            field = condition.get("field") if isinstance(condition, dict) else condition.field
-            operator = condition.get("operator") if isinstance(condition, dict) else condition.operator
-            if field not in self._ALL_SUPPORTED_FIELDS:
-                logger.debug(f"字段 {field} 不支持数据库筛选")
-                return False
-            if operator not in self._OPERATORS and operator != "between":
-                logger.debug(f"操作符 {operator} 不支持数据库筛选")
+    async def can_handle_conditions(self, conditions: Any) -> bool:
+        tree = dsl.normalize_tree(conditions)
+        for leaf in dsl.leaves(tree):
+            for f in ([leaf.get("field")] + ([leaf.get("target_field")]
+                                             if leaf.get("target_field") else [])):
+                if f not in self._ALL_SUPPORTED_FIELDS:
+                    logger.debug(f"字段 {f} 不支持数据库筛选")
+                    return False
+            if leaf.get("operator") not in self._OPERATORS and \
+                    leaf.get("operator") not in ("between", "in", "not_in"):
+                logger.debug(f"操作符 {leaf.get('operator')} 不支持数据库筛选")
                 return False
         return True
 
-    # ── 条件分类 ──
+    # ── 数据集抓取 ──────────────────────────────────────
 
-    def _classify_conditions(
-        self, conditions: List[Dict[str, Any]]
-    ) -> Tuple[List[Dict], List[Dict], List[Dict]]:
-        """将条件按目标集合分为三类。"""
-        basic_conds, indicator_conds, quote_conds = [], [], []
-        for cond in conditions:
-            field = cond.get("field") if isinstance(cond, dict) else cond.field
-            if field in _BASIC_INFO_FIELDS:
-                basic_conds.append(cond)
-            elif field in _INDICATOR_FIELDS:
-                indicator_conds.append(cond)
-            elif field in _QUOTE_FIELDS:
-                quote_conds.append(cond)
-            else:
-                logger.warning(f"未知字段 {field}，归入 indicator 条件")
-                indicator_conds.append(cond)
-        return basic_conds, indicator_conds, quote_conds
+    def _build_basic_filter(self, source: Optional[str],
+                            universe: Optional[Dict[str, Any]],
+                            market: str) -> Dict[str, Any]:
+        clauses: List[Dict[str, Any]] = []
+        if source:
+            clauses.append({"data_source": source})
+        clauses.extend(self._universe_clauses(universe, market))
+        if not clauses:
+            return {}
+        if len(clauses) == 1:
+            return clauses[0]
+        return {"$and": clauses}
 
-    # ── 阶段1: indicators 聚合查询 ──
-
-    async def _query_indicators(
-        self, coll, conditions: List[Dict], source: str
-    ) -> Optional[List[str]]:
-        """
-        从 daily_indicators 聚合查询，取每只股票最新一行的数据，
-        然后应用指标筛选条件，返回匹配的 symbol 列表。
-
-        无指标条件时返回 None（表示不过滤）。
-        """
-        if not conditions:
-            return None
-
-        # 构建 $match 阶段：在 $group 之后应用筛选
-        match_doc = self._build_indicator_match(conditions)
-
-        pipeline = [
-            {"$match": {"data_source": source}},
-            {"$sort": {"symbol": 1, "trade_date": -1}},
-            {"$group": {
-                "_id": "$symbol",
-                "symbol": {"$first": "$symbol"},
-                "trade_date": {"$first": "$trade_date"},
-                "pe_ttm": {"$first": "$pe_ttm"},
-                "pb": {"$first": "$pb"},
-                "total_mv": {"$first": "$total_mv"},
-                "circ_mv": {"$first": "$circ_mv"},
-                "turnover_rate": {"$first": "$turnover_rate"},
-                "volume_ratio": {"$first": "$volume_ratio"},
-                "roe": {"$first": "$roe"},
-            }},
-            {"$match": match_doc},
-            {"$project": {"symbol": 1, "_id": 0}},
-        ]
-
-        symbols = []
-        async for doc in coll.aggregate(pipeline):
-            s = doc.get("symbol")
-            if s:
-                symbols.append(s)
-        return symbols
-
-    def _build_indicator_match(self, conditions: List[Dict]) -> Dict[str, Any]:
-        """将筛选条件转换为 indicators 聚合后的 $match 文档。
-
-        注意: total_mv 在数据库中以元为单位存储，而经过 router 转换后的条件值
-        单位为亿元，因此需要对 total_mv 条件的值乘以 1e8 转换为元。
-        """
-        match: Dict[str, Any] = {}
-        for cond in conditions:
-            field = cond.get("field") if isinstance(cond, dict) else cond.field
-            operator = cond.get("operator") if isinstance(cond, dict) else cond.operator
-            value = cond.get("value") if isinstance(cond, dict) else cond.value
-
-            db_field = _INDICATOR_FIELD_MAP.get(field, field)
-
-            # total_mv 单位转换：router 传入的是亿元，数据库存储为元
-            if db_field == "total_mv" and value is not None:
-                if isinstance(value, list):
-                    value = [v * 1e8 if isinstance(v, (int, float)) else v for v in value]
-                elif isinstance(value, (int, float)):
-                    value = value * 1e8
-
-            self._apply_condition(match, db_field, operator, value)
-        return match
-
-    # ── 阶段1.5: basic_info 字符串条件过滤 ──
-
-    async def _query_basic_info(
-        self, coll, conditions: List[Dict], source: str
-    ) -> Optional[List[str]]:
-        """按 basic_info 字段过滤 symbol 列表。"""
-        if not conditions:
-            return None
-
-        query: Dict[str, Any] = {"data_source": source}
-        for cond in conditions:
-            field = cond.get("field") if isinstance(cond, dict) else cond.field
-            operator = cond.get("operator") if isinstance(cond, dict) else cond.operator
-            value = cond.get("value") if isinstance(cond, dict) else cond.value
-
-            # code → symbol 映射
-            db_field = "symbol" if field == "code" else field
-            self._apply_condition(query, db_field, operator, value)
-
-        symbols = []
-        cursor = coll.find(query, {"symbol": 1, "_id": 0})
-        async for doc in cursor:
-            s = doc.get("symbol")
-            if s:
-                symbols.append(s)
-        return symbols
-
-    # ── 阶段2: 批量获取 basic_info ──
+    @staticmethod
+    def _universe_clauses(universe: Optional[Dict[str, Any]],
+                          market: str) -> List[Dict[str, Any]]:
+        if not universe:
+            return []
+        clauses: List[Dict[str, Any]] = []
+        symbols = universe.get("symbols")
+        if symbols:
+            if isinstance(symbols, str):
+                symbols = [symbols]
+            from app.data.core.symbols import normalize_symbol
+            norm = []
+            for s in symbols:
+                try:
+                    norm.append(normalize_symbol(str(s), market))
+                except Exception:
+                    norm.append(str(s))
+            clauses.append({"symbol": {"$in": norm}})
+        industries = universe.get("industries")
+        if industries:
+            if isinstance(industries, str):
+                industries = [industries]
+            clauses.append({"industry": {"$in": list(industries)}})
+        mk = universe.get("market")
+        if mk:
+            vals = [mk] if isinstance(mk, str) else list(mk)
+            vals = [v for v in vals if v and str(v).upper() not in ("CN", "A股", "ALL")]
+            if vals:
+                clauses.append({"market": {"$in": vals}})
+        return clauses
 
     async def _fetch_basic_info(
-        self, coll, symbols: Optional[List[str]], source: str
+        self, coll, query: Dict[str, Any], market: str
     ) -> Dict[str, Dict]:
-        """批量获取基本信息，返回 {symbol: doc}。"""
-        query: Dict[str, Any] = {"data_source": source}
-        if symbols is not None:
-            query["symbol"] = {"$in": symbols}
-
         result_map: Dict[str, Dict] = {}
         cursor = coll.find(query, {"_id": 0})
         async for doc in cursor:
             s = doc.get("symbol")
             if s:
-                result_map[s] = doc
+                result_map[str(s)] = doc
         return result_map
-
-    # ── 阶段3: 获取行情数据 ──
-
-    async def _fetch_quotes(
-        self, coll, symbols: Optional[List[str]],
-        quote_conditions: List[Dict],
-    ) -> Dict[str, Dict]:
-        """获取行情数据，返回 {symbol: {close, pct_chg, amount, volume}}。"""
-        if symbols is None:
-            return {}
-
-        query: Dict[str, Any] = {"symbol": {"$in": symbols}}
-        cursor = coll.find(query, {"_id": 0})
-        quotes_map: Dict[str, Dict] = {}
-        async for doc in cursor:
-            s = doc.get("symbol")
-            if s:
-                quotes_map[s] = {
-                    "close": doc.get("close") or doc.get("last_price"),
-                    "pct_chg": doc.get("pct_chg"),
-                    "amount": doc.get("amount"),
-                    "volume": doc.get("volume") or doc.get("last_volume"),
-                }
-
-        # 如果有行情筛选条件，过滤不满足的
-        if quote_conditions:
-            filtered: Dict[str, Dict] = {}
-            for sym, qd in quotes_map.items():
-                if self._check_quote_conditions(qd, quote_conditions):
-                    filtered[sym] = qd
-            return filtered
-
-        return quotes_map
-
-    def _check_quote_conditions(
-        self, quote_data: Dict, conditions: List[Dict]
-    ) -> bool:
-        for cond in conditions:
-            field = cond.get("field") if isinstance(cond, dict) else cond.field
-            operator = cond.get("operator") if isinstance(cond, dict) else cond.operator
-            value = cond.get("value") if isinstance(cond, dict) else cond.value
-            fv = quote_data.get(field)
-            if fv is None:
-                return False
-            if not self._compare(fv, operator, value):
-                return False
-        return True
-
-    # ── 阶段3.5: 获取最新指标数据 ──
 
     async def _fetch_latest_indicators(
         self, coll, symbols: Optional[List[str]], source: str
     ) -> Dict[str, Dict]:
-        """获取每只股票最新一天的指标数据，返回 {symbol: {total_mv, pe_ttm, pb, ...}}。"""
         if symbols is not None and not symbols:
             return {}
-
         match_stage: Dict[str, Any] = {"data_source": source}
         if symbols is not None:
             match_stage["symbol"] = {"$in": symbols}
-
+        group_doc: Dict[str, Any] = {"_id": "$symbol"}
+        for f in _INDICATOR_GROUP_FIELDS:
+            group_doc[f] = {"$first": f"${f}"}
         pipeline = [
             {"$match": match_stage},
-            {"$sort": {"trade_date": -1}},
-            {"$group": {
-                "_id": "$symbol",
-                "total_mv": {"$first": "$total_mv"},
-                "circ_mv": {"$first": "$circ_mv"},
-                "pe_ttm": {"$first": "$pe_ttm"},
-                "pb": {"$first": "$pb"},
-                "turnover_rate": {"$first": "$turnover_rate"},
-                "volume_ratio": {"$first": "$volume_ratio"},
-                "roe": {"$first": "$roe"},
-            }},
+            {"$sort": {"symbol": 1, "trade_date": -1}},
+            {"$group": group_doc},
         ]
-
         result_map: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
             s = doc.get("_id")
             if s:
-                result_map[s] = {
-                    "total_mv": doc.get("total_mv"),
-                    "circ_mv": doc.get("circ_mv"),
-                    "pe_ttm": doc.get("pe_ttm"),
-                    "pb": doc.get("pb"),
-                    "turnover_rate": doc.get("turnover_rate"),
-                    "volume_ratio": doc.get("volume_ratio"),
-                    "roe": doc.get("roe"),
-                }
+                result_map[str(s)] = {f: doc.get(f) for f in _INDICATOR_GROUP_FIELDS}
         return result_map
 
-    # ── 阶段4: 获取最新 ROE ──
-
-    async def _fetch_latest_roe(
-        self, coll, symbols: Optional[List[str]], source: str
-    ) -> Dict[str, float]:
-        """从 stock_financial_data 获取每只股票最新季度的 ROE，返回 {symbol: roe}。"""
+    async def _fetch_quotes(
+        self, coll, symbols: Optional[List[str]],
+    ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
+        query: Dict[str, Any] = {}
+        if symbols is not None:
+            query["symbol"] = {"$in": symbols}
+        quotes_map: Dict[str, Dict] = {}
+        cursor = coll.find(query, {"_id": 0})
+        async for doc in cursor:
+            s = doc.get("symbol")
+            if s:
+                quotes_map[str(s)] = {
+                    "close": doc.get("close") if doc.get("close") is not None
+                    else doc.get("last_price"),
+                    "pct_chg": doc.get("pct_chg"),
+                    "amount": doc.get("amount"),
+                    "volume": doc.get("volume") if doc.get("volume") is not None
+                    else doc.get("last_volume"),
+                    "trade_date": doc.get("trade_date"),
+                    "suspended": doc.get("suspended"),
+                    "status": doc.get("status"),
+                }
+        return quotes_map
 
-        match_stage: Dict[str, Any] = {
-            "roe": {"$exists": True, "$ne": None},
-        }
+    async def _fetch_latest_financial(
+        self, coll, symbols: Optional[List[str]], source: Optional[str]
+    ) -> Dict[str, Dict]:
+        if symbols is not None and not symbols:
+            return {}
+        match_stage: Dict[str, Any] = {}
         if symbols is not None:
             match_stage["symbol"] = {"$in": symbols}
         if source:
             match_stage["data_source"] = source
-
         pipeline = [
             {"$match": match_stage},
-            {"$sort": {"report_period": -1}},
+            {"$sort": {"symbol": 1, "report_period": -1}},
             {"$group": {
                 "_id": "$symbol",
                 "roe": {"$first": "$roe"},
+                "gross_margin": {"$first": "$gross_margin"},
+                "debt_ratio": {"$first": "$debt_ratio"},
+                "report_period": {"$first": "$report_period"},
             }},
         ]
-
-        result_map: Dict[str, float] = {}
+        result_map: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
             s = doc.get("_id")
             if s:
-                result_map[s] = doc.get("roe")
+                result_map[str(s)] = {
+                    "roe": doc.get("roe"),
+                    "gross_margin": doc.get("gross_margin"),
+                    "debt_ratio": doc.get("debt_ratio"),
+                    "report_period": doc.get("report_period"),
+                }
         return result_map
 
-    # ── 结果合并 ──
+    async def _fetch_latest_factors(
+        self, coll, symbols: Optional[List[str]]
+    ) -> Dict[str, Dict]:
+        if symbols is not None and not symbols:
+            return {}
+        latest = await coll.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)])
+        if not latest or not latest.get("trade_date"):
+            return {}
+        trade_date = latest["trade_date"]
+        query: Dict[str, Any] = {"trade_date": trade_date}
+        if symbols is not None:
+            query["symbol"] = {"$in": symbols}
+        result_map: Dict[str, Dict] = {}
+        async for doc in coll.find(query, {"_id": 0}):
+            s = doc.get("symbol")
+            if s:
+                result_map[str(s)] = doc
+        return result_map
 
-    def _merge_results(
+    async def fetch_field_values_for_symbols(
+        self, symbols: List[str], fields: List[str], market: str = "CN",
+        source: Optional[str] = None,
+    ) -> Dict[str, Dict[str, Any]]:
+        """批量取指定字段的合并值（传统路径复用；不应用排除规则）。"""
+        if not symbols or not fields:
+            return {}
+        db = get_motor_db()
+        if not source:
+            source = await self._resolve_preferred_source(market)
+        basic_coll = db[get_collection_name("basic_info", market)]
+        indicator_coll = db[get_collection_name("daily_indicators", market)]
+        quotes_coll = db[get_collection_name("market_quotes", market)]
+        financial_coll = db[get_collection_name("financial_data", market)]
+        factor_coll = db[get_collection_name("factor_scores", market)]
+        basic_map = await self._fetch_basic_info(
+            basic_coll, {"symbol": {"$in": symbols}}, market
+        )
+        indicators_map = await self._fetch_latest_indicators(indicator_coll, symbols, source)
+        quotes_map = await self._fetch_quotes(quotes_coll, symbols)
+        financial_map = await self._fetch_latest_financial(financial_coll, symbols, source)
+        field_set = set(fields)
+        factor_map: Dict[str, Dict] = {}
+        if fields and any(f in _FACTOR_FIELDS for f in field_set):
+            factor_map = await self._fetch_latest_factors(factor_coll, symbols)
+        out: Dict[str, Dict[str, Any]] = {}
+        for sym in symbols:
+            values = self._build_values(
+                sym, basic_map, indicators_map, quotes_map,
+                financial_map, factor_map,
+            )
+            out[sym] = {f: values.get(f) for f in fields}
+        return out
+
+    # ── 合并值 / 输出项 ──────────────────────────────────
+
+    @staticmethod
+    def _fnum(v: Any) -> Optional[float]:
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            return float(v)
+        return None
+
+    def _build_values(
         self,
-        symbols: Optional[List[str]],
+        sym: str,
         basic_map: Dict[str, Dict],
         indicators_map: Dict[str, Dict],
         quotes_map: Dict[str, Dict],
+        financial_map: Dict[str, Dict],
+        factor_map: Dict[str, Dict],
+    ) -> Dict[str, Any]:
+        bi = basic_map.get(sym, {})
+        ind = indicators_map.get(sym, {})
+        qd = quotes_map.get(sym, {})
+        fin = financial_map.get(sym, {})
+        fac = factor_map.get(sym, {})
+
+        raw_total = ind.get("total_mv")
+        raw_circ = ind.get("circ_mv")
+        total_mv = raw_total / 1e8 if isinstance(raw_total, (int, float)) else None
+        circ_mv = raw_circ / 1e8 if isinstance(raw_circ, (int, float)) else None
+
+        roe = fin.get("roe")
+        if roe is None:
+            roe = ind.get("roe")
+        if roe is None:
+            roe = fac.get("roe")
+        gross_margin = fin.get("gross_margin")
+        if gross_margin is None:
+            gross_margin = fac.get("gross_margin")
+        debt_ratio = fin.get("debt_ratio")
+        if debt_ratio is None:
+            debt_ratio = fac.get("debt_ratio")
+
+        values: Dict[str, Any] = {
+            "symbol": sym,
+            "code": sym,
+            "name": bi.get("name"),
+            "industry": bi.get("industry"),
+            "area": bi.get("area"),
+            "market": bi.get("market"),
+            "list_date": bi.get("list_date"),
+            "total_mv": total_mv,
+            "circ_mv": circ_mv,
+            "market_cap": total_mv,
+            "pe": ind.get("pe_ttm"),
+            "pb": ind.get("pb"),
+            "pe_ttm": ind.get("pe_ttm"),
+            "pb_mrq": ind.get("pb_mrq"),
+            "turnover_rate": ind.get("turnover_rate"),
+            "volume_ratio": ind.get("volume_ratio"),
+            "roe": roe,
+            "gross_margin": gross_margin,
+            "debt_ratio": debt_ratio,
+            "close": qd.get("close"),
+            "pct_chg": qd.get("pct_chg"),
+            "amount": qd.get("amount"),
+            "volume": qd.get("volume"),
+            "ma20": None, "rsi14": None,
+            "kdj_k": None, "kdj_d": None, "kdj_j": None,
+            "dif": None, "dea": None, "macd_hist": None,
+        }
+        for f in _FACTOR_FIELDS:
+            if f in ("roe", "gross_margin", "debt_ratio"):
+                continue
+            if f == "volume_ratio" and values.get(f) is not None:
+                continue
+            values[f] = fac.get(f)
+        return values
+
+    def _build_item(
+        self,
+        sym: str,
+        basic_map: Dict[str, Dict],
+        indicators_map: Dict[str, Dict],
+        quotes_map: Dict[str, Dict],
+        financial_map: Dict[str, Dict],
+        factor_map: Dict[str, Dict],
         source: str,
-        roe_map: Optional[Dict[str, float]] = None,
-    ) -> List[Dict[str, Any]]:
-        """合并四阶段数据为统一格式。"""
-        results: List[Dict[str, Any]] = []
+    ) -> Dict[str, Any]:
+        bi = basic_map.get(sym, {})
+        ind = indicators_map.get(sym, {})
+        qd = quotes_map.get(sym, {})
+        values = self._build_values(
+            sym, basic_map, indicators_map, quotes_map, financial_map, factor_map
+        )
+        raw_total = ind.get("total_mv")
+        raw_circ = ind.get("circ_mv")
+        total_mv_yi = round(raw_total / 1e8, 2) if isinstance(raw_total, (int, float)) else None
+        circ_mv_yi = round(raw_circ / 1e8, 2) if isinstance(raw_circ, (int, float)) else None
+        return {
+            "symbol": sym,
+            "name": bi.get("name"),
+            "industry": bi.get("industry"),
+            "area": bi.get("area"),
+            "market": "A股",
+            "board": bi.get("market"),
+            "exchange": bi.get("exchange"),
+            "list_date": bi.get("list_date"),
 
-        symbol_list = symbols if symbols is not None else list(basic_map.keys())
+            "total_mv": total_mv_yi,
+            "circ_mv": circ_mv_yi,
+            "pe": ind.get("pe_ttm"),
+            "pb": ind.get("pb"),
+            "pe_ttm": ind.get("pe_ttm"),
+            "pb_mrq": ind.get("pb_mrq"),
+            "roe": values.get("roe"),
+            "turnover_rate": ind.get("turnover_rate"),
+            "volume_ratio": ind.get("volume_ratio"),
 
-        for sym in symbol_list:
-            bi = basic_map.get(sym, {})
-            ind = indicators_map.get(sym, {})
-            q = quotes_map.get(sym, {})
+            "close": qd.get("close"),
+            "pct_chg": qd.get("pct_chg"),
+            "amount": qd.get("amount"),
+            "volume": qd.get("volume"),
 
-            # total_mv 单位转换：数据库存储为元，前端期望亿元
-            raw_total_mv = ind.get("total_mv")
-            raw_circ_mv = ind.get("circ_mv")
-            total_mv_yi = round(raw_total_mv / 1e8, 2) if isinstance(raw_total_mv, (int, float)) else None
-            circ_mv_yi = round(raw_circ_mv / 1e8, 2) if isinstance(raw_circ_mv, (int, float)) else None
+            "ma20": None, "rsi14": None,
+            "kdj_k": None, "kdj_d": None, "kdj_j": None,
+            "dif": None, "dea": None, "macd_hist": None,
 
-            # ROE: 优先从 financial_data 获取，回退到 daily_indicators
-            roe_value = None
-            if roe_map:
-                roe_value = roe_map.get(sym)
-            if roe_value is None:
-                roe_value = ind.get("roe")
+            "data_source": source,
+            "updated_at": bi.get("updated_at"),
+        }
 
-            results.append({
-                "symbol": sym,
-                "name": bi.get("name"),
-                "industry": bi.get("industry"),
-                "area": bi.get("area"),
-                "market": "A股",
-                "board": bi.get("market"),
-                "exchange": bi.get("exchange"),
-                "list_date": bi.get("list_date"),
+    # ── 排除规则 ────────────────────────────────────────
 
-                "total_mv": total_mv_yi,
-                "circ_mv": circ_mv_yi,
-                "pe": ind.get("pe_ttm"),
-                "pb": ind.get("pb"),
-                "pe_ttm": ind.get("pe_ttm"),
-                "pb_mrq": None,
-                "roe": roe_value,
-                "turnover_rate": ind.get("turnover_rate"),
-                "volume_ratio": ind.get("volume_ratio"),
+    @staticmethod
+    def _is_st(name: Any) -> bool:
+        return isinstance(name, str) and "ST" in name.upper()
 
-                "close": q.get("close"),
-                "pct_chg": q.get("pct_chg"),
-                "amount": q.get("amount"),
-                "volume": q.get("volume"),
+    @staticmethod
+    def _is_suspended(quote: Dict[str, Any]) -> bool:
+        if not quote:
+            return False
+        if quote.get("suspended") is True:
+            return True
+        status = str(quote.get("status") or "").lower()
+        if status in ("suspended", "halt", "停牌"):
+            return True
+        volume = quote.get("volume")
+        if isinstance(volume, (int, float)) and volume <= 0:
+            return True
+        return False
 
-                "ma20": None,
-                "rsi14": None,
-                "kdj_k": None,
-                "kdj_d": None,
-                "kdj_j": None,
-                "dif": None,
-                "dea": None,
-                "macd_hist": None,
+    @staticmethod
+    def _normalize_date(value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        s = str(value).strip()
+        if not s:
+            return None
+        if len(s) == 8 and s.isdigit():
+            return f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+        s = s.replace("/", "-")
+        return s[:10]
 
-                "data_source": source,
-                "updated_at": bi.get("updated_at"),
-            })
+    def _is_new_stock(self, list_date: Any, trade_dates: List[str],
+                      as_of: Optional[str], exclude_new_days: int) -> bool:
+        ld = self._normalize_date(list_date)
+        if not ld:
+            return False
+        end = self._normalize_date(as_of) if as_of else None
+        count = 0
+        for d in trade_dates:
+            if d >= ld and (end is None or d <= end):
+                count += 1
+        return count < exclude_new_days
 
-        return results
+    async def get_latest_trade_date(self, market: str = "CN") -> Optional[str]:
+        """最新交易日（daily_quotes 中最大 trade_date；无数据返回 None）。"""
+        db = get_motor_db()
+        quotes = db[get_collection_name("daily_quotes", market)]
+        doc = await quotes.find_one(
+            {"period": {"$in": [None, "daily"]}},
+            {"trade_date": 1},
+            sort=[("trade_date", -1)],
+        )
+        if not doc:
+            doc = await quotes.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)])
+        return self._normalize_date(doc.get("trade_date")) if doc else None
 
-    # ── 排序 ──
+    async def get_trade_dates(self, market: str = "CN",
+                              start: Optional[str] = None,
+                              end: Optional[str] = None) -> List[str]:
+        """交易日列表（优先 trade_calendar，空时回退 daily_quotes 的 distinct trade_date）。"""
+        db = get_motor_db()
+        cal = db[get_collection_name("trade_calendar", market)]
+        q: Dict[str, Any] = {"is_open": True}
+        if start or end:
+            rng: Dict[str, str] = {}
+            if start:
+                rng["$gte"] = start
+            if end:
+                rng["$lte"] = end
+            q["cal_date"] = rng
+        raw = await cal.distinct("cal_date", q)
+        dates = sorted({str(d) for d in raw if d})
+        if dates:
+            return dates
+        quotes = db[get_collection_name("daily_quotes", market)]
+        q2: Dict[str, Any] = {"period": {"$in": [None, "daily"]}}
+        if start or end:
+            rng = {}
+            if start:
+                rng["$gte"] = start
+            if end:
+                rng["$lte"] = end
+            q2["trade_date"] = rng
+        raw = await quotes.distinct("trade_date", q2)
+        return sorted({str(d) for d in raw if d})
 
-    def _sort_results(
-        self, results: List[Dict[str, Any]], order_by: Optional[List[Dict[str, str]]]
-    ) -> List[Dict[str, Any]]:
-        if not order_by:
-            return results
+    # ── MongoDB 条件树翻译与下推 ─────────────────────────
 
-        for order in reversed(order_by):
-            field = order.get("field", "")
-            direction = order.get("direction", "desc").lower()
+    def translate_tree_to_mongo(self, node: Dict[str, Any], dataset: str) -> Dict[str, Any]:
+        """把条件树翻译为指定数据集的 MongoDB 过滤文档（$and/$or/$nor + $expr）。"""
+        if dsl.is_group(node):
+            logic = node.get("logic", "AND")
+            children = [self.translate_tree_to_mongo(c, dataset)
+                        for c in node.get("children", [])]
+            if logic == "AND":
+                return {"$and": children}
+            if logic == "OR":
+                return {"$or": children}
+            return {"$nor": children}
+        return self._translate_leaf(node, dataset)
 
-            db_field = _INDICATOR_FIELD_MAP.get(field, field)
-            # None 始终排最后：用 (is_none, signed_value) 保证
-            # 升序: key=(is_none, value) -> None排后, 有值按升序
-            # 降序: key=(is_none, -value) -> None排后, 有值按降序
-            if direction == "desc":
-                results.sort(
-                    key=lambda x, _f=db_field: (
-                        x.get(_f) is None,
-                        -(x.get(_f) or 0),
-                    ),
-                )
-            else:
-                results.sort(
-                    key=lambda x, _f=db_field: (
-                        x.get(_f) is None,
-                        x.get(_f) if x.get(_f) is not None else 0,
-                    ),
-                )
-        return results
+    def _db_field(self, field: str, dataset: str) -> str:
+        if dataset == "basic":
+            return "symbol" if field == "code" else field
+        if dataset == "indicator":
+            return _INDICATOR_FIELD_MAP.get(field, field)
+        return field
 
-    # ── 统计 & 枚举 ──
+    def _translate_leaf(self, leaf: Dict[str, Any], dataset: str) -> Dict[str, Any]:
+        field = leaf["field"]
+        operator = leaf["operator"]
+        db_field = self._db_field(field, dataset)
+        target = leaf.get("target_field")
+        if target is not None:
+            db_target = self._db_field(target, dataset)
+            expr_op = self._OPERATORS.get(operator)
+            if expr_op is None:
+                raise ValueError(f"字段比较不支持操作符: {operator}")
+            return {"$and": [
+                {"$expr": {expr_op: [f"${db_field}", f"${db_target}"]}},
+                {db_field: {"$exists": True, "$ne": None}},
+                {db_target: {"$exists": True, "$ne": None}},
+            ]}
+
+        value = leaf.get("value")
+        if dataset == "indicator" and db_field == "total_mv":
+            if isinstance(value, list):
+                value = [v * 1e8 if isinstance(v, (int, float)) else v for v in value]
+            elif isinstance(value, (int, float)):
+                value = value * 1e8
+
+        if operator == "between":
+            return {db_field: {"$gte": value[0], "$lte": value[1]}}
+        if operator == "contains":
+            return {db_field: {"$regex": re.escape(str(value)), "$options": "i"}}
+        if operator == "in":
+            return {db_field: {"$in": list(value)}}
+        if operator == "not_in":
+            return {"$and": [
+                {db_field: {"$exists": True, "$ne": None}},
+                {db_field: {"$nin": list(value)}},
+            ]}
+        if operator == "!=":
+            return {"$and": [
+                {db_field: {"$exists": True, "$ne": None}},
+                {db_field: {"$ne": value}},
+            ]}
+        mongo_op = self._OPERATORS.get(operator)
+        if mongo_op is None:
+            raise ValueError(f"操作符 {operator} 不能翻译为数据库查询")
+        return {db_field: {mongo_op: value}}
+
+    def _single_pushdown_dataset(self, node: Optional[Dict[str, Any]]) -> Optional[str]:
+        if not node:
+            return None
+        datasets = set()
+        for leaf in dsl.leaves(node):
+            fields = [leaf.get("field")]
+            if leaf.get("target_field"):
+                fields.append(leaf["target_field"])
+            if leaf.get("operator") in ("cross_up", "cross_down"):
+                return None
+            for f in fields:
+                ds = _PUSHDOWN_DATASET.get(f)
+                if ds is None:
+                    return None
+                datasets.add(ds)
+        if len(datasets) == 1:
+            return next(iter(datasets))
+        return None
+
+    async def _push_query_expression(
+        self,
+        dataset: str,
+        tree: Dict[str, Any],
+        symbols: List[str],
+        source: str,
+        date: Optional[str],
+        basic_coll,
+        indicator_coll,
+        quotes_coll,
+        financial_coll,
+        factor_coll,
+    ) -> set:
+        if not symbols:
+            return set()
+        mongo_filter = self.translate_tree_to_mongo(tree, dataset)
+        sym_clause = {"symbol": {"$in": symbols}}
+        if dataset == "basic":
+            clauses = [{"data_source": source}, sym_clause, mongo_filter]
+            docs = await basic_coll.find({"$and": clauses}, {"symbol": 1}).to_list(length=None)
+            return {str(d.get("symbol")) for d in docs if d.get("symbol")}
+        if dataset == "quote":
+            clauses = [sym_clause, mongo_filter]
+            docs = await quotes_coll.find({"$and": clauses}, {"symbol": 1}).to_list(length=None)
+            return {str(d.get("symbol")) for d in docs if d.get("symbol")}
+        if dataset == "indicator":
+            group_doc: Dict[str, Any] = {"_id": "$symbol"}
+            for f in _INDICATOR_GROUP_FIELDS:
+                group_doc[f] = {"$first": f"${f}"}
+            pipeline = [
+                {"$match": {"$and": [{"data_source": source}, sym_clause]}},
+                {"$sort": {"symbol": 1, "trade_date": -1}},
+                {"$group": group_doc},
+                {"$match": mongo_filter},
+                {"$project": {"symbol": "$_id", "_id": 0}},
+            ]
+            return {str(d.get("symbol")) async for d in indicator_coll.aggregate(pipeline)
+                    if d.get("symbol")}
+        if dataset == "financial":
+            pipeline = [
+                {"$match": {"$and": [{"data_source": source}, sym_clause]}},
+                {"$sort": {"symbol": 1, "report_period": -1}},
+                {"$group": {
+                    "_id": "$symbol",
+                    "roe": {"$first": "$roe"},
+                    "gross_margin": {"$first": "$gross_margin"},
+                    "debt_ratio": {"$first": "$debt_ratio"},
+                    "report_period": {"$first": "$report_period"},
+                }},
+                {"$match": mongo_filter},
+                {"$project": {"symbol": "$_id", "_id": 0}},
+            ]
+            return {str(d.get("symbol")) async for d in financial_coll.aggregate(pipeline)
+                    if d.get("symbol")}
+        # factor
+        latest = await factor_coll.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)])
+        if not latest or not latest.get("trade_date"):
+            return set()
+        clauses = [{"trade_date": latest["trade_date"]}, sym_clause, mongo_filter]
+        docs = await factor_coll.find({"$and": clauses}, {"symbol": 1}).to_list(length=None)
+        return {str(d.get("symbol")) for d in docs if d.get("symbol")}
+
+    # ── 统计 & 枚举 ──────────────────────────────────────
 
     async def get_field_statistics(self, field: str) -> Dict[str, Any]:
         """获取字段统计信息。"""
@@ -662,7 +971,7 @@ class ScreeningQueryService:
             logger.error(f"获取字段可选值失败: {e}", exc_info=True)
             return []
 
-    # ── 通用条件构建 ──
+    # ── 通用条件构建（保留兼容）──────────────────────────
 
     def _apply_condition(
         self, query: Dict[str, Any], db_field: str, operator: str, value: Any
@@ -712,4 +1021,3 @@ class ScreeningQueryService:
         except (TypeError, ValueError):
             return False
         return True
-

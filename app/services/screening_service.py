@@ -16,12 +16,13 @@ import pandas as pd
 from app.utils.indicators import IndicatorSpec, compute_many
 # 统一多数据源DF接口（按优先级降级）
 from app.data.core.adjusted import read_daily_quotes_adjusted
-from app.data.core.interface import DataInterface
 
-
+from app.models import screening_dsl as dsl
+from app.models.screening import BASIC_FIELDS_INFO
+from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.services.screening.eval_utils import (
     collect_fields_from_conditions as _collect_fields_from_conditions_util,
-    evaluate_conditions as _evaluate_conditions_util,
+    evaluate_conditions_detail as _evaluate_conditions_detail_util,
     evaluate_fund_conditions as _evaluate_fund_conditions_util,
     safe_float as _safe_float_util,
 )
@@ -42,6 +43,9 @@ ALLOWED_FIELDS = {
     "kdj_k", "kdj_d", "kdj_j",
     # 预留：基本面（后续实现）
     "pe", "pb", "roe", "market_cap",
+    # 基础信息/行情/因子字段（由批量合并值 extra_values 提供）
+    *BASIC_FIELDS_INFO.keys(),
+    *FACTOR_FIELDS,
 }
 
 # 分类：基础行情字段、技术指标字段、基本面字段
@@ -57,7 +61,13 @@ TECH_FIELDS = {
 }
 FUND_FIELDS = {"pe", "pb", "roe", "market_cap"}
 
-ALLOWED_OPS = {">", "<", ">=", "<=", "==", "!=", "between", "cross_up", "cross_down"}
+ALLOWED_OPS = {
+    ">", "<", ">=", "<=", "==", "!=", "between",
+    "in", "not_in", "contains", "cross_up", "cross_down",
+}
+
+# 由 basic_info 文档直接提供的字段（不需要走批量合并值）
+_BASIC_DOC_FIELDS = {"symbol", "code", "name", "industry", "area", "market", "list_date"}
 
 
 @dataclass
@@ -68,10 +78,15 @@ class ScreeningParams:
     limit: int = 50
     offset: int = 0
     order_by: Optional[List[Dict[str, str]]] = None  # [{field, direction}]
+    exclude_st: bool = True
+    exclude_suspended: bool = True
+    exclude_new_days: int = 60
+    universe: Optional[Dict[str, Any]] = None
 
 
 import logging  # noqa: E402 (intentional late import)
 logger = logging.getLogger("agents")
+
 
 class ScreeningService:
     def __init__(self):
@@ -80,7 +95,9 @@ class ScreeningService:
 
     # --- 公共入口 ---
     def run(self, conditions: Dict[str, Any], params: ScreeningParams) -> Dict[str, Any]:
-        symbols = self._get_universe()
+        tree = dsl.normalize_tree(conditions)
+        universe_docs = self._get_universe_docs(params.universe)
+        codes = [d.get("symbol") for d in universe_docs if d.get("symbol")]
 
         if params.date:
             end_date = datetime.strptime(params.date, "%Y-%m-%d")
@@ -90,33 +107,96 @@ class ScreeningService:
         end_s = end_date.strftime("%Y-%m-%d")
         start_s = start_date.strftime("%Y-%m-%d")
 
+        needed_fields = dsl.collect_fields(tree)
+        order_fields = [dsl.resolve_field(o.get("field")) for o in (params.order_by or [])
+                        if o.get("field")]
+        all_fields = set(needed_fields) | set(order_fields)
+        need_tech = any(f in TECH_FIELDS for f in all_fields) or any(
+            leaf.get("operator") in ("cross_up", "cross_down") for leaf in dsl.leaves(tree)
+        )
+        need_base = any(f in BASE_FIELDS for f in all_fields) or need_tech or any(
+            dsl.resolve_field(leaf.get("target_field")) in BASE_FIELDS | TECH_FIELDS
+            for leaf in dsl.leaves(tree) if leaf.get("target_field")
+        )
+        # 非 K 线字段：基础信息取自 universe 文档，其余走数据层批量合并值
+        non_df_fields = [
+            f for f in all_fields
+            if f not in BASE_FIELDS and f not in TECH_FIELDS
+            and f not in _BASIC_DOC_FIELDS and f != "volume"
+        ]
+        extra_map: Dict[str, Dict[str, Any]] = {}
+        if non_df_fields and codes:
+            from app.core.async_utils import run_async
+            from app.data.query.screening_query import ScreeningQueryService
+            try:
+                extra_map = run_async(
+                    ScreeningQueryService().fetch_field_values_for_symbols(
+                        codes, non_df_fields, market=params.market
+                    )
+                )
+            except Exception as e:
+                logger.warning("传统路径批量读取非K线字段失败: %s", e)
+
+        # 停牌判断在非 K 线路径需要行情成交量
+        vol_map: Dict[str, Any] = {}
+        if params.exclude_suspended and not need_base and codes:
+            from app.core.async_utils import run_async
+            from app.data.query.screening_query import ScreeningQueryService
+            try:
+                vals = run_async(
+                    ScreeningQueryService().fetch_field_values_for_symbols(
+                        codes, ["volume"], market=params.market
+                    )
+                )
+                vol_map = {s: v.get("volume") for s, v in vals.items()}
+            except Exception as e:
+                logger.debug("读取成交量失败: %s", e)
+
+        # 交易日列表（新股规则）
+        trade_dates: List[str] = []
+        as_of_cutoff = dsl.normalize_date(params.date) if params.date else None
+        if params.exclude_new_days > 0:
+            from app.core.async_utils import run_async
+            from app.data.query.screening_query import ScreeningQueryService
+            try:
+                if as_of_cutoff is None:
+                    as_of_cutoff = run_async(
+                        ScreeningQueryService().get_latest_trade_date(params.market)
+                    )
+                trade_dates = run_async(
+                    ScreeningQueryService().get_trade_dates(params.market, end=as_of_cutoff)
+                )
+            except Exception as e:
+                logger.debug("读取交易日历失败: %s", e)
+
+        allowed_fields = set(ALLOWED_FIELDS) | set(all_fields)
+        exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
         results: List[Dict[str, Any]] = []
 
-        # 解析条件中涉及的字段，决定是否需要技术指标/行情
-        needed_fields = self._collect_fields_from_conditions(conditions)
-        order_fields = {o.get("field") for o in (params.order_by or []) if o.get("field")}
-        all_needed = set(needed_fields) | set(order_fields)
-        need_tech = any(f in TECH_FIELDS for f in all_needed)
-        need_base = any(f in BASE_FIELDS for f in all_needed) or need_tech
-        need_fund = any(f in FUND_FIELDS for f in all_needed)
-
-        for code in symbols:
+        for doc in universe_docs:
+            code = doc.get("symbol")
+            if not code:
+                continue
             try:
+                # 规则顺序 st → suspended → new，先命中先归类
+                if params.exclude_st and dsl.is_st_name(doc.get("name")):
+                    exclusions["st"] += 1
+                    continue
+
                 dfc = None
                 last = None
-
-                # 如需要基础行情/技术指标才取K线（带复权价，经 DataInterface）
                 if need_base:
                     from app.core.async_utils import run_async
                     rows = run_async(
-                        read_daily_quotes_adjusted("CN", code, start_date=start_s, end_date=end_s)
+                        read_daily_quotes_adjusted(
+                            "CN", code, start_date=start_s, end_date=end_s
+                        )
                     )
                     if not rows:
                         continue
                     df = pd.DataFrame(rows)
                     if df.empty:
                         continue
-                    # 统一列为小写
                     dfu = df.rename(columns={
                         "Open": "open", "High": "high", "Low": "low", "Close": "close",
                         "Volume": "vol", "Amount": "amount"
@@ -163,57 +243,78 @@ class ScreeningService:
 
                     last = dfc.iloc[-1]
 
-                # 评估条件（若条件完全是基本面且不涉及行情/技术，这里可跳过K线）
-                passes = True
-                if need_base:
-                    passes = self._evaluate_conditions(dfc, conditions)
-                elif need_fund and not need_base and not need_tech:
-                    # 仅基本面条件：通过新接口读取
-                    from app.core.async_utils import run_async
-                    try:
-                        _di = DataInterface.get_instance()
-                        fund_data = run_async(_di.read("CN", "financial_data", symbol=code))
-                        snap = fund_data.get("data")
-                    except Exception as e:
-                        logger.debug(f"获取财务数据失败: {e}")
-                        snap = None
-                    if not snap:
-                        passes = False
-                    else:
-                        passes = self._evaluate_fund_conditions(snap, conditions)
-
-                if passes:
-                    item = {"symbol": code}
+                if params.exclude_suspended:
                     if last is not None:
-                        item.update({
-                            "close": self._safe_float(last.get("close")),
-                            "pct_chg": self._safe_float(last.get("pct_chg")),
-                            "amount": self._safe_float(last.get("amount")),
-                            "ma20": self._safe_float(last.get("ma20")) if need_tech else None,
-                            "rsi14": self._safe_float(last.get("rsi14")) if need_tech else None,
-                            "kdj_k": self._safe_float(last.get("kdj_k")) if need_tech else None,
-                            "kdj_d": self._safe_float(last.get("kdj_d")) if need_tech else None,
-                            "kdj_j": self._safe_float(last.get("kdj_j")) if need_tech else None,
-                            "dif": self._safe_float(last.get("dif")) if need_tech else None,
-                            "dea": self._safe_float(last.get("dea")) if need_tech else None,
-                            "macd_hist": self._safe_float(last.get("macd_hist")) if need_tech else None,
-                        })
-                    results.append(item)
+                        vol = last.get("vol")
+                        if vol is None:
+                            vol = last.get("volume")
+                        if isinstance(vol, (int, float)) and vol <= 0:
+                            exclusions["suspended"] += 1
+                            continue
+                    elif params.exclude_suspended and not need_base:
+                        vol = vol_map.get(code)
+                        if isinstance(vol, (int, float)) and vol <= 0:
+                            exclusions["suspended"] += 1
+                            continue
+
+                if params.exclude_new_days > 0 and dsl.is_new_stock(
+                    doc.get("list_date"), trade_dates, as_of_cutoff,
+                    params.exclude_new_days,
+                ):
+                    exclusions["new"] += 1
+                    continue
+
+                extra_values: Dict[str, Any] = {
+                    f: doc.get(f) for f in _BASIC_DOC_FIELDS if f in doc
+                }
+                extra_values.setdefault("code", code)
+                extra_values.update(extra_map.get(code, {}))
+
+                detail = _evaluate_conditions_detail_util(
+                    dfc, tree, allowed_fields, ALLOWED_OPS, extra_values
+                ) if tree else {"matched": True, "hits": [], "missing_fields": []}
+                if not detail["matched"]:
+                    if detail["missing_fields"]:
+                        exclusions["missing"] += 1
+                    continue
+
+                item: Dict[str, Any] = {"symbol": code}
+                if doc.get("name") is not None:
+                    item["name"] = doc.get("name")
+                if doc.get("industry") is not None:
+                    item["industry"] = doc.get("industry")
+                if last is not None:
+                    item.update({
+                        "close": self._safe_float(last.get("close")),
+                        "pct_chg": self._safe_float(last.get("pct_chg")),
+                        "amount": self._safe_float(last.get("amount")),
+                        "ma20": self._safe_float(last.get("ma20")) if need_tech else None,
+                        "rsi14": self._safe_float(last.get("rsi14")) if need_tech else None,
+                        "kdj_k": self._safe_float(last.get("kdj_k")) if need_tech else None,
+                        "kdj_d": self._safe_float(last.get("kdj_d")) if need_tech else None,
+                        "kdj_j": self._safe_float(last.get("kdj_j")) if need_tech else None,
+                        "dif": self._safe_float(last.get("dif")) if need_tech else None,
+                        "dea": self._safe_float(last.get("dea")) if need_tech else None,
+                        "macd_hist": self._safe_float(last.get("macd_hist")) if need_tech else None,
+                    })
+                # 条件/排序涉及的额外字段（因子、指标等）
+                for f in all_fields:
+                    if f not in item:
+                        val = extra_values.get(f)
+                        if val is None and last is not None and f in dfc.columns:
+                            val = self._safe_float(last.get(f))
+                        item[f] = val
+                item["hits"] = detail["hits"]
+                item["missing_fields"] = detail["missing_fields"]
+                results.append(item)
             except Exception as exc:
                 logger.debug("筛选股票 %s 时出错: %s", code, exc)
                 continue
 
         total = len(results)
-        # 排序
+        # 排序（任意字段，None 排最后）
         if params.order_by:
-            for order in reversed(params.order_by):  # 后者优先级低
-                f = order.get("field")
-                d = order.get("direction", "desc").lower()
-                if f in ALLOWED_FIELDS:
-                    results.sort(
-                        key=lambda x, _f=f: (x.get(_f) is None, x.get(_f) or 0),
-                        reverse=(d == "desc"),
-                    )
+            results = dsl.sort_records(results, params.order_by)
 
         # 分页
         start = params.offset or 0
@@ -223,11 +324,14 @@ class ScreeningService:
         return {
             "total": total,
             "items": page_items,
+            "exclusions": exclusions,
+            "source": "api",
+            "optimization_used": "traditional",
         }
+
     def _evaluate_fund_conditions(self, snap: Dict[str, Any], node: Dict[str, Any]) -> bool:
         """Delegate fundamental condition evaluation to utils to keep service slim."""
         return _evaluate_fund_conditions_util(snap, node, FUND_FIELDS)
-
 
     def _collect_fields_from_conditions(self, node: Dict[str, Any]) -> List[str]:
         """Delegate field collection to utils."""
@@ -236,7 +340,9 @@ class ScreeningService:
     # --- 内部：DSL 评估 ---
     def _evaluate_conditions(self, df: pd.DataFrame, node: Dict[str, Any]) -> bool:
         """Delegate technical/base condition evaluation to utils."""
-        return _evaluate_conditions_util(df, node, ALLOWED_FIELDS, ALLOWED_OPS)
+        return _evaluate_conditions_detail_util(
+            df, node, ALLOWED_FIELDS, ALLOWED_OPS
+        )["matched"]
 
     # --- 工具 ---
     def _safe_float(self, v: Any) -> Optional[float]:
@@ -244,44 +350,75 @@ class ScreeningService:
         return _safe_float_util(v)
 
     def _get_universe(self) -> List[str]:
-        """获取A股代码集合：经 DataInterface 读取 basic_info 域（CN 市场）"""
+        """获取A股代码集合（经 DataInterface 读取 basic_info 域）"""
+        return [d["symbol"] for d in self._get_universe_docs(None) if d.get("symbol")]
+
+    def _get_universe_docs(self, universe: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """获取 A 股基础信息文档列表（支持 universe 过滤）。"""
         try:
             from app.core.async_utils import run_async
             from app.data.core.interface import DataInterface
-
-            # 与原直连查询语义等价：同样的 $or 过滤 + 仅投影 symbol；
-            # limit=0 表示不限制数量（screen 仅在 truthy 时应用 limit）。
+            base_filter: Dict[str, Any] = {
+                "$or": [
+                    {"market_info.market": "CN"},
+                    {"category": "stock_cn"},
+                    {"market": "CN"},
+                    {"market": {"$in": ["主板", "创业板", "科创板", "北交所"]}},
+                ]
+            }
+            clauses: List[Dict[str, Any]] = [base_filter]
+            if universe:
+                if universe.get("symbols"):
+                    syms = universe["symbols"]
+                    if isinstance(syms, str):
+                        syms = [syms]
+                    from app.data.core.symbols import normalize_symbol
+                    norm = []
+                    for s in syms:
+                        try:
+                            norm.append(normalize_symbol(str(s), "CN"))
+                        except Exception:
+                            norm.append(str(s))
+                    clauses.append({"symbol": {"$in": norm}})
+                if universe.get("industries"):
+                    inds = universe["industries"]
+                    if isinstance(inds, str):
+                        inds = [inds]
+                    clauses.append({"industry": {"$in": list(inds)}})
+                mk = universe.get("market")
+                if mk:
+                    vals = [mk] if isinstance(mk, str) else list(mk)
+                    vals = [v for v in vals
+                            if v and str(v).upper() not in ("CN", "A股", "ALL")]
+                    if vals:
+                        clauses.append({"market": {"$in": vals}})
+            filters = clauses[0] if len(clauses) == 1 else {"$and": clauses}
             result = run_async(
                 DataInterface.get_instance().screen(
                     "CN",
                     "basic_info",
-                    filters={
-                        "$or": [
-                            {"market_info.market": "CN"},
-                            {"category": "stock_cn"},
-                            {"market": "CN"},
-                            {"market": {"$in": ["主板", "创业板", "科创板", "北交所"]}}
-                        ]
+                    filters=filters,
+                    projection={
+                        "symbol": 1, "name": 1, "industry": 1, "area": 1,
+                        "list_date": 1, "market": 1,
                     },
-                    projection={"symbol": 1},
                     limit=0,
                 )
             )
-
-            codes = [
-                doc.get("symbol")
-                for doc in result.get("items", [])
-                if doc.get("symbol")
-            ]
-
-            if codes:
-                logger.info(f"📊 从数据层获取到 {len(codes)} 只A股股票")
-                return codes
+            items = result.get("items", []) or []
+            seen = set()
+            docs = []
+            for doc in items:
+                sym = doc.get("symbol")
+                if sym and sym not in seen:
+                    seen.add(sym)
+                    docs.append({k: v for k, v in doc.items() if k != "_id"})
+            if docs:
+                logger.info(f"📊 从数据层获取到 {len(docs)} 只A股股票")
             else:
                 logger.warning("⚠️ 数据库中未找到股票数据，请先执行数据同步")
-                return []
+            return docs
 
         except Exception as e:
             logger.error(f"❌ 从数据层获取股票列表失败: {e}", exc_info=True)
             return []
-

@@ -71,10 +71,13 @@ class FieldInfo(BaseModel):
     """字段信息"""
     name: str = Field(..., description="字段名")
     display_name: str = Field(..., description="显示名称")
+    label: Optional[str] = Field(None, description="中文标签（与 display_name 同步）")
     field_type: FieldType = Field(..., description="字段类型")
     data_type: str = Field(..., description="数据类型: number/string/date")
     description: str = Field("", description="字段描述")
     unit: Optional[str] = Field(None, description="单位")
+    data_domain: Optional[str] = Field(None, description="依赖的数据域")
+    freshness: Optional[str] = Field(None, description="数据更新频率/时效说明")
     
     # 数值字段的统计信息
     min_value: Optional[float] = Field(None, description="最小值")
@@ -345,3 +348,114 @@ BASIC_FIELDS_INFO = {
         supported_operators=[OperatorType.GT, OperatorType.LT, OperatorType.GTE, OperatorType.LTE, OperatorType.BETWEEN]
     ),
 }
+
+
+# ---------------------------------------------------------------------------
+# 字段元数据：数据域、时效、同义词、因子字段
+# ---------------------------------------------------------------------------
+
+# 各数据域的更新频率/时效说明（字段元数据与筛选响应 data_status 共用）
+DATA_DOMAIN_FRESHNESS = {
+    "basic_info": "交易日同步（当前快照）",
+    "daily_indicators": "交易日收盘后更新（日频）",
+    "market_quotes": "盘中准实时（分钟级）",
+    "daily_quotes": "交易日收盘后更新（日频）",
+    "financial_data": "财报披露后更新（季频）",
+    "factor_scores": "交易日收盘后批算（日频）",
+}
+
+# 前端/旧接口字段名 → 后端统一字段名（保留既有 market_cap→total_mv 等映射）
+FIELD_SYNONYMS = {
+    "market_cap": "total_mv",
+    "pe_ratio": "pe",
+    "pb_ratio": "pb",
+    "turnover": "turnover_rate",
+    "change_percent": "pct_chg",
+    "price": "close",
+}
+
+# Basic 字段所属数据域
+_BASIC_FIELD_DOMAIN = {
+    "symbol": "basic_info", "code": "basic_info", "name": "basic_info",
+    "industry": "basic_info", "area": "basic_info", "market": "basic_info",
+    "total_mv": "daily_indicators", "circ_mv": "daily_indicators",
+    "pe": "daily_indicators", "pb": "daily_indicators",
+    "pe_ttm": "daily_indicators", "pb_mrq": "daily_indicators",
+    "turnover_rate": "daily_indicators", "volume_ratio": "daily_indicators",
+    "roe": "financial_data",
+    "close": "market_quotes", "pct_chg": "market_quotes",
+    "amount": "market_quotes", "volume": "market_quotes",
+    "ma20": "daily_quotes", "rsi14": "daily_quotes",
+    "kdj_k": "daily_quotes", "kdj_d": "daily_quotes", "kdj_j": "daily_quotes",
+    "dif": "daily_quotes", "dea": "daily_quotes", "macd_hist": "daily_quotes",
+}
+
+
+def _decorate(fields: Dict[str, FieldInfo], domain_default: Optional[str] = None) -> None:
+    for name, info in fields.items():
+        domain = _BASIC_FIELD_DOMAIN.get(name) or domain_default
+        if domain:
+            info.data_domain = domain
+            info.freshness = DATA_DOMAIN_FRESHNESS.get(domain, "")
+        if info.unit is None:
+            info.unit = ""
+        if info.label is None:
+            info.label = info.display_name
+
+
+# 因子字段元数据（key = 字段名；data_domain 统一为 factor_scores）
+_FACTOR_FIELD_DISPLAY = {
+    "ret_5d": ("5日收益率", "%"),
+    "ret_20d": ("20日收益率", "%"),
+    "ret_60d": ("60日收益率", "%"),
+    "dist_to_60d_high": ("距60日高点", "%"),
+    "bias_ma20": ("20日乖离率", "%"),
+    "ma20_slope": ("MA20斜率", "%"),
+    "macd_golden_days": ("MACD金叉天数", "天"),
+    "turnover_amp": ("换手放大倍数", "倍"),
+    "consecutive_vol_up_days": ("连续放量天数", "天"),
+    "volume_ratio": ("量比", "倍"),
+    "main_inflow_5d": ("5日主力净流入", "元"),
+    "main_inflow_5d_pct": ("5日主力净流入占比", "%"),
+    "pe_ttm_percentile": ("PE历史分位", "%"),
+    "pb_percentile": ("PB历史分位", "%"),
+    "dividend_yield": ("股息率", "%"),
+    "roe": ("净资产收益率", "%"),
+    "gross_margin": ("毛利率", "%"),
+    "net_profit_yoy": ("净利润同比", "%"),
+    "debt_ratio": ("资产负债率", "%"),
+}
+
+_NUMERIC_OPS = [
+    OperatorType.GT, OperatorType.GTE, OperatorType.LT, OperatorType.LTE,
+    OperatorType.EQ, OperatorType.NE, OperatorType.BETWEEN,
+]
+
+FACTOR_FIELDS_INFO = {
+    name: FieldInfo(
+        name=name,
+        display_name=_FACTOR_FIELD_DISPLAY.get(name, (name, ""))[0],
+        label=_FACTOR_FIELD_DISPLAY.get(name, (name, ""))[0],
+        field_type=FieldType.FUNDAMENTAL,
+        data_type="number",
+        description=f"因子字段 {name}",
+        unit=_FACTOR_FIELD_DISPLAY.get(name, (name, ""))[1],
+        data_domain="factor_scores",
+        freshness=DATA_DOMAIN_FRESHNESS["factor_scores"],
+        supported_operators=_NUMERIC_OPS,
+    )
+    for name in (
+        "ret_5d", "ret_20d", "ret_60d", "dist_to_60d_high",
+        "bias_ma20", "ma20_slope", "macd_golden_days",
+        "turnover_amp", "consecutive_vol_up_days", "volume_ratio",
+        "main_inflow_5d", "main_inflow_5d_pct",
+        "pe_ttm_percentile", "pb_percentile", "dividend_yield",
+        "roe", "gross_margin", "net_profit_yoy", "debt_ratio",
+    )
+}
+
+_decorate(BASIC_FIELDS_INFO)
+_decorate(FACTOR_FIELDS_INFO, domain_default="factor_scores")
+
+# DSL 允许字段总集（基础信息/行情/指标 + 因子字段）
+ALL_DSL_FIELDS = set(BASIC_FIELDS_INFO) | set(FACTOR_FIELDS_INFO)

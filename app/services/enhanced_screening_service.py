@@ -7,11 +7,13 @@
 import asyncio
 import logging
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
-from app.models.screening import ScreeningCondition, BASIC_FIELDS_INFO
+from app.models.screening import ScreeningCondition, BASIC_FIELDS_INFO, FieldType
+from app.models import screening_dsl as dsl
 from app.services.database_screening_service import get_database_screening_service
 from app.services.screening_service import ScreeningService, ScreeningParams
+from app.services.screening.status_service import get_data_status
 
 logger = logging.getLogger(__name__)
 
@@ -33,192 +35,193 @@ class EnhancedScreeningService:
 
     async def screen_stocks(
         self,
-        conditions: List[ScreeningCondition],
+        conditions: Any = None,
         market: str = "CN",
         date: Optional[str] = None,
         adj: str = "qfq",
         limit: int = 50,
         offset: int = 0,
         order_by: Optional[List[Dict[str, str]]] = None,
-        use_database_optimization: bool = True
+        use_database_optimization: bool = True,
+        exclude_st: bool = True,
+        exclude_suspended: bool = True,
+        exclude_new_days: int = 60,
+        universe: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """
-        智能股票筛选
-
-        Args:
-            conditions: 筛选条件列表
-            market: 市场
-            date: 交易日期
-            adj: 复权方式
-            limit: 返回数量限制
-            offset: 偏移量
-            order_by: 排序条件
-            use_database_optimization: 是否使用数据库优化
-
-        Returns:
-            Dict: 筛选结果
-        """
+        """智能股票筛选（条件树 DSL，自动选择 DB 四阶段路径或传统 K 线路径）。"""
         start_time = time.time()
-
         try:
-            # 分析筛选条件
-            analysis = self._analyze_conditions(conditions)
+            node = dsl.parse_and_validate(conditions)
+            order_norm = self._normalize_order_by(order_by)
+            needs_traditional = self._needs_traditional(node)
 
-            # 决定使用哪种筛选方式
-            if (use_database_optimization and
-                analysis["can_use_database"] and
-                not analysis["needs_technical_indicators"]):
-
-                # 使用数据库优化筛选
-                result = await self._screen_with_database(
-                    conditions, limit, offset, order_by
+            if use_database_optimization and not needs_traditional:
+                result = await self.db_service.query_stocks(
+                    conditions=node,
+                    limit=limit,
+                    offset=offset,
+                    order_by=order_norm,
+                    market=market,
+                    date=date,
+                    exclude_st=exclude_st,
+                    exclude_suspended=exclude_suspended,
+                    exclude_new_days=exclude_new_days,
+                    universe=universe,
                 )
-                optimization_used = "database"
-                source = "mongodb"
-
+                stub = result
             else:
-                # 使用传统筛选方式
-                result = await self._screen_with_traditional_method(
-                    conditions, market, date, adj, limit, offset, order_by
+                params = ScreeningParams(
+                    market=market, date=date, adj=adj,
+                    limit=limit, offset=offset, order_by=order_norm,
+                    exclude_st=exclude_st,
+                    exclude_suspended=exclude_suspended,
+                    exclude_new_days=exclude_new_days,
+                    universe=universe,
                 )
-                optimization_used = "traditional"
-                source = "api"
+                eval_cond = dsl.to_eval_dict(node) if node else {}
+                stub = await asyncio.to_thread(
+                    self.traditional_service.run, eval_cond, params
+                )
 
-            # 提取 items/total
-            items = result[0] if isinstance(result, tuple) else result.get("items", [])
-            total = result[1] if isinstance(result, tuple) else result.get("total", 0)
+            items = stub.get("items", [])
+            total = stub.get("total", 0)
+            exclusions = stub.get(
+                "exclusions", {"st": 0, "suspended": 0, "new": 0, "missing": 0}
+            )
+            optimization_used = stub.get("optimization_used", "database")
+            source = stub.get("source", "mongodb")
 
-            # 若使用数据库优化路径，则从数据库行情表进行富集（避免请求时外部调用）
+            # 数据库路径：缺失行情时从 daily_quotes 补齐（避免请求时外部调用）
             if source == "mongodb" and items:
-                try:
-                    from app.data.core.interface import DataInterface
-
-                    di = DataInterface.get_instance()
-                    codes = [str(it.get("symbol")).zfill(6) for it in items if it.get("symbol")]
-                    if codes:
-                        quotes_list = await di.read_batch(
-                            "CN", "market_quotes", codes,
-                            projection={"symbol": 1, "close": 1, "pct_chg": 1, "amount": 1},
-                        )
-                        quotes_map = {}
-                        for d in quotes_list:
-                            k = str(d.get("symbol")).zfill(6)
-                            quotes_map[k] = d
-                        for it in items:
-                            key = str(it.get("symbol")).zfill(6)
-                            q = quotes_map.get(key)
-                            if not q:
-                                continue
-                            if q.get("close") is not None:
-                                it["close"] = q.get("close")
-                            if q.get("pct_chg") is not None:
-                                it["pct_chg"] = q.get("pct_chg")
-                            if q.get("amount") is not None:
-                                it["amount"] = q.get("amount")
-                except Exception as enrich_err:
-                    logger.warning(f"实时行情富集失败（已忽略）: {enrich_err}")
-
-                # 回退：从 daily_quotes 补齐 pct_chg / close / amount
-                missing_pct = [it for it in items if it.get("pct_chg") is None]
-                if missing_pct:
+                missing_quote = [
+                    it for it in items
+                    if it.get("pct_chg") is None or it.get("close") is None
+                ]
+                if missing_quote:
                     try:
                         from app.data.core.interface import DataInterface
-
                         di = DataInterface.get_instance()
-                        missing_codes = [str(it.get("symbol")).zfill(6) for it in missing_pct if it.get("symbol")]
+                        missing_codes = [
+                            str(it.get("symbol")).zfill(6)
+                            for it in missing_quote if it.get("symbol")
+                        ]
                         if missing_codes:
                             dq_map = await di.read_latest_batch(
                                 "CN", "daily_quotes", missing_codes,
                                 projection={"pct_chg": 1, "close": 1, "amount": 1},
                             )
-                            enriched = 0
-                            for it in missing_pct:
+                            for it in missing_quote:
                                 key = str(it.get("symbol")).zfill(6)
                                 dq = dq_map.get(key)
                                 if not dq:
                                     continue
-                                if it.get("pct_chg") is None and dq.get("pct_chg") is not None:
-                                    it["pct_chg"] = dq["pct_chg"]
-                                if it.get("close") is None and dq.get("close") is not None:
-                                    it["close"] = dq["close"]
-                                if it.get("amount") is None and dq.get("amount") is not None:
-                                    it["amount"] = dq["amount"]
-                                enriched += 1
-                            logger.info(f"[screening] daily_quotes 回退补齐: {enriched}/{len(missing_pct)} 条")
+                                for f in ("pct_chg", "close", "amount"):
+                                    if it.get(f) is None and dq.get(f) is not None:
+                                        it[f] = dq[f]
                     except Exception as dq_err:
-                        logger.warning(f"daily_quotes 回退补齐失败（已忽略）: {dq_err}")
+                        logger.warning(f"daily_quotes 回补失败（已忽略）: {dq_err}")
 
-            # 计算耗时
             took_ms = int((time.time() - start_time) * 1000)
-
-            # 返回结果
+            data_status = await get_data_status(market)
             return {
                 "total": total,
                 "items": items,
                 "took_ms": took_ms,
                 "optimization_used": optimization_used,
                 "source": source,
-                "analysis": analysis
+                "exclusions": exclusions,
+                "data_status": data_status,
+                "analysis": {
+                    "needs_technical_indicators": needs_traditional,
+                    "can_use_database": not needs_traditional,
+                },
             }
 
+        except dsl.ScreeningDSLError:
+            raise
         except Exception as e:
             # 不把故障伪装成「0 条结果」：异常上抛，由路由返回明确的错误响应
             logger.error(f"❌ 股票筛选失败: {e}", exc_info=True)
             raise
 
+    @staticmethod
+    def _normalize_order_by(
+        order_by: Optional[List[Dict[str, str]]]
+    ) -> Optional[List[Dict[str, str]]]:
+        if not order_by:
+            return None
+        out: List[Dict[str, str]] = []
+        for item in order_by:
+            field = dsl.resolve_field(item.get("field"))
+            if field not in dsl.ALL_DSL_FIELDS:
+                raise dsl.ScreeningDSLError(f"不支持的排序字段: {item.get('field')}")
+            direction = str(item.get("direction", "desc")).lower()
+            if direction not in ("asc", "desc"):
+                raise dsl.ScreeningDSLError(f"不支持的排序方向: {item.get('direction')}")
+            out.append({"field": field, "direction": direction})
+        return out
+
+    @staticmethod
+    def _needs_traditional(node: Optional[Dict[str, Any]]) -> bool:
+        """含 cross_up/cross_down 或技术指标字段（ma20/rsi14/kdj/dif/dea/macd_hist）时走传统路径。"""
+        if not node:
+            return False
+        for leaf in dsl.leaves(node):
+            if leaf.get("operator") in ("cross_up", "cross_down"):
+                return True
+            for f in (leaf.get("field"), leaf.get("target_field")):
+                info = BASIC_FIELDS_INFO.get(f) if f else None
+                if info is not None and info.field_type == FieldType.TECHNICAL:
+                    return True
+        return False
+
     def _analyze_conditions(self, conditions: List[ScreeningCondition]) -> Dict[str, Any]:
-        """Delegate condition analysis to utils."""
+        """Delegate condition analysis to utils（兼容旧入口）。"""
         analysis = _analyze_conditions_util(conditions)
         logger.info(f"📊 筛选条件分析: {analysis}")
         return analysis
 
     async def _screen_with_database(
         self,
-        conditions: List[ScreeningCondition],
+        conditions: Any,
         limit: int,
         offset: int,
-        order_by: Optional[List[Dict[str, str]]]
-    ) -> Tuple[List[Dict[str, Any]], int]:
+        order_by: Optional[List[Dict[str, str]]],
+        **kwargs,
+    ) -> Dict[str, Any]:
         """使用数据库优化筛选"""
         logger.info("🚀 使用数据库优化筛选")
-
-        return await self.db_service.screen_stocks(
+        return await self.db_service.query_stocks(
             conditions=conditions,
             limit=limit,
             offset=offset,
-            order_by=order_by
+            order_by=order_by,
+            **kwargs,
         )
 
     async def _screen_with_traditional_method(
         self,
-        conditions: List[ScreeningCondition],
+        conditions: Any,
         market: str,
         date: Optional[str],
         adj: str,
         limit: int,
         offset: int,
-        order_by: Optional[List[Dict[str, str]]]
+        order_by: Optional[List[Dict[str, str]]],
+        **kwargs,
     ) -> Dict[str, Any]:
         """使用传统筛选方法"""
         logger.info("🔄 使用传统筛选方法")
-
-        # 转换条件格式为传统服务支持的格式
-        traditional_conditions = self._convert_conditions_to_traditional_format(conditions)
-
-        # 创建筛选参数
+        node = dsl.normalize_tree(conditions)
+        traditional_conditions = dsl.to_eval_dict(node) if node else {}
         params = ScreeningParams(
-            market=market,
-            date=date,
-            adj=adj,
-            limit=limit,
-            offset=offset,
-            order_by=order_by
+            market=market, date=date, adj=adj,
+            limit=limit, offset=offset, order_by=order_by,
+            **kwargs,
         )
-
-        # 执行传统筛选（在线程池中运行，避免同步 I/O 阻塞事件循环）
-        result = await asyncio.to_thread(self.traditional_service.run, traditional_conditions, params)
-
-        return result
+        return await asyncio.to_thread(
+            self.traditional_service.run, traditional_conditions, params
+        )
 
     def _convert_conditions_to_traditional_format(
         self,

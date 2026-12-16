@@ -1,6 +1,6 @@
 # 选股策略模板与评分权重（L0 唯一事实源）
 # 结构：score_weights（三风格 × 六因子组权重）+ factor_groups（组→因子）
-#      + strategies（模板 = 硬条件过滤 + 风格评分排序）
+#      + strategies（模板 = 硬条件过滤 + 风格评分排序 + 文档说明字段）
 # 约束：任一单因子权重（组权重/组内因子数）≤ 40%；组权重和 = 1
 
 score_weights:
@@ -37,6 +37,12 @@ strategies:
     style: short_term
     top_n: 30
     default: true
+    risks: 放量突破存在假突破与冲高回落风险；高位放量需结合大盘环境与止损纪律，短线波动较大。
+    applicable_scene: 适用于市场情绪回暖、量能配合的震荡或上行阶段，寻找刚启动的趋势股短线波段机会。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: daily_quotes, freshness: "交易日收盘后更新（日频，用于 MA/MACD 计算）"}
+      - {domain: daily_indicators, freshness: "交易日收盘后更新（日频，量比）"}
     filters:
       - {field: bias_ma20, op: ">", value: 0}
       - {field: turnover_amp, op: ">", value: 1.5}
@@ -47,6 +53,11 @@ strategies:
     description: 中期趋势向上，短期回调 5%-8% 但未破 MA20，顺势低吸
     style: short_term
     top_n: 30
+    risks: 趋势拐头或跌破 MA20 时可能由回调转为下跌；强势股补跌风险需结合行业与大盘判断。
+    applicable_scene: 适用于已确认中期上升趋势的市场环境，在强势板块回调缩量时寻找低吸位置。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: daily_quotes, freshness: "交易日收盘后更新（日频，用于均线趋势）"}
     filters:
       - {field: ma20_slope, op: ">", value: 0}
       - {field: ret_5d, op: between, value: [-8, 0]}
@@ -57,6 +68,12 @@ strategies:
     description: 20 日跌超 15% 的深度超跌股，博弈修复反弹（反转确认可叠加 AI 研判）
     style: short_term
     top_n: 30
+    risks: 超跌不等于见底，基本面恶化或流动性风险下可能继续下跌；反弹高度有限，需快进快出。
+    applicable_scene: 适用于市场恐慌下跌后的情绪修复阶段，短线博弈技术性反弹。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: daily_quotes, freshness: "交易日收盘后更新（日频）"}
+      - {domain: market_quotes, freshness: "盘中准实时（分钟级）"}
     filters:
       - {field: ret_20d, op: "<", value: -15}
 
@@ -65,6 +82,12 @@ strategies:
     description: ROE>15%、PE 处历史低分位且有股息，经典价值组合（需已同步财务数据）
     style: value
     top_n: 30
+    risks: 低估值可能是价值陷阱（行业周期下行、盈利可持续性存疑）；价值风格可能存在较长时间跑输。
+    applicable_scene: 适用于中长期价值配置与市场风险偏好较低、偏好确定性的阶段。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: financial_data, freshness: "财报披露后更新（季频）"}
+      - {domain: daily_indicators, freshness: "交易日收盘后更新（日频）"}
     filters:
       - {field: roe, op: ">", value: 15}
       - {field: pe_ttm_percentile, op: "<", value: 30}
@@ -75,6 +98,11 @@ strategies:
     description: 毛利率>30%、净利同比>20%、资产负债率<60% 的成长质量股（需已同步财务数据）
     style: value
     top_n: 30
+    risks: 成长预期兑现不及预期时估值回撤明显；财务数据披露滞后，单季表现波动可能造成误判。
+    applicable_scene: 适用于盈利周期上行、市场关注基本面成长的中长期配置场景。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: financial_data, freshness: "财报披露后更新（季频）"}
     filters:
       - {field: gross_margin, op: ">", value: 30}
       - {field: net_profit_yoy, op: ">", value: 20}
@@ -85,6 +113,12 @@ strategies:
     description: 主力温和流入、换手温和放大、站稳 MA20 的蓄势形态（需已同步资金流数据）
     style: short_term
     top_n: 30
+    risks: 资金流向数据口径与滞后性可能失真；主力资金可能反向出货，需结合盘面与量价确认。
+    applicable_scene: 适用于资金面活跃、板块轮动中的蓄势突破前布局。
+    data_domains:
+      - {domain: factor_scores, freshness: "交易日收盘后批算（日频）"}
+      - {domain: money_flow, freshness: "交易日收盘后更新（日频）"}
+      - {domain: daily_quotes, freshness: "交易日收盘后更新（日频）"}
     filters:
       - {field: main_inflow_5d, op: ">", value: 0}
       - {field: turnover_amp, op: between, value: [1, 2]}

@@ -172,6 +172,18 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         # 安全密钥：name 唯一，强制多 worker 首启只写一条
         ([("name", 1)], True),
     ],
+    "screening_runs": [
+        # 筛选运行记录：run_id 唯一；按用户倒序列出
+        ([("run_id", 1)], True),
+        ([("user_id", 1), ("created_at", -1)], False),
+        ([("created_at", -1)], False),
+    ],
+    "screening_strategy_templates": [
+        # 自定义策略模板：id 与 slug 均唯一
+        ([("id", 1)], True),
+        ([("slug", 1)], True),
+        ([("created_at", -1)], False),
+    ],
 }
 
 # 历史遗留的唯一键（含 data_source，多源并存语义，已废弃）。
