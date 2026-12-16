@@ -46,6 +46,8 @@ _METADATA_COLLECTIONS: Dict[str, str] = {
     # 选股筛选：运行结果归档与自定义策略模板
     "screening_runs": "screening_runs",
     "screening_strategy_templates": "screening_strategy_templates",
+    # 数据更正审计（字段级旧值/新值留痕）
+    "data_revisions": "data_revisions",
 }
 
 # 市场后缀：CN 不加后缀（基础名），HK/US 加市场后缀

@@ -21,10 +21,12 @@ markets:
       basic_info:
         trading_day_only: false
         modes: [scheduled, manual]
+        revision_audit: true
         retry: {max_attempts: 3, backoff_seconds: [60, 300]}
       financial_data:
         trading_day_only: false
         modes: [scheduled, manual, on_demand_before_analysis]
+        revision_audit: true
         retry: {max_attempts: 3, backoff_seconds: [60, 300]}
       news:
         trading_day_only: false
@@ -38,10 +40,13 @@ markets:
         retry: {max_attempts: 2, backoff_seconds: [10]}
       daily_quotes:
         modes: [scheduled, manual, on_demand_before_analysis]
+        revision_audit: true
       daily_indicators:
         modes: [scheduled, manual, on_demand_before_analysis]
+        revision_audit: true
       adj_factors:
         modes: [scheduled, manual, on_demand_before_analysis]
+        revision_audit: true
       index_quotes:
         modes: [scheduled, manual, on_demand_before_analysis]
       money_flow:

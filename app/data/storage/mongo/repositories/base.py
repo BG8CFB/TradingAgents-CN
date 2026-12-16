@@ -61,7 +61,53 @@ class MongoBaseRepo:
             ))
         if not ops:
             return 0
+        await self._audit_revisions(coll, market, records)
         return await batched_bulk_write(coll, ops)
+
+    async def _audit_revisions(self, coll, market: str, records: List[Dict]) -> None:
+        """开启 revision_audit 的域：写入前比较旧值，字段级更正写 data_revisions。
+
+        审计失败只记日志不阻断主写入（审计是旁路留痕；主数据写入优先）。
+        """
+        from app.data.config.update_strategy import is_revision_audit_enabled
+
+        if not is_revision_audit_enabled(market, self.domain):
+            return
+        try:
+            from app.data.storage.mongo.repositories.key_spec import get_domain_key
+            from app.data.storage.mongo.revisions import record_changes
+
+            key_fields = get_domain_key(self.domain)
+            pairs = []
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                try:
+                    pairs.append((build_filter(self.domain, rec), rec))
+                except KeyError:
+                    continue
+            if not pairs:
+                return
+            old_docs: List[Dict] = []
+            for start in range(0, len(pairs), 100):
+                chunk = pairs[start : start + 100]
+                cursor = coll.find({"$or": [f for f, _ in chunk]}, {"_id": 0})
+                old_docs.extend(await cursor.to_list(length=None))
+            if not old_docs:
+                return
+            await record_changes(
+                old_docs=old_docs,
+                records=[r for _, r in pairs],
+                key_fields=key_fields,
+                domain=self.domain,
+                market=market,
+            )
+        except Exception:  # noqa: BLE001 - 审计旁路失败不阻断主写入
+            import logging
+
+            logging.getLogger(__name__).warning(
+                f"数据更正审计失败 {market}/{self.domain}（不阻断写入）", exc_info=True
+            )
 
     async def get_by_symbol_and_range(
         self, symbol: str, market: str, start_date: str, end_date: str,

@@ -184,6 +184,12 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         ([("slug", 1)], True),
         ([("created_at", -1)], False),
     ],
+    "data_revisions": [
+        # 更正审计：rev_id 唯一；按域+集合+自然键查询历史
+        ([("rev_id", 1)], True),
+        ([("collection", 1), ("changed_at", -1)], False),
+        ([("domain", 1), ("market", 1), ("changed_at", -1)], False),
+    ],
 }
 
 # 历史遗留的唯一键（含 data_source，多源并存语义，已废弃）。
