@@ -44,6 +44,7 @@
 | 方向三 | 提示词清洗+校验扩面+输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 相关测试通过 | WIP | - |
 | 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/as_of.py + interface/reader/refresh + tools + models | 106 passed（新+回归），ruff/lint-imports 通过 | DONE | 061b8d1f |
 | 方向四 | 预测验证系统后端 | verification 模型/服务/API/评分/审核/统计/导出 | impl-verification | models/verification.py、services/verification_service.py、routers/verification.py + 3 测试文件 | 114 passed，ruff/lint 通过 | DONE | a13a8399 |
+| 方向四/二 | 预测验证前端 | 创建/列表/详情/评分/审核抽屉/统计看板/导出 + 路由菜单 | 指挥官 | `api/verification.ts`、`views/Verification/index.vue`、router/Sidebar/MobileTabbar | type-check/lint 通过；API 401/页面 200 | DONE | 3ad1f7cb |
 | 方向二 | 前端 bug #5 | 筛选异常不再吞成 0 条 | 指挥官 | `enhanced_screening_service.py`、`Screening/index.vue` | 8 passed，type-check/lint 通过 | DONE | c6512a81 |
 | 方向二 | 前端 bug #10 | 任务概览按基准日取价并显示价格日期 | 指挥官 | `routers/analysis.py`、`TaskDetailSidebar.vue`、`api/analysis.ts` | type-check/lint 通过 | DONE | 8f25afd9 |
 | 方向二 | 前端 bug #2 | 报告批量导出真实下载 | 指挥官 | `Reports/index.vue` | type-check/lint 通过 | DONE | 021f16f7 |
@@ -63,6 +64,7 @@
 | 2026-12-17 | 未提交的 `docker-compose.dev.yml` | 保留不动，不纳入本任务提交 | 任务目标第七节第4条：不覆盖他人未提交改动 |
 | 2026-12-17 | 子代理并发上限 | 同时最多 2 个 | AGENTS.md 项目经验：4 并发会 429 |
 | 2026-12-17 | 审计结论采信前复核 | 关键结论由指挥官抽查（如 template_inputs 丢失已实测复现） | 任务目标第九节验收硬门 |
+| 2026-12-17 | 浏览器 E2E 工具 | 当前环境 chrome-devtools 找不到 Chrome 可执行文件（/opt/google/chrome/chrome），改走「前端 type-check/lint/build + 接口冒烟 + 页面路由 200」；真实浏览器走查列为待解决项，必要时安装 headless chromium/playwright | 环境限制，非代码问题 |
 
 ## 4. 总体路线图（按依赖顺序，滚动更新）
 
