@@ -72,6 +72,9 @@
 | 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | 16 扩展用例通过、核心回归 116 passed、ruff/lint-imports 通过；golden 指挥官重跑中 | DONE | cae2f8d5 |
 | 方向六 | 工作流管理增强 | 版本历史/回滚/克隆/启停/试运行/运行记录 + 前端 API 客户端 | impl-workflow-mgmt | spec.py/store.py/seeder.py、routers/workflows.py、workflow_run_service.py、api/workflows.ts、测试 | 复核 70 passed（workflows_api + store），ruff/前端通过 | DONE | 70e4847c |
 | 方向六 | 工作流管理前端界面 | 版本历史/回滚/克隆/启停/试运行/运行记录页面 | impl-workflow-ui | WorkflowManagement.vue、WorkflowEditor.vue、components/Workflow/{RevisionDrawer,DryRunDialog,RunsDrawer,workflowFeedback} | type-check/lint 通过（指挥官复核） | DONE | 见 git log |
+| 方向六 | 试运行默认分析修复 + golden 复跑 | 留空分析师取 default_selected 默认集合；浏览器试运行通过；快照冻结 spec 后 golden 复跑 | 指挥官 | workflows.py/_dry_run_params、test_workflows_api.py | 35 passed；浏览器 valid=true；golden 7 passed in 198.72s | DONE | 304bf1ed |
+| 方向六 | 执行计划快照冻结 spec | CompiledPlan.spec_snapshot 入快照，overview 返回 workflow_snapshot，前端优先用快照 | 指挥官 | plan.py/compiler.py/tasks.py/TaskDetailSidebar.vue/analysis.ts | 27 passed，前端 type-check 通过 | DONE | 3a13f443 |
+| 方向二 | 登录页控制台噪音 | 未登录跳过配置校验请求（401 noise） | 指挥官 | App.vue | Chromium 登录页 console error 0 | DONE | 541495ef |
 | 方向二 | 前端 bug #3 | 失败任务重试接口 + 前端调用 | 指挥官 | `retry.py`、`routers/analysis.py`、`TaskCenter.vue`、`api/analysis.ts` | 1 passed + tests/lint 11 passed | DONE | 3e364bc4 |
 | 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
 
