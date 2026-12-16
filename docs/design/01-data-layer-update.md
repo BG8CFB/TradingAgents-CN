@@ -106,15 +106,15 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| as_of 读取契约 | `app/data/core/reader.py`、`app/data/core/interface.py` | 实现中（impl-as-of-contract） |
-| financial_data 公告日字段映射 | `app/data/sources/cn/akshare/adapter.py`、`tushare/adapter.py` | 实现中（fix-akshare-adapter） |
-| 0 值/单位/缺键口径 | `app/data/sources/cn/akshare/adapter.py` | 实现中（fix-akshare-adapter） |
-| analysis_date 校验 | `app/models/analysis.py` | 实现中 |
+| as_of 读取契约 | `app/data/core/as_of.py`（`normalize_as_of` L103、`is_record_visible` L219、`compute_data_cutoff` L310）、`interface.py:125/227-228`、`reader.py`、`refresh_service.py:83` | 已落地（061b8d1f） |
+| financial_data 公告日字段映射 | `app/data/sources/cn/akshare/adapter.py`、`api/financial.py`（`announce_date`）、`tushare/adapter.py` | 已落地（ab2c2984、bc6a7f52） |
+| 0 值/单位/缺键口径 | `app/data/sources/cn/akshare/adapter.py`（`_first_not_none`、单位换算、缺键丢行）；`api/compat.py` 接口兼容层 | 已落地（ab2c2984、bc6a7f52） |
+| analysis_date 校验 | `app/models/analysis.py:86` `_validate_analysis_date_not_future` | 已落地（061b8d1f） |
 | 模板输入契约保留 | `app/engine/orchestrator/workflow/store.py` `_preserve_template_inputs`、`seeder.py`、`loader.py` `check_required_inputs` | 已落地（e5fc5ac6） |
-| 调度分布式锁 / 失败重试 / 更新策略配置 | `app/data/scheduler/*`、`app/data/config/update_strategy.yaml` | TODO |
+| 调度分布式锁 / 失败重试 / 更新策略配置 | 分布式锁：`app/data/scheduler/jobs/base/sync_job.py`（`lock:sync:{market}:{domain}`）；失败重试/更新策略配置 | 分布式锁已落地（a8e38e31）；其余 TODO |
 | 数据版本与更正审计 | `app/data/storage/mongo/*`、`data_revisions` | TODO |
 | 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/`、`sources/`、`china_market.py`、`agents.py` | TODO |
-| 数据源选型文档 | `docs/design/01-data-source-selection.md` | TODO |
+| 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f） |
 
 ## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）
 
