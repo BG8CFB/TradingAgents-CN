@@ -190,6 +190,8 @@ async def run_node_turn(
     event_sink: Optional[object] = None,
     display_name: str = "",
     fallback_fields: Optional[Dict[str, Any]] = None,
+    tools: Optional[List[Any]] = None,
+    max_turns: Optional[int] = None,
 ) -> NodeTurnOutcome:
     """业务节点调用 + submit_report 提交协议（P3 §4.6b，替代「取最后一轮回复」）。
 
@@ -202,6 +204,8 @@ async def run_node_turn(
             summarizer/terminal，§4.7 表）
         report_key: 主输出报告键；空 = 不写黑板（debater 由辩论组管理 rounds）
         fallback_fields: 降级时的结构化字段回退（调用方文本解析结果）
+        tools: 额外可调用工具（tools_enabled 节点在 submit_report 之外挂载的工具集）
+        max_turns: 会话轮数上限（缺省 2：生成 + 提交；带额外工具时由调用方放宽）
 
     Returns:
         NodeTurnOutcome（content / fields / source 与 Submission 同义；
@@ -234,8 +238,8 @@ async def run_node_turn(
         phase=phase,
         user_id=user_id,
         event_sink=event_sink,
-        tools=[submit_tool],
-        max_turns=2,
+        tools=[submit_tool, *list(tools or [])],
+        max_turns=max_turns if max_turns is not None else 2,
     )
     submission: Submission = finalize_submission(
         box, final_text=result.final_text, fallback_fields=fallback_fields

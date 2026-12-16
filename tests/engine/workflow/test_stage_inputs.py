@@ -67,12 +67,16 @@ class TestPlanCarriesInputs:
         assert summary_slots["risk_debate_history"] == "risk_debate_state"
         assert summary_slots["trader_plan"] == "trader_investment_plan"
 
-    def test_batch_stage_has_no_inputs(self):
+    def test_batch_stage_carries_member_inputs(self):
+        """parallel_batch 成员 inputs 生效契约：编译产物按成员携带输入声明（pool 成员无连线）"""
         from app.engine.orchestrator.workflow.plan import PlannedBatch
 
         plan = _compiled_plan()
         batch = next(s for s in plan.stages if isinstance(s, PlannedBatch))
-        assert not getattr(batch, "inputs", ())
+        # 默认工作流 analysts 为 pool 阶段：成员与 slugs 同序、无输入连线
+        assert [m.slug for m in batch.members] == list(batch.slugs)
+        assert all(m.inputs == () for m in batch.members)
+        assert batch.member_inputs() == {slug: () for slug in batch.slugs}
 
 
 class TestResolveScopedToDeclaration:

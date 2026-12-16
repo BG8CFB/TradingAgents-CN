@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Dict, Optional, Tuple, Union
 
-from .spec import CompileParams, InputBinding, NodeType, TerminalSpec
+from .spec import CompileParams, Execution, InputBinding, NodeType, TerminalSpec
 
 # 阶段输入声明（槽名 → 连线绑定）的不可变形态（frozen dataclass 字段要求）
 StageInputs = Tuple[Tuple[str, InputBinding], ...]
@@ -40,16 +40,37 @@ class PlannedNode:
     memory: Optional[str] = None  # 记忆槽位名；executor 映射到 PipelineDeps 字段
     critical: bool = False  # 失败自动重试 1 次（judge/trader/summarizer）
     terminal: bool = False  # judge 兼任 terminal（写 workflow 声明的 decision_field）
+    report_keys: Tuple[str, ...] = ()  # 节点声明报告键全集（主键 = report_key）
+    execution: Optional[Execution] = None  # 节点执行语义（tool_loop / single_turn）
+    tools_enabled: Optional[bool] = None  # 节点工具开关（None = 按类型默认）
+
+
+@dataclass(frozen=True)
+class PlannedBatchMember:
+    """并行批成员（顺序 = 拓扑序）：inputs 为成员槽连线声明，report_keys 供阶段内依赖推导"""
+
+    slug: str
+    inputs: StageInputs = ()
+    report_keys: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
 class PlannedBatch:
-    """并行批阶段（分析师段）：slug 列表运行时经 build_analyst_specs 装配"""
+    """并行批阶段（分析师段）：slug 列表运行时经 build_analyst_specs 装配
+
+    members 携带逐成员 inputs（parallel_batch 内依赖拓扑由 executor 按 Kahn 调度）；
+    slugs 保持与 members 同序（兼容既有进度原子计数/计划摘要）。
+    """
 
     stage_id: str
     event_phase: str
     slugs: Tuple[str, ...]  # 选中分析师 slug（保持提交序；无效项由装配层跳过并告警）
     concurrency: int = 5
+    members: Tuple[PlannedBatchMember, ...] = ()
+
+    def member_inputs(self) -> Dict[str, StageInputs]:
+        """slug → 成员输入声明（无 members 时返回空映射）"""
+        return {m.slug: m.inputs for m in self.members}
 
 
 @dataclass(frozen=True)
@@ -109,7 +130,7 @@ class CompiledPlan:
     spec_version: int
     spec_hash: str
     stages: Tuple[PlannedStage, ...]
-    terminal: TerminalSpec
+    terminal: Optional[TerminalSpec]
     params: CompileParams
     memory_reflections: Tuple[MemoryReflection, ...] = ()
     compiled_at: str = field(default_factory=lambda: datetime.now(timezone.utc).isoformat(timespec="seconds"))
@@ -142,7 +163,8 @@ class CompiledPlan:
             "spec_version": self.spec_version,
             "spec_hash": self.spec_hash,
             "params": self.params.model_dump(mode="json"),
-            "terminal": self.terminal.model_dump(mode="json"),
+            "terminal": self.terminal.model_dump(mode="json") if self.terminal is not None else None,
+            "terminal_mode": "declared" if self.terminal is not None else "none",
             "memory_reflections": [
                 {
                     "slot": r.slot,

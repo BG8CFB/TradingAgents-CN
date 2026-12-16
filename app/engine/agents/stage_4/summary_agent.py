@@ -122,12 +122,15 @@ def _build_user_message(
     other_reports: dict,
     missing_labels: list[str] | None = None,
     trade_date: str = "",
+    extra_inputs: dict | None = None,
 ) -> str:
     """构建用户消息：可控内容用 XML 边界符包裹，便于 LLM 区分指令与数据。
 
     占位/失败的输入已在调用前替换为 _MISSING_PLACEHOLDER，missing_labels
     记录缺失项名称，作为元信息随消息传递（避免 LLM 自行判定输入有效性）。
     trade_date 为分析基准日，供模型填写 data_cutoff。
+    extra_inputs: 工作流声明的任意输入槽（非核心四报告/三字段），追加为
+    <extra_inputs> 段纳入汇总。
     """
     parts = [f"请为以下公司生成结构化总结数据：{company_name}\n"]
     if trade_date:
@@ -150,7 +153,45 @@ def _build_user_message(
         for k, v in other_reports.items():
             extra_lines.append(f"- {k}: {_truncate(v, 300)}")
         parts.append(f"<other_reports>{chr(10).join(extra_lines)}</other_reports>")
+    if extra_inputs:
+        extra_lines = []
+        for k, v in extra_inputs.items():
+            extra_lines.append(f"<{k}>{_truncate(v, 1500)}</{k}>")
+        parts.append(f"<extra_inputs>{chr(10).join(extra_lines)}</extra_inputs>")
     return "\n".join(parts)
+
+
+def _is_debate_state(value: object) -> bool:
+    """判断输入槽值是否为辩论 state（rounds/judge_decision/history 结构）。"""
+    if not isinstance(value, dict) or not value:
+        return False
+    if all(isinstance(v, str) for v in value.values()):
+        return False
+    return any(k in value for k in ("rounds", "judge_decision", "history"))
+
+
+def _debate_state_text(value: object) -> str:
+    """辩论 state 槽值 → 汇总文本（内置三方走 risk_history；任意组按 rounds 拼接）。"""
+    if not value:
+        return ""
+    if isinstance(value, str):
+        return value
+    if not isinstance(value, dict):
+        return str(value)
+    from app.engine.orchestrator.state import risk_history
+
+    text = risk_history(value)
+    if text:
+        return text
+    parts: list[str] = []
+    if value.get("judge_decision"):
+        parts.append(str(value["judge_decision"]))
+    for idx, round_data in enumerate(value.get("rounds") or []):
+        if isinstance(round_data, dict):
+            for side, content in round_data.items():
+                if content:
+                    parts.append(f"[第 {idx + 1} 轮 · {side}]\n{content}")
+    return "\n\n".join(parts)
 
 
 def create_summary_agent(llm):
@@ -161,30 +202,50 @@ def create_summary_agent(llm):
     async def summary_node(state):
         logger.info("📊 [Summary Agent] 开始生成结构化总结数据...")
 
-        # 1. 收集上下文（stage.inputs 声明化消费，P3 §4.6：输入可见性 =
-        #    声明集；analyst_reports 槽枚举本工作流约定的分析师报告清单）
+        # 1. 收集上下文（stage.inputs 声明化消费，P3 §4.6：输入可见性 = 声明集；
+        #    不硬编码槽名：任意报告集合槽并入汇总，标量槽作为额外输入，辩论
+        #    state 槽派生历史；既有 analyst_reports/trader_plan/final_decision/
+        #    risk_debate_history 四槽行为逐字兼容）
         company_name = state.get("company_of_interest", "Unknown")
 
         stage_inputs = state.get("_stage_inputs") or {}
-        all_reports = stage_inputs.get("analyst_reports") or {}
+        all_reports: dict = {}
+        extra_inputs: dict = {}
+        debate_histories: list[str] = []
+        for _slot_name, _value in stage_inputs.items():
+            if _slot_name == "risk_debate_history":
+                continue  # 既有辩论历史槽单独处理（保持旧文案顺序）
+            if isinstance(_value, dict):
+                if _is_debate_state(_value):
+                    text = _debate_state_text(_value)
+                    if text:
+                        debate_histories.append(text)
+                else:
+                    for k, v in _value.items():
+                        if isinstance(v, str):
+                            if v:
+                                all_reports[k] = v
+                        elif v is not None:
+                            extra_inputs[f"{_slot_name}.{k}"] = str(v)
+            elif _value is not None and _slot_name not in ("trader_plan", "final_decision"):
+                extra_inputs[_slot_name] = str(_value)
 
-        # 核心报告（固定四槽，缺项走输入体检的缺失占位）
+        # 核心报告（固定四键仍在对应标签位；缺项走输入体检的缺失占位）
         market_report = all_reports.get("market_report", "")
         news_report = all_reports.get("news_report", "")
         fundamentals_report = all_reports.get("fundamentals_report", "")
         sentiment_report = all_reports.get("sentiment_report", "")
 
         # 交易计划与最终决策（field 槽）
-        trader_plan = stage_inputs.get("trader_plan") or ""
-        final_decision = stage_inputs.get("final_decision") or ""
+        trader_plan = str(stage_inputs.get("trader_plan") or "")
+        final_decision = str(stage_inputs.get("final_decision") or "")
 
         # 辩论历史（槽绑定 debate_state 整体；canonical 无 history 存储，
-        # 经派生视图读取；旧形状透传）
-        from app.engine.orchestrator.state import risk_history
+        # 经派生视图读取；旧形状透传；任意额外辩论 state 槽追加）
+        legacy_history = _debate_state_text(stage_inputs.get("risk_debate_history"))
+        risk_debate_history = "\n\n".join(t for t in [legacy_history, *debate_histories] if t)
 
-        risk_debate_history = risk_history(stage_inputs.get("risk_debate_history"))
-
-        # 其他报告（槽内清单剔除核心 4 个避免重复）
+        # 其他报告（全部报告槽中剔除核心 4 个避免重复）
         other_reports = {
             k: v
             for k, v in all_reports.items()
@@ -220,6 +281,10 @@ def create_summary_agent(llm):
         for k, v in other_reports.items():
             other_reports_s[k] = _sanitize(k, v)
 
+        extra_inputs_s: dict = {}
+        for k, v in extra_inputs.items():
+            extra_inputs_s[k] = _sanitize(k, v)
+
         # 全部非空输入均无效 → 不调 LLM，直接返回诚实失败结构。
         # 输入全为空（如上游未产出任何报告）时不短路，仍交给 LLM 按
         # SYSTEM_PROMPT 的真实性检查处理，保持既有空态行为不变。
@@ -234,6 +299,7 @@ def create_summary_agent(llm):
                 sentiment_report,
                 risk_debate_history or "",
                 *other_reports.values(),
+                *extra_inputs.values(),
             )
             if t
         ]
@@ -268,6 +334,7 @@ def create_summary_agent(llm):
             other_reports=other_reports_s,
             missing_labels=missing_labels,
             trade_date=str(state.get("trade_date") or ""),
+            extra_inputs=extra_inputs_s or None,
         )
 
         # 3. 调用 LLM（submit_report 提交协议：structured_summary 的 8 字段

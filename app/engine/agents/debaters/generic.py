@@ -37,6 +37,20 @@ def _stage_inputs(state) -> dict:
     return state.get("_stage_inputs") or {}
 
 
+def _stage_reports(state) -> dict:
+    """从全部组输入槽汇聚报告集合（兼容 analyst_reports 约定与任意报告槽名）。
+
+    仅合并「值全为字符串的 dict」槽（报告键 → 内容）；辩论 state 等非报告 dict
+    跳过。槽声明顺序保持输入字典顺序（默认工作流只有 analyst_reports 时与旧行为一致）。
+    """
+    snapshot = _stage_inputs(state)
+    reports: dict = {}
+    for _slot, value in snapshot.items():
+        if isinstance(value, dict) and value and all(isinstance(v, str) for v in value.values()):
+            reports.update(value)
+    return reports
+
+
 # 通用触发语（无个性措辞；角色立场由 agent_specs 的 roleDefinition 承载）
 _TRIGGER_INITIAL = "当前阶段：Round 0 初始观点陈述。\n请基于参考资料，阐述你的核心观点与立场，构建完整的逻辑框架。"
 _TRIGGER_DEBATE_FMT = (
@@ -44,14 +58,34 @@ _TRIGGER_DEBATE_FMT = (
 )
 
 
-def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, horizon=None):
-    """创建通用辩手节点（自定义 debater NodeSpec 的执行路径）。
+def _extra_tools_for(slug: str, tools_enabled, toolkit, mcp_tools) -> list:
+    """tools_enabled=True 时按 agent_specs 装配可调用工具；否则空表。"""
+    if not tools_enabled:
+        return []
+    from app.engine.agents.generic_node import build_tools_for_agent
+
+    return build_tools_for_agent(slug, toolkit, mcp_tools)
+
+
+def create_generic_debater(
+    llm,
+    node: DebateNodeBinding,
+    group: DebateGroup,
+    horizon=None,
+    *,
+    tools_enabled=None,
+    toolkit=None,
+    mcp_tools=None,
+    max_tool_calls: int = 12,
+):
+    """创建通用辩手节点（自定义 debater / 进入辩论组的任意 agent_specs 节点执行路径）。
 
     Args:
         llm: LLM 客户端实例
         node: 成员物化指令（slug/event_key/报告键；roleDefinition 按 slug 读 agent_specs）
         group: 辩论组拓扑（side_key = node.side_key；per_turn = len(group.sides)）
         horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        tools_enabled/toolkit/mcp_tools/max_tool_calls: 工具能力按需（默认关，保持公平轮次）
 
     Returns:
         节点执行函数
@@ -74,15 +108,14 @@ def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, hor
             max_rounds = debate_state.get("max_rounds", group.per_turn)
             rounds = debate_state.get("rounds", [])
 
-            # ── 1. 组输入（analyst_reports 槽声明化消费）────────────
+            # ── 1. 组输入（任意报告槽汇聚，兼容 analyst_reports 约定）────
             from app.engine.prompts.builder import (
                 build_recall_rounds,
                 context_prefix as build_context_prefix,
                 inject_report_messages,
             )
 
-            inputs_snapshot = _stage_inputs(state)
-            all_reports = inputs_snapshot.get("analyst_reports") or {}
+            all_reports = _stage_reports(state)
 
             # ── 2. 股票信息 ─────────────────────────────────────────
             ticker = state.get("company_of_interest", "Unknown")
@@ -139,6 +172,7 @@ def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, hor
                 trigger_msg = _TRIGGER_DEBATE_FMT.format(round=current_round_index)
 
             # ── 6. 执行推理（submit_report 提交协议；提交落 rounds[side]）──
+            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools)
             submission = await run_node_turn(
                 llm,
                 messages,
@@ -150,6 +184,9 @@ def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, hor
                 phase=group.event_phase,
                 user_id=state.get("user_id") or "",
                 event_sink=state.get("_event_sink"),
+                display_name=display,
+                tools=extra_tools,
+                max_turns=max(2, int(max_tool_calls)) if extra_tools else 2,
             )
             content = submission.content
 
@@ -186,7 +223,18 @@ def create_generic_debater(llm, node: DebateNodeBinding, group: DebateGroup, hor
     return debater_node
 
 
-def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memory=None, horizon=None):
+def create_generic_judge(
+    llm,
+    node: DebateNodeBinding,
+    group: DebateGroup,
+    memory=None,
+    horizon=None,
+    *,
+    tools_enabled=None,
+    toolkit=None,
+    mcp_tools=None,
+    max_tool_calls: int = 12,
+):
     """创建通用裁决节点（自定义 judge NodeSpec 的执行路径）。
 
     judge：各侧累积报告（组报告派生视图）逐条注入 → 裁决提交（node_type=judge，
@@ -199,6 +247,7 @@ def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memor
         group: 辩论组拓扑（state_key / sides 顺序 / 报告视图）
         memory: 金融记忆实例（可空；非空时注入裁决前相似情景反思）
         horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        tools_enabled/toolkit/mcp_tools/max_tool_calls: 工具能力按需
     """
 
     display = node.node_name or node.slug
@@ -216,8 +265,7 @@ def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memor
                 inject_report_messages,
             )
 
-            inputs_snapshot = _stage_inputs(state)
-            all_reports = inputs_snapshot.get("analyst_reports") or {}
+            all_reports = _stage_reports(state)
 
             side_docs = []
             for side_key, side_label in group.sides:
@@ -287,6 +335,7 @@ def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memor
             logger.info(f"⚖️ [{display}] 开始生成最终裁决报告...")
 
             # ── 5. 执行推理（judge/terminal 提交协议；即时写黑板）─────
+            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools)
             submission = await run_node_turn(
                 llm,
                 messages,
@@ -300,6 +349,9 @@ def create_generic_judge(llm, node: DebateNodeBinding, group: DebateGroup, memor
                 phase=group.event_phase,
                 user_id=state.get("user_id") or "",
                 event_sink=state.get("_event_sink"),
+                display_name=display,
+                tools=extra_tools,
+                max_turns=max(2, int(max_tool_calls)) if extra_tools else 2,
             )
             final_content = submission.content
 

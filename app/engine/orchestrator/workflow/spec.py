@@ -38,6 +38,23 @@ class NodeType(str, Enum):
     SUMMARIZER = "summarizer"
     TERMINAL = "terminal"
 
+    @classmethod
+    def _missing_(cls, value):
+        """扩展点：内置 6 类型之外，允许 node_types 注册表登记的自定义类型。
+
+        注册表条目作为扩展枚举成员返回（仍是 NodeType / str 实例，.value 与
+        字符串比较语义保持一致）；未登记的值继续按非法枚举拒绝。
+        """
+        if isinstance(value, str):
+            from . import node_types
+
+            if node_types.is_registered_node_type(value):
+                member = str.__new__(cls, value)
+                member._name_ = value.upper().replace("-", "_")
+                member._value_ = value
+                return member
+        return None
+
 
 class Execution(str, Enum):
     """执行语义：tool_loop（工具循环）| single_turn（单轮）"""
@@ -114,18 +131,41 @@ class NodeSpec(BaseModel):
     event_key: str
     report_keys: Tuple[str, ...] = ()
     terminal: bool = False
+    tools_enabled: Optional[bool] = None
     builtin: bool = True
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_execution(cls, data):
+        """缺省 execution 取节点类型注册项的默认执行语义。"""
+        if isinstance(data, dict) and data.get("execution") is None and data.get("type") is not None:
+            node_type = data.get("type")
+            type_name = node_type.value if hasattr(node_type, "value") else str(node_type)
+            from . import node_types
+
+            type_spec = node_types.get_node_type(type_name)
+            if type_spec is not None:
+                data = {**data, "execution": type_spec.execution}
+        return data
 
     @model_validator(mode="after")
     def _execution_matches_type(self) -> "NodeSpec":
-        """执行语义与类型强绑定（构造期拒绝，DB 写坏的数据在 load 即失败）：
-        analyst = 工具循环；debater/judge/trader/summarizer/terminal = 单轮。
+        """执行语义与类型约束由节点类型注册项声明（enforce_execution=True 时强绑定）：
+        内置 analyst = tool_loop；其余内置类型 = single_turn；自定义类型默认不强制互斥。
         """
-        if self.type == NodeType.ANALYST and self.execution != Execution.TOOL_LOOP:
-            raise ValueError(f"{self.slug}: analyst 节点 execution 必须为 tool_loop（当前 {self.execution.value}）")
-        if self.type != NodeType.ANALYST and self.execution != Execution.SINGLE_TURN:
+        from . import node_types
+
+        type_spec = node_types.get_node_type(self.type.value)
+        if type_spec is not None and type_spec.enforce_execution and self.execution != type_spec.execution:
+            if self.type.value == "analyst":
+                raise ValueError(
+                    f"{self.slug}: analyst 节点 execution 必须为 tool_loop（当前 {self.execution.value}）"
+                )
+            if self.type.value == "debater":
+                raise ValueError(f"{self.slug}: debater 强制 single_turn（辩论公平性约束）")
             raise ValueError(
-                f"{self.slug}: {self.type.value} 节点 execution 必须为 single_turn（当前 {self.execution.value}）"
+                f"{self.slug}: {self.type.value} 节点 execution 必须为 {type_spec.execution.value}"
+                f"（当前 {self.execution.value}）"
             )
         return self
 
@@ -138,6 +178,7 @@ class NodeRef(BaseModel):
     ref: str
     default_selected: Optional[bool] = None
     inputs: Dict[str, InputBinding] = Field(default_factory=dict)
+    disabled: bool = False
 
 
 class Stage(BaseModel):
@@ -183,11 +224,15 @@ class DebateStage(Stage):
 
 
 class SingleStage(Stage):
-    """单节点阶段（trader/summary）；inputs = 该节点的槽 → 上游连线（阶段级承载）"""
+    """单节点阶段（trader/summary/自定义节点）；inputs = 节点的槽 → 上游连线（阶段级承载）
+
+    disabled=True：本阶段节点在编译期跳过（不产出报告；下游缺键由输入解析容忍）。
+    """
 
     mode: Literal["single"] = "single"
     node: str
     inputs: Dict[str, InputBinding] = Field(default_factory=dict)
+    disabled: bool = False
 
 
 StageSpec = Annotated[
@@ -197,13 +242,17 @@ StageSpec = Annotated[
 
 
 class TerminalSpec(BaseModel):
-    """终端契约：最终决策字段 + 信号回退链（点路径）+ 总结节点"""
+    """终端契约：最终决策字段 + 信号回退链（点路径）+ 总结节点（可缺省）
+
+    非分析类工作流可整体省略 WorkflowSpec.terminal（无 terminal 契约）；
+    summary_node 可缺省（工作流可不定义总结节点）。
+    """
 
     model_config = ConfigDict(frozen=True)
 
     decision_field: str
     signal_fallback: Tuple[str, ...] = ()
-    summary_node: str
+    summary_node: Optional[str] = None
 
 
 class WorkflowSpec(BaseModel):
@@ -222,7 +271,7 @@ class WorkflowSpec(BaseModel):
     description: str = ""
     enabled: bool = True
     builtin: bool = True
-    terminal: TerminalSpec
+    terminal: Optional[TerminalSpec] = None
     nodes: Tuple[NodeSpec, ...] = ()
     stages: Tuple[StageSpec, ...] = ()
 

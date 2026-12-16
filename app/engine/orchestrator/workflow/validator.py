@@ -22,7 +22,6 @@ from typing import Any, Dict, List, Set, Tuple
 from .spec import (
     ALL_UPSTREAM,
     DebateStage,
-    NodeType,
     ParallelBatchStage,
     SingleStage,
     WorkflowSpec,
@@ -56,12 +55,27 @@ def _phase1_report_keys() -> Set[str]:
     return keys
 
 
+def _identity_report_keys(slug: str) -> Tuple[str, ...]:
+    """slug → registry 动态段报告键（phase1 分析师等；未命中空元组）"""
+    from app.engine.orchestrator import registry
+
+    identity = registry.get_identity_by_slug(slug)
+    return tuple(identity.report_keys) if identity is not None else ()
+
+
+def _member_output_keys(spec: WorkflowSpec, slug: str) -> Set[str]:
+    node = spec.node_by_slug(slug)
+    if node is not None:
+        return set(node.report_keys)
+    return set(_identity_report_keys(slug))
+
+
 def stage_output_keys(spec: WorkflowSpec, stage) -> Tuple[Set[str], Set[str]]:
     """单个 stage 的产出集 → (报告键集, field 根集)。
 
-    报告键 = 各成员节点 report_keys 并集（reports 黑板主输出）；
-    field 根 = debate 的 state_key（judge_decision/rounds 等附带字段的点路径前缀）
-    + terminal 节点写入的 decision_field（顶层 field）。
+    报告键 = 各成员节点 report_keys 并集（reports 黑板主输出；registry 动态段
+    节点按身份报告键归集）；field 根 = debate 的 state_key（judge_decision/rounds
+    等附带字段的点路径前缀）+ terminal 节点写入的 decision_field（顶层 field）。
     """
     report_keys: Set[str] = set()
     field_roots: Set[str] = set()
@@ -69,30 +83,25 @@ def stage_output_keys(spec: WorkflowSpec, stage) -> Tuple[Set[str], Set[str]]:
         if stage.pool is not None:
             report_keys |= _phase1_report_keys()
         for ref in stage.nodes:
-            node = spec.node_by_slug(ref.ref)
-            if node is not None:
-                report_keys.update(node.report_keys)
-            else:
-                # phase1 分析师 ref：经 registry 动态段取报告键
-                from app.engine.orchestrator import registry
-
-                for identity in registry.load_identities():
-                    if identity.slug == ref.ref:
-                        report_keys.update(identity.report_keys)
+            report_keys |= _member_output_keys(spec, ref.ref)
     elif isinstance(stage, DebateStage):
         field_roots.add(stage.state_key)
         for slug in (*stage.sides, stage.judge):
             node = spec.node_by_slug(slug)
             if node is not None:
                 report_keys.update(node.report_keys)
-                if node.terminal:
+                if node.terminal and spec.terminal is not None and spec.terminal.decision_field:
                     field_roots.add(spec.terminal.decision_field)
+            else:
+                report_keys.update(_identity_report_keys(slug))
     elif isinstance(stage, SingleStage):
         node = spec.node_by_slug(stage.node)
         if node is not None:
             report_keys.update(node.report_keys)
-            if node.terminal:
+            if node.terminal and spec.terminal is not None and spec.terminal.decision_field:
                 field_roots.add(spec.terminal.decision_field)
+        else:
+            report_keys.update(_identity_report_keys(stage.node))
     return report_keys, field_roots
 
 
@@ -138,15 +147,52 @@ def validate_inputs(spec: WorkflowSpec) -> List[str]:
             for problem in _check_binding(keys, produced_reports, produced_fields):
                 errors.append(f"{path}.inputs.{slot}: {problem}")
 
+    def _check_one(path: str, inputs: Dict[str, object], reports: Set[str], fields: Set[str]) -> None:
+        for slot, binding in inputs.items():
+            if not isinstance(binding, (str, list)):
+                errors.append(f"{path}.inputs.{slot}: 连线值必须是 str 或 list（当前 {type(binding).__name__}）")
+                continue
+            keys = normalize_binding(binding)
+            if ALL_UPSTREAM in keys:
+                if spec.builtin:
+                    errors.append(f"{path}.inputs.{slot}: 内置工作流禁用 all_upstream（须逐槽显式枚举）")
+                continue
+            for problem in _check_binding(keys, reports, fields):
+                errors.append(f"{path}.inputs.{slot}: {problem}")
+
     for idx, stage in enumerate(spec.stages):
         path = f"stages[{idx}] ({stage.id})"
         if isinstance(stage, ParallelBatchStage):
-            for ref_idx, ref in enumerate(stage.nodes):
-                _check_owner(f"{path}.nodes[{ref_idx}] ({ref.ref})", ref.inputs)
+            from .compiler import CompileError, order_batch_members
+
+            active_refs = tuple(ref for ref in stage.nodes if not ref.disabled)
+            try:
+                ordered = order_batch_members(spec, active_refs)
+            except CompileError as e:
+                errors.append(f"{path}: {e}")
+                ordered = ()
+            # 被禁用成员的声明产出仍可被下游引用（运行期缺键容忍）；成员输入校验
+            # 以「上游阶段产出 + 已完成的依赖成员产出」为可达集合（Kahn 拓扑序）
+            local_reports = set(produced_reports)
+            local_fields = set(produced_fields)
+            for ref in stage.nodes:
+                if ref.disabled:
+                    local_reports |= _member_output_keys(spec, ref.ref)
+            ref_index = {id(ref): ref_idx for ref_idx, ref in enumerate(stage.nodes)}
+            for ref in ordered:
+                ref_idx = ref_index.get(id(ref), 0)
+                _check_one(f"{path}.nodes[{ref_idx}] ({ref.ref})", ref.inputs, local_reports, local_fields)
+                local_reports |= _member_output_keys(spec, ref.ref)
+            if not ordered:
+                for ref_idx, ref in enumerate(stage.nodes):
+                    if ref.disabled:
+                        continue
+                    _check_one(f"{path}.nodes[{ref_idx}] ({ref.ref})", ref.inputs, local_reports, local_fields)
         elif isinstance(stage, DebateStage):
             _check_owner(f"{path}", stage.inputs)
         elif isinstance(stage, SingleStage):
-            _check_owner(f"{path}", stage.inputs)
+            if not stage.disabled:
+                _check_owner(f"{path}", stage.inputs)
         # 本 stage 产出在遍历后累积（下游才可引用）
         stage_reports, stage_fields = stage_output_keys(spec, stage)
         produced_reports |= stage_reports
@@ -176,6 +222,8 @@ def validate_inputs_coverage(
         path = f"stages[{idx}] ({stage.id})"
         if isinstance(stage, ParallelBatchStage):
             for ref in stage.nodes:
+                if ref.disabled:
+                    continue
                 contract = agent_contracts.get(ref.ref) or []
                 _covered([c["slot"] for c in contract], set(ref.inputs), f"{path}.nodes ({ref.ref})", ref.ref)
         elif isinstance(stage, DebateStage):
@@ -184,6 +232,8 @@ def validate_inputs_coverage(
                 contract = agent_contracts.get(slug) or []
                 _covered([c["slot"] for c in contract], group_slots, path, slug)
         elif isinstance(stage, SingleStage):
+            if stage.disabled:
+                continue
             contract = agent_contracts.get(stage.node) or []
             _covered(
                 [c["slot"] for c in contract],
@@ -198,6 +248,10 @@ def validate(spec: WorkflowSpec) -> List[str]:
     """结构校验（纯函数，无 I/O）；返回错误列表，空 = 通过"""
     errors: List[str] = []
 
+    # ── stage 列表非空 ──
+    if not spec.stages:
+        errors.append("stages: 至少需要一个阶段")
+
     # ── stage id 唯一 ──
     stage_ids = [s.id for s in spec.stages]
     dup_ids = {sid for sid in stage_ids if stage_ids.count(sid) > 1}
@@ -210,11 +264,19 @@ def validate(spec: WorkflowSpec) -> List[str]:
     if len(node_slugs) != len(spec.nodes):
         errors.append("nodes: slug 重复")
     seen_report_keys: dict = {}
+    from . import node_types as node_types_mod
+
     for idx, node in enumerate(spec.nodes):
-        if node.type == NodeType.DEBATER and node.execution.value != "single_turn":
-            errors.append(f"nodes[{idx}] ({node.slug}): debater 强制 single_turn（辩论公平性约束）")
-        if node.type == NodeType.ANALYST and node.execution.value != "tool_loop":
-            errors.append(f"nodes[{idx}] ({node.slug}): analyst 强制 tool_loop")
+        type_spec = node_types_mod.get_node_type(node.type.value)
+        if type_spec is not None and type_spec.enforce_execution and node.execution != type_spec.execution:
+            if node.type.value == "debater":
+                errors.append(f"nodes[{idx}] ({node.slug}): debater 强制 single_turn（辩论公平性约束）")
+            elif node.type.value == "analyst":
+                errors.append(f"nodes[{idx}] ({node.slug}): analyst 强制 tool_loop")
+            else:
+                errors.append(
+                    f"nodes[{idx}] ({node.slug}): {node.type.value} 强制 {type_spec.execution.value}"
+                )
         for rk in node.report_keys:
             if rk in seen_report_keys:
                 errors.append(f"nodes[{idx}] ({node.slug}): report_key '{rk}' 与节点 '{seen_report_keys[rk]}' 重复")
@@ -235,41 +297,68 @@ def validate(spec: WorkflowSpec) -> List[str]:
             if len(stage.sides) < 2:
                 errors.append(f"{path}.sides: 辩论组至少 2 方（当前 {len(stage.sides)}）")
             for side_idx, side in enumerate(stage.sides):
-                if side not in node_slugs:
-                    errors.append(f"{path}.sides[{side_idx}]: '{side}' 未命中 nodes 库（辩手不可来自 phase1 池）")
+                if side not in node_slugs and side not in phase1:
+                    errors.append(f"{path}.sides[{side_idx}]: '{side}' 未命中 nodes 库或 phase1 分析师池")
             if not stage.judge:
                 errors.append(f"{path}.judge: 辩论组必须有 judge")
-            elif stage.judge not in node_slugs:
-                errors.append(f"{path}.judge: '{stage.judge}' 未命中 nodes 库")
             else:
                 judge_node = spec.node_by_slug(stage.judge)
-                if judge_node and judge_node.type not in (NodeType.JUDGE, NodeType.TERMINAL):
+                if judge_node is None:
+                    if stage.judge in phase1:
+                        errors.append(f"{path}.judge: '{stage.judge}' type=analyst 不是 judge/terminal")
+                    else:
+                        errors.append(f"{path}.judge: '{stage.judge}' 未命中 nodes 库或 phase1 分析师池")
+                elif judge_node.type.value not in ("judge", "terminal"):
                     errors.append(f"{path}.judge: '{stage.judge}' type={judge_node.type.value} 不是 judge/terminal")
         elif isinstance(stage, SingleStage):
-            if stage.node not in node_slugs:
-                errors.append(f"{path}.node: '{stage.node}' 未命中 nodes 库")
+            if stage.node not in node_slugs and stage.node not in phase1:
+                errors.append(f"{path}.node: '{stage.node}' 未命中 nodes 库或 phase1 分析师池")
 
     # ── 辩手不能同时是 judge ──
     for idx, stage in enumerate(spec.stages):
         if isinstance(stage, DebateStage) and stage.judge in stage.sides:
             errors.append(f"stages[{idx}] ({stage.id}): judge '{stage.judge}' 不能同时是辩手")
 
-    # ── terminal 契约 ──
-    if not spec.terminal.decision_field:
-        errors.append("terminal.decision_field: 必填")
-    terminal_nodes = [n for n in spec.nodes if n.terminal]
-    if not terminal_nodes:
-        errors.append("terminal: 工作流内无 terminal: true 节点（decision_field 无写入者）")
+    # ── terminal 契约（可选：非分析类工作流可整体省略 terminal）──
+    if spec.terminal is not None:
+        if not spec.terminal.decision_field:
+            errors.append("terminal.decision_field: 必填")
+        terminal_nodes = [n for n in spec.nodes if n.terminal]
+        if not terminal_nodes:
+            errors.append("terminal: 工作流内无 terminal: true 节点（decision_field 无写入者）")
+        else:
+            for node in terminal_nodes:
+                if node.type.value not in ("judge", "terminal"):
+                    errors.append(
+                        f"nodes ('{node.slug}'): terminal 标记只允许 judge/terminal 类型（当前 {node.type.value}）"
+                    )
+        if spec.terminal.summary_node:
+            if spec.node_by_slug(spec.terminal.summary_node) is None:
+                errors.append(f"terminal.summary_node: '{spec.terminal.summary_node}' 未命中 nodes 库")
     else:
-        for node in terminal_nodes:
-            if node.type not in (NodeType.JUDGE, NodeType.TERMINAL):
-                errors.append(
-                    f"nodes ('{node.slug}'): terminal 标记只允许 judge/terminal 类型（当前 {node.type.value}）"
-                )
-    if not spec.terminal.summary_node:
-        errors.append("terminal.summary_node: 必填")
-    elif spec.node_by_slug(spec.terminal.summary_node) is None:
-        errors.append(f"terminal.summary_node: '{spec.terminal.summary_node}' 未命中 nodes 库")
+        # 无终端契约：节点类型声明 allow_no_terminal=False 时拒绝
+        used_types = set()
+        for stage in spec.stages:
+            if isinstance(stage, ParallelBatchStage):
+                for ref in stage.nodes:
+                    node = spec.node_by_slug(ref.ref)
+                    if node is not None:
+                        used_types.add(node.type.value)
+                if stage.pool is not None:
+                    used_types.add("analyst")
+            elif isinstance(stage, DebateStage):
+                for slug in (*stage.sides, stage.judge):
+                    node = spec.node_by_slug(slug)
+                    if node is not None:
+                        used_types.add(node.type.value)
+            elif isinstance(stage, SingleStage):
+                node = spec.node_by_slug(stage.node)
+                if node is not None:
+                    used_types.add(node.type.value)
+        for type_name in sorted(used_types):
+            type_spec = node_types_mod.get_node_type(type_name)
+            if type_spec is not None and not type_spec.allow_no_terminal:
+                errors.append(f"terminal: 节点类型 '{type_name}' 要求工作流声明 terminal 契约")
 
     # ── 输入连线（P3）──
     errors.extend(validate_inputs(spec))

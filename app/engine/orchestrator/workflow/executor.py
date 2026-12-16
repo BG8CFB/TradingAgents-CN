@@ -11,6 +11,7 @@
 
 import asyncio
 import time
+from dataclasses import replace
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import logging
@@ -27,10 +28,18 @@ from ..pipeline import (
 )
 from .compiler import REPORT_VIEWS
 from .debate import BUILTIN_DEBATE_SIDE_KEYS, DebateGroup, DebateNodeBinding
+from .node_types import (
+    ROLE_DEBATE_JUDGE,
+    ROLE_DEBATE_SIDE,
+    ROLE_SINGLE,
+    NodeMaterializeContext,
+    get_node_type,
+)
 from .plan import (
     MEMORY_SLOT_FIELDS,
     CompiledPlan,
     PlannedBatch,
+    PlannedBatchMember,
     PlannedDebate,
     PlannedNode,
     PlannedSingle,
@@ -38,94 +47,21 @@ from .plan import (
 
 logger = logging.getLogger("orchestrator.pipeline")
 
-
-def _materialize_node(slug: str, node: PlannedNode, deps: PipelineDeps):
-    """PlannedNode → 节点执行函数（single 阶段内置节点工厂绑定表：trader/summary）。
-
-    工厂 import 保持函数内延迟加载（与旧 run_pipeline 阶段块一致）。
-    辩论组成员（辩手/judge）经 _materialize_side/_materialize_judge 物化
-    （P4-a N 方泛化：带 DebateGroup 组拓扑上下文）；未注册 slug = 自定义
-    spec 超出绑定范围，任务启动即失败。
-    """
-
-    def _trader():
-        from app.engine.agents.stage_2.trader import create_trader
-
-        return create_trader(
-            deps.debate_client, _slot_memory(deps, node.memory), horizon=(deps.config or {}).get("horizon")
-        )
-
-    def _summary():
-        from app.engine.agents.stage_4.summary_agent import create_summary_agent
-
-        return create_summary_agent(deps.debate_client)
-
-    factories: Dict[str, Callable[[], Any]] = {
-        "trader": _trader,
-        "summary": _summary,
-    }
-    factory = factories.get(slug)
-    if factory is None:
-        raise RuntimeError(f"节点 '{slug}'（{node.kind.value}）无内置工厂绑定（仅支持内置 single 节点）")
-    return factory()
-
-
 # 辩论侧 state 轮次键（slug → rounds[idx] 内的 side key）：
 # 权威表在 debate.py（compiler 推导反思声明共用）；自定义辩手无条目 →
 # side_key = slug 本身（无歧义，报告视图按 side_key 派生）
 _DEBATE_SIDE_KEYS = BUILTIN_DEBATE_SIDE_KEYS
-
-# 内置研究员/风险辩手的 side 参数（slug → 工厂 side 实参）
-_BUILTIN_RESEARCHER_SIDES: Dict[str, str] = {
-    "bull-researcher": "bull",
-    "bear-researcher": "bear",
-}
-_BUILTIN_RISK_SIDES: Dict[str, str] = {
-    "risky-analyst": "risky",
-    "safe-analyst": "safe",
-    "neutral-analyst": "neutral",
-}
-
-# 记忆槽位（NodeSpec.memory 值域）→ PipelineDeps 字段绑定表（§4.5 记忆绑定泛化）：
-# 权威表在 plan.py（runtime 反思遍历共用）
-_MEMORY_SLOT_FIELDS = MEMORY_SLOT_FIELDS
 
 
 def _slot_memory(deps: PipelineDeps, slot: Optional[str]):
     """记忆槽位名 → deps 上的记忆实例（未知槽位/缺实例返回 None，不阻断）"""
     if not slot:
         return None
-    return getattr(deps, _MEMORY_SLOT_FIELDS.get(slot, ""), None)
+    return getattr(deps, MEMORY_SLOT_FIELDS.get(slot, ""), None)
 
 
-def _materialize_side(node: PlannedNode, deps: PipelineDeps, group, side_key: str):
-    """辩论侧辩手物化：内置 5 辩手走各自工厂（带组拓扑），自定义 slug 走通用工厂
-
-    期限贯通：researcher 与通用辩手带 horizon（风险组不注入——其评估对象
-    已是带期限的交易计划）
-    """
-    _horizon = (deps.config or {}).get("horizon")
-    if node.slug in _BUILTIN_RESEARCHER_SIDES:
-        from app.engine.agents.stage_2.researcher_factory import create_researcher
-
-        return create_researcher(
-            deps.debate_client,
-            _slot_memory(deps, node.memory),
-            side=_BUILTIN_RESEARCHER_SIDES[node.slug],
-            group=group,
-            horizon=_horizon,
-        )
-    if node.slug in _BUILTIN_RISK_SIDES:
-        from app.engine.agents.stage_3.debator_factory import create_debator
-
-        return create_debator(
-            deps.debate_client,
-            side=_BUILTIN_RISK_SIDES[node.slug],
-            group=group,
-        )
-    from app.engine.agents.debaters import create_generic_debater
-
-    binding = DebateNodeBinding(
+def _debate_binding(node: PlannedNode, side_key: str = "") -> DebateNodeBinding:
+    return DebateNodeBinding(
         slug=node.slug,
         node_name=node.node_name,
         event_key=node.event_key,
@@ -134,44 +70,71 @@ def _materialize_side(node: PlannedNode, deps: PipelineDeps, group, side_key: st
         memory=node.memory or "",
         terminal=node.terminal,
     )
-    return create_generic_debater(deps.debate_client, binding, group, horizon=_horizon)
 
 
-def _materialize_judge(node: PlannedNode, deps: PipelineDeps, group):
-    """辩论 judge 物化：内置 2 judge 走各自工厂（读各自固定辩论 state），自定义走通用工厂。
+def _default_materializer(node: PlannedNode, deps: PipelineDeps, context: NodeMaterializeContext):
+    """自定义节点类型的默认物化：任意 agent_specs 条目走通用智能体执行器。"""
+    horizon = (deps.config or {}).get("horizon")
+    max_tool_calls = int((deps.config or {}).get("max_tool_calls", 12))
+    if context.role == ROLE_DEBATE_SIDE:
+        from app.engine.agents.debaters import create_generic_debater
 
-    注意：内置 judge 工厂内部固定读取其原配辩论 state（research-manager →
-    investment_debate_state 的 bull/bear 卷宗；risk-manager → risk_debate_state
-    三方卷宗），把它们放进自定义 state_key/扩充 sides 的辩论组只会裁决内置
-    双方/三方——自定义 N 方组应配自定义 judge（通用工厂按组拓扑注入全部侧）。
-    """
-    if node.slug == "research-manager":
-        from app.engine.agents.stage_2.research_manager import create_research_manager
-
-        return create_research_manager(
-            deps.debate_client, deps.invest_judge_memory, horizon=(deps.config or {}).get("horizon")
+        return create_generic_debater(
+            deps.debate_client,
+            _debate_binding(node, context.side_key),
+            context.group,
+            horizon=horizon,
+            tools_enabled=node.tools_enabled,
+            toolkit=deps.toolkit,
+            mcp_tools=context.mcp_tools,
+            max_tool_calls=max_tool_calls,
         )
-    if node.slug == "risk-manager":
-        from app.engine.agents.stage_3.risk_manager import create_risk_manager
+    if context.role == ROLE_DEBATE_JUDGE:
+        from app.engine.agents.debaters import create_generic_judge
 
-        return create_risk_manager(deps.debate_client, deps.risk_manager_memory)
-    from app.engine.agents.debaters import create_generic_judge
+        return create_generic_judge(
+            deps.debate_client,
+            _debate_binding(node),
+            context.group,
+            memory=_slot_memory(deps, node.memory),
+            horizon=horizon,
+            tools_enabled=node.tools_enabled,
+            toolkit=deps.toolkit,
+            mcp_tools=context.mcp_tools,
+            max_tool_calls=max_tool_calls,
+        )
+    from app.engine.agents.generic_node import create_generic_node
 
-    binding = DebateNodeBinding(
-        slug=node.slug,
-        node_name=node.node_name,
-        event_key=node.event_key,
-        report_key=node.report_key,
-        memory=node.memory or "",
-        terminal=node.terminal,
-    )
-    return create_generic_judge(
+    return create_generic_node(
         deps.debate_client,
-        binding,
-        group,
-        memory=_slot_memory(deps, node.memory),
-        horizon=(deps.config or {}).get("horizon"),
+        node=node,
+        phase=context.phase or "single",
+        terminal_field=context.terminal_field,
+        horizon=horizon,
+        toolkit=deps.toolkit,
+        mcp_tools=context.mcp_tools,
+        max_tool_calls=max_tool_calls,
+        event_sink=context.event_sink,
     )
+
+
+def _materialize_node(node: PlannedNode, deps: PipelineDeps, context: NodeMaterializeContext):
+    """PlannedNode → 节点执行函数（按 node.type 查节点类型注册表取 materializer）。
+
+    内置 9 节点的 slug → 工厂绑定收敛在内置类型 materializer 内；自定义类型通过
+    register_node_type 登记 materializer，未提供时按 agent-free 默认通用执行器物化。
+    """
+    type_spec = get_node_type(node.kind)
+    if type_spec is None:
+        raise RuntimeError(
+            f"节点 '{node.slug}' 的类型 '{node.kind.value if hasattr(node.kind, 'value') else node.kind}' "
+            "未在节点类型注册表登记"
+        )
+    if type_spec.materializer is not None:
+        return type_spec.materializer(node, deps, context)
+    if not type_spec.agent_free:
+        raise RuntimeError(f"节点类型 '{type_spec.type}' 未提供 materializer 且非 agent-free")
+    return _default_materializer(node, deps, context)
 
 
 async def run_compiled(
@@ -370,8 +333,14 @@ async def run_compiled(
             )
 
     async def _run_batch_stage(stage: PlannedBatch) -> None:
-        """并行批阶段（分析师段）：装配 specs → 并发执行 → 按 specs 序回填合并"""
+        """并行批阶段（分析师段）：装配 specs → 按成员 inputs 依赖拓扑分波执行 → 回填合并。
+
+        无依赖成员保持并行（同一波 gather）；有依赖成员等待其依赖完成并把已完成
+        成员的报告快照按 NodeRef.inputs 注入（resolve_inputs 在波开始时取值）。
+        """
         from ..agents import build_analyst_specs, run_analyst
+        from .inputs import resolve_inputs
+        from .spec import ALL_UPSTREAM, normalize_binding
 
         specs = await build_analyst_specs(
             list(stage.slugs),
@@ -389,8 +358,40 @@ async def run_compiled(
         # 进度分母在此确定（分析师实际装配数 + 各阶段展开节点数）
         total_units_box[0] = plan.total_units(len(specs))
 
-        async def _run_analyst(internal_key: str, spec) -> Dict[str, Any]:
+        def _internal_key(slug: str) -> str:
+            return slug.replace("-analyst", "").replace("-", "_")
+
+        members = stage.members or tuple(PlannedBatchMember(slug=s) for s in stage.slugs)
+        slug_by_key = {}
+        seen_slugs = set()
+        for member in members:
+            key = _internal_key(member.slug)
+            if key in specs and member.slug not in seen_slugs:
+                slug_by_key[member.slug] = key
+                seen_slugs.add(member.slug)
+        active = [m for m in members if m.slug in slug_by_key]
+
+        # 阶段内依赖边：成员 inputs 连线键命中其他成员 report_keys
+        outputs = {m.slug: set(m.report_keys) for m in active}
+        deps_map: Dict[str, set] = {m.slug: set() for m in active}
+        for member in active:
+            if not member.inputs:
+                continue
+            for binding in dict(member.inputs).values():
+                for key in normalize_binding(binding):
+                    if key == ALL_UPSTREAM:
+                        continue
+                    root = key.split(".", 1)[0]
+                    for other in active:
+                        if other.slug == member.slug:
+                            continue
+                        if key in outputs[other.slug] or root in outputs[other.slug]:
+                            deps_map[member.slug].add(other.slug)
+
+        async def _run_analyst(member: PlannedBatchMember, member_inputs: Optional[Dict[str, Any]]) -> Dict[str, Any]:
             """单个分析师并行单元：事件/计时/进度 + run_analyst（失败降级）"""
+            internal_key = slug_by_key[member.slug]
+            spec = specs[internal_key]
             node_name = registry.format_analyst_node(internal_key)
             start = time.time()
             if event_sink is not None:
@@ -405,7 +406,13 @@ async def run_compiled(
                 from app.llm.limiter import alimit
 
                 async with semaphore, alimit(deps.analyst_limit_key, deps.analyst_limit):
-                    return await run_analyst(spec, deps.analyst_client, state, event_sink=event_sink)
+                    return await run_analyst(
+                        spec,
+                        deps.analyst_client,
+                        state,
+                        event_sink=event_sink,
+                        stage_inputs=member_inputs,
+                    )
             except Exception as e:  # noqa: BLE001 - run_analyst 内部已有降级，此处兜底
                 logger.error(f"❌ [orchestrator] 分析师 {spec.name} 异常: {e}", exc_info=True)
                 _record_error(state, node_name, str(e), start, retried=False)
@@ -423,18 +430,33 @@ async def run_compiled(
                     )
                     await _emit_unit_done(node_name, stage.event_phase, internal_key)
 
-        analyst_results = await asyncio.gather(*[_run_analyst(k, s) for k, s in specs.items()])
-        # 按 specs 序回填合并（与旧串行执行的 state 报告顺序一致）
-        for (_internal_key, _spec), update in zip(specs.items(), analyst_results):
-            _before = dict(state.get("reports") or {})
-            _merge_state_update(state, update or {})
-            await _emit_report_ready(
-                event_sink,
-                update or {},
-                agent_key=_internal_key,
-                phase=stage.event_phase,
-                before_reports=_before,
-            )
+        done: set = set()
+        pending = list(active)
+        while pending:
+            ready = [m for m in pending if deps_map[m.slug] <= done]
+            if not ready:
+                raise RuntimeError(
+                    f"parallel_batch 阶段 '{stage.stage_id}' 成员依赖无法满足（编译期应已拦截循环依赖）"
+                )
+            # 波开始时快照解析各成员输入：只可见此前已完成波次的产出（不读同波并发写）
+            wave_inputs = {
+                m.slug: (resolve_inputs(dict(m.inputs), state) if m.inputs else None) for m in ready
+            }
+            wave_results = await asyncio.gather(*[_run_analyst(m, wave_inputs[m.slug]) for m in ready])
+            # 按成员顺序回填合并（与旧串行执行的 state 报告顺序一致）
+            for member, update in zip(ready, wave_results):
+                internal_key = slug_by_key[member.slug]
+                _before = dict(state.get("reports") or {})
+                _merge_state_update(state, update or {})
+                await _emit_report_ready(
+                    event_sink,
+                    update or {},
+                    agent_key=internal_key,
+                    phase=stage.event_phase,
+                    before_reports=_before,
+                )
+                done.add(member.slug)
+            pending = [m for m in pending if m.slug not in done]
 
     async def _run_debate_stage(stage: PlannedDebate) -> None:
         """辩论阶段：轮次公平发言（parallel/serial 双路径）+ judge 裁决（N 方泛化）"""
@@ -451,18 +473,29 @@ async def run_compiled(
             has_latest_speaker = False
         else:
             view_fn, has_latest_speaker = REPORT_VIEWS[stage.report_view]
+        judge_decision_field = (
+            plan.terminal.decision_field if (stage.judge.terminal and plan.terminal is not None) else ""
+        )
         group = DebateGroup(
             state_key=stage.state_key,
             per_turn=len(side_keys),
             sides=tuple(zip(side_keys, node_names)),
             report_view=view_fn,
             event_phase=stage.event_phase,
-            judge_decision_field=plan.terminal.decision_field if stage.judge.terminal else "",
+            judge_decision_field=judge_decision_field,
         )
 
-        side_nodes: List[Tuple[str, str, Any]] = [
-            (n.node_name, n.event_key, _materialize_side(n, deps, group, sk)) for n, sk in zip(stage.sides, side_keys)
-        ]
+        side_nodes: List[Tuple[str, str, Any]] = []
+        for n, sk in zip(stage.sides, side_keys):
+            side_ctx = replace(
+                base_context,
+                group=group,
+                side_key=sk,
+                role=ROLE_DEBATE_SIDE,
+                phase=stage.event_phase,
+                terminal_field="",
+            )
+            side_nodes.append((n.node_name, n.event_key, _materialize_node(n, deps, side_ctx)))
         report_keys = [n.report_key for n in stage.sides]
 
         # 总发言 len(sides)*(rounds+1)。debate_parallel=True：同轮各方并行 + barrier
@@ -488,9 +521,16 @@ async def run_compiled(
                         limit_key=deps.debate_limit_key,
                         limit=deps.debate_limit,
                     )
+        judge_ctx = replace(
+            base_context,
+            group=group,
+            role=ROLE_DEBATE_JUDGE,
+            phase=stage.event_phase,
+            terminal_field=judge_decision_field,
+        )
         await _run_node(
             stage.judge.node_name,
-            _materialize_judge(stage.judge, deps, group),
+            _materialize_node(stage.judge, deps, judge_ctx),
             state,
             event_key=stage.judge.event_key,
             critical=True,
@@ -499,15 +539,31 @@ async def run_compiled(
         )
 
     async def _run_single_stage(stage: PlannedSingle) -> None:
-        """单节点阶段（trader / summary；critical 节点重试后仍失败则上抛）"""
+        """单节点阶段（trader / summary / 任意注册类型；critical 节点重试后仍失败则上抛）"""
+        terminal_field = (
+            plan.terminal.decision_field if (stage.node.terminal and plan.terminal is not None) else ""
+        )
+        node_ctx = replace(
+            base_context,
+            role=ROLE_SINGLE,
+            phase=stage.event_phase,
+            terminal_field=terminal_field,
+        )
         await _run_node(
             stage.node.node_name,
-            _materialize_node(stage.node.slug, stage.node, deps),
+            _materialize_node(stage.node, deps, node_ctx),
             state,
+            event_key=stage.node.event_key,
             critical=True,
             limit_key=deps.debate_limit_key,
             limit=deps.debate_limit,
         )
+
+    base_context = NodeMaterializeContext(
+        plan=plan,
+        event_sink=event_sink,
+        mcp_tools=list(mcp_tools or []),
+    )
 
     for stage in plan.stages:
         state["_phase"] = stage.event_phase
@@ -524,3 +580,5 @@ async def run_compiled(
             await _run_debate_stage(stage)
         else:
             await _run_single_stage(stage)
+    if plan.terminal is None:
+        state["terminal_mode"] = "none"

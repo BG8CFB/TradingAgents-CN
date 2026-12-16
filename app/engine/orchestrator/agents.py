@@ -213,19 +213,49 @@ async def build_tool_data(
 # ── 分析师节点 ────────────────────────────────────────────────────────────
 
 
+def _format_upstream_inputs(stage_inputs: Optional[Dict[str, Any]]) -> str:
+    """阶段输入槽快照 → 首轮上游注入文本（报告集用 <report> 边界包裹；无内容返回空串）。"""
+    if not stage_inputs:
+        return ""
+    from app.engine.orchestrator.workflow.inputs import format_report_bundle
+
+    parts: List[str] = []
+    for slot, value in stage_inputs.items():
+        if value is None:
+            continue
+        if isinstance(value, dict):
+            if value and all(isinstance(v, str) for v in value.values()):
+                text = format_report_bundle(value)
+            else:
+                text = json.dumps(value, ensure_ascii=False, default=str)
+        else:
+            text = str(value)
+        if text.strip():
+            parts.append(f'=== 上游输入：{slot} ===\n<upstream-report slot="{slot}">\n{text}\n</upstream-report>')
+    return "\n\n".join(parts)
+
+
 async def run_analyst(
     spec: AnalystSpec,
     client,
     state: Dict[str, Any],
     *,
     event_sink=None,
+    event_key: Optional[str] = None,
+    phase: str = "analysts",
+    report_key: Optional[str] = None,
+    stage_inputs: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     """执行单个分析师：预注入 → run_conversation（新层循环）→ 报告回写
 
     生命周期事件（agent_start/agent_end + running 标记）由 pipeline 单点管理。
+    event_key / phase / report_key / stage_inputs 供 single 节点与 batch 成员
+    上游注入复用（缺省保持既有批量分析师行为：internal_key / analysts /
+    f"{internal_key}_report" / 无上游注入）。
     """
     task_id = state.get("task_id") or ""
-    agent_key = spec.internal_key
+    agent_key = event_key or spec.internal_key
+    out_report_key = report_key or f"{spec.internal_key}_report"
 
     try:
         ticker = state.get("company_of_interest", "")
@@ -243,6 +273,9 @@ async def run_analyst(
 
         # 预注入数据作为首条 user 消息（先于任务指令，与旧注入顺序一致）
         history: List[Message] = []
+        upstream_content = _format_upstream_inputs(stage_inputs)
+        if upstream_content:
+            history.append(Message(role=Role.USER, content=upstream_content))
         data_content = await build_tool_data(
             spec.name,
             spec.inject_specs,
@@ -308,7 +341,7 @@ async def run_analyst(
             make_submit_report_tool,
         )
 
-        report_key = f"{spec.internal_key}_report"
+        report_key = out_report_key
         submit_box = SubmissionBox()
         submit_tool = make_submit_report_tool(
             submit_box,
@@ -317,7 +350,7 @@ async def run_analyst(
             state=state,
             event_sink=event_sink,
             agent_key=agent_key,
-            phase="analysts",
+            phase=phase,
         )
         effective_tools = [*(effective_tools or []), submit_tool]
 
@@ -337,7 +370,7 @@ async def run_analyst(
             history=history,
             task_id=task_id,
             agent_key=agent_key,
-            phase="analysts",
+            phase=phase,
             user_id=state.get("user_id") or "",
             event_sink=event_sink,
             inbox=AgentMessageInbox(task_id, agent_key),
@@ -381,7 +414,7 @@ async def run_analyst(
         }
     except Exception as e:  # noqa: BLE001 - 分析失败降级为错误报告，不中断流水线
         logger.error(f"❌ [{spec.name}] 分析过程中发生异常: {e}", exc_info=True)
-        report_key = f"{spec.internal_key}_report"
+        report_key = out_report_key
         error_report = f"❌ 分析失败：{e}"
         return {
             report_key: error_report,

@@ -14,16 +14,28 @@ P4 N 方辩论/新辩论族在此扩展（视图函数放 orchestrator/state.py�
 from typing import Any, Callable, Dict, Optional, Sequence, Tuple
 
 from .debate import BUILTIN_DEBATE_SIDE_KEYS
-from .plan import CompiledPlan, MemoryReflection, PlannedBatch, PlannedDebate, PlannedNode, PlannedSingle
+from .plan import (
+    CompiledPlan,
+    MemoryReflection,
+    PlannedBatch,
+    PlannedBatchMember,
+    PlannedDebate,
+    PlannedNode,
+    PlannedSingle,
+)
 from .spec import (
+    ALL_UPSTREAM,
     MAX_ROUNDS,
     CompileParams,
     DebateStage,
+    Execution,
+    NodeRef,
     NodeType,
     ParallelBatchStage,
     StageOverride,
     SingleStage,
     WorkflowSpec,
+    normalize_binding,
 )
 from ..state import (
     SIDE_ARGUMENT_TAGS,
@@ -96,21 +108,101 @@ def params_from_legacy_config(config: Dict[str, Any], selected_analysts: Sequenc
     )
 
 
-def _planned_node(spec: WorkflowSpec, slug: str, *, stage_id: str) -> PlannedNode:
-    """nodes 库 slug → 执行指令；critical = judge/trader/summarizer/terminal（失败重试 1 次）"""
+def _registry_identity(slug: str):
+    """slug → registry 动态身份（phase1 分析师等 agent_specs 条目；未命中 None）"""
+    from .. import registry
+
+    return registry.get_identity_by_slug(slug)
+
+
+def member_output_keys(spec: WorkflowSpec, slug: str) -> Tuple[str, ...]:
+    """工作流 members 的产出报告键集（nodes 库优先，回落 registry 动态段）。"""
     node = spec.node_by_slug(slug)
-    if node is None:
-        raise CompileError(f"阶段 {stage_id}: 节点 '{slug}' 不在 workflow nodes 库")
-    return PlannedNode(
-        slug=node.slug,
-        kind=node.type,
-        node_name=node.node_name,
-        event_key=node.event_key,
-        report_key=node.report_keys[0] if node.report_keys else "",
-        memory=node.memory,
-        critical=node.type not in (NodeType.ANALYST, NodeType.DEBATER),
-        terminal=node.terminal,
-    )
+    if node is not None:
+        return tuple(node.report_keys)
+    identity = _registry_identity(slug)
+    if identity is not None:
+        return tuple(identity.report_keys)
+    return ()
+
+
+def order_batch_members(spec: WorkflowSpec, refs: Sequence[NodeRef]) -> Tuple[NodeRef, ...]:
+    """parallel_batch 成员按输入依赖做稳定 Kahn 拓扑排序。
+
+    依赖边：成员 A 的 inputs 连线键命中成员 B 的产出报告键 → A 依赖 B。
+    就绪队列按原始数组序取（稳定 tie-break）；无 inputs 的批保持原序。
+    循环依赖（含自引用）抛 CompileError 并列出成环节点。
+    """
+    refs = tuple(refs)
+    if len(refs) <= 1 or not any(ref.inputs for ref in refs):
+        return refs
+    outputs = {idx: set(member_output_keys(spec, ref.ref)) for idx, ref in enumerate(refs)}
+    deps: Dict[int, set] = {idx: set() for idx in range(len(refs))}
+    for idx, ref in enumerate(refs):
+        for binding in ref.inputs.values():
+            for key in normalize_binding(binding):
+                if key == ALL_UPSTREAM:
+                    continue
+                root = key.split(".", 1)[0]
+                for other in range(len(refs)):
+                    if other == idx:
+                        # 自引用同样构成环，交给 Kahn 检测统一报错
+                        if key in outputs[idx] or root in outputs[idx]:
+                            deps[idx].add(idx)
+                        continue
+                    if key in outputs[other] or root in outputs[other]:
+                        deps[idx].add(other)
+    done: set = set()
+    ordered = []
+    while len(ordered) < len(refs):
+        ready = [idx for idx in range(len(refs)) if idx not in done and deps[idx] <= done]
+        if not ready:
+            cycle = " -> ".join(refs[idx].ref for idx in range(len(refs)) if idx not in done)
+            raise CompileError(f"parallel_batch 成员存在循环依赖: {cycle}")
+        for idx in ready:
+            ordered.append(refs[idx])
+        done.update(ready)
+    return tuple(ordered)
+
+
+def _planned_node(spec: WorkflowSpec, slug: str, *, stage_id: str) -> PlannedNode:
+    """slug → 执行指令：nodes 库优先，未命中回落 registry 动态段（phase1 分析师等）。
+
+    critical = judge/trader/summarizer/terminal（失败重试 1 次）
+    """
+    node = spec.node_by_slug(slug)
+    if node is not None:
+        return PlannedNode(
+            slug=node.slug,
+            kind=node.type,
+            node_name=node.node_name,
+            event_key=node.event_key,
+            report_key=node.report_keys[0] if node.report_keys else "",
+            memory=node.memory,
+            critical=node.type not in (NodeType.ANALYST, NodeType.DEBATER),
+            terminal=node.terminal,
+            report_keys=tuple(node.report_keys),
+            execution=node.execution,
+            tools_enabled=node.tools_enabled,
+        )
+    identity = _registry_identity(slug)
+    if identity is not None:
+        kind = NodeType(identity.kind)
+        report_keys = tuple(identity.report_keys)
+        return PlannedNode(
+            slug=slug,
+            kind=kind,
+            node_name=identity.node_name,
+            event_key=identity.event_key,
+            report_key=report_keys[0] if report_keys else "",
+            memory=None,
+            critical=identity.kind not in ("analyst", "debater"),
+            terminal=False,
+            report_keys=report_keys,
+            execution=Execution.TOOL_LOOP if identity.kind == "analyst" else Execution.SINGLE_TURN,
+            tools_enabled=None,
+        )
+    raise CompileError(f"阶段 {stage_id}: 节点 '{slug}' 不在 workflow nodes 库或 registry 动态段")
 
 
 # 内置节点的反思 token 归属标识（旧 reflector 专用方法口径；自定义节点 = slug）
@@ -201,13 +293,29 @@ def compile_workflow(
         if isinstance(stage, ParallelBatchStage):
             if stage.pool is not None:
                 slugs = tuple(params.selected_nodes)
+                members = tuple(PlannedBatchMember(slug=s) for s in slugs)
             else:
-                slugs = tuple(ref.ref for ref in stage.nodes)
+                refs = tuple(ref for ref in stage.nodes if not ref.disabled)
                 if params.selected_nodes:
+                    if not refs:
+                        raise CompileError(f"阶段 '{stage.id}': 节点子集化后为空")
                     wanted = set(params.selected_nodes)
-                    slugs = tuple(s for s in slugs if s in wanted)
-                if not slugs:
-                    raise CompileError(f"阶段 '{stage.id}': 节点子集化后为空")
+                    refs = tuple(ref for ref in refs if ref.ref in wanted)
+                    if not refs:
+                        raise CompileError(f"阶段 '{stage.id}': 节点子集化后为空")
+                if not refs:
+                    # 全部成员被禁用：阶段整体跳过
+                    continue
+                ordered_refs = order_batch_members(spec, refs)
+                members = tuple(
+                    PlannedBatchMember(
+                        slug=ref.ref,
+                        inputs=tuple(ref.inputs.items()),
+                        report_keys=member_output_keys(spec, ref.ref),
+                    )
+                    for ref in ordered_refs
+                )
+                slugs = tuple(m.slug for m in members)
             concurrency = stage.concurrency
             if override is not None and override.concurrency is not None:
                 concurrency = max(1, int(override.concurrency))
@@ -217,6 +325,7 @@ def compile_workflow(
                     event_phase=event_phase,
                     slugs=slugs,
                     concurrency=concurrency,
+                    members=members,
                 )
             )
         elif isinstance(stage, DebateStage):
@@ -240,6 +349,9 @@ def compile_workflow(
                 )
             )
         elif isinstance(stage, SingleStage):
+            if stage.disabled:
+                # 阶段级禁用：编译期跳过（下游引用缺键由输入解析容忍）
+                continue
             stages_out.append(
                 PlannedSingle(
                     stage_id=stage.id,

@@ -25,6 +25,9 @@ from typing import Any, Dict, List, Optional
 
 from app.llm.core.types import ToolDef
 
+from . import node_types as node_types_mod
+from .node_types import SubmissionSchema
+
 logger = logging.getLogger("orchestrator.workflow.submission")
 
 SUBMISSION_STRUCTURED = "structured"
@@ -61,8 +64,30 @@ _SIGNAL_ALIASES = {
     "卖出": "Sell",
 }
 
-# 支持 schema 构建的节点类型（未知类型在工厂入口拒绝）
-SUPPORTED_NODE_TYPES = ("analyst", "debater", "judge", "trader", "summarizer", "terminal")
+class _SupportedNodeTypes(tuple):
+    """派生自节点类型注册表的只读类型全集（保持 tuple 语义 + 注册后动态可见）。
+
+    既有 import 绑定的常量在自定义类型 register_node_type 后同样能感知新增类型。
+    """
+
+    def _current(self):
+        return node_types_mod.registered_node_types()
+
+    def __contains__(self, item) -> bool:
+        return item in self._current()
+
+    def __iter__(self):
+        return iter(self._current())
+
+    def __len__(self) -> int:
+        return len(self._current())
+
+    def __getitem__(self, index):
+        return self._current()[index]
+
+
+# 支持 schema 构建的节点类型（由节点类型注册表派生）
+SUPPORTED_NODE_TYPES = _SupportedNodeTypes(node_types_mod.registered_node_types())
 
 
 class SubmissionError(ValueError):
@@ -311,27 +336,61 @@ _TYPE_EXTRA_REQUIRED: Dict[str, List[str]] = {
     "summarizer": list(_SUMMARIZER_REQUIRED),
 }
 
+# 内置类型的工具描述补充语（供 schema_builder 与 build_tool_description 共用）
+_BUILTIN_DESCRIPTION_EXTRA: Dict[str, str] = {
+    "trader": "，并填写结构化决策参数（action 必填）",
+    "terminal": "，并填写最终决策参数（action 必填）",
+    "summarizer": "，并填写全部结构化总结字段",
+}
+
+
+def _builtin_submission_schema(node_type: str) -> SubmissionSchema:
+    """内置节点类型的 schema 描述（node_types 注册表 schema_builder 的构建源）。"""
+    if node_type not in _TYPE_EXTRA_PROPS:
+        raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
+    return SubmissionSchema(
+        properties=dict(_TYPE_EXTRA_PROPS[node_type]),
+        required=tuple(_TYPE_EXTRA_REQUIRED[node_type]),
+        description_extra=_BUILTIN_DESCRIPTION_EXTRA.get(node_type, ""),
+    )
+
+
+def _custom_submission_schema(node_type: str) -> Optional[SubmissionSchema]:
+    """已登记自定义类型的 schema 描述（未提供 schema_builder 返回 None）。"""
+    type_spec = node_types_mod.get_node_type(node_type)
+    if type_spec is None or type_spec.schema_builder is None:
+        return None
+    return type_spec.schema_builder()
+
 
 def build_params_schema(node_type: str) -> Dict[str, Any]:
     """节点 type → submit_report 参数 JSON Schema（协议层强校验的一手来源）"""
-    if node_type not in SUPPORTED_NODE_TYPES:
+    if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
     props: Dict[str, Any] = {"content": _CONTENT_PROP}
-    props.update(_TYPE_EXTRA_PROPS[node_type])
+    required: List[str] = ["content"]
+    if node_type in _TYPE_EXTRA_PROPS:
+        props.update(_TYPE_EXTRA_PROPS[node_type])
+        required.extend(_TYPE_EXTRA_REQUIRED[node_type])
+    else:
+        schema = _custom_submission_schema(node_type)
+        if schema is not None:
+            props.update(schema.properties)
+            required.extend(schema.required)
     return {
         "type": "object",
         "properties": props,
-        "required": ["content", *_TYPE_EXTRA_REQUIRED[node_type]],
+        "required": required,
     }
 
 
 def build_tool_description(node_type: str) -> str:
     """节点 type → 工具描述（提交规范契约段：唯一提交入口 + 收尾约束）"""
-    extra_hint = {
-        "trader": "，并填写结构化决策参数（action 必填）",
-        "terminal": "，并填写最终决策参数（action 必填）",
-        "summarizer": "，并填写全部结构化总结字段",
-    }.get(node_type, "")
+    extra_hint = _BUILTIN_DESCRIPTION_EXTRA.get(node_type, "")
+    if not extra_hint:
+        schema = _custom_submission_schema(node_type)
+        if schema is not None:
+            extra_hint = schema.description_extra
     return (
         "提交你的最终产出（唯一提交入口；提交即定稿，不要再用其他方式输出结论）。"
         f"content 为完整报告 markdown 正文{extra_hint}。"
@@ -350,6 +409,8 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")
+    if not node_types_mod.is_registered_node_type(node_type):
+        raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
     if node_type in ("analyst", "debater", "judge"):
         return {}
     if node_type in ("trader", "terminal"):
@@ -397,7 +458,13 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
             "data_sources": _normalize_object_list(fields.get("data_sources"), "data_sources", ("domain", "source", "as_of")),
         }
         return normalized
-    raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
+    schema = _custom_submission_schema(node_type)
+    if schema is not None:
+        if schema.validator is not None:
+            return schema.validator(fields)
+        if schema.properties:
+            return dict(fields)
+    return {}
 
 
 # ── 写入路径（structured 即时 / fallback 会话结束，共用单条路径）───────────
@@ -461,7 +528,7 @@ def make_submit_report_tool(
         report_key: 主输出报告键；空 = 不写黑板（debater 例外模式）
         state / event_sink / agent_key / phase / display_name: 黑板与事件上下文
     """
-    if node_type not in SUPPORTED_NODE_TYPES:
+    if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
 
     async def handler(**input: Any) -> str:

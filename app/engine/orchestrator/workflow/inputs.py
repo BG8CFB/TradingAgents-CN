@@ -162,22 +162,46 @@ def check_required_sources(
     agent_contracts / analyst_report_keys 由调用方从 agent_specs 库与 registry 组装。
     """
     errors: List[str] = []
+
+    def _check_contract(slug: str, produced: Set[str]) -> None:
+        for entry in agent_contracts.get(slug) or []:
+            for key in entry.get("required_sources", ()):
+                if key not in produced:
+                    errors.append(
+                        f"节点 '{slug}' 的必需输入 '{key}' 未由计划内上游产出（检查是否裁掉了必需的分析师）"
+                    )
+
+    def _node_output_keys(stage: Any, slug: str) -> Tuple[str, ...]:
+        if isinstance(stage, PlannedBatch):
+            member_keys = analyst_report_keys.get(slug)
+            if member_keys:
+                return tuple(member_keys)
+            for member in stage.members:
+                if member.slug == slug and member.report_keys:
+                    return tuple(member.report_keys)
+            return ()
+        node = spec.node_by_slug(slug)
+        if node is not None:
+            return tuple(node.report_keys)
+        return tuple(analyst_report_keys.get(slug, ()))
+
     produced: Set[str] = set()
     for stage in plan.stages:
+        if isinstance(stage, PlannedBatch):
+            # batch 内按拓扑序（members 序）逐成员校验并累积：依赖成员可见
+            # 此前已完成成员的产出，无输入依赖成员间仍互不可见
+            for member in stage.members or ():
+                _check_contract(member.slug, produced)
+                produced.update(_node_output_keys(stage, member.slug))
+            if not stage.members:
+                for slug in _stage_participants(stage):
+                    _check_contract(slug, produced)
+                    produced.update(_node_output_keys(stage, slug))
+            continue
         participants = _stage_participants(stage)
         # 先校验后累积：本阶段产出对同阶段成员不可见
         for slug in participants:
-            for entry in agent_contracts.get(slug) or []:
-                for key in entry.get("required_sources", ()):
-                    if key not in produced:
-                        errors.append(
-                            f"节点 '{slug}' 的必需输入 '{key}' 未由计划内上游产出（检查是否裁掉了必需的分析师）"
-                        )
+            _check_contract(slug, produced)
         for slug in participants:
-            if isinstance(stage, PlannedBatch):
-                produced.update(analyst_report_keys.get(slug, ()))
-            else:
-                node = spec.node_by_slug(slug)
-                if node is not None:
-                    produced.update(node.report_keys)
+            produced.update(_node_output_keys(stage, slug))
     return errors
