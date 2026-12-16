@@ -132,6 +132,18 @@
               <!-- 智能体选择（工作流感知的裁剪区） -->
               <div class="form-section">
                 <h4 class="section-title">👥 智能体选择</h4>
+                <el-alert
+                  v-if="analystLoadError"
+                  :title="analystLoadError"
+                  type="error"
+                  show-icon
+                  :closable="false"
+                  style="margin-bottom: 12px"
+                >
+                  <template #default>
+                    <el-button size="small" link type="primary" @click="fetchAnalysts">重试</el-button>
+                  </template>
+                </el-alert>
                 <NodeSelectGrid
                   v-if="workflowSpec"
                   :spec="workflowSpec"
@@ -414,9 +426,13 @@ const getAnalystIcon = (slug: string) => {
 // 阶段 2-4 报告显示名映射（后端配置统一构建，前端不写死智能体名称）
 const stageAgentNames = ref<Record<string, string>>({})
 
+// 分析师加载失败提示（不静默清空，提供重试）
+const analystLoadError = ref('')
+
 // 获取分析师列表
 const fetchAnalysts = async () => {
   loadingAnalysts.value = true
+  analystLoadError.value = ''
   try {
     // 并行拉取阶段1列表与全阶段显示名映射
     const [res, names] = await Promise.all([
@@ -446,11 +462,13 @@ const fetchAnalysts = async () => {
     } else {
       analysts.value = []
       analysisForm.selectedAnalysts = []
+      analystLoadError.value = res.message || '分析师配置加载失败'
     }
   } catch (error) {
     console.error('Failed to fetch analysts:', error)
     analysts.value = []
     analysisForm.selectedAnalysts = []
+    analystLoadError.value = '分析师配置加载失败，请检查网络或后端服务'
   } finally {
     loadingAnalysts.value = false
     // 竞态兜底：工作流 spec 先于分析师列表到达时，pool 裁剪在此补跑
