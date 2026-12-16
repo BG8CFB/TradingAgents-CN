@@ -221,6 +221,7 @@
 </template>
 
 <script setup lang="ts">
+import { marketLabel } from '@/constants/market'
 import { ref, computed, onMounted, markRaw, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
@@ -337,7 +338,6 @@ const loadErrors = ref<string[]>([])
 const domainStats = ref<Record<string, DomainStat>>({})
 const qualityData = ref<Record<string, any>>({})
 
-const MARKET_NAMES: Record<MarketCode, string> = { cn: 'A股', hk: '港股', us: '美股' }
 
 const marketBanner = computed(() => {
   const s = summary.value
@@ -345,7 +345,7 @@ const marketBanner = computed(() => {
   const meta = OVERALL_META[s.overall] || OVERALL_META.unknown
   const desc = `健康 ${s.healthy_domains} · 降级 ${s.warning_domains} · 异常 ${s.problem_domains} · 未知 ${s.unknown_domains}（共 ${s.total_domains} 个数据域）`
   return {
-    title: `${MARKET_NAMES[props.market]} · ${meta.title}`,
+    title: `${marketLabel(props.market)} · ${meta.title}`,
     desc,
     type: meta.type,
   }

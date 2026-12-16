@@ -135,6 +135,7 @@
 </template>
 
 <script setup lang="ts">
+import { marketLabel as formatMarketLabel } from '@/constants/market'
 import { computed, onMounted, ref, watch } from 'vue'
 import type { TaskOverview } from '@/api/analysis'
 import { workflowApi, type WorkflowSpecDto } from '@/api/workflows'
@@ -340,10 +341,9 @@ const hasConfig = computed(() =>
   Boolean(analysisDate.value || marketType.value || analystModel.value || debateModel.value || debateRounds.value.length)
 )
 
-const MARKET_LABELS: Record<string, string> = { CN: 'A股', HK: '港股', US: '美股' }
 const marketLabel = computed(() => {
   const m = props.overview?.stock_info?.market
-  return m ? (MARKET_LABELS[m] ?? m) : '—'
+  return m ? formatMarketLabel(m) : '—'
 })
 
 const latestPrice = computed(() => {

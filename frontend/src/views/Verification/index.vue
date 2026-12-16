@@ -124,7 +124,7 @@
             <el-table-column label="股票" min-width="100">
               <template #default="{ row }">
                 <span class="mono">{{ row.symbol }}</span>
-                <el-tag size="small" type="info" class="market-tag">{{ MARKET_LABELS[row.market] || row.market }}</el-tag>
+                <el-tag size="small" type="info" class="market-tag">{{ marketLabel(row.market) }}</el-tag>
               </template>
             </el-table-column>
             <el-table-column prop="as_of_date" label="历史截止日" width="120" />
@@ -325,7 +325,7 @@
     <el-drawer v-model="detailVisible" title="验证详情与人工审核" size="640px" destroy-on-close>
       <div v-if="detail" v-loading="loadingDetail" class="detail-body">
         <el-descriptions :column="2" border size="small">
-          <el-descriptions-item label="股票">{{ detail.symbol }}（{{ MARKET_LABELS[detail.market] || detail.market }}）</el-descriptions-item>
+          <el-descriptions-item label="股票">{{ detail.symbol }}（{{ marketLabel(detail.market) }}）</el-descriptions-item>
           <el-descriptions-item label="历史截止日">{{ detail.as_of_date }}</el-descriptions-item>
           <el-descriptions-item label="投资期限">{{ HORIZON_LABELS[detail.horizon] || detail.horizon }}（{{ detail.horizon_days ?? '—' }} 交易日）</el-descriptions-item>
           <el-descriptions-item label="状态">{{ STATUS_LABELS[detail.status] || detail.status }}</el-descriptions-item>
@@ -425,6 +425,7 @@
 </template>
 
 <script setup lang="ts">
+import { marketLabel } from '@/constants/market'
 import { onMounted, reactive, ref } from 'vue'
 import { ElMessage } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
@@ -451,7 +452,6 @@ const STATUS_LABELS: Record<string, string> = {
   reviewed: '已审核',
   failed: '失败'
 }
-const MARKET_LABELS: Record<string, string> = { CN: 'A股', HK: '港股', US: '美股' }
 const HORIZON_LABELS: Record<string, string> = { short: '短线', mid: '中线', long: '长线' }
 const VERDICT_LABELS: Record<string, string> = { accurate: '准确', partial: '部分准确', inaccurate: '不准确' }
 

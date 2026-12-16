@@ -241,6 +241,7 @@ import { Collection, Cpu, RefreshRight, Delete } from '@element-plus/icons-vue'
 import { knowledgeApi, type KbOverview, type KbSearchResult } from '@/api/knowledge'
 import EntriesTab from '@/components/Knowledge/EntriesTab.vue'
 import ReviewTab from '@/components/Knowledge/ReviewTab.vue'
+import { marketLabel } from '@/constants/market'
 
 const route = useRoute()
 const router = useRouter()
@@ -267,7 +268,6 @@ const searchResults = ref<KbSearchResult[]>([])
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
-const marketLabel = (m: string) => ({ CN: 'A股', HK: '港股', US: '美股' } as Record<string, string>)[m] || m
 
 const STATUS_META: Record<string, { label: string; type: 'success' | 'warning' | 'danger' | 'info' }> = {
   ready: { label: '就绪', type: 'success' },
