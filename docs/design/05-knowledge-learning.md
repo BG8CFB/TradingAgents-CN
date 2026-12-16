@@ -77,10 +77,10 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| 知识条目模型 | `app/models/knowledge_entry.py` | TODO |
-| 条目存储/检索/as-of | `app/data/knowledge/entries.py`、`retrieval.py` | TODO |
-| 复盘记录/改进动作 | `app/models/review.py`、`app/services/review_service.py`、`app/routers/review.py` | TODO |
-| 注入与可追溯 | `app/engine/tools/datasources/knowledge.py`、`orchestrator` 注入台账扩展 | TODO |
-| 效果评估 | `app/services/knowledge_eval_service.py` | TODO |
-| 前端页面 | `frontend/src/views/Knowledge/`、`api/knowledge.ts` | TODO |
-| 测试 | `tests/services/test_learning_loop.py`、`tests/data/test_knowledge_entries.py` | TODO |
+| 知识条目模型 | `app/models/knowledge_entry.py`（`KnowledgeEntry` L188 等） | 已落地（0b3be0ff） |
+| 条目存储/检索/as-of | `app/data/knowledge/entries.py`（`search_entries` L439、`record_injection` L595）、`app/services/knowledge_entry_service.py`（生命周期/审核/合并/冲突/revisions/eval） | 已落地（0b3be0ff） |
+| 复盘记录/改进动作 | `app/models/review.py`（`ReviewRecord` L66、`ImprovementAction` L169）、`app/services/review_service.py`（create_from_verification L361、promote L630）、`app/routers/review.py`（/api/review） | 已落地（0b3be0ff） |
+| 注入与可追溯 | `app/engine/tools/datasources/knowledge.py`（`_search_experiences` 独立「历史经验参考」章节 + `knowledge_injection_logs`）；现有引用校验不受影响 | 已落地（0b3be0ff） |
+| 效果评估 | `app/services/knowledge_entry_service.py:get_eval`（L731）+ `GET /api/knowledge/eval` | 已落地（0b3be0ff） |
+| 前端页面 | `frontend/src/views/Knowledge/`、`api/knowledge.ts` | TODO（后端 API 已就绪） |
+| 测试 | `tests/services/test_learning_loop.py`、`tests/services/test_knowledge_entries.py`、`tests/routers/test_review_api.py`、`tests/routers/test_knowledge_api.py` | 已落地（0b3be0ff） |

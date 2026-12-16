@@ -96,9 +96,9 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| verification 数据模型 | `app/models/verification.py` | TODO |
-| verification 服务与路由 | `app/services/verification_service.py`、`app/routers/verification.py` | TODO |
-| 时点隔离执行 | 依赖 `app/data/core/*` as_of 契约 + `executor` | 实现中（方向一） |
-| 自动评分/对照 | `app/services/verification_service.py`（复用 `settlement_service`） | TODO |
-| 前端页面 | `frontend/src/views/Verification/`、`api/verification.ts` | TODO |
-| 泄漏与评分测试 | `tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | TODO |
+| verification 数据模型 | `app/models/verification.py`（`CreateVerificationRequest` L98、`ReviewRequest` L129、`VerificationTaskOut` L243、`VerificationStatisticsOut` L329） | 已落地（a13a8399） |
+| verification 服务与路由 | `app/services/verification_service.py`（create_task L380、run_analysis_task L483、score_task L727、review_task L871、get_statistics L1012、export_task L1399）、`app/routers/verification.py`（prefix /api/verification，注册 `app/main.py`） | 已落地（a13a8399） |
+| 时点隔离执行 | `app/data/core/as_of.py`、`reader.py`、`refresh_service.py`；`verification_service` 固定 `analysis_date=as_of_date`、`prefetch_data=False`；`tests/services/test_verification_isolation.py` | 已落地（061b8d1f + a13a8399） |
+| 自动评分/对照 | `verification_service.score_task` 复用 `settlement_service.evaluate_outcome`（L565）/`register_backtest`（L591）与 `_compute_settlement`；结算 SSE 已有基准/复权/涨跌停/停牌规则 | 已落地（a13a8399） |
+| 前端页面 | `frontend/src/views/Verification/index.vue`、`frontend/src/api/verification.ts`、路由 `/verification`、侧栏/移动导航入口 | 已落地（3ad1f7cb） |
+| 泄漏与评分测试 | `tests/services/test_verification_service.py`、`tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | 已落地（a13a8399） |
