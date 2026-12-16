@@ -79,8 +79,47 @@ class BaseSyncJob(ABC):
         finally:
             await lock.release()
 
+    def _get_retry_policy(self):
+        """读取本域的失败重试策略（update_strategy.yaml；可被子类覆盖）。"""
+        from app.data.config.update_strategy import get_retry_policy
+
+        return get_retry_policy(self.market, self.domain)
+
     async def _execute_unlocked(self) -> dict:
-        """执行同步任务主体（调用方已持有分布式锁）。"""
+        """按重试策略执行同步主体：失败后按退避重试，最后一次仍失败则返回失败结果。"""
+        policy = self._get_retry_policy()
+        result: dict = {"status": "failed", "error": "unknown"}
+        for attempt in range(1, max(1, policy.max_attempts) + 1):
+            result = await self._execute_once()
+            if result.get("status") != "failed":
+                return result
+            if attempt >= policy.max_attempts:
+                break
+            delay = policy.delay_before(attempt + 1)
+            try:
+                await self._metadata.insert_event(
+                    {
+                        "event_type": "SYNC_RETRY",
+                        "market": self.market,
+                        "domain": self.domain,
+                        "attempt": attempt,
+                        "next_attempt": attempt + 1,
+                        "backoff_seconds": delay,
+                        "error": result.get("error"),
+                    }
+                )
+            except Exception:  # noqa: BLE001 - 事件写入失败不阻断重试
+                logger.warning(f"写 SYNC_RETRY 事件失败 {self.market}/{self.domain}", exc_info=True)
+            logger.warning(
+                f"同步失败重试 {self.market}/{self.domain}: 第 {attempt} 次失败，"
+                f"{delay}s 后重试（最多 {policy.max_attempts} 次）"
+            )
+            if delay > 0:
+                await asyncio.sleep(delay)
+        return result
+
+    async def _execute_once(self) -> dict:
+        """单次同步尝试（调用方已持有分布式锁）。"""
         start = time.time()
         event = {
             "event_type": "SYNC_START",

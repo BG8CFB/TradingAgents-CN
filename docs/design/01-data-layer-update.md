@@ -111,7 +111,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 0 值/单位/缺键口径 | `app/data/sources/cn/akshare/adapter.py`（`_first_not_none`、单位换算、缺键丢行）；`api/compat.py` 接口兼容层 | 已落地（ab2c2984、bc6a7f52） |
 | analysis_date 校验 | `app/models/analysis.py:86` `_validate_analysis_date_not_future` | 已落地（061b8d1f） |
 | 模板输入契约保留 | `app/engine/orchestrator/workflow/store.py` `_preserve_template_inputs`、`seeder.py`、`loader.py` `check_required_inputs` | 已落地（e5fc5ac6） |
-| 调度分布式锁 / 失败重试 / 更新策略配置 | 分布式锁：`app/data/scheduler/jobs/base/sync_job.py`（`lock:sync:{market}:{domain}`）；失败重试/更新策略配置 | 分布式锁已落地（a8e38e31）；其余 TODO |
+| 调度分布式锁 / 失败重试 / 更新策略配置 | 分布式锁：`app/data/scheduler/jobs/base/sync_job.py`（`lock:sync:{market}:{domain}`）；重试：`sync_job.py:_execute_unlocked/_execute_once`（SYNC_RETRY 事件）；策略配置：`app/data/config/update_strategy.yaml`、`update_strategy.py:get_update_strategy/get_retry_policy`；测试 `tests/data/test_update_strategy_retry.py` | 已落地（a8e38e31 + 本次提交） |
 | 数据版本与更正审计 | `app/data/storage/mongo/*`、`data_revisions` | TODO |
 | 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/`、`sources/`、`china_market.py`、`agents.py` | TODO |
 | 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f） |

@@ -1,0 +1,64 @@
+# 各数据域更新策略矩阵（方向一 §4）：模式/交易日约束/重试退避/超时。
+# 加载入口：app/data/config/update_strategy.py（get_update_strategy / get_retry_policy）。
+# 调度时间与依赖见 app/data/scheduler/jobs/<market>/schedule.yaml；
+# 新鲜度预算见 freshness_rules.yaml。修改后由 load_yaml 的 mtime 缓存自动热更。
+
+defaults:
+  modes: [scheduled]
+  trading_day_only: true
+  timeout_seconds: 1800
+  retry:
+    max_attempts: 3
+    backoff_seconds: [30, 120]
+
+markets:
+  CN:
+    domains:
+      trade_calendar:
+        trading_day_only: false
+        modes: [scheduled, manual]
+        retry: {max_attempts: 3, backoff_seconds: [30, 120]}
+      basic_info:
+        trading_day_only: false
+        modes: [scheduled, manual]
+        retry: {max_attempts: 3, backoff_seconds: [60, 300]}
+      financial_data:
+        trading_day_only: false
+        modes: [scheduled, manual, on_demand_before_analysis]
+        retry: {max_attempts: 3, backoff_seconds: [60, 300]}
+      news:
+        trading_day_only: false
+        modes: [scheduled, manual, on_demand_before_analysis]
+        timeout_seconds: 600
+        retry: {max_attempts: 2, backoff_seconds: [15]}
+      market_quotes:
+        trading_day_only: true
+        modes: [scheduled, manual, on_demand_before_analysis]
+        timeout_seconds: 300
+        retry: {max_attempts: 2, backoff_seconds: [10]}
+      daily_quotes:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      daily_indicators:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      adj_factors:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      index_quotes:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      money_flow:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      margin_trading:
+        modes: [scheduled, manual, on_demand_before_analysis]
+      factor_scores:
+        modes: [scheduled, manual]
+        timeout_seconds: 3600
+        retry: {max_attempts: 2, backoff_seconds: [120]}
+      dragon_tiger:
+        modes: [scheduled, manual]
+      block_trade:
+        modes: [scheduled, manual]
+  HK:
+    defaults:
+      retry: {max_attempts: 2, backoff_seconds: [30]}
+  US:
+    defaults:
+      retry: {max_attempts: 2, backoff_seconds: [30]}
