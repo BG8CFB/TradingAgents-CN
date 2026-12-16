@@ -82,5 +82,5 @@
 | 复盘记录/改进动作 | `app/models/review.py`（`ReviewRecord` L66、`ImprovementAction` L169）、`app/services/review_service.py`（create_from_verification L361、promote L630）、`app/routers/review.py`（/api/review） | 已落地（0b3be0ff） |
 | 注入与可追溯 | `app/engine/tools/datasources/knowledge.py`（`_search_experiences` 独立「历史经验参考」章节 + `knowledge_injection_logs`）；现有引用校验不受影响 | 已落地（0b3be0ff） |
 | 效果评估 | `app/services/knowledge_entry_service.py:get_eval`（L731）+ `GET /api/knowledge/eval` | 已落地（0b3be0ff） |
-| 前端页面 | `frontend/src/views/Knowledge/`、`api/knowledge.ts` | TODO（后端 API 已就绪） |
+| 前端页面 | `frontend/src/views/Knowledge/index.vue`（entries/review 页签）、`components/Knowledge/EntriesTab.vue`、`ReviewTab.vue`、`api/knowledgeEntries.ts`、`api/review.ts` | 已落地（db15cd45） |
 | 测试 | `tests/services/test_learning_loop.py`、`tests/services/test_knowledge_entries.py`、`tests/routers/test_review_api.py`、`tests/routers/test_knowledge_api.py` | 已落地（0b3be0ff） |
