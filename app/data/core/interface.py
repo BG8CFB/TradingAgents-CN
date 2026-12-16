@@ -5,6 +5,7 @@ import logging
 import threading
 from typing import Any, Dict, List, Optional
 
+from app.data.core.as_of import compute_data_cutoff, normalize_as_of
 from app.data.core.errors import DataUnavailableError
 from app.data.core.result import RefreshResult
 from app.data.core.reader import Reader
@@ -121,6 +122,7 @@ class DataInterface:
         *,
         auto_refresh: bool = False,
         refresh_timeout: int = 30,
+        as_of: Optional[str] = None,
     ) -> Dict:
         """读取标准数据（消费方唯一读入口）。
 
@@ -135,15 +137,21 @@ class DataInterface:
             auto_refresh: 库空时自动触发该域按需刷新后重读一次（需 symbol，
                 无 symbol 时该选项无效）。刷新自身失败不抛异常，落 refresh 摘要。
             refresh_timeout: auto_refresh 的刷新超时秒数
+            as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时只返回该时点
+                已公开/已产生的数据：业务日期 <= as_of（end_date 超界被截断）；
+                financial_data 按 announce_date 过滤且缺失公告日的记录不返回；
+                news 按 publish_time 过滤。auto_refresh 的补数同样按 as_of 截断。
 
         Returns:
             envelope dict：{"data", "freshness", "market", "symbol", "domain",
-            "auto_refreshed", "refresh"}。形状不变式：列表语义域 data 恒为
-            List[Dict]（空为 ``[]``）；单例语义（basic_info + symbol）data 为
-            Dict（空为 ``None``）。
+            "auto_refreshed", "refresh", "as_of", "data_cutoff"}。
+            as_of 回显归一化后的入参（未传为 None）；data_cutoff 为本次可见
+            数据的最新截止日期/时间（字符串，空结果 None）。形状不变式：
+            列表语义域 data 恒为 List[Dict]（空为 ``[]``）；单例语义
+            （basic_info + symbol）data 为 Dict（空为 ``None``）。
 
         Raises:
-            ValueError: domain 未注册或 market 非法（编程错误，fail-fast）
+            ValueError: domain 未注册、market 非法或 as_of 格式非法（编程错误，fail-fast）
             DataUnavailableError: 存储故障（auto_refresh 补数后仍失败同样抛出）
         """
         market = _normalize_market(market)
@@ -152,9 +160,11 @@ class DataInterface:
         if symbol is not None:
             # 指数域（index_quotes 等）的存储口径带交易所后缀，归一化按域区分
             symbol = normalize_symbol(symbol, market, domain)
+        as_of_norm = normalize_as_of(as_of)
 
         read_kwargs: Dict[str, Any] = dict(
-            start_date=start_date, end_date=end_date, filters=filters
+            start_date=start_date, end_date=end_date, filters=filters,
+            as_of=as_of_norm,
         )
 
         refreshed_summary: Optional[Dict] = None
@@ -175,7 +185,7 @@ class DataInterface:
             try:
                 rr = await self.refresh(
                     market, symbol, domains=[domain],
-                    force=True, timeout=refresh_timeout,
+                    force=True, timeout=refresh_timeout, as_of=as_of_norm,
                 )
                 domain_result = rr.domains.get(domain) if rr else None
             except Exception as e:  # noqa: BLE001 — 补数失败降级为摘要，不中断读取
@@ -214,6 +224,8 @@ class DataInterface:
             "domain": domain,
             "auto_refreshed": auto_refreshed,
             "refresh": refreshed_summary,
+            "as_of": as_of_norm,
+            "data_cutoff": compute_data_cutoff(domain, data, as_of_norm),
         }
 
     async def read_latest(
@@ -392,10 +404,13 @@ class DataInterface:
         force: bool = False,
         timeout: int = 30,
         history_days: Optional[int] = None,
+        as_of: Optional[str] = None,
     ) -> RefreshResult:
         """按需刷新指定股票数据（symbol 容忍多种写法，自动归一）。
 
         history_days: 显式要求的历史深度（天）；None=纯增量（旧行为）。
+        as_of: 历史时点。给定时刷新范围上界截到 as_of，返回记录按业务日期/
+        公告日/发布时间过滤后才写入标准库（不写入晚于 as_of 的数据）。
         单域刷新且该域为指数域时，symbol 按指数规范码归一（保留交易所
         后缀）；多域刷新不区分（股票码语义）。
         """
@@ -403,7 +418,8 @@ class DataInterface:
         norm_domain = domains[0] if domains and len(domains) == 1 else None
         symbol = normalize_symbol(symbol, market, norm_domain)
         return await self.refresh_service.refresh(
-            market, symbol, domains, force, timeout, history_days
+            market, symbol, domains, force, timeout, history_days,
+            as_of=normalize_as_of(as_of),
         )
 
     # ── 同步管理 ──

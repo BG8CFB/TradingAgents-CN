@@ -19,6 +19,7 @@ from app.engine.tools.common.tool_result import (
 )
 from app.engine.tools.common.format import format_result
 from app.engine.tools.common.data_access import read_with_refresh
+from app.engine.tools.common.date_window import normalize_day
 from app.engine.tools.common.param_validators import MCPToolValidators
 
 logger = logging.getLogger(__name__)
@@ -64,10 +65,13 @@ def _project_columns(df, columns: Optional[list]) -> "object":
     return df.loc[:, present] if present else df
 
 
-def _read_daily_quotes(market: str, symbol: str, start_date: str, end_date: str):
+def _read_daily_quotes(
+    market: str, symbol: str, start_date: str, end_date: str, as_of: Optional[str] = None,
+):
     """统一读取日 K 线数据（CN/HK/US 共用），库空时按需刷新后重读"""
     result = read_with_refresh(
-        market, "daily_quotes", symbol=symbol, start_date=start_date, end_date=end_date
+        market, "daily_quotes", symbol=symbol, start_date=start_date, end_date=end_date,
+        as_of=as_of,
     )
     raw = result.get("data") if result else None
     if not raw:
@@ -147,7 +151,10 @@ def get_stock_data(
                 error_result(ErrorCodes.INVALID_PARAM, err, suggestion="请修正日期窗口后重试")
             )
 
-        data = _read_daily_quotes(market_key, symbol, start_date, end_date)
+        data = _read_daily_quotes(
+            market_key, symbol, start_date, end_date,
+            as_of=normalize_day(current_date) if current_date else None,
+        )
 
         if data is not None:
             data = _project_columns(data, columns)
@@ -212,6 +219,7 @@ def get_stock_data_minutes(
             start_date=start_datetime,
             end_date=end_datetime,
             filters={"freq": freq_short},
+            as_of=normalize_day(current_date) if current_date else None,
         )
         intraday_data = result.get("data") if result else None
         if intraday_data:
@@ -278,7 +286,8 @@ def get_index_data(
                 break
 
         result = read_with_refresh(
-            market, "market_quotes", symbol=symbol, start_date=start_date, end_date=end_date
+            market, "market_quotes", symbol=symbol, start_date=start_date, end_date=end_date,
+            as_of=normalize_day(current_date) if current_date else None,
         )
         index_data = result.get("data") if result else None
         if index_data:
@@ -356,7 +365,8 @@ def get_stock_indicators(
             )
 
         result = read_with_refresh(
-            market_key, "daily_indicators", symbol=symbol, start_date=start_date, end_date=end_date
+            market_key, "daily_indicators", symbol=symbol, start_date=start_date, end_date=end_date,
+            as_of=normalize_day(current_date) if current_date else None,
         )
         raw = result.get("data") if result else None
 

@@ -9,7 +9,7 @@ import logging
 from typing import Optional
 from datetime import datetime, timedelta
 
-from app.utils.time_utils import now_utc, get_current_date, get_current_date_compact
+from app.utils.time_utils import now_utc, get_current_date
 from app.engine.tools.common.tool_result import (
     success_result,
     no_data_result,
@@ -19,6 +19,7 @@ from app.engine.tools.common.tool_result import (
 )
 from app.engine.tools.common.format import format_result
 from app.engine.tools.common.data_access import read_with_refresh
+from app.engine.tools.common.date_window import normalize_day, resolve_window
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +46,16 @@ def get_stock_fundamentals(
 
     if not current_date:
         current_date = get_current_date()
+    as_of = normalize_day(current_date) or current_date
 
     if not start_date:
         # 锚定到基准日：默认锚到今天会让历史日期分析的窗口为空（start > end）
-        start_date = (datetime.strptime(current_date, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
+        start_date = (datetime.strptime(as_of, "%Y-%m-%d") - timedelta(days=10)).strftime("%Y-%m-%d")
 
     if not end_date:
-        end_date = current_date
-    elif end_date > current_date:
-        end_date = current_date  # 历史分析不得越过基准日取数（防前视）
+        end_date = as_of
+    elif normalize_day(end_date) and normalize_day(end_date) > as_of:
+        end_date = as_of  # 历史分析不得越过基准日取数（防前视）
 
     from app.engine.tools.common.param_validators import MCPToolValidators
 
@@ -74,13 +76,19 @@ def get_stock_fundamentals(
         logger.info(f"[基本面工具] 股票类型: {market_info['market_name']}")
 
         result_data = []
+        data_cutoffs = []
 
         if is_china:
             logger.info("[基本面工具] 处理A股数据...")
 
             try:
-                # 直接读标准库 financial_data 域，库空时按需刷新后重读
-                fundamentals_raw = read_with_refresh("CN", "financial_data", symbol=symbol)
+                # 直接读标准库 financial_data 域，库空时按需刷新后重读；
+                # as_of 按公告日过滤，历史基准日看不到尚未披露的报告
+                fundamentals_raw = read_with_refresh(
+                    "CN", "financial_data", symbol=symbol, as_of=as_of,
+                )
+                if fundamentals_raw and fundamentals_raw.get("data_cutoff"):
+                    data_cutoffs.append(str(fundamentals_raw["data_cutoff"]))
                 _d = fundamentals_raw.get("data") if fundamentals_raw else None
                 if _d:
                     import pandas as pd
@@ -137,7 +145,11 @@ def get_stock_fundamentals(
         else:
             logger.info("[基本面工具] 处理美股数据...")
             try:
-                _r = read_with_refresh("US", "financial_data", symbol=symbol.upper())
+                _r = read_with_refresh(
+                    "US", "financial_data", symbol=symbol.upper(), as_of=as_of,
+                )
+                if _r and _r.get("data_cutoff"):
+                    data_cutoffs.append(str(_r["data_cutoff"]))
                 us_info = _r.get("data") if _r else None
                 if us_info:
                     import pandas as pd
@@ -153,11 +165,13 @@ def get_stock_fundamentals(
                 result_data.append(f"## 美股基本面信息\n获取失败: {info_err}")
 
         execution_time = (now_utc() - start_time).total_seconds()
+        data_cutoff = max(data_cutoffs) if data_cutoffs else as_of
 
         combined_result = f"""# {symbol} 基本面分析
 
 **股票类型**: {market_info["market_name"]}
 **分析日期**: {current_date}
+**数据截止**: {data_cutoff}
 **执行时间**: {execution_time:.2f}秒
 
 {chr(10).join(result_data)}
@@ -176,19 +190,23 @@ def get_company_performance_unified(
     end_date: Optional[str] = None,
     period: Optional[str] = None,
     ind_name: Optional[str] = None,
+    current_date: Optional[str] = None,
 ) -> str:
     """
     获取公司业绩数据（支持A股、港股、美股）
 
-    自动识别股票市场类型，通过 DataInterface 统一获取。
+    自动识别股票市场类型，通过 DataInterface 统一获取。current_date 为分析
+    基准日（注入 trade_date）：窗口上界截到基准日，财务记录按公告日
+    （announce_date <= as_of）过滤，历史分析看不到基准日之后披露的报告。
 
     Args:
         symbol: 股票代码，如 "000001.SZ"(A股)、"00700.HK"(港股)、"AAPL"(美股)
         data_type: 数据类型：forecast/express/indicators/income/balance/cashflow
-        start_date: 开始日期，格式 YYYYMMDD 或 YYYY-MM-DD，默认 1 年前
-        end_date: 结束日期，格式 YYYYMMDD 或 YYYY-MM-DD，默认今天
+        start_date: 开始日期，格式 YYYYMMDD 或 YYYY-MM-DD，默认基准日 360 天前
+        end_date: 结束日期，格式 YYYYMMDD 或 YYYY-MM-DD，默认基准日（不得晚于基准日）
         period: 报告期，格式 YYYYMMDD，可选
         ind_name: 指标名称过滤，可选（仅港股有效）
+        current_date: 分析基准日，格式 YYYY-MM-DD（防前视）
 
     Returns:
         JSON 格式的 ToolResult
@@ -219,10 +237,10 @@ def get_company_performance_unified(
                 )
             )
 
-        if not end_date:
-            end_date = get_current_date_compact()
-        if not start_date:
-            start_date = (now_utc() - timedelta(days=360)).strftime("%Y%m%d")
+        start_norm, end_norm, as_of = resolve_window(
+            start_date, end_date, current_date, 360,
+        )
+        start_date, end_date = start_norm, end_norm
 
         logger.info(f"[{market_name}业绩] 获取数据: {symbol}, data_type: {data_type}")
 
@@ -244,13 +262,18 @@ def get_company_performance_unified(
             start_date=start_date,
             end_date=end_date,
             filters={"statement_type": stmt_type} if stmt_type else None,
+            as_of=as_of,
         )
         perf_data = result.get("data") if result else None
         if perf_data:
             import pandas as pd
 
             data = pd.DataFrame(perf_data) if isinstance(perf_data, list) else perf_data
-            return format_tool_result(success_result(format_result(data, f"{symbol} Performance ({market})")))
+            cutoff = (result.get("data_cutoff") if result else None) or as_of or end_date
+            body = format_result(data, f"{symbol} Performance ({market})")
+            return format_tool_result(success_result(
+                f"**数据截止**: {cutoff}\n\n{body}"
+            ))
 
         return format_tool_result(
             no_data_result(

@@ -4,6 +4,7 @@
 
 from datetime import datetime
 from typing import Optional, List, Dict, Any
+from zoneinfo import ZoneInfo
 from pydantic import BaseModel, Field, ConfigDict, field_serializer, field_validator, model_validator
 from enum import Enum
 from bson import ObjectId
@@ -78,6 +79,28 @@ class AnalysisParameters(BaseModel):
         allowed = {"short", "mid", "long"}
         if v not in allowed:
             raise ValueError(f"horizon 必须是 {'/'.join(sorted(allowed))} 之一，收到 {v!r}")
+        return v
+
+    @field_validator("analysis_date")
+    @classmethod
+    def _validate_analysis_date_not_future(cls, v: Optional[datetime]) -> Optional[datetime]:
+        """分析日期不得晚于当前日期（按 Asia/Shanghai 本地日期比较，允许今天）。
+
+        只靠前端 disabledDate 限制未来日期不够：直接调 API 传入未来日期会让
+        分析上下文读到分析日之后的数据（前视泄漏）。
+        """
+        if v is None:
+            return v
+        tz = ZoneInfo("Asia/Shanghai")
+        if v.tzinfo is not None:
+            local_date = v.astimezone(tz).date()
+        else:
+            local_date = v.date()
+        today = datetime.now(tz).date()
+        if local_date > today:
+            raise ValueError(
+                f"analysis_date 不得晚于当前日期（Asia/Shanghai {today.isoformat()}），收到 {v}"
+            )
         return v
 
     # MCP工具

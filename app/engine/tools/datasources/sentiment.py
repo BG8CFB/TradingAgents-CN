@@ -7,6 +7,7 @@ from typing import Callable
 
 from app.utils.time_utils import now_utc
 from app.engine.tools.common.tool_result import success_result, error_result, format_tool_result, ErrorCodes
+from app.engine.tools.common.date_window import normalize_day
 from app.core.async_utils import run_async
 
 logger = logging.getLogger(__name__)
@@ -118,24 +119,40 @@ def get_stock_sentiment(
         result_data = []
 
         if is_china or is_hk:
-            from app.engine.tools.datasources.news import _fetch_news_data
+            from app.engine.tools.datasources.news import _fetch_news_data, _filter_news_asof
 
+            as_of = normalize_day(current_date)
             result_data.append(
                 _render_news_sentiment(
                     symbol,
                     current_date,
                     market_info["market_name"],
-                    lambda: _fetch_news_data(symbol, _NEWS_SAMPLE_SIZE),
+                    lambda: _filter_news_asof(
+                        _fetch_news_data(symbol, _NEWS_SAMPLE_SIZE, as_of), as_of,
+                    ),
                 )
             )
 
         else:
             try:
                 from app.data.core.interface import DataInterface
+                from app.engine.tools.datasources.news import _filter_news_asof
 
+                as_of = normalize_day(current_date)
                 _di = DataInterface.get_instance()
-                _r = run_async(_di.read("US", "news", symbol=symbol.upper()))
+                _r = run_async(
+                    _di.read("US", "news", symbol=symbol.upper(), as_of=as_of)
+                )
                 reddit_info = _r.get("data")
+                if isinstance(reddit_info, list):
+                    reddit_info = _filter_news_asof(
+                        [
+                            {**d, "publish_time": d.get("publish_time", d.get("published_time"))}
+                            for d in reddit_info
+                            if isinstance(d, dict)
+                        ],
+                        as_of or "",
+                    )
                 if reddit_info:
                     result_data.append(f"## 美股新闻舆情\n{reddit_info}")
                 else:

@@ -1,0 +1,338 @@
+"""历史时点（as-of）读取契约的公共时间工具。
+
+语义（DataInterface.read/refresh 的 ``as_of`` 参数）：
+
+- 接受 ``YYYY-MM-DD``、``YYYYMMDD`` 或 ISO 时间（``YYYY-MM-DDTHH:MM:SS`` /
+  空格分隔，可带时区偏移）。日期输入视为该日结束前（23:59:59）可见；
+  带时区的时间输入先换算到 Asia/Shanghai（A 股/港股新闻与公告的钟面口径）。
+- 有业务日期/公告日/发布时间的域：只返回该时点已公开的数据。
+    - 行情/资金流/两融/大宗/龙虎榜/交易日历等：``trade_date``（或对应
+      业务日期字段）<= as_of 日期。
+    - ``financial_data``：``announce_date`` <= as_of；缺失/空公告日的记录
+      在 as_of 模式下无法证明当时已披露，一律排除。
+    - ``news``：``publish_time`` <= as_of 时刻；兼容 ``publish_ts``
+      （epoch 秒，缺失 publish_time 时用作兜底）。
+- ``data_cutoff``：一次查询实际可见数据的最新截止日期/时间（字符串），
+  供报告标注数据截止时点。
+"""
+
+from __future__ import annotations
+
+import logging
+from datetime import date, datetime
+from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
+
+logger = logging.getLogger(__name__)
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+
+# 各域的"可见性日期字段"（首次对外公开/产生的业务日期或时间）
+_VISIBILITY_FIELD: Dict[str, str] = {
+    "trade_calendar": "cal_date",
+    "daily_quotes": "trade_date",
+    "index_quotes": "trade_date",
+    "daily_indicators": "trade_date",
+    "adj_factors": "trade_date",
+    "corporate_actions": "ex_date",
+    "factor_scores": "trade_date",
+    "money_flow": "trade_date",
+    "margin_trading": "trade_date",
+    "dragon_tiger": "trade_date",
+    "block_trade": "trade_date",
+    "southbound_holding": "trade_date",
+    "pre_post_market": "trade_date",
+    "connect_status": "trade_date",
+    "screening_recommendations": "trade_date",
+    "market_quotes": "trade_date",
+    "intraday_quotes": "datetime",
+    "financial_data": "announce_date",
+    "news": "publish_time",
+}
+
+# 无时点字段/字段缺失时的兜底字段（仅用于 data_cutoff 与通用可见性判定）
+_FALLBACK_FIELDS: Dict[str, List[str]] = {
+    "financial_data": ["report_period"],
+    "news": ["updated_at"],
+    "basic_info": ["updated_at"],
+    "market_quotes": ["last_updated", "updated_at"],
+    "connect_status": ["updated_at"],
+    "intraday_quotes": ["trade_date", "updated_at"],
+    "corporate_actions": ["announce_date", "trade_date", "record_date"],
+}
+
+# 时间型（非纯日期）字段：比较到秒
+_TIME_DOMAINS = frozenset({"news", "intraday_quotes"})
+
+# 时点无关的静态维度域：as_of 模式不剔除（envelope 仍回显 as_of）
+POINT_IN_TIME_EXEMPT_DOMAINS = frozenset({"basic_info"})
+
+
+def _parse_as_of(as_of: str) -> Tuple[str, bool, str]:
+    """解析 as_of → (日期 YYYY-MM-DD, 是否纯日期, 时间上限 YYYY-MM-DD HH:MM:SS)。"""
+    s = as_of.strip()
+    if not s:
+        raise ValueError("as_of 不能为空字符串")
+
+    if len(s) == 8 and s.isdigit():
+        day = f"{s[:4]}-{s[4:6]}-{s[6:8]}"
+        datetime.strptime(day, "%Y-%m-%d")  # 非法日期抛 ValueError
+        return day, True, f"{day} 23:59:59"
+
+    if len(s) == 10:
+        try:
+            datetime.strptime(s, "%Y-%m-%d")
+        except ValueError as e:
+            raise ValueError(
+                f"非法 as_of 格式: {as_of!r}（需 YYYY-MM-DD 或 ISO 时间）"
+            ) from e
+        return s, True, f"{s} 23:59:59"
+
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError as e:
+        raise ValueError(
+            f"非法 as_of 格式: {as_of!r}（需 YYYY-MM-DD 或 ISO 时间）"
+        ) from e
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(_SHANGHAI).replace(tzinfo=None)
+    return dt.strftime("%Y-%m-%d"), False, dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def normalize_as_of(as_of: Optional[str]) -> Optional[str]:
+    """校验并返回 as_of 回显串（去首尾空白）；None/空串返回 None。"""
+    if as_of is None:
+        return None
+    if not isinstance(as_of, str):
+        raise ValueError(f"非法 as_of 类型: {type(as_of).__name__}（需字符串）")
+    s = as_of.strip()
+    if not s:
+        return None
+    _parse_as_of(s)
+    return s
+
+
+def as_of_day(as_of: Optional[str]) -> Optional[str]:
+    """as_of 的日期部分（YYYY-MM-DD）；None 返回 None。"""
+    if not as_of:
+        return None
+    return _parse_as_of(as_of)[0]
+
+
+def as_of_timestamp(as_of: Optional[str]) -> Optional[str]:
+    """as_of 的时刻上限（北京时间钟面 YYYY-MM-DD HH:MM:SS）；纯日期取当日 23:59:59。"""
+    if not as_of:
+        return None
+    return _parse_as_of(as_of)[2]
+
+
+def timestamp_to_epoch(ts: Optional[str]) -> Optional[float]:
+    """北京钟面字符串 ``YYYY-MM-DD HH:MM:SS`` → epoch 秒（按 Asia/Shanghai 解释）。"""
+    if not ts:
+        return None
+    return datetime.strptime(ts, "%Y-%m-%d %H:%M:%S").replace(
+        tzinfo=_SHANGHAI
+    ).timestamp()
+
+
+def as_of_epoch(as_of: Optional[str]) -> Optional[float]:
+    """as_of 时刻上限对应的 epoch 秒（北京时间钟面按 Asia/Shanghai 解释）。"""
+    return timestamp_to_epoch(as_of_timestamp(as_of))
+
+
+def normalize_day(value: Any) -> Optional[str]:
+    """把日期值归一为 YYYY-MM-DD；无法解析返回 None。
+
+    兼容 YYYYMMDD、YYYY-MM-DD[ HH:MM:SS]、YYYY/MM/DD 与 datetime/date 对象。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d")
+    if isinstance(value, date):
+        return value.strftime("%Y-%m-%d")
+    s = str(value).strip()
+    if not s:
+        return None
+    head = s[:10]
+    if len(head) == 10 and head[4] in "-/" and head[7] in "-/":
+        day = head.replace("/", "-")
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+            return day
+        except ValueError:
+            return None
+    digits = s[:8]
+    if len(digits) == 8 and digits.isdigit():
+        day = f"{digits[:4]}-{digits[4:6]}-{digits[6:8]}"
+        try:
+            datetime.strptime(day, "%Y-%m-%d")
+            return day
+        except ValueError:
+            return None
+    return None
+
+
+def normalize_timestamp(value: Any) -> Optional[str]:
+    """把时间值归一为北京时间钟面 ``YYYY-MM-DD HH:MM:SS``；无法解析返回 None。
+
+    存储口径：news.publish_time / intraday datetime 是北京时间钟面字符串；
+    带时区的时间先换算到 Asia/Shanghai，无时区按钟面原样。
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        dt = value
+        if isinstance(value, date) and not isinstance(value, datetime):
+            return f"{value.strftime('%Y-%m-%d')} 00:00:00"
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(_SHANGHAI).replace(tzinfo=None)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+    if isinstance(value, date):
+        return f"{value.strftime('%Y-%m-%d')} 00:00:00"
+    s = str(value).strip()
+    if not s:
+        return None
+    day = normalize_day(s)
+    if day and len(s) <= 10:
+        return f"{day} 00:00:00"
+    iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+    try:
+        dt = datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(_SHANGHAI).replace(tzinfo=None)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _epoch_to_timestamp(value: Any) -> Optional[str]:
+    """数值型 publish_ts（epoch 秒）→ 北京时间钟面字符串（UTC 语义换算）。"""
+    try:
+        ts = float(value)
+    except (TypeError, ValueError):
+        return None
+    return datetime.fromtimestamp(ts, tz=_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:
+    """记录在 as_of 时点是否已可见（net：refresh 写入过滤与读侧兜底共用）。"""
+    if not as_of:
+        return True
+    if domain in POINT_IN_TIME_EXEMPT_DOMAINS:
+        return True
+    day = as_of_day(as_of)
+    cutoff_ts = as_of_timestamp(as_of)
+
+    if domain == "financial_data":
+        announce_day = normalize_day(record.get("announce_date"))
+        return announce_day is not None and announce_day <= day
+
+    if domain == "news":
+        pt = record.get("publish_time")
+        if pt not in (None, ""):
+            ts = normalize_timestamp(pt)
+            return ts is not None and ts <= cutoff_ts
+        pts = record.get("publish_ts")
+        if pts not in (None, ""):
+            if isinstance(pts, (int, float)) and not isinstance(pts, bool):
+                return float(pts) <= as_of_epoch(as_of)
+            ts = normalize_timestamp(pts)
+            return ts is not None and ts <= cutoff_ts
+        return False
+
+    field = _VISIBILITY_FIELD.get(domain)
+    raw = record.get(field) if field else None
+    if raw in (None, ""):
+        for fallback in _FALLBACK_FIELDS.get(domain, []):
+            raw = record.get(fallback)
+            if raw not in (None, ""):
+                break
+    if raw in (None, ""):
+        return False
+
+    if domain in _TIME_DOMAINS:
+        ts = normalize_timestamp(raw)
+        return ts is not None and ts <= cutoff_ts
+
+    if domain == "market_quotes" and record.get("trade_date") in (None, ""):
+        ts = normalize_timestamp(raw)
+        return ts is not None and ts[:10] <= day
+
+    rec_day = normalize_day(raw)
+    return rec_day is not None and rec_day <= day
+
+
+def _cutoff_value(domain: str, doc: Dict) -> Optional[str]:
+    """单条记录的数据截止值（用于 data_cutoff）。"""
+    if domain == "news":
+        pt = doc.get("publish_time")
+        if pt not in (None, ""):
+            return normalize_timestamp(pt)
+        pts = doc.get("publish_ts")
+        if pts not in (None, ""):
+            if isinstance(pts, (int, float)) and not isinstance(pts, bool):
+                return _epoch_to_timestamp(pts)
+            return normalize_timestamp(pts)
+        for fallback in _FALLBACK_FIELDS["news"]:
+            if doc.get(fallback) not in (None, ""):
+                return normalize_timestamp(doc.get(fallback))
+        return None
+
+    if domain == "financial_data":
+        return normalize_day(doc.get("announce_date")) or normalize_day(
+            doc.get("report_period")
+        )
+
+    field = _VISIBILITY_FIELD.get(domain)
+    raw = doc.get(field) if field else None
+    if raw in (None, ""):
+        for fallback in _FALLBACK_FIELDS.get(domain, ["updated_at"]):
+            raw = doc.get(fallback)
+            if raw not in (None, ""):
+                break
+    if raw in (None, ""):
+        return None
+    if domain in _TIME_DOMAINS or (field is None and domain not in (
+        "trade_calendar", "daily_quotes", "index_quotes", "daily_indicators",
+        "adj_factors", "corporate_actions", "factor_scores", "money_flow",
+        "margin_trading", "dragon_tiger", "block_trade", "southbound_holding",
+        "pre_post_market", "connect_status", "screening_recommendations",
+        "market_quotes",
+    )):
+        return normalize_timestamp(raw)
+    if domain == "market_quotes" and doc.get("trade_date") in (None, ""):
+        return normalize_timestamp(raw)
+    return normalize_day(raw)
+
+
+def compute_data_cutoff(domain: str, data: Any, as_of: Optional[str] = None) -> Optional[str]:
+    """从读结果计算 data_cutoff（实际可见数据的最新业务日期/发布时间）。
+
+    空结果返回 None；as_of 给定时不超过 as_of 的可见上限。
+    """
+    if isinstance(data, dict):
+        docs: List[Dict] = [data]
+    elif isinstance(data, list):
+        docs = [d for d in data if isinstance(d, dict)]
+    else:
+        return None
+    values: List[str] = []
+    for doc in docs:
+        val = _cutoff_value(domain, doc)
+        if val:
+            values.append(val)
+    if not values:
+        return None
+    cutoff = max(values)
+    if as_of:
+        day = as_of_day(as_of)
+        if len(cutoff) <= 10:
+            if day and cutoff > day:
+                cutoff = day
+        else:
+            ts_cut = as_of_timestamp(as_of)
+            if ts_cut and cutoff > ts_cut:
+                cutoff = ts_cut
+    return cutoff

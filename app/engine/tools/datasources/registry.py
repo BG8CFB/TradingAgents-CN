@@ -148,8 +148,12 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["financial_data"],
             markets=["CN", "HK", "US"],
             fn=_lazy_import(f"{_M}.fundamentals", "get_company_performance_unified"),
-            inject_args={"symbol": "ticker", "data_type": "indicators"},
-            description="公司业绩预告、快报、财务指标、利润表、资产负债表、现金流量表",
+            inject_args={
+                "symbol": "ticker",
+                "data_type": "indicators",
+                "current_date": "trade_date",
+            },
+            description="公司业绩预告、快报、财务指标、利润表、资产负债表、现金流量表（按公告日截止到分析日，防前视）",
         ),
         DatasourceSpec(
             tool_id="fundamentals",
@@ -220,8 +224,8 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["block_trade"],
             markets=["CN"],
             fn=_lazy_import(f"{_M}.china_market", "get_block_trade"),
-            inject_args={"symbol": "ticker"},
-            description="大宗交易数据",
+            inject_args={"symbol": "ticker", "current_date": "trade_date"},
+            description="大宗交易数据（窗口截止到分析日）",
         ),
         DatasourceSpec(
             tool_id="money_flow",
@@ -229,8 +233,12 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["money_flow"],
             markets=["CN"],
             fn=_lazy_import(f"{_M}.capital_flow", "get_money_flow"),
-            inject_args={"symbol": "ticker", "query_type": "stock"},
-            description="个股资金流向数据",
+            inject_args={
+                "symbol": "ticker",
+                "query_type": "stock",
+                "current_date": "trade_date",
+            },
+            description="个股资金流向数据（窗口截止到分析日）",
         ),
         DatasourceSpec(
             tool_id="margin_trade",
@@ -238,8 +246,12 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["margin_trading"],
             markets=["CN"],
             fn=_lazy_import(f"{_M}.capital_flow", "get_margin_trade"),
-            inject_args={"data_type": "margin", "symbol": "ticker"},
-            description="融资融券数据",
+            inject_args={
+                "data_type": "margin",
+                "symbol": "ticker",
+                "current_date": "trade_date",
+            },
+            description="融资融券数据（窗口截止到分析日）",
         ),
         DatasourceSpec(
             tool_id="daily_indicators",

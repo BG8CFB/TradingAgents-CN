@@ -14,6 +14,7 @@ from app.engine.tools.common.tool_result import (
     ErrorCodes,
 )
 from app.engine.tools.common.data_access import read_with_refresh
+from app.engine.tools.common.date_window import normalize_day
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +35,20 @@ def _get_market_for_code(symbol: str) -> str:
     return "CN"
 
 
-def _fetch_news_data(symbol: str, max_results: int = 10) -> list:
+def _fetch_news_data(symbol: str, max_results: int = 10, current_date: str = None) -> list:
     """内部辅助函数：通过 DataInterface 获取新闻数据列表（库空自动补数重读）。
 
     读取失败沿调用链上抛（由外层转 error_result）：把故障吞成空列表会让
     调用方把「接口故障」误判成「无新闻」，进一步写成事实性结论。
+
+    current_date 给定时作为 as_of 透传数据层：库内按 publish_time 截断，
+    避免最新 N 条全是基准日之后的新闻而把历史基准日前的新闻挤出 limit。
     """
     news_list = []
     market = _get_market_for_code(symbol)
+    as_of = normalize_day(current_date) if current_date else None
 
-    result = read_with_refresh(market, "news", symbol=symbol)
+    result = read_with_refresh(market, "news", symbol=symbol, as_of=as_of)
     data = result.get("data") if result else None
     source_tag = "Refreshed" if result and result.get("auto_refreshed") else "DB"
     for item in (data or [])[:max_results]:
@@ -99,14 +104,17 @@ def _format_news_list(news_list: list, source_label: str = None) -> str:
     return report
 
 
-def _fetch_market_news(max_results: int) -> list:
+def _fetch_market_news(max_results: int, current_date: str = None) -> list:
     """读取市场快讯兜底（symbol 为空的全市场新闻），来源标注为市场新闻。"""
     try:
         from app.data.core.interface import DataInterface
         from app.core.async_utils import run_async
 
+        as_of = normalize_day(current_date) if current_date else None
         di = DataInterface.get_instance()
-        result = run_async(di.read("CN", "news", filters={"limit": max_results}))
+        result = run_async(
+            di.read("CN", "news", filters={"limit": max_results}, as_of=as_of)
+        )
         data = result.get("data")
         if not data or not isinstance(data, list):
             return []
@@ -172,7 +180,7 @@ def get_stock_news(symbol: str, max_results: int = 10, current_date: str = None)
         return format_tool_result(error_result(ErrorCodes.MISSING_PARAM, "未提供股票代码"))
 
     try:
-        news_list = _fetch_news_data(symbol, max_results)
+        news_list = _fetch_news_data(symbol, max_results, current_date)
         news_list = _filter_news_asof(news_list, current_date)
 
         if news_list:
@@ -188,7 +196,7 @@ def get_stock_news(symbol: str, max_results: int = 10, current_date: str = None)
 
         # 兜底：个股新闻无数据时，回退到市场快讯（库里大量新闻挂在空 symbol 下），
         # 让分析师至少有市场面信息可用，而不是直接 no_data 结束。
-        market_news = _filter_news_asof(_fetch_market_news(max_results), current_date)
+        market_news = _filter_news_asof(_fetch_market_news(max_results, current_date), current_date)
         if market_news:
             return format_tool_result(success_result(
                 _format_news_list(market_news, f"市场新闻兜底（未找到 {symbol} 个股新闻）")

@@ -5,7 +5,14 @@ import logging
 import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
+from app.data.core.as_of import (
+    as_of_day,
+    as_of_timestamp,
+    is_record_visible,
+    normalize_as_of,
+)
 from app.data.core.domain import DataDomain
 from app.data.core.result import RefreshResult, DomainRefreshResult
 from app.data.core.registry.capability import CapabilityRegistry
@@ -69,6 +76,29 @@ _HISTORY_DAYS_DOMAIN_CAPS = {
     "news": 365,
 }
 
+# 无时点字段的静态域（as_of 历史模式下不写入当前快照）
+_STATIC_AS_OF_SKIP_DOMAINS = {"basic_info"}
+
+
+def filter_records_for_as_of(
+    domain: str, records: list, as_of: Optional[str]
+) -> Tuple[list, int]:
+    """按 as_of 过滤待写入记录，返回 (保留记录, 被排除条数)。
+
+    financial_data 缺公告日、news 缺发布时间、日期域缺业务日期的记录在
+    as_of 模式下无法证明当时已公开，一律排除。
+    """
+    if not as_of:
+        return list(records or []), 0
+    kept = []
+    dropped = 0
+    for rec in records or []:
+        if is_record_visible(domain, rec, as_of):
+            kept.append(rec)
+        else:
+            dropped += 1
+    return kept, dropped
+
 
 class DataRefreshService:
     """数据刷新服务 — 编排按需刷新流程。"""
@@ -96,6 +126,7 @@ class DataRefreshService:
         force: bool = False,
         timeout: int = 30,
         history_days: Optional[int] = None,
+        as_of: Optional[str] = None,
     ) -> RefreshResult:
         """刷新指定股票的数据。
 
@@ -110,12 +141,16 @@ class DataRefreshService:
                 把起点拉到「今天 − N 天」补齐——已有足够历史则仍是纯增量。
                 上限见 HISTORY_DAYS_MAX_DAYS 与 _HISTORY_DAYS_DOMAIN_CAPS。
                 整只替换的域（见 _WHOLE_REPLACE_DOMAINS）总是取全历史，不用它
+            as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时拉取区间上界
+                截到 as_of，返回记录按可见性日期/公告日/发布时间过滤后才写入
+                标准库，不写入晚于 as_of 的数据。
 
         Returns:
             RefreshResult 刷新结果
         """
         result = RefreshResult(symbol=symbol, market=market)
         start_time = time.time()
+        as_of_norm = normalize_as_of(as_of)
 
         if domains is None:
             domains = [d.value for d in DataDomain if d.value in _SUPPORTED_ON_DEMAND_DOMAINS]
@@ -125,7 +160,12 @@ class DataRefreshService:
         # 并行刷新各域
         tasks = []
         for domain in domains:
-            tasks.append(self._refresh_domain(market, symbol, domain, force, timeout, history_days))
+            tasks.append(
+                self._refresh_domain(
+                    market, symbol, domain, force, timeout, history_days,
+                    as_of=as_of_norm,
+                )
+            )
 
         domain_results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -144,6 +184,7 @@ class DataRefreshService:
     async def _get_incremental_date_range(
         self, market: str, symbol: str, domain: str,
         history_days: Optional[int] = None,
+        as_of: Optional[str] = None,
     ) -> Tuple[str, str, Optional[str]]:
         """查询 MongoDB 最新记录，计算增量拉取的日期范围。
 
@@ -155,6 +196,9 @@ class DataRefreshService:
             调用方可据此判断数据是否已是最新。
             若无历史数据则 start 回退到默认 lookback。
 
+        as_of 给定时：latest_db_date 只统计 <= as_of 的可见记录，end_date 截到
+        as_of 日期，默认回看窗口与 history_days 补齐的起点同样锚定 as_of。
+
         history_days 的「已有 ≥ N 天」按首尾跨度（最新 − 最早）判定：
         中间的缺口（停牌、稀疏域、历史同步中断）不触发补齐——按需刷新
         保证的是历史深度下限，不是连续性；稀疏域若改按实际行数判定会
@@ -164,6 +208,31 @@ class DataRefreshService:
         date_field, default_lookback = _INCREMENTAL_DOMAINS[domain]
         latest_db_date: Optional[str] = None
         earliest_db_date: Optional[str] = None
+        as_of_day_str = as_of_day(as_of)
+
+        anchor_dt = (
+            datetime.strptime(as_of_day_str, "%Y-%m-%d")
+            if as_of_day_str
+            else datetime.now(timezone.utc)
+        )
+
+        base_query: dict = {"symbol": symbol}
+        if as_of:
+            if domain == "financial_data":
+                # 库内已有「当时已披露」的最新报告，避免未披露的未来公告
+                # 把基线顶到 as_of 之后而误判为已最新
+                base_query["announce_date"] = {
+                    "$exists": True,
+                    "$nin": [None, ""],
+                    "$lte": as_of_day_str,
+                }
+            else:
+                upper = (
+                    as_of_timestamp(as_of)
+                    if date_field in ("publish_time", "datetime")
+                    else as_of_day_str
+                )
+                base_query[date_field] = {"$lte": upper}
 
         try:
             from app.data.storage.mongo.client import get_motor_db
@@ -172,12 +241,12 @@ class DataRefreshService:
             db = get_motor_db()
             coll_name = get_collection_name(domain, market)
             doc = await db[coll_name].find_one(
-                {"symbol": symbol},
+                base_query,
                 {date_field: 1},
                 sort=[(date_field, -1)],
             )
             first_doc = await db[coll_name].find_one(
-                {"symbol": symbol},
+                base_query,
                 {date_field: 1},
                 sort=[(date_field, 1)],
             )
@@ -191,7 +260,7 @@ class DataRefreshService:
                 latest_db_date = latest_date.strftime("%Y-%m-%d")
                 start = (latest_date - timedelta(days=7)).strftime("%Y-%m-%d")
             else:
-                start = (datetime.now(timezone.utc) - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
+                start = (anchor_dt - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
 
             if first_doc and first_doc.get(date_field):
                 v = str(first_doc[date_field])
@@ -203,10 +272,10 @@ class DataRefreshService:
                     earliest_db_date = None
         except Exception as e:
             logger.debug(f"查询最新日期失败，使用默认范围: {e}")
-            start = (datetime.now(timezone.utc) - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
+            start = (anchor_dt - timedelta(days=default_lookback)).strftime("%Y-%m-%d")
 
         # 期望历史深度（「同步 N 天」）：库内已有 ≥ N 天历史 → 纯增量；
-        # 不足 N 天（含无历史）→ 把 start 夹到「今天 − N 天」补齐。单位自然日，
+        # 不足 N 天（含无历史）→ 把 start 夹到「锚定日 − N 天」补齐。单位自然日，
         # 按域设上限。同一条 (symbol, trade_date) 主键 upsert 覆盖写入。
         if history_days:
             try:
@@ -223,7 +292,7 @@ class DataRefreshService:
                 )
                 if span_days < days:
                     floor = (
-                        datetime.now(timezone.utc) - timedelta(days=days)
+                        anchor_dt - timedelta(days=days)
                     ).strftime("%Y-%m-%d")
                     if floor < start:
                         start = floor
@@ -243,13 +312,18 @@ class DataRefreshService:
             logger.debug(f"查询最近交易日失败，降级为今天: {e}")
             end = datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
+        # as_of 历史模式：请求区间上界不越过基准日
+        if as_of_day_str and end > as_of_day_str:
+            end = as_of_day_str
+
         return start, end, latest_db_date
 
     async def _refresh_domain(
         self, market: str, symbol: str, domain: str, force: bool, timeout: int,
         history_days: Optional[int] = None,
+        as_of: Optional[str] = None,
     ) -> DomainRefreshResult:
-        """刷新单个域。"""
+        """刷新单个域。as_of 给定时只写入 <= as_of 可见的记录。"""
         start = time.time()
         dr = DomainRefreshResult(domain=domain, status="pending")
 
@@ -258,6 +332,16 @@ class DataRefreshService:
             dr.error = f"按需刷新暂不支持该域: {domain}"
             dr.latency_ms = int((time.time() - start) * 1000)
             return dr
+
+        # as_of 历史模式：无时点字段的静态域（basic_info）不刷新当前快照
+        as_of_day_str = as_of_day(as_of)
+        if as_of_day_str and domain in _STATIC_AS_OF_SKIP_DOMAINS:
+            today_sh = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+            if as_of_day_str < today_sh:
+                dr.status = RefreshStatus.SKIPPED.value
+                dr.error = f"as_of 历史模式跳过无时点字段的数据域: {domain}"
+                dr.latency_ms = int((time.time() - start) * 1000)
+                return dr
 
         # 冷却期检查
         cooldown_key = f"cooldown:{market}:{symbol}:{domain}"
@@ -285,10 +369,15 @@ class DataRefreshService:
             latest_db_date: Optional[str] = None
             if domain in _INCREMENTAL_DOMAINS:
                 start_date, end_date, latest_db_date = await self._get_incremental_date_range(
-                    market, symbol, domain, history_days
+                    market, symbol, domain, history_days, as_of=as_of,
                 )
                 fetch_kwargs["start_date"] = start_date
                 fetch_kwargs["end_date"] = end_date
+                # 历史时点下库内已覆盖到 as_of 上界：无需再拉源（避免写入/覆盖）
+                if as_of_day_str and latest_db_date and end_date and latest_db_date >= end_date:
+                    dr.status = "fresh"
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
 
             fetch_result = await asyncio.wait_for(
                 router.fetch(market, domain, symbol, **fetch_kwargs),
@@ -324,10 +413,30 @@ class DataRefreshService:
                 dr.latency_ms = int((time.time() - start) * 1000)
                 return dr
 
+            records = fetch_result.records
+            if as_of:
+                records, dropped = filter_records_for_as_of(domain, records, as_of)
+                if dropped:
+                    logger.info(
+                        f"[as_of] {market}/{domain}/{symbol} as_of={as_of_day_str} "
+                        f"过滤晚于基准日/缺时点字段记录 {dropped} 条（保留 {len(records)} 条）"
+                    )
+                if not records:
+                    dr.status = "no_data"
+                    dr.source = fetch_result.source
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
+
+            # 整只替换域在 as_of 模式下若发生了过滤，按前缀 upsert 写入，
+            # 避免用截断后的序列覆盖掉库内基准日之后的历史
+            use_whole_replace = (
+                domain in _WHOLE_REPLACE_DOMAINS
+                and not (as_of and len(records) != len(fetch_result.records))
+            )
             count = (
-                await self._replace_whole_symbol(symbol, fetch_result.records, domain, market)
-                if domain in _WHOLE_REPLACE_DOMAINS
-                else await self._write_to_mongo(fetch_result.records, domain, market)
+                await self._replace_whole_symbol(symbol, records, domain, market)
+                if use_whole_replace
+                else await self._write_to_mongo(records, domain, market)
             )
 
             dr.status = "refreshed"
@@ -345,7 +454,10 @@ class DataRefreshService:
                     market=market,
                     domain=domain,
                     source=fetch_result.source or "",
-                    last_sync_date=end_date or datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+                    last_sync_date=(
+                        end_date or as_of_day_str
+                        or datetime.now(timezone.utc).strftime("%Y-%m-%d")
+                    ),
                     record_count=count,
                     status="success",
                     duration_ms=dr.latency_ms,

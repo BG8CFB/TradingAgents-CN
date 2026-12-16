@@ -8,9 +8,67 @@ import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.data.core.as_of import (
+    as_of_day,
+    as_of_epoch,
+    as_of_timestamp,
+    is_record_visible,
+    normalize_as_of,
+    normalize_day,
+    normalize_timestamp,
+    timestamp_to_epoch,
+)
 from app.data.schema.base.enums import FreshnessState
 
 logger = logging.getLogger(__name__)
+
+
+def _financial_in_range(doc: Dict, start_date: Optional[str], end_date: Optional[str]) -> bool:
+    """financial_data 的 report_period 区间过滤（start/end 已归一为 YYYY-MM-DD 或 None）。"""
+    rp_raw = doc.get("report_period")
+    if rp_raw in (None, ""):
+        return True  # 无报告期的记录不因缺字段被过滤
+    rp = normalize_day(rp_raw) or str(rp_raw)
+    if start_date and rp < start_date:
+        return False
+    if end_date and rp > end_date:
+        return False
+    return True
+
+
+def _news_as_of_query(
+    as_of: str, start_date: Optional[str] = None, end_ts: Optional[str] = None,
+) -> Dict:
+    """news 的 as_of 查询条件：publish_time <= 截止时刻，兼容 publish_ts（epoch 秒）。
+
+    end_ts 缺省取 as_of 时刻上限；start_date 给定时同时约束两个时间字段下界。
+    """
+    cutoff_ts = end_ts or as_of_timestamp(as_of)
+    cutoff_epoch = as_of_epoch(as_of)
+    end_epoch = timestamp_to_epoch(cutoff_ts)
+    if end_epoch is not None and cutoff_ts != as_of_timestamp(as_of):
+        cutoff_epoch = end_epoch
+    pub_cond: Dict[str, Any] = {
+        "$exists": True,
+        "$nin": [None, ""],
+        "$lte": cutoff_ts,
+    }
+    pts_cond: Dict[str, Any] = {}
+    if cutoff_epoch is not None:
+        pts_cond["$lte"] = cutoff_epoch
+    if start_date:
+        start_raw = str(start_date)
+        start_ts = normalize_timestamp(start_date) or start_raw
+        pub_cond["$gte"] = start_ts
+        start_epoch = timestamp_to_epoch(start_ts)
+        if start_epoch is not None:
+            pts_cond["$gte"] = start_epoch
+    return {
+        "$or": [
+            {"publish_time": pub_cond},
+            {"publish_time": {"$exists": False}, "publish_ts": pts_cond},
+        ]
+    }
 
 
 def _strip_nan(value: Any) -> Any:
@@ -151,6 +209,7 @@ class Reader:
         self, market: str, domain: str, symbol: Optional[str] = None,
         start_date: Optional[str] = None, end_date: Optional[str] = None,
         filters: Optional[Dict] = None,
+        as_of: Optional[str] = None,
     ) -> Tuple[Optional[Any], str]:
         """读取数据并返回 (data, freshness_state)。
 
@@ -161,13 +220,31 @@ class Reader:
             start_date: 起始日期
             end_date: 结束日期
             filters: 额外过滤条件
+            as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时只返回该时点
+                已公开/已产生的数据：业务日期字段 <= as_of 日期（end_date
+                超过 as_of 时被截断）；financial_data 按 announce_date 过滤
+                且缺失公告日的记录不得返回；news 按 publish_time 过滤。
         """
         repo = self._get_repo(domain)
         if not repo:
             return None, FreshnessState.UNKNOWN
 
+        as_of_norm = normalize_as_of(as_of)
+        cutoff_day = as_of_day(as_of_norm)
+        cutoff_ts = as_of_timestamp(as_of_norm)
+
         filters = filters or {}
         data = None
+
+        def _capped_day(value: Optional[str], default: str) -> str:
+            """日期上界：end_date（归一为 YYYY-MM-DD）不超过 as_of 日期。"""
+            day = normalize_day(value) or default
+            if cutoff_day and day > cutoff_day:
+                day = cutoff_day
+            return day
+
+        def _empty_range(start: str, end: str) -> bool:
+            return bool(start and end and start > end)
 
         if domain == "basic_info":
             if symbol:
@@ -179,8 +256,10 @@ class Reader:
         elif domain == "trade_calendar":
             exchange = filters.get("exchange",
                                    "SSE" if market == "CN" else "HKEX" if market == "HK" else "NYSE")
-            data = await repo.get_range(exchange, market,
-                                        start_date or "1970-01-01", end_date or "2099-12-31")
+            start = normalize_day(start_date) or "1970-01-01"
+            end = _capped_day(end_date, "2099-12-31")
+            if not _empty_range(start, end):
+                data = await repo.get_range(exchange, market, start, end)
 
         elif domain in ("daily_quotes", "index_quotes", "daily_indicators", "adj_factors",
                         "corporate_actions", "factor_scores"):
@@ -189,33 +268,60 @@ class Reader:
                 extra_kwargs = {}
                 if period_filter and domain == "daily_quotes":
                     extra_kwargs["period"] = period_filter
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                    **extra_kwargs,
-                )
+                start = normalize_day(start_date) or "1970-01-01"
+                end = _capped_day(end_date, "2099-12-31")
+                if not _empty_range(start, end):
+                    data = await repo.get_by_symbol_and_range(
+                        symbol, market, start, end, **extra_kwargs,
+                    )
 
         elif domain == "financial_data":
             if symbol:
                 statement_type = filters.get("statement_type")
-                # limit 一并透传（此前静默丢弃）；repo 暂无 report_period 范围参数，
-                # start/end 就地过滤兜底，避免区间条件被静默忽略
                 limit = filters.get("limit", 20)
-                data = await repo.get_by_symbol(
-                    symbol, market, statement_type=statement_type, limit=limit
-                )
-                if data and (start_date or end_date):
-                    def _in_range(doc: Dict) -> bool:
-                        rp = str(doc.get("report_period") or "")
-                        if not rp:
-                            return True  # 无报告期的记录不因缺字段被过滤
-                        if start_date and rp < str(start_date):
-                            return False
-                        if end_date and rp > str(end_date):
-                            return False
-                        return True
-
-                    data = [d for d in data if _in_range(d)]
+                if as_of_norm:
+                    base_query: Dict[str, Any] = {"symbol": symbol}
+                    if statement_type:
+                        base_query["statement_type"] = statement_type
+                    query = dict(base_query)
+                    # 缺失/空公告日的记录无法证明该时点已披露 → 不返回
+                    query["announce_date"] = {
+                        "$exists": True,
+                        "$nin": [None, ""],
+                        "$lte": cutoff_day,
+                    }
+                    coll = self._get_coll(market, domain)
+                    cursor = coll.find(query, {"_id": 0}).sort("report_period", -1).limit(limit)
+                    data = await cursor.to_list(length=limit)
+                    try:
+                        excluded = await coll.count_documents({
+                            **base_query,
+                            "$or": [
+                                {"announce_date": {"$exists": False}},
+                                {"announce_date": {"$in": [None, ""]}},
+                                {"announce_date": {"$gt": cutoff_day}},
+                            ],
+                        })
+                        logger.debug(
+                            f"[as_of] {market}/financial_data/{symbol} as_of={cutoff_day} "
+                            f"排除未披露/缺公告日记录 {excluded} 条"
+                        )
+                    except Exception as e:  # noqa: BLE001 - 统计失败不影响读取
+                        logger.debug(f"[as_of] 统计排除记录失败: {e}")
+                    if data and (start_date or end_date):
+                        sd = normalize_day(start_date) if start_date else None
+                        ed = normalize_day(end_date) if end_date else None
+                        data = [d for d in data if _financial_in_range(d, sd, ed)]
+                    # 读侧兜底：混杂格式的公告日再以可见性判定为准
+                    data = [d for d in data if is_record_visible("financial_data", d, as_of_norm)]
+                else:
+                    data = await repo.get_by_symbol(
+                        symbol, market, statement_type=statement_type, limit=limit
+                    )
+                    if data and (start_date or end_date):
+                        sd = normalize_day(start_date) if start_date else None
+                        ed = normalize_day(end_date) if end_date else None
+                        data = [d for d in data if _financial_in_range(d, sd, ed)]
 
         elif domain == "market_quotes":
             if symbol:
@@ -223,92 +329,168 @@ class Reader:
             else:
                 limit = filters.get("limit", 100)
                 data = await repo.get_all(market, limit=limit)
+            if as_of_norm and data:
+                if isinstance(data, list):
+                    data = [
+                        d for d in data
+                        if isinstance(d, dict) and is_record_visible(domain, d, as_of_norm)
+                    ]
+                elif not is_record_visible(domain, data, as_of_norm):
+                    data = None
 
         elif domain == "news":
-            if symbol and (start_date or end_date):
-                limit = filters.get("limit", 100)
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "9999-12-31",
-                    limit=limit,
-                )
-            elif symbol:
-                limit = filters.get("limit", 20)
-                data = await repo.get_by_symbol(symbol, market, limit=limit)
+            if as_of_norm:
+                coll = self._get_coll(market, domain)
+                end_bound = cutoff_ts
+                if end_date:
+                    end_day = normalize_day(end_date)
+                    if end_day and cutoff_day and end_day < cutoff_day:
+                        if len(str(end_date).strip()) > 10:
+                            end_bound = normalize_timestamp(end_date) or cutoff_ts
+                        else:
+                            end_bound = f"{end_day} 23:59:59"
+                    elif len(str(end_date).strip()) > 10 and end_day == cutoff_day:
+                        end_norm = normalize_timestamp(end_date)
+                        if end_norm:
+                            end_bound = min(end_norm, cutoff_ts)
+                conds: List[Dict] = [
+                    _news_as_of_query(as_of_norm, start_date=start_date, end_ts=end_bound)
+                ]
+                if symbol:
+                    conds.append({"symbol": symbol})
+                query = conds[0] if len(conds) == 1 else {"$and": conds}
+                if symbol and (start_date or end_date):
+                    limit = filters.get("limit", 100)
+                elif symbol:
+                    limit = filters.get("limit", 20)
+                else:
+                    limit = filters.get("limit", 100)
+                cursor = coll.find(query, {"_id": 0}).sort("publish_time", -1).limit(limit)
+                data = await cursor.to_list(length=limit)
+                data = [
+                    d for d in (data or [])
+                    if isinstance(d, dict) and is_record_visible("news", d, as_of_norm)
+                ]
             else:
-                limit = filters.get("limit", 100)
-                data = await repo.get_all(market, limit=limit)
+                if symbol and (start_date or end_date):
+                    limit = filters.get("limit", 100)
+                    data = await repo.get_by_symbol_and_range(
+                        symbol, market,
+                        start_date or "1970-01-01", end_date or "9999-12-31",
+                        limit=limit,
+                    )
+                elif symbol:
+                    limit = filters.get("limit", 20)
+                    data = await repo.get_by_symbol(symbol, market, limit=limit)
+                else:
+                    limit = filters.get("limit", 100)
+                    data = await repo.get_all(market, limit=limit)
 
         elif domain == "intraday_quotes":
             if symbol:
                 freq = filters.get("freq")
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01 00:00:00",
-                    end_date or "2099-12-31 23:59:59",
-                    freq=freq,
-                )
+                start = start_date or "1970-01-01 00:00:00"
+                end = end_date or "2099-12-31 23:59:59"
+                if as_of_norm:
+                    start_norm = normalize_timestamp(start_date) if start_date else "1970-01-01 00:00:00"
+                    end_norm = normalize_timestamp(end_date) if end_date else "2099-12-31 23:59:59"
+                    start_keys = [start_norm or str(start), str(start)]
+                    end_keys = [end_norm or str(end), str(end)]
+                    # 日期截断：取 as_of 时刻作为上界（纯日期为当日 23:59:59）
+                    start_cmp = min(start_keys)
+                    end_cmp = min(end_keys)
+                    if cutoff_ts and end_cmp > cutoff_ts:
+                        end_cmp = cutoff_ts
+                    start = start_keys[1]
+                    end = end_cmp
+                    if start_cmp > end_cmp:
+                        data = []
+                    else:
+                        data = await repo.get_by_symbol_and_range(
+                            symbol, market, start, end, freq=freq,
+                        )
+                else:
+                    data = await repo.get_by_symbol_and_range(
+                        symbol, market, start, end, freq=freq,
+                    )
 
-        elif domain == "money_flow":
+        elif domain in ("money_flow", "margin_trading", "southbound_holding"):
             if symbol:
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                )
-
-        elif domain == "margin_trading":
-            if symbol:
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                )
+                start = normalize_day(start_date) or "1970-01-01"
+                end = _capped_day(end_date, "2099-12-31")
+                if not _empty_range(start, end):
+                    data = await repo.get_by_symbol_and_range(symbol, market, start, end)
 
         elif domain == "dragon_tiger":
             if symbol:
                 limit = filters.get("limit", 50)
-                data = await repo.get_by_symbol(symbol, market, limit=limit)
+                if as_of_norm:
+                    coll = self._get_coll(market, domain)
+                    cursor = coll.find(
+                        {"symbol": symbol, "trade_date": {"$lte": cutoff_day}},
+                        {"_id": 0},
+                    ).sort("trade_date", -1).limit(limit)
+                    data = await cursor.to_list(length=limit)
+                else:
+                    data = await repo.get_by_symbol(symbol, market, limit=limit)
             elif start_date:
                 limit = filters.get("limit", 100)
-                data = await repo.get_by_date(start_date, market, limit=limit)
+                sd = normalize_day(start_date) or str(start_date)
+                if cutoff_day and sd > cutoff_day:
+                    data = None
+                else:
+                    data = await repo.get_by_date(sd, market, limit=limit)
 
         elif domain == "block_trade":
             if symbol:
                 limit = filters.get("limit", 50)
-                data = await repo.get_by_symbol(symbol, market, limit=limit)
+                if as_of_norm:
+                    query: Dict[str, Any] = {
+                        "symbol": symbol,
+                        "trade_date": {"$lte": cutoff_day},
+                    }
+                    if start_date:
+                        query["trade_date"]["$gte"] = normalize_day(start_date) or str(start_date)
+                    coll = self._get_coll(market, domain)
+                    cursor = coll.find(query, {"_id": 0}).sort("trade_date", -1).limit(limit)
+                    data = await cursor.to_list(length=limit)
+                else:
+                    data = await repo.get_by_symbol(symbol, market, limit=limit)
             else:
                 limit = filters.get("limit", 100)
-                data = await repo.get_by_date_range(
-                    market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                    limit=limit,
-                )
+                start = normalize_day(start_date) or "1970-01-01"
+                end = _capped_day(end_date, "2099-12-31")
+                if not _empty_range(start, end):
+                    data = await repo.get_by_date_range(
+                        market, start, end, limit=limit,
+                    )
 
         elif domain == "connect_status":
             limit = filters.get("limit", 100)
-            data = await repo.get_by_date_range(
-                market,
-                start_date or "1970-01-01", end_date or "2099-12-31",
-                limit=limit,
-            )
-
-        elif domain == "southbound_holding":
-            if symbol:
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                )
+            start = normalize_day(start_date) or "1970-01-01"
+            end = _capped_day(end_date, "2099-12-31")
+            if not _empty_range(start, end):
+                data = await repo.get_by_date_range(market, start, end, limit=limit)
 
         elif domain == "pre_post_market":
             if symbol:
                 session_type = filters.get("session_type")
-                data = await repo.get_by_symbol_and_range(
-                    symbol, market,
-                    start_date or "1970-01-01", end_date or "2099-12-31",
-                    session_type=session_type,
-                )
+                start = normalize_day(start_date) or "1970-01-01"
+                end = _capped_day(end_date, "2099-12-31")
+                if not _empty_range(start, end):
+                    data = await repo.get_by_symbol_and_range(
+                        symbol, market, start, end, session_type=session_type,
+                    )
             else:
                 limit = filters.get("limit", 100)
-                data = await repo.get_by_symbol("", market, limit=limit)
+                if as_of_norm:
+                    coll = self._get_coll(market, domain)
+                    cursor = coll.find(
+                        {"trade_date": {"$lte": cutoff_day}}, {"_id": 0}
+                    ).sort("trade_date", -1).limit(limit)
+                    data = await cursor.to_list(length=limit)
+                else:
+                    data = await repo.get_by_symbol("", market, limit=limit)
 
         if not data:
             return None, FreshnessState.UNKNOWN
@@ -319,8 +501,8 @@ class Reader:
         # 新鲜度判定
         freshness = await self.check_freshness(market, symbol or "", domain, data)
 
-        # 异步通知刷新（stale 时且有 symbol）
-        if freshness == FreshnessState.STALE and symbol:
+        # 异步通知刷新（stale 时且有 symbol）；as_of 历史读取不触发实时刷新通知
+        if freshness == FreshnessState.STALE and symbol and not as_of_norm:
             await self.notify_refresh_async(market, symbol, domain)
 
         return _strip_nan(data), freshness
