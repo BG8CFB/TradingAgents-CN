@@ -35,13 +35,12 @@
 | 全方向 | 调研（方法论） | 投研/预测评估/学习闭环/工作流/选股 | 指挥官 | `docs/research/2026-12-17-research-methodology.md` | 102 行，带来源 | DONE | - |
 | 方向一/四/五 | 审计 | 数据层、调度、结算、知识库现状与缺口 | audit-data-kb | `docs/research/2026-12-17-audit-data-kb.md` | 427 行 9 项带行号证据 | DONE | - |
 | 方向二/三/六/七 | 审计 | 引擎、工作流、筛选、前端现状与缺口 | audit-engine-ui | `docs/research/2026-12-17-audit-engine-ui.md` | 603 行 7 项带行号证据 | DONE | - |
-| 全方向 | 设计文档 | 总体设计方案 + 各方向设计与文档—代码对应表 | 指挥官 | `docs/design/*.md` | 逐方向评审 | TODO | - |
+| 全方向 | 设计文档 | 方向一~七设计 + 数据源选型 + 数据域规划 + 质量 rubric + 工作流开发文档 + 对应表 | 指挥官 | `docs/design/*.md`、`docs/how-to-add-workflow.md` | 已产出并滚动回填 | DONE | 2610d2fd / 07de611f / cc105850 / e55e00ee |
 | 方向六 | 修复 required 契约丢失 | `replace_phase_agent_specs`/`save_agent_spec` 保留 `template_inputs`；旧 YAML 迁移补契约；loader 回落种子契约 | 指挥官 | store.py + seeder.py + loader.py + test_store.py | 2 个基线失败用例转绿（21 passed） | DONE | e5fc5ac6 |
 | 方向一 | AKShare adapter 口径 | 0 值吞掉/单位/缺键/announce_date | fix-akshare-adapter | adapter.py + api/* + 测试 | 56 passed，ruff 通过 | DONE | ab2c2984 |
 | 方向一 | AKShare 1.20.78 接口兼容 | 旧接口改名/移除兼容层 + 测试 | fix-akshare-compat | api/compat.py + 10 个 api 模块 + 测试 | 66 passed，ruff 通过，无裸调用 | DONE | bc6a7f52 |
 | 方向二 | 前端 bug #4/#7 | 本地日期格式化、成交额文案口径 | 指挥官 | `datetime.ts`、`SingleAnalysis.vue`、`Screening/index.vue` | type-check/lint 通过 | DONE | 5208fae3 |
 | 方向二 | 前端 bug #9 | 分析师加载失败错误提示 + 重试 | 指挥官 | `SingleAnalysis.vue` | type-check/lint 通过 | DONE | 0a0fcb34 |
-| 方向三 | 提示词清洗+校验扩面+输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 相关测试通过 | WIP | - |
 | 方向一 | 调度层基础修复 | 域级同步任务分布式锁（多实例防重） | 指挥官 | `sync_job.py`、`test_scheduler_distributed_lock.py` | 2 passed + 调度回归 33 passed | DONE | a8e38e31 |
 | 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/as_of.py + interface/reader/refresh + tools + models | 106 passed（新+回归），ruff/lint-imports 通过 | DONE | 061b8d1f |
 | 方向四 | 预测验证系统后端 | verification 模型/服务/API/评分/审核/统计/导出 | impl-verification | models/verification.py、services/verification_service.py、routers/verification.py + 3 测试文件 | 114 passed，ruff/lint 通过 | DONE | a13a8399 |
@@ -51,6 +50,12 @@
 | 方向二 | 前端 bug #2 | 报告批量导出真实下载 | 指挥官 | `Reports/index.vue` | type-check/lint 通过 | DONE | 021f16f7 |
 | 方向四/五 | 知识库时间语义修正 | naive 时间按北京时间、as_of 北京时间日终 | 指挥官 | `app/data/knowledge/util.py`、测试 | 25 passed | DONE | c562674f |
 | 方向三 | 提示词清洗 + 输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 136 passed + 1 skipped（复核），ruff/前端通过 | DONE | 20f71f0c |
+| 方向三 | 期限锚点扩展 | risk-manager 与 summary 注入 mid/long 期限锚点（short/None 零注入） | 指挥官 | `prompts/horizon.py`、`risk_manager.py`、`summary_agent.py`、`node_types.py`、测试 | 5 新用例通过（3 个旧 pipeline 用例依赖真实数据源另跑），ruff 通过 | DONE | eeca4a1b |
+| 方向五/二 | 知识库前端 | 经验条目列表/检索 as_of/审核/合并/冲突/修订 + 复盘与改进页签 | 指挥官 | `components/Knowledge/{EntriesTab,ReviewTab}.vue`、`views/Knowledge/index.vue` | type-check/lint 通过 | DONE | db15cd45 |
+| 方向二 | bug #12 | 市场枚举统一映射常量 | 指挥官 | `frontend/src/constants/market.ts` + 4 页面 | type-check/lint 通过 | DONE | 7d14fd2b |
+| 方向一 | 更新策略配置与重试 | `update_strategy.yaml` 配置化 + `BaseSyncJob` 失败退避重试 + SYNC_RETRY 事件 | 指挥官 | `app/data/config/update_strategy.*`、`sync_job.py`、`test_update_strategy_retry.py` | 7 passed（含锁回归），ruff 通过 | DONE | bccaa696 |
+| 方向一 | 数据域规划文档 | 已落地 20 域 schema/唯一键/来源/频率/质量 + 缺失域 gap 台账 | 指挥官 | `docs/design/01-data-domains.md` | 与 schema/index_definitions 对照 | DONE | cc105850 |
+| 方向六/三 | golden 等价回归 | `tests/engine/workflow/test_golden_equivalence.py` 重跑 | 指挥官 | `/tmp/ta_golden.log` | 7 passed in 171.86s（horizon 改动前基线） | DONE | - |
 | 方向五 | 知识库条目 + 学习闭环后端 | 知识条目模型/治理/as_of 检索注入、复盘记录、改进动作、效果评估、API | impl-knowledge-loop | models/knowledge_entry|review、data/knowledge/entries、services、routers、测试 | 48 passed（复核），lint-imports 通过 | DONE | 0b3be0ff |
 | 方向七 | 选股筛选引擎增强 | 嵌套条件 DSL、排序分页、排除规则、字段元数据、结果存储导出、自定义策略 | impl-screening | screening 模型/服务/查询/路由/YAML + 测试 | 新增与回归测试通过 | WIP | - |
 | 方向六 | 工作流引擎核心通用化 | NodeType 注册表、agent-free 物化、batch 连线、辩论/摘要/终端泛化、扩展性测试、开发文档 | impl-workflow-core | orchestrator/workflow/*、generic_node、tests、docs/how-to-add-workflow.md | 16 扩展用例通过、核心回归 116 passed、ruff/lint-imports 通过；golden 指挥官重跑中 | DONE | cae2f8d5 |
