@@ -193,6 +193,30 @@ class TestAgentSpecsStore:
         assert len(store.list_agent_specs(phase=3)) == 4
         assert len(store.list_agent_specs(phase=4)) == 0
 
+    def test_legacy_payload_without_template_inputs_preserves_contract(self, clean_store):
+        """旧表单模型 AgentMode 不含 template_inputs：保存后输入契约不得丢失。"""
+        _seed_all_agents(store)
+        phase2 = copy.deepcopy(store.list_agent_specs(phase=2))
+        for entry in phase2:
+            entry.pop("template_inputs", None)
+            if entry["slug"] == "trader":
+                entry["roleDefinition"] = "用户编辑后的交易员提示词"
+        store.replace_phase_agent_specs(2, phase2)
+        trader = store.get_agent_spec("trader")
+        assert trader["roleDefinition"] == "用户编辑后的交易员提示词"
+        assert trader.get("template_inputs"), "template_inputs 被旧表单保存丢弃"
+        assert any(
+            "market_report" in (item.get("required_sources") or ())
+            for item in trader["template_inputs"]
+        )
+        # 单条 CRUD 同样保留
+        edited = copy.deepcopy(store.get_agent_spec("bull-researcher"))
+        edited.pop("template_inputs", None)
+        edited["roleDefinition"] = "用户编辑后的多头提示词"
+        store.save_agent_spec(edited, phase=2)
+        bull = store.get_agent_spec("bull-researcher")
+        assert bull.get("template_inputs"), "单条保存丢弃 template_inputs"
+
 
 class TestAnalystPromptValidationWiring:
     """phase1 条目写库前经 validate_analyst_prompt 校验（带编造统计值拒绝入库）。"""

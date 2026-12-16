@@ -80,9 +80,19 @@ def check_required_inputs(spec: WorkflowSpec, plan) -> List[str]:
     from app.engine.orchestrator import registry
     from . import inputs as inputs_mod
     from . import store as workflow_store
+    from .seeds import agent_seed_by_slug
 
     try:
-        contracts = {entry["slug"]: entry.get("template_inputs", []) for entry in workflow_store.list_agent_specs()}
+        seed_by_slug = agent_seed_by_slug()
+        contracts: Dict[str, List[dict]] = {}
+        for entry in workflow_store.list_agent_specs():
+            template_inputs = entry.get("template_inputs")
+            if not template_inputs:
+                # 旧版保存路径/旧 YAML 迁移遗留的条目可能缺契约字段：回落同 slug 种子契约
+                seed_entry = seed_by_slug.get(entry.get("slug"))
+                if seed_entry:
+                    template_inputs = seed_entry["spec"].get("template_inputs")
+            contracts[entry["slug"]] = template_inputs or []
     except Exception as e:  # noqa: BLE001 - 库不可读不阻断任务，required 检查降级
         logger.warning(f"⚠️ [orchestrator] required 输入检查跳过（agent_specs 不可读）: {e}")
         return []

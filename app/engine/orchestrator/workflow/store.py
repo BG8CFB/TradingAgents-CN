@@ -190,12 +190,37 @@ def _validate_analyst_entries(phase: int, entries: List[Dict[str, Any]]) -> None
         raise ValueError("分析师提示词校验失败: " + "; ".join(errors))
 
 
+def _preserve_template_inputs(
+    entry: Dict[str, Any],
+    existing_spec: Optional[Dict[str, Any]],
+    seed_spec: Optional[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """保留库层输入契约 template_inputs（旧表单模型不含该字段）。
+
+    /api/agent-configs/{phase} 的 AgentMode 不携带 template_inputs；若以 payload
+    原样覆盖入库，会让 agent_specs 的 required_sources 契约丢失，进而使
+    check_required_inputs（裁掉必需分析师的 fail-fast）静默失效。条目未显式
+    携带该键时，沿用现有条目或同 slug 种子的值。
+    """
+    if "template_inputs" in entry:
+        return entry
+    inherited = None
+    if isinstance(existing_spec, dict) and existing_spec.get("template_inputs"):
+        inherited = existing_spec["template_inputs"]
+    elif isinstance(seed_spec, dict) and seed_spec.get("template_inputs"):
+        inherited = seed_spec["template_inputs"]
+    if inherited is None:
+        return entry
+    return {**entry, "template_inputs": inherited}
+
+
 def replace_phase_agent_specs(phase: int, entries: List[Dict[str, Any]]) -> None:
     """全量覆盖某 phase（PUT /api/agent-configs/{phase} 语义）。
 
     - payload 条目：按提交顺序写 position；内容与种子一致的标 builtin=true
     - 不在 payload 的种子条目：写 tombstone（builtin=true + deleted=true，防 seed 复活）
     - 不在 payload 的非种子条目：物理删除
+    - payload 未携带 template_inputs 时沿用现有条目/种子的输入契约
     """
     _validate_analyst_entries(phase, entries)
     now = datetime.now(timezone.utc)
@@ -203,13 +228,20 @@ def replace_phase_agent_specs(phase: int, entries: List[Dict[str, Any]]) -> None
     seed_by_slug = seeds_mod.agent_seed_by_slug()
     payload_slugs = {e["slug"] for e in entries}
 
-    existing_slugs = {d["_id"] for d in coll.find({"phase": phase}, {"_id": 1})}
+    existing_docs = list(coll.find({"phase": phase}, {"_id": 1, "spec": 1}))
+    existing_slugs = {d["_id"] for d in existing_docs}
+    existing_spec_by_slug = {d["_id"]: d.get("spec") for d in existing_docs}
     seed_slugs_of_phase = {s for s, e in seed_by_slug.items() if e["phase"] == phase}
 
     ops: List[Dict[str, Any]] = []
-    for pos, entry in enumerate(entries):
-        slug = entry["slug"]
+    for pos, raw_entry in enumerate(entries):
+        slug = raw_entry["slug"]
         seed_entry = seed_by_slug.get(slug)
+        entry = _preserve_template_inputs(
+            raw_entry,
+            existing_spec_by_slug.get(slug),
+            seed_entry["spec"] if seed_entry else None,
+        )
         content_hash = agent_spec_hash(entry)
         builtin = bool(
             seed_entry and seed_entry["phase"] == phase and content_hash == agent_spec_hash(seed_entry["spec"])
@@ -281,6 +313,13 @@ def save_agent_spec(spec: Dict[str, Any], phase: int, position: Optional[int] = 
     now = datetime.now(timezone.utc)
     coll = _db()[AGENT_SPECS_COLLECTION]
     slug = spec["slug"]
+    existing_doc = coll.find_one({"_id": slug}, {"spec": 1})
+    seed_entry = seeds_mod.agent_seed_by_slug().get(slug)
+    spec = _preserve_template_inputs(
+        spec,
+        (existing_doc or {}).get("spec"),
+        seed_entry["spec"] if seed_entry else None,
+    )
     if position is None:
         last = coll.find_one({"phase": phase}, sort=[("position", -1)], projection={"position": 1})
         position = (last or {}).get("position", -1) + 1

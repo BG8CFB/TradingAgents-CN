@@ -118,6 +118,9 @@ def _first_time_migrate_agents() -> Optional[Dict[str, int]]:
             )
             stats["inserted_builtin"] += 1
         else:
+            # 旧 YAML 时代没有 template_inputs 契约：迁移用户改动过的条目时
+            # 从同 slug 种子补回输入契约，避免 required_sources 校验失效
+            migrated_spec = store._preserve_template_inputs(yaml_entry, None, entry["spec"])
             coll.insert_one(
                 {
                     "_id": slug,
@@ -126,7 +129,7 @@ def _first_time_migrate_agents() -> Optional[Dict[str, int]]:
                     "builtin": False,
                     "seed_hash": agent_spec_hash(entry["spec"]),
                     "deleted": False,
-                    "spec": yaml_entry,
+                    "spec": migrated_spec,
                     "created_at": now,
                     "updated_at": now,
                 }
