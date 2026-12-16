@@ -46,6 +46,12 @@
       <template #title>结算记分卡</template>
     </el-menu-item>
 
+    <!-- 预测验证 -->
+    <el-menu-item index="/verification">
+      <el-icon><Aim /></el-icon>
+      <template #title>预测验证</template>
+    </el-menu-item>
+
     <!-- 学习中心 -->
     <el-menu-item index="/learning">
       <el-icon><Reading /></el-icon>
@@ -121,6 +127,7 @@ import {
   TrendCharts,
   List,
   Trophy,
+  Aim,
   Reading,
   Setting,
   InfoFilled,

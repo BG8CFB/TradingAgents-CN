@@ -324,6 +324,30 @@ const routes: RouteRecordRaw[] = [
     ]
   },
   {
+    path: '/verification',
+    name: 'Verification',
+    component: () => import('@/layouts/BasicLayout.vue'),
+    meta: {
+      title: '预测验证',
+      icon: 'Aim',
+      requiresAuth: true,
+      transition: 'fade'
+    },
+    children: [
+      {
+        path: '',
+        name: 'VerificationHome',
+        component: () => import('@/views/Verification/index.vue'),
+        meta: {
+          title: '预测验证',
+          icon: 'Aim',
+          requiresAuth: true,
+          transition: 'fade'
+        }
+      }
+    ]
+  },
+  {
     path: '/reports',
     name: 'Reports',
     component: () => import('@/layouts/BasicLayout.vue'),

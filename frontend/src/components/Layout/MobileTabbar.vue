@@ -59,6 +59,7 @@ import { computed, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useWindowSize } from '@vueuse/core'
 import {
+  Aim,
   Odometer, DataLine, TrendCharts, List, Trophy, Menu, Star, ChatDotRound,
   Coin, Reading, Setting, InfoFilled, Collection
 } from '@element-plus/icons-vue'
@@ -82,6 +83,7 @@ const primaryItems = [
 const moreItems = [
   { path: '/tasks', label: '任务中心', icon: List },
   { path: '/settlement', label: '结算记分卡', icon: Trophy },
+  { path: '/verification', label: '预测验证', icon: Aim },
   { path: '/favorites', label: '我的自选', icon: Star },
   { path: '/reports', label: '分析报告', icon: TrendCharts },
   { path: '/data', label: '数据中心', icon: Coin },
