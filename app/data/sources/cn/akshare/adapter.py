@@ -319,6 +319,21 @@ def _daily_volume_unit(row: Any, field_key: Optional[str]) -> str:
     return "手" if field_key == "成交量" else "股"
 
 
+def _daily_turnover_rate(row: Any) -> Optional[float]:
+    """日线换手率统一为百分比。
+
+    东财 / Tushare / BaoStock 已按百分比提供（turnover_rate / 换手率）；
+    新浪 stock_zh_a_hist_sina 的 turnover 是小数比例（同行带 outstanding_share），×100 归一。
+    """
+    direct = _safe_float(_first_not_none(row, "turnover_rate", "换手率"))
+    if direct is not None:
+        return direct
+    raw = _safe_float(_first_not_none(row, "turnover"))
+    if raw is None or _first_not_none(row, "outstanding_share") is None:
+        return None
+    return round(raw * 100, 4)
+
+
 def _intraday_volume_unit(row: Any, field_key: Optional[str]) -> str:
     """分钟线成交量单位：东财中文列「成交量」为手，新浪英文列 volume 为股。"""
     marker = _first_not_none(row, "_volume_unit")
@@ -394,6 +409,8 @@ class AKShareCNAdapter(BaseAdapter):
             return []
         results = []
         missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
+        # 新浪日线接口不提供昨收；按同标的上一交易日收盘补齐（区间首行仍为空）
+        prev_close_by_symbol: Dict[str, Any] = {}
         for _, row in df.iterrows():
             symbol = _normalize_symbol(
                 _first_not_none(row, "symbol", "code", "股票代码", "代码")
@@ -410,6 +427,11 @@ class AKShareCNAdapter(BaseAdapter):
 
             close = _safe_float(_first_not_none(row, "close", "收盘"))
             pre_close = _safe_float(_first_not_none(row, "pre_close", "昨收"))
+            prev = prev_close_by_symbol.get(symbol)
+            if pre_close is None and prev is not None and prev[0] < trade_date:
+                pre_close = prev[1]
+            if close is not None:
+                prev_close_by_symbol[symbol] = (trade_date, close)
             change = _safe_float(_first_not_none(row, "change", "涨跌额"))
             pct_chg = _safe_float(
                 _first_not_none(row, "pct_chg", "change_percent", "涨跌幅")
@@ -447,9 +469,7 @@ class AKShareCNAdapter(BaseAdapter):
                 pct_chg=pct_chg,
                 volume=volume,
                 amount=amount,
-                turnover_rate=_safe_float(
-                    _first_not_none(row, "turnover_rate", "换手率")
-                ),
+                turnover_rate=_daily_turnover_rate(row),
             ))
         _log_dropped("daily_quotes", len(df), missing)
         return results

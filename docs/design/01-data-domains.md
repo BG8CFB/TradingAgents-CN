@@ -68,8 +68,8 @@
 
 ## 5. 保留与质量策略
 
-- 保留：行情/指标/因子等日频域默认永久保留；`sync_events`/注入日志按 TTL 或定期归档（当前 MongoDB 无 TTL 索引，由运维脚本滚动清理，配置化待补）。
-- 质量：写入前 Adapter 层做单位换算/0 值保真/缺键丢行（`tests/data/test_akshare_adapter_units.py`）；层内质量校验由 `app/data/core/health.py` 与 `app/data/monitoring/` 聚合；更正留痕由 `data_revisions` 承接（`01-data-layer-update.md` §5.2，待补齐）。
+- 保留：行情/指标/因子等日频域默认永久保留；`sync_events`/注入日志按 TTL 或定期归档（当前 MongoDB 未建 TTL 索引，由运维脚本滚动清理；裁定：日志类集合保留策略不阻塞主链路，后续如数据量增长再在集合定义加 TTL 索引）。
+- 质量：写入前 Adapter 层做单位换算/0 值保真/缺键丢行（`tests/data/test_akshare_adapter_units.py`、`tests/data/test_new_domains*_adapters.py`）；层内质量校验由 `app/data/core/health.py` 与 `app/data/monitoring/` 聚合；更正留痕由 `data_revisions` 承接（`app/data/storage/mongo/revisions.py`、`repositories/base.py:_audit_revisions`、`tests/data/test_data_revisions.py`，`01-data-layer-update.md` §5.2）。
 - 更新策略：调度时间见各市场 `schedule.yaml`；新鲜度预算见 `freshness_rules.yaml`；更新策略矩阵（模式/时间窗/优先级/重试/补采）配置化见 `01-data-layer-update.md` §4。
 
 ## 6. 文档—代码对应表

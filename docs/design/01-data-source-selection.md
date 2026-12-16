@@ -48,5 +48,5 @@
 | 优先级配置 | `app/data/config/default_priorities.yaml` | 已有（沿用） |
 | AKShare 口径统一 | `app/data/sources/cn/akshare/adapter.py` | 已落地（ab2c2984） |
 | AKShare 接口兼容层 | `app/data/sources/cn/akshare/api/compat.py` | 已落地（bc6a7f52，`tests/data/test_akshare_compat.py`） |
-| 接口健康检查 | `app/data/monitoring/source_health.py` + `tests/data/test_akshare_compat.py` | 部分（测试由 compat 任务落地） |
-| 交叉一致性测试（东财/新浪/腾讯/baostock 同行对拍） | `tests/data/test_akshare_adapter_units.py` | 已有单位换算依据，跨源对拍 TODO |
+| 接口健康检查 | `app/data/monitoring/source_health.py` + `tests/data/test_akshare_compat.py` | 已落地（运行期健康统计 + 接口名存在性契约测试） |
+| 交叉一致性测试（东财/新浪/腾讯/baostock 同行对拍） | `tests/data/test_akshare_adapter_units.py`（东财/新浪单位换算、新浪回退补昨收/换手率÷100） + `scripts/compare_cross_source_quotes.py` | 已落地：2026-12-17 实盘对拍 000001（2026-12-10~16）AKShare（东财限流回退新浪）vs BaoStock 5/5 日一致（close/pre_close/volume/amount/turnover_rate/pct_chg）；同源国内东财/新浪/腾讯快照单位由单测覆盖 |

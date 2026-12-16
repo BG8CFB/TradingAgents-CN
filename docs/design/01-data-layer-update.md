@@ -33,9 +33,9 @@
 
 ## 3. 标准数据域与集合（现状 + 需补全）
 
-现状 17 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 21 个业务集合（`app/data/storage/mongo/collections.py`）。
-已落地：`sector_quotes` 板块行情、`dividend` 分红送配、`shareholder` 股东股本、`research_reports` 研报评级、`announcements` 公告元数据的标准 schema/仓储/adapter/DataInterface 读取与按需刷新（`01-data-domains.md` §2/§4）；宏观指标、概念题材、停复牌、业绩预告仍在补齐中（同一文档 §4 台账）。
-每个域须登记：集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则、保留策略。以 `docs/design/01-data-domains.md` 子表/脚本生成待补。
+现状 26 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 26 个业务集合（`app/data/storage/mongo/collections.py`，另有元数据集合）。
+已落地：`sector_quotes` 板块行情、`dividend` 分红送配、`shareholder` 股东股本、`research_reports` 研报评级、`announcements` 公告元数据、`macro` 宏观指标、`concepts` 概念题材、`trading_suspensions` 停复牌、`earnings_forecast` 业绩预告的标准 schema/仓储/adapter/DataInterface 读取与按需刷新（`01-data-domains.md` §2/§4）。
+每个域的集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则在 `docs/design/01-data-domains.md` §4 台账登记，并由 `tests/data/test_index_definitions.py` 与 `tests/data/test_new_domains*_adapters.py` 钉住。
 
 ### 3.1 数据源选型（汇总当前结论，v0.1）
 
@@ -47,7 +47,7 @@
 | EFinance | 免费爬虫 | 东方财富数据 | 稳定性依赖上游 | 未接入，候选评估 |
 | 东方财富/新浪/腾讯/通达信 | 直连 | 实时性 | 反爬、字段方言 | 仅作 adapter 内部回退，不得作为独立口径混入 |
 
-> 完整对比与最终「免费主打源」结论见 `docs/design/01-data-source-selection.md`（待补，含实测证据与选型结论）。
+> 完整对比与最终「免费主打源」结论见 `docs/design/01-data-source-selection.md`（v1.0，含实测证据、选型结论与跨源对拍记录）。
 
 ## 4. 更新策略矩阵（设计）
 
@@ -78,7 +78,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 1. 有业务日期的域（`daily_quotes`、`daily_indicators`、`adj_factors`、`index_quotes`、`money_flow`、`margin_trading`、`dragon_tiger`、`block_trade`、`intraday_quotes`、`market_quotes`、`factor_scores` 等）：`trade_date/date <= as_of`；若 `end_date > as_of`，以 `as_of` 截断。
 2. `financial_data`：`announce_date <= as_of`；`as_of` 模式下 `announce_date` 缺失的行不返回（无法证明当时已披露）。
 3. `news`：`publish_time <= as_of`。
-4. `trade_calendar`、`basic_info` 等静态/低频域：`as_of` 不做时点过滤（返回当前口径），但结果须带 `data_cutoff` 供展示；basic_info 的将来若引入版本化（`data_revisions`）再按生效日期过滤。
+4. `trade_calendar`、`basic_info` 等静态/低频域：`as_of` 不做时点过滤（返回当前口径），但结果须带 `data_cutoff` 供展示；字段级变更留痕已由 `data_revisions` 承接（`basic_info` 已开启审计）。
 5. 返回 envelope 增加 `as_of`（回显）与 `data_cutoff`（该次返回可见数据的最新业务日期/发布时间，字符串），不破坏现有字段与形状不变式。
 6. `refresh(as_of=past)`：只允许写入业务日期/发布时间 `<= as_of` 的记录（在归一后按域日期过滤再写），并禁止 `as_of < today` 时写当前最新快照类数据（`market_quotes` 实时）；分析任务 `executor` 在历史基准日下传 `as_of=analysis_date`。
 7. 分析工具层：所有数据工具从执行上下文 `current_date`（`state["trade_date"]`）取基准日并传给 `read/read_with_refresh` 的 `as_of`；不得默认取「今天」。`analysis_date` 后端校验不得晚于当前日（Asia/Shanghai）。

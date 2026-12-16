@@ -18,6 +18,52 @@ logger = logging.getLogger(__name__)
 
 _DOMAIN = "daily_quotes"
 
+# 新浪日线不返回昨收；回退时向前多取若干自然日（覆盖春节等长假）再裁剪回请求区间
+_SINA_PREV_CLOSE_LOOKBACK_DAYS = 20
+
+
+def _compact_day(value: str) -> str:
+    return str(value or "").replace("-", "").strip()[:8]
+
+
+def _iso_day(value: str) -> str:
+    raw = _compact_day(value)
+    if len(raw) == 8 and raw.isdigit():
+        return f"{raw[:4]}-{raw[4:6]}-{raw[6:8]}"
+    return str(value or "")
+
+
+def _shift_compact_day(value: str, days: int) -> str:
+    from datetime import datetime, timedelta
+
+    raw = _compact_day(value)
+    if len(raw) != 8 or not raw.isdigit():
+        return raw
+    return (datetime.strptime(raw, "%Y%m%d") + timedelta(days=days)).strftime("%Y%m%d")
+
+
+def _prepare_sina_daily_frame(df, start_date: str, end_date: str):
+    """给新浪日线补 pre_close（上一交易日收盘）并裁掉多取的前置行。"""
+    if df is None or df.empty:
+        return df
+    out = df.copy()
+    date_col = "date" if "date" in out.columns else ("日期" if "日期" in out.columns else None)
+    close_col = "close" if "close" in out.columns else ("收盘" if "收盘" in out.columns else None)
+    if date_col is None:
+        return out
+    out[date_col] = pd.to_datetime(out[date_col]).dt.strftime("%Y-%m-%d")
+    out = out.sort_values(date_col).reset_index(drop=True)
+    if close_col and "pre_close" not in out.columns and "昨收" not in out.columns:
+        out["pre_close"] = pd.to_numeric(out[close_col], errors="coerce").shift(1)
+    req_start = _iso_day(start_date)
+    req_end = _iso_day(end_date)
+    mask = pd.Series(True, index=out.index)
+    if req_start:
+        mask &= out[date_col] >= req_start
+    if req_end:
+        mask &= out[date_col] <= req_end
+    return out[mask].reset_index(drop=True)
+
 
 async def fetch_daily_quotes(
     code: str,
@@ -75,11 +121,12 @@ async def fetch_daily_quotes(
                 sina_df = call_akshare(
                     "stock_zh_a_daily",
                     symbol=_to_sina_symbol(code), adjust=adjust,
-                    start_date=start_date.replace("-", ""),
+                    start_date=_shift_compact_day(start_date, -_SINA_PREV_CLOSE_LOOKBACK_DAYS),
                     end_date=end_date.replace("-", ""),
                 )
                 if sina_df is not None and not sina_df.empty:
                     sina_df = sina_df.reset_index() if sina_df.index.name == "date" else sina_df
+                    sina_df = _prepare_sina_daily_frame(sina_df, start_date, end_date)
                 return sina_df
 
         df = await asyncio.to_thread(_fetch)

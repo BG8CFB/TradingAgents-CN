@@ -185,6 +185,30 @@ class TestVolumeAmountUnits:
         assert r.volume == 114326261.0
         assert r.amount == 1359371000.0
 
+    def test_daily_sina_fallback_derives_prev_close_and_turnover_pct(self):
+        """新浪回退路径：缺昨收时用上一行收盘补齐，turnover 小数比例 ×100 为百分比。"""
+        df = pd.DataFrame([
+            {
+                "symbol": "000001", "date": "2026-12-15",
+                "open": 11.93, "high": 12.01, "low": 11.90, "close": 11.91,
+                "volume": 97023200.0, "amount": 1158934629.0,
+                "outstanding_share": 19405684991.0, "turnover": 0.004999730751323521,
+            },
+            {
+                "symbol": "000001", "date": "2026-12-16",
+                "open": 11.88, "high": 11.95, "low": 11.85, "close": 11.85,
+                "volume": 114326261.0, "amount": 1359371444.0,
+                "outstanding_share": 19405684991.0, "turnover": 0.005891379822614992,
+            },
+        ])
+        rows = _adapter().adapt_daily_quotes(df)
+        assert rows[0].pre_close is None  # 区间首行无前收，不臆造
+        assert rows[0].turnover_rate == 0.5
+        assert rows[1].pre_close == 11.91
+        assert rows[1].change == -0.06
+        assert rows[1].pct_chg == -0.5038
+        assert rows[1].turnover_rate == 0.5891
+
     def test_market_quotes_eastmoney_spot_lots_to_shares(self):
         df = pd.DataFrame([{
             "代码": "000001", "最新价": 11.85, "昨收": 11.91, "涨跌幅": -0.5,
