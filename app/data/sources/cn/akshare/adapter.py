@@ -1,11 +1,17 @@
 """AKShare CN Adapter — 原始数据 → 标准 Schema。
 
-AKShare 返回的数据单位已是标准单位（股/元），主要做字段名映射。
+单位口径（2026-12-17 实测 akshare 1.20.78 的东财/新浪/腾讯接口）：
+- 东财日线/快照/分钟线（stock_zh_a_hist_em、stock_zh_a_spot_em、
+  stock_zh_a_hist_min_em）：成交量单位为「手」（×100 → 股），成交额单位为「元」。
+- 新浪日线/快照/分钟线回退（stock_zh_a_hist_sina、stock_zh_a_spot_sina、
+  stock_zh_a_hist_min_sina）：volume 单位为「股」，amount 单位为「元」，不换算。
+- 腾讯批量快照（qt.gtimg.cn）：volume 单位为「手」（×100），amount 单位为「万元」（×10000）。
+- 大宗交易（stock_dzjy_mrmx）：成交量单位为「股」，成交额单位为「元」。
 """
 
 import logging
 from datetime import datetime
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 import pandas as pd
 
@@ -28,6 +34,10 @@ logger = logging.getLogger(__name__)
 
 
 from app.data.sources.cn.stock_name_utils import infer_exchange as _infer_exchange  # noqa: E402 (intentional late import)
+
+
+_VOLUME_UNIT_FACTORS: Dict[str, float] = {"股": 1.0, "手": 100.0}
+_AMOUNT_UNIT_FACTORS: Dict[str, float] = {"元": 1.0, "千元": 1e3, "万元": 1e4}
 
 
 # AKShare 市值字段单位映射表（按接口名声明，是 AKShare 接口的稳定契约）。
@@ -54,6 +64,176 @@ def _convert_mv(value: Optional[float], unit: str) -> Optional[float]:
     return value  # "元" 或未知单位 → 原值
 
 
+def _is_missing(value: Any) -> bool:
+    """判断字段值是否缺失：None / NaN / NaT / 空白字符串（0 与 0.0 不算缺失）。"""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        text = value.strip()
+        return text == "" or text.lower() in ("nan", "none", "nat", "null")
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _first_not_none(row: Any, *keys: str) -> Any:
+    """按候选键顺序返回第一个非缺失值；合法 0 值保留，不受 `or` 假值影响。"""
+    for key in keys:
+        value = row.get(key)
+        if not _is_missing(value):
+            return value
+    return None
+
+
+def _first_field(row: Any, *keys: str) -> Tuple[Optional[str], Any]:
+    """与 `_first_not_none` 相同，同时返回命中的键名（用于按键判断单位口径）。"""
+    for key in keys:
+        value = row.get(key)
+        if not _is_missing(value):
+            return key, value
+    return None, None
+
+
+def _row_has(row: Any, key: str) -> bool:
+    """行是否包含指定列（iterrows 的 Series 才有 index）。"""
+    try:
+        return key in row.index
+    except AttributeError:
+        return False
+
+
+def _to_dataframe(raw: Any) -> pd.DataFrame:
+    """把 Provider 原始数据统一成 DataFrame。
+
+    quotes_batch 返回 `{symbol: {字段: 值}}`，直接 `pd.DataFrame(raw)` 会得到
+    转置后的帧；这里按行展开并以键补齐 symbol。
+    """
+    if isinstance(raw, pd.DataFrame):
+        return raw
+    if raw is None:
+        return pd.DataFrame()
+    if isinstance(raw, dict) and raw and all(isinstance(v, dict) for v in raw.values()):
+        df = pd.DataFrame.from_dict(raw, orient="index")
+        if "symbol" not in df.columns:
+            df.insert(0, "symbol", [str(i) for i in df.index])
+        return df
+    return pd.DataFrame(raw)
+
+
+def _normalize_symbol(value: Any) -> str:
+    """标准化 A 股代码为 6 位数字：兼容 int/float、sh/sz/bj 前后缀与 000001.SZ。"""
+    if _is_missing(value):
+        return ""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    text = str(value).strip()
+    lower = text.lower()
+    for prefix in ("sh.", "sz.", "bj."):
+        if lower.startswith(prefix):
+            text = text[len(prefix):]
+            lower = text.lower()
+            break
+    for suffix in (".sh", ".sz", ".bj", ".ss"):
+        if lower.endswith(suffix):
+            text = text[: -len(suffix)]
+            lower = text.lower()
+            break
+    if lower.startswith(("sh", "sz", "bj")) and text[2:].isdigit():
+        text = text[2:]
+    if text.isdigit():
+        return text.zfill(6) if len(text) <= 6 else text
+    return text
+
+
+def _parse_datetime_text(value: Any) -> Optional[str]:
+    """把时间字段转为字符串；datetime/Timestamp 格式化为 YYYY-MM-DD HH:MM:SS。"""
+    if _is_missing(value):
+        return None
+    if isinstance(value, datetime):
+        return value.strftime("%Y-%m-%d %H:%M:%S")
+    if hasattr(value, "strftime"):
+        try:
+            return value.strftime("%Y-%m-%d %H:%M:%S")
+        except (TypeError, ValueError):
+            pass
+    text = str(value).strip()
+    return text or None
+
+
+def _scale_value(
+    value: Optional[float],
+    unit: Optional[str],
+    factors: Dict[str, float],
+    default_unit: str,
+) -> Optional[float]:
+    """按单位把数值换算到标准单位；None 保持 None。"""
+    if value is None:
+        return None
+    factor = factors.get(unit or default_unit, factors[default_unit])
+    if factor == 1.0:
+        return value
+    return value * factor
+
+
+def _log_dropped(method: str, total: int, missing: Dict[str, int]) -> None:
+    """汇总并记录因唯一键缺失被丢弃的行数。"""
+    dropped = sum(missing.values())
+    if dropped <= 0:
+        return
+    detail = ", ".join(f"{key}={count}" for key, count in missing.items() if count)
+    logger.warning(
+        "AKShare %s 丢弃 %d/%d 行：唯一键缺失（%s）",
+        method, dropped, total, detail,
+    )
+
+
+def _daily_volume_unit(row: Any, field_key: Optional[str]) -> str:
+    """日线成交量单位：东财中文列「成交量」为手，新浪英文列 volume 为股。"""
+    marker = _first_not_none(row, "_volume_unit")
+    if marker in _VOLUME_UNIT_FACTORS:
+        return marker
+    return "手" if field_key == "成交量" else "股"
+
+
+def _intraday_volume_unit(row: Any, field_key: Optional[str]) -> str:
+    """分钟线成交量单位：东财中文列「成交量」为手，新浪英文列 volume 为股。"""
+    marker = _first_not_none(row, "_volume_unit")
+    if marker in _VOLUME_UNIT_FACTORS:
+        return marker
+    return "手" if field_key == "成交量" else "股"
+
+
+def _is_tencent_spot_row(row: Any) -> bool:
+    """腾讯批量快照的特征列（amount 为万元、volume 为手）。"""
+    return _row_has(row, "change_pct") or _row_has(row, "pe")
+
+
+def _market_volume_unit(row: Any, field_key: Optional[str]) -> str:
+    """快照成交量单位：优先读 API 层标注，其次按接口列特征推断。"""
+    marker = _first_not_none(row, "_volume_unit")
+    if marker in _VOLUME_UNIT_FACTORS:
+        return marker
+    if field_key == "成交量":
+        # 新浪全市场快照带「买入/卖出/时间戳」列（成交量为股）；东财快照为手
+        if _row_has(row, "时间戳") or _row_has(row, "买入"):
+            return "股"
+        return "手"
+    return "手" if _is_tencent_spot_row(row) else "股"
+
+
+def _market_amount_unit(row: Any, field_key: Optional[str]) -> str:
+    """快照成交额单位：优先读 API 层标注，其次按接口列特征推断。"""
+    marker = _first_not_none(row, "_amount_unit")
+    if marker in _AMOUNT_UNIT_FACTORS:
+        return marker
+    if field_key == "成交额":
+        return "元"
+    return "万元" if _is_tencent_spot_row(row) else "元"
+
+
 class AKShareCNAdapter(BaseAdapter):
     """AKShare A 股数据标准化适配器。"""
 
@@ -61,53 +241,75 @@ class AKShareCNAdapter(BaseAdapter):
         super().__init__(provider=provider, market="CN", source_name="akshare")
 
     def adapt_basic_info(self, raw: Any) -> List[StockBasicInfoSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("symbol", "") or get("code", "")).zfill(6)
+            symbol = _normalize_symbol(_first_not_none(row, "symbol", "code", "代码"))
+            if not symbol:
+                missing["symbol"] += 1
+                continue
             exchange = _infer_exchange(symbol)
+            name = _first_not_none(row, "name", "名称")
             results.append(StockBasicInfoSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
-                name=get("name", ""),
+                name="" if name is None else str(name),
                 full_symbol=f"{symbol}.{exchange}" if exchange else symbol,
                 exchange=exchange,
-                industry=get("industry"),
-                list_date=_parse_date(get("list_date")),
+                industry=_first_not_none(row, "industry", "行业"),
+                list_date=_parse_date(_first_not_none(row, "list_date", "上市时间")),
                 currency="CNY",
             ))
+        _log_dropped("basic_info", len(df), missing)
         return results
 
     def adapt_daily_quotes(self, raw: Any) -> List[DailyQuotesSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            raw_symbol = str(get("symbol", "") or get("code", "")).strip()
-            if not raw_symbol:
-                # 东财/新浪行情接口的 df 不含代码列；缺失时不得静默写成
-                # "".zfill(6)="000000" 入库（会污染主键、导致回读为空）
-                logger.warning("AKShare daily_quotes 行缺少 symbol/code 列，跳过该行")
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "code", "股票代码", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
                 continue
-            symbol = raw_symbol.zfill(6)
-            trade_date = _parse_date(get("trade_date") or get("日期") or get("date"))
+            trade_date = _parse_date(
+                _first_not_none(row, "trade_date", "日期", "date")
+            )
             if not trade_date:
+                missing["trade_date"] += 1
                 continue
 
-            close = _safe_float(get("close") or get("收盘"))
-            pre_close = _safe_float(get("pre_close"))
-            change = _safe_float(get("change"))
-            pct_chg = _safe_float(get("pct_chg") or get("change_percent") or get("涨跌幅"))
+            close = _safe_float(_first_not_none(row, "close", "收盘"))
+            pre_close = _safe_float(_first_not_none(row, "pre_close", "昨收"))
+            change = _safe_float(_first_not_none(row, "change", "涨跌额"))
+            pct_chg = _safe_float(
+                _first_not_none(row, "pct_chg", "change_percent", "涨跌幅")
+            )
             if change is None and close is not None and pre_close is not None:
                 change = round(close - pre_close, 4)
             if pct_chg is None and close is not None and pre_close is not None and pre_close != 0:
                 pct_chg = round((close - pre_close) / pre_close * 100, 4)
+
+            vol_key, vol_raw = _first_field(row, "volume", "vol", "成交量")
+            volume = _scale_value(
+                _safe_float(vol_raw),
+                _daily_volume_unit(row, vol_key),
+                _VOLUME_UNIT_FACTORS,
+                "股",
+            )
+            _, amt_raw = _first_field(row, "amount", "成交额", "turnover")
+            amount_unit = _first_not_none(row, "_amount_unit") or "元"
+            amount = _scale_value(
+                _safe_float(amt_raw), amount_unit, _AMOUNT_UNIT_FACTORS, "元"
+            )
 
             results.append(DailyQuotesSchema(
                 symbol=symbol,
@@ -115,21 +317,24 @@ class AKShareCNAdapter(BaseAdapter):
                 data_source="akshare",
                 trade_date=trade_date,
                 period="daily",
-                open=_safe_float(get("open") or get("开盘")),
-                high=_safe_float(get("high") or get("最高")),
-                low=_safe_float(get("low") or get("最低")),
+                open=_safe_float(_first_not_none(row, "open", "开盘")),
+                high=_safe_float(_first_not_none(row, "high", "最高")),
+                low=_safe_float(_first_not_none(row, "low", "最低")),
                 close=close,
                 pre_close=pre_close,
                 change=change,
                 pct_chg=pct_chg,
-                volume=_safe_float(get("volume") or get("vol") or get("成交量")),
-                amount=_safe_float(get("amount") or get("turnover") or get("成交额")),
-                turnover_rate=_safe_float(get("turnover_rate") or get("换手率")),
+                volume=volume,
+                amount=amount,
+                turnover_rate=_safe_float(
+                    _first_not_none(row, "turnover_rate", "换手率")
+                ),
             ))
+        _log_dropped("daily_quotes", len(df), missing)
         return results
 
     def adapt_daily_indicators(self, raw: Any) -> List[DailyIndicatorsSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         # AKShare daily_indicators 的数据来自百度股市通（stock_zh_valuation_baidu），
@@ -139,21 +344,27 @@ class AKShareCNAdapter(BaseAdapter):
             "stock_zh_valuation_baidu", "元"
         )
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("symbol", "") or get("code", "") or get("代码", "")).zfill(6)
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "code", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
             trade_date = _parse_date(
-                get("trade_date") or get("日期") or get("date")
+                _first_not_none(row, "trade_date", "日期", "date")
             )
             if not trade_date:
+                missing["trade_date"] += 1
                 continue
 
             total_mv = _convert_mv(
-                _safe_float(get("total_mv") or get("总市值")),
+                _safe_float(_first_not_none(row, "total_mv", "总市值")),
                 mv_unit,
             )
             circ_mv = _convert_mv(
-                _safe_float(get("circ_mv") or get("流通市值")),
+                _safe_float(_first_not_none(row, "circ_mv", "流通市值")),
                 mv_unit,
             )
 
@@ -163,40 +374,56 @@ class AKShareCNAdapter(BaseAdapter):
                 data_source="akshare",
                 trade_date=trade_date,
                 pe_ttm=_safe_float(
-                    get("pe_ttm") or get("市盈率-动态") or get("pe")
+                    _first_not_none(row, "pe_ttm", "市盈率-动态", "pe")
                 ),
-                pb=_safe_float(get("pb") or get("市净率")),
-                ps_ttm=_safe_float(get("ps_ttm")),
-                turnover_rate=_safe_float(get("turnover_rate") or get("换手率")),
+                pb=_safe_float(_first_not_none(row, "pb", "市净率")),
+                ps_ttm=_safe_float(_first_not_none(row, "ps_ttm")),
+                turnover_rate=_safe_float(
+                    _first_not_none(row, "turnover_rate", "换手率")
+                ),
                 total_mv=total_mv,
                 circ_mv=circ_mv,
-                volume_ratio=_safe_float(get("volume_ratio") or get("量比")),
+                volume_ratio=_safe_float(
+                    _first_not_none(row, "volume_ratio", "量比")
+                ),
             ))
+        _log_dropped("daily_indicators", len(df), missing)
         return results
 
     def adapt_adj_factors(self, raw: Any) -> List[AdjFactorsSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "code", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
             trade_date = _parse_date(
-                get("trade_date") or get("date") or get("日期")
+                _first_not_none(row, "trade_date", "date", "日期")
             )
             if not trade_date:
+                missing["trade_date"] += 1
                 continue
 
-            qfq_factor = _safe_float(get("qfq_factor") or get("fore_adj_factor"))
-            hfq_factor = _safe_float(get("hfq_factor") or get("back_adj_factor"))
-            adj_factor = _safe_float(get("adj_factor"))
+            qfq_factor = _safe_float(
+                _first_not_none(row, "qfq_factor", "fore_adj_factor")
+            )
+            hfq_factor = _safe_float(
+                _first_not_none(row, "hfq_factor", "back_adj_factor")
+            )
+            adj_factor = _safe_float(_first_not_none(row, "adj_factor"))
             # adj_factor 语义 = 累计复权因子（后复权基准），缺失时只能从
             # hfq_factor 补，不得用 qfq_factor（前复权基准，历史值随除权漂移）
             if adj_factor is None and hfq_factor is not None:
                 adj_factor = hfq_factor
 
             results.append(AdjFactorsSchema(
-                symbol=str(get("symbol", "") or get("code", "")).zfill(6),
+                symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 trade_date=trade_date,
@@ -204,52 +431,91 @@ class AKShareCNAdapter(BaseAdapter):
                 fore_adj_factor=qfq_factor,
                 back_adj_factor=hfq_factor,
             ))
+        _log_dropped("adj_factors", len(df), missing)
         return results
 
     def adapt_financial_data(self, raw: Any) -> List[FinancialDataSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("symbol", "") or get("code", "")).zfill(6)
-            report_period = _parse_date(
-                get("report_period") or get("report_date") or get("end_date")
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "code", "股票代码", "代码")
             )
+            report_period = _parse_date(
+                _first_not_none(
+                    row, "report_period", "report_date", "end_date", "报告期"
+                )
+            )
+            stmt_type = _first_not_none(row, "statement_type")
             results.append(FinancialDataSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 report_period=report_period,
-                statement_type=get("statement_type") or "indicator",
-                revenue=_safe_float(get("revenue") or get("营业收入")),
-                net_profit=_safe_float(get("net_profit") or get("净利润")),
-                total_assets=_safe_float(get("total_assets")),
-                total_equity=_safe_float(get("total_equity") or get("所有者权益合计")),
-                roe=_safe_float(get("roe")),
-                gross_margin=_safe_float(get("gross_margin") or get("grossprofit_margin")),
-                net_margin=_safe_float(get("net_margin") or get("netprofit_margin")),
-                debt_ratio=_safe_float(get("debt_ratio")),
-                eps=_safe_float(get("eps") or get("basic_eps")),
-                bps=_safe_float(get("bps")),
-                operating_cashflow=_safe_float(get("operating_cashflow")),
+                statement_type="indicator" if stmt_type is None else str(stmt_type),
+                announce_date=_parse_date(
+                    _first_not_none(
+                        row,
+                        "announce_date",
+                        "ann_date",
+                        "最新公告日期",
+                        "公告日期",
+                        "notice_date",
+                        "announcement_date",
+                    )
+                ),
+                revenue=_safe_float(
+                    _first_not_none(
+                        row, "revenue", "营业总收入-营业总收入", "营业收入", "营业总收入"
+                    )
+                ),
+                net_profit=_safe_float(
+                    _first_not_none(row, "net_profit", "净利润-净利润", "净利润")
+                ),
+                total_assets=_safe_float(
+                    _first_not_none(row, "total_assets", "资产-总资产", "总资产")
+                ),
+                total_equity=_safe_float(
+                    _first_not_none(
+                        row, "total_equity", "所有者权益合计", "股东权益合计"
+                    )
+                ),
+                roe=_safe_float(_first_not_none(row, "roe", "净资产收益率")),
+                gross_margin=_safe_float(
+                    _first_not_none(
+                        row, "gross_margin", "grossprofit_margin", "销售毛利率", "毛利率"
+                    )
+                ),
+                net_margin=_safe_float(
+                    _first_not_none(row, "net_margin", "netprofit_margin", "净利率")
+                ),
+                debt_ratio=_safe_float(
+                    _first_not_none(row, "debt_ratio", "资产负债率")
+                ),
+                eps=_safe_float(
+                    _first_not_none(row, "eps", "basic_eps", "每股收益")
+                ),
+                bps=_safe_float(_first_not_none(row, "bps", "每股净资产")),
+                operating_cashflow=_safe_float(
+                    _first_not_none(
+                        row, "operating_cashflow", "经营活动产生的现金流量净额"
+                    )
+                ),
             ))
         return results
 
     def adapt_news(self, raw: Any) -> List[StockNewsSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
 
         def _clean_symbol(value) -> str:
             """新闻 symbol 清洗：NaN/None/"nan" → ""（news 域契约）。"""
-            if value is None:
+            if _is_missing(value):
                 return ""
-            if isinstance(value, float) and value != value:
-                return ""
-            text = str(value).strip()
-            return "" if text.lower() == "nan" else text
+            return str(value).strip()
 
         def _clean_time(value):
             """datetime → YYYY-MM-DD HH:MM:SS 字符串（避免 Mongo 存成 Date 差 8 小时）。"""
@@ -259,178 +525,335 @@ class AKShareCNAdapter(BaseAdapter):
 
         results = []
         for _, row in df.iterrows():
-            get = row.get
-            title = get("title", "") or get("标题", "")
-            publish_time = _clean_time(
-                get("datetime", "") or get("publish_time", "") or get("发布时间", "")
-            )
-            symbol = _clean_symbol(get("symbol", ""))
+            title = _first_not_none(row, "title", "标题")
+            title = "" if title is None else str(title)
+            raw_time = _first_not_none(row, "datetime", "publish_time", "发布时间")
+            publish_time = _clean_time("" if raw_time is None else raw_time)
+            symbol = _clean_symbol(_first_not_none(row, "symbol", "代码"))
             content_hash = StockNewsSchema.compute_hash(title, str(publish_time), symbol) if title else None
+            source = _first_not_none(row, "source", "来源")
             results.append(StockNewsSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 title=title,
-                content=get("content") or get("内容"),
+                content=_first_not_none(row, "content", "内容"),
                 content_hash=content_hash,
-                source=get("source") or get("来源", ""),
+                source="" if source is None else str(source),
                 publish_time=publish_time,
-                url=get("url") or get("链接"),
-                type=get("type") or get("category"),
-                summary=get("summary"),
+                url=_first_not_none(row, "url", "链接"),
+                type=_first_not_none(row, "type", "category"),
+                summary=_first_not_none(row, "summary"),
             ))
         return results
 
     def adapt_market_quotes(self, raw: Any) -> List[MarketQuotesSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("symbol", "") or get("code", "") or get("股票代码", "")).zfill(6)
-            close = _safe_float(get("price") or get("最新价") or get("close"))
-            pre_close = _safe_float(get("昨收") or get("pre_close"))
-            pct_chg = _safe_float(get("涨跌幅") or get("pct_chg") or get("change_percent"))
-            volume = _safe_float(get("volume") or get("成交量"))
-            amount = _safe_float(get("amount") or get("成交额") or get("turnover"))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "code", "股票代码", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            close = _safe_float(
+                _first_not_none(row, "price", "最新价", "close")
+            )
+            pre_close = _safe_float(_first_not_none(row, "pre_close", "昨收"))
+            pct_chg = _safe_float(
+                _first_not_none(
+                    row, "pct_chg", "change_percent", "涨跌幅", "change_pct"
+                )
+            )
+            vol_key, vol_raw = _first_field(row, "volume", "vol", "成交量")
+            volume = _scale_value(
+                _safe_float(vol_raw),
+                _market_volume_unit(row, vol_key),
+                _VOLUME_UNIT_FACTORS,
+                "股",
+            )
+            amt_key, amt_raw = _first_field(row, "amount", "成交额", "turnover")
+            amount = _scale_value(
+                _safe_float(amt_raw),
+                _market_amount_unit(row, amt_key),
+                _AMOUNT_UNIT_FACTORS,
+                "元",
+            )
             results.append(MarketQuotesSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
-                open=_safe_float(get("开盘") or get("open")),
-                high=_safe_float(get("最高") or get("high")),
-                low=_safe_float(get("最低") or get("low")),
+                open=_safe_float(_first_not_none(row, "open", "开盘", "今开")),
+                high=_safe_float(_first_not_none(row, "high", "最高")),
+                low=_safe_float(_first_not_none(row, "low", "最低")),
                 close=close,
                 pre_close=pre_close,
                 pct_chg=pct_chg,
                 volume=volume,
                 amount=amount,
-                turnover_rate=_safe_float(get("换手率") or get("turnover_rate")),
+                turnover_rate=_safe_float(
+                    _first_not_none(row, "turnover_rate", "换手率")
+                ),
                 last_price=close,
                 last_volume=volume,
             ))
+        _log_dropped("market_quotes", len(df), missing)
         return results
 
     def adapt_intraday_quotes(self, raw: Any) -> List[IntradayQuotesSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "datetime": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("股票代码", "") or get("code", "")).zfill(6)
-            dt = str(get("时间", "") or get("datetime", "") or get("day", ""))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "symbol", "股票代码", "代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            dt = _parse_datetime_text(
+                _first_not_none(row, "时间", "datetime", "day")
+            )
+            if not dt:
+                missing["datetime"] += 1
+                continue
+            freq = _first_not_none(row, "freq")
+            vol_key, vol_raw = _first_field(row, "成交量", "volume")
+            volume = _scale_value(
+                _safe_float(vol_raw),
+                _intraday_volume_unit(row, vol_key),
+                _VOLUME_UNIT_FACTORS,
+                "股",
+            )
+            _, amt_raw = _first_field(row, "成交额", "amount")
+            amount_unit = _first_not_none(row, "_amount_unit") or "元"
+            amount = _scale_value(
+                _safe_float(amt_raw), amount_unit, _AMOUNT_UNIT_FACTORS, "元"
+            )
             results.append(IntradayQuotesSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 datetime=dt,
-                freq=str(get("freq", "30min")),
-                open=_safe_float(get("开盘", "") or get("open")),
-                close=_safe_float(get("收盘", "") or get("close")),
-                high=_safe_float(get("最高", "") or get("high")),
-                low=_safe_float(get("最低", "") or get("low")),
-                volume=_safe_float(get("成交量", "") or get("volume")),
-                amount=_safe_float(get("成交额", "") or get("amount")),
-                pct_chg=_safe_float(get("涨跌幅", "") or get("change")),
+                freq="30min" if freq is None else str(freq),
+                open=_safe_float(_first_not_none(row, "开盘", "open")),
+                close=_safe_float(_first_not_none(row, "收盘", "close")),
+                high=_safe_float(_first_not_none(row, "最高", "high")),
+                low=_safe_float(_first_not_none(row, "最低", "low")),
+                volume=volume,
+                amount=amount,
+                pct_chg=_safe_float(
+                    _first_not_none(row, "涨跌幅", "change", "pct_chg")
+                ),
             ))
+        _log_dropped("intraday_quotes", len(df), missing)
         return results
 
     def adapt_money_flow(self, raw: Any) -> List[MoneyFlowSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("股票代码", "") or get("代码", "") or get("symbol", "")).zfill(6)
-            td = _parse_date(get("日期", "") or get("trade_date", ""))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "股票代码", "代码", "symbol")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            td = _parse_date(
+                _first_not_none(row, "日期", "trade_date", "date")
+            )
+            if not td:
+                missing["trade_date"] += 1
+                continue
             results.append(MoneyFlowSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 trade_date=td,
-                main_net_inflow=_safe_float(get("主力净流入-净额", "") or get("main_net_inflow")),
-                main_net_inflow_pct=_safe_float(get("主力净流入-净占比", "") or get("main_net_pct")),
-                huge_net_inflow=_safe_float(get("超大单净流入-净额", "") or get("huge_net_inflow")),
-                large_net_inflow=_safe_float(get("大单净流入-净额", "") or get("large_net_inflow")),
-                medium_net_inflow=_safe_float(get("中单净流入-净额", "") or get("medium_net_inflow")),
-                small_net_inflow=_safe_float(get("小单净流入-净额", "") or get("small_net_inflow")),
+                main_net_inflow=_safe_float(
+                    _first_not_none(
+                        row, "主力净流入-净额", "今日主力净流入-净额", "main_net_inflow"
+                    )
+                ),
+                main_net_inflow_pct=_safe_float(
+                    _first_not_none(
+                        row, "主力净流入-净占比", "今日主力净流入-净占比", "main_net_pct"
+                    )
+                ),
+                huge_net_inflow=_safe_float(
+                    _first_not_none(
+                        row, "超大单净流入-净额", "今日超大单净流入-净额", "huge_net_inflow"
+                    )
+                ),
+                large_net_inflow=_safe_float(
+                    _first_not_none(
+                        row, "大单净流入-净额", "今日大单净流入-净额", "large_net_inflow"
+                    )
+                ),
+                medium_net_inflow=_safe_float(
+                    _first_not_none(
+                        row, "中单净流入-净额", "今日中单净流入-净额", "medium_net_inflow"
+                    )
+                ),
+                small_net_inflow=_safe_float(
+                    _first_not_none(
+                        row, "小单净流入-净额", "今日小单净流入-净额", "small_net_inflow"
+                    )
+                ),
             ))
+        _log_dropped("money_flow", len(df), missing)
         return results
 
     def adapt_margin_trading(self, raw: Any) -> List[MarginTradingSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("证券代码", "") or get("股票代码", "") or get("symbol", "")).zfill(6)
-            td = _parse_date(get("日期", "") or get("trade_date", ""))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "证券代码", "标的证券代码", "股票代码", "symbol")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            td = _parse_date(
+                _first_not_none(row, "日期", "信用交易日期", "trade_date", "date")
+            )
+            if not td:
+                missing["trade_date"] += 1
+                continue
             results.append(MarginTradingSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 trade_date=td,
-                margin_balance=_safe_float(get("融资余额", "") or get("rzye")),
-                short_balance=_safe_float(get("融券余额", "") or get("rqye")),
-                margin_buy_amount=_safe_float(get("融资买入额", "") or get("rz_buy")),
-                short_sell_volume=_safe_float(get("融券卖出量", "") or get("rq_sell")),
-                total_balance=_safe_float(get("融资融券余额", "") or get("rzrqye")),
+                margin_balance=_safe_float(
+                    _first_not_none(row, "融资余额", "margin_balance", "rzye")
+                ),
+                short_balance=_safe_float(
+                    _first_not_none(row, "融券余额", "short_balance", "rqye")
+                ),
+                margin_buy_amount=_safe_float(
+                    _first_not_none(row, "融资买入额", "margin_buy_amount", "rz_buy")
+                ),
+                short_sell_volume=_safe_float(
+                    _first_not_none(row, "融券卖出量", "short_sell_volume", "rq_sell")
+                ),
+                total_balance=_safe_float(
+                    _first_not_none(row, "融资融券余额", "total_balance", "rzrqye")
+                ),
+                short_volume=_safe_float(
+                    _first_not_none(row, "融券余量", "short_volume", "rqyl")
+                ),
             ))
+        _log_dropped("margin_trading", len(df), missing)
         return results
 
     def adapt_dragon_tiger(self, raw: Any) -> List[DragonTigerSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("代码", "") or get("股票代码", "") or get("symbol", "")).zfill(6)
-            td = _parse_date(get("日期", "") or get("trade_date", ""))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "代码", "股票代码", "symbol")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            td = _parse_date(
+                _first_not_none(row, "日期", "上榜日", "trade_date", "date")
+            )
+            if not td:
+                missing["trade_date"] += 1
+                continue
+            name = _first_not_none(row, "名称", "name")
+            reason = _first_not_none(row, "解读", "reason", "上榜原因")
             results.append(DragonTigerSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 trade_date=td,
-                name=str(get("名称", "") or get("name", "")),
-                close=_safe_float(get("收盘价", "") or get("close")),
-                pct_chg=_safe_float(get("涨跌幅", "") or get("change_pct")),
-                reason=str(get("解读", "") or get("reason", "")),
-                buy_amount=_safe_float(get("买入额", "") or get("buy")),
-                sell_amount=_safe_float(get("卖出额", "") or get("sell")),
-                net_amount=_safe_float(get("净额", "") or get("net")),
+                name="" if name is None else str(name),
+                close=_safe_float(_first_not_none(row, "收盘价", "close")),
+                pct_chg=_safe_float(
+                    _first_not_none(row, "涨跌幅", "change_pct", "pct_chg")
+                ),
+                reason="" if reason is None else str(reason),
+                buy_amount=_safe_float(
+                    _first_not_none(row, "买入额", "龙虎榜买入额", "buy")
+                ),
+                sell_amount=_safe_float(
+                    _first_not_none(row, "卖出额", "龙虎榜卖出额", "sell")
+                ),
+                net_amount=_safe_float(
+                    _first_not_none(row, "净额", "龙虎榜净买额", "net")
+                ),
             ))
+        _log_dropped("dragon_tiger", len(df), missing)
         return results
 
     def adapt_block_trade(self, raw: Any) -> List[BlockTradeSchema]:
-        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        df = _to_dataframe(raw)
         if df.empty:
             return []
         results = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
         for _, row in df.iterrows():
-            get = row.get
-            symbol = str(get("证券代码", "") or get("代码", "") or get("symbol", "")).zfill(6)
-            td = _parse_date(get("成交日期", "") or get("trade_date", ""))
-            # AKShare stock_dzjy_mrmx 接口（东方财富大宗交易每日明细）返回的
-            # 成交量单位为"万股"，成交额单位为"万元"；
-            # schema 约定 volume 单位为"股"、amount 单位为"元"，
-            # 需 ×10000 统一。
-            _vol = _safe_float(get("成交量", "") or get("volume"))
-            _amount = _safe_float(get("成交额", "") or get("amount"))
+            symbol = _normalize_symbol(
+                _first_not_none(row, "证券代码", "代码", "symbol")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            td = _parse_date(
+                _first_not_none(row, "成交日期", "交易日期", "trade_date", "date")
+            )
+            if not td:
+                missing["trade_date"] += 1
+                continue
+            name = _first_not_none(row, "证券名称", "证券简称", "名称", "name")
+            # AKShare stock_dzjy_mrmx（东方财富大宗交易每日明细）实测成交量
+            # 单位为"股"、成交额单位为"元"（2026-12-17：208100 股 × 12.1 元
+            # ≈ 2,518,000 元），与标准 schema 一致，不做换算。
+            _, vol_raw = _first_field(row, "成交量", "volume")
+            volume = _scale_value(
+                _safe_float(vol_raw),
+                _first_not_none(row, "_volume_unit") or "股",
+                _VOLUME_UNIT_FACTORS,
+                "股",
+            )
+            _, amt_raw = _first_field(row, "成交额", "amount")
+            amount = _scale_value(
+                _safe_float(amt_raw),
+                _first_not_none(row, "_amount_unit") or "元",
+                _AMOUNT_UNIT_FACTORS,
+                "元",
+            )
+            buyer = _first_not_none(row, "买方营业部", "buyer")
+            seller = _first_not_none(row, "卖方营业部", "seller")
             results.append(BlockTradeSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
                 trade_date=td,
-                name=str(get("证券名称", "") or get("名称", "") or get("name", "")),
-                price=_safe_float(get("成交价", "") or get("price")),
-                volume=_vol * 10000 if _vol is not None else None,
-                amount=_amount * 10000 if _amount is not None else None,
-                buyer=str(get("买方营业部", "") or get("buyer", "")),
-                seller=str(get("卖方营业部", "") or get("seller", "")),
+                name="" if name is None else str(name),
+                price=_safe_float(_first_not_none(row, "成交价", "price")),
+                volume=volume,
+                amount=amount,
+                buyer="" if buyer is None else str(buyer),
+                seller="" if seller is None else str(seller),
             ))
+        _log_dropped("block_trade", len(df), missing)
         return results

@@ -116,6 +116,18 @@ def _build_financial_row(code: str, tables: Dict[str, pd.DataFrame]) -> Dict[str
         _extract_report_period(a) or _extract_report_period(b) or _extract_report_period(i)
     )
 
+    announce_raw = None
+    for source_row in (a, b, i, c):
+        for key in ("最新公告日期", "公告日期", "NOTICE_DATE", "ann_date", "announce_date"):
+            candidate = source_row.get(key)
+            if candidate is None or str(candidate).strip() in ("", "nan", "None", "NaT"):
+                continue
+            announce_raw = candidate
+            break
+        if announce_raw is not None:
+            break
+    announce_date = _normalize_report_period(announce_raw) if announce_raw is not None else None
+
     # 收入 / 利润 — 优先从 abstract（摘要）提取，再从 income（利润表）提取
     revenue = _safe_float(
         a.get("营业收入") or a.get("revenue")
@@ -150,6 +162,7 @@ def _build_financial_row(code: str, tables: Dict[str, pd.DataFrame]) -> Dict[str
         "symbol": code,
         "report_period": report_period,
         "report_date": report_period,
+        "announce_date": announce_date,
         # 多表合并的一行快照记录，与 tushare 批量口径一致；
         # validator 必填 statement_type，缺省整批会被拒收
         "statement_type": "indicator",

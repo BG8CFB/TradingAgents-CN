@@ -49,6 +49,10 @@ async def fetch_margin_trading(
                 elif code.startswith("0") or code.startswith("3"):
                     df = ak.stock_margin_detail_szse(date=date)
                     if df is not None and not df.empty:
+                        # 深市明细无日期列，注入查询日期供 adapter 取唯一键
+                        df = df.copy()
+                        if not any(c in df.columns for c in ("日期", "信用交易日期", "trade_date")):
+                            df["日期"] = f"{date[:4]}-{date[4:6]}-{date[6:]}"
                         return df
                 else:
                     return None

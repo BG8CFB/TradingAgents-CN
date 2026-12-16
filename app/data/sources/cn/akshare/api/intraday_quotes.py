@@ -78,5 +78,9 @@ async def fetch_intraday_quotes(
         logger.warning(f"AKShare 分钟线返回空: code={code}")
         raise EmptyResultError("akshare", _DOMAIN, f"code={code} 无分钟线数据")
 
+    # 东财/新浪分钟线 df 不含代码列，与 daily_quotes 一致在 API 层注入 symbol
+    df = df.copy()
+    df["symbol"] = str(code).zfill(6)
+
     logger.debug(f"AKShare 分钟线: {code} freq={period} {len(df)} 条")
     return df

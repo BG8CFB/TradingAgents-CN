@@ -95,10 +95,22 @@ class TestAKShareCNAdapter:
         assert r.data_source == "akshare"
         assert r.exchange == "SZSE"
 
-    def test_adapt_daily_quotes_no_conversion(self):
-        """AKShare 数据已是标准单位，无需转换。"""
+    def test_adapt_daily_quotes_eastmoney_lot_to_shares(self):
+        """东财日线：成交量单位手→股(×100)，成交额已是元不换算。"""
         df = pd.DataFrame([{
-            "code": "000001", "trade_date": "2024-01-15",
+            "symbol": "000001", "日期": "2024-01-15",
+            "开盘": 10.0, "收盘": 10.5, "最高": 11.0, "最低": 9.5,
+            "成交量": 100000, "成交额": 1050000,
+        }])
+        results = self.adapter.adapt_daily_quotes(df)
+        assert len(results) == 1
+        assert results[0].volume == 100000 * 100
+        assert results[0].amount == 1050000
+
+    def test_adapt_daily_quotes_sina_volume_already_shares(self):
+        """新浪回退日线：volume 已是股、amount 已是元，不换算。"""
+        df = pd.DataFrame([{
+            "symbol": "000001", "date": "2024-01-15",
             "open": 10.0, "close": 10.5, "high": 11.0, "low": 9.5,
             "volume": 100000, "amount": 1050000,
         }])
@@ -121,6 +133,8 @@ class TestAKShareCNAdapter:
         results = self.adapter.adapt_daily_quotes(df)
         assert len(results) == 1
         assert results[0].symbol == "600519"
+        assert results[0].volume == 30000 * 100
+        assert results[0].amount == 51000000
 
     def test_adapt_daily_quotes_missing_symbol_skipped(self):
         """df 既无 symbol 也无 code 列时，不得静默产出 symbol='000000' 的脏记录。"""
