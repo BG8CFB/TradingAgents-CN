@@ -774,3 +774,34 @@ async def test_workflow_runs_empty_and_unknown(authed_client, workflow_env):
 
     resp = await authed_client.get("/api/workflows/no-such-flow/runs")
     assert resp.status_code == 404
+
+
+# ── service 节点工作流运行 ─────────────────────────────────────────────
+
+
+async def test_run_service_workflow_endpoint(workflow_env, authed_client):
+    """POST /api/workflows/{slug}/run 执行纯 service 流程并返回报告/结构化结果。"""
+    resp = await authed_client.post(
+        "/api/workflows/flow-screening/run",
+        json={
+            "service_params": {
+                "conditions": {
+                    "logic": "AND",
+                    "children": [{"field": "pe_ttm", "operator": "<=", "value": 20}],
+                },
+                "limit": 3,
+            }
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["success"] is True
+    data = body["data"]
+    assert data["workflow_slug"] == "flow-screening"
+    assert "筛选完成" in data["reports"]["screening_result"]
+    assert "total" in data["service_results"]["screening-run"]
+
+
+async def test_run_service_workflow_rejects_llm_flow(workflow_env, authed_client):
+    resp = await authed_client.post("/api/workflows/default-4stage/run", json={"service_params": {}})
+    assert resp.status_code == 422

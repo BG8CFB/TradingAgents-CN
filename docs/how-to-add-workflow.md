@@ -37,7 +37,7 @@
 | 字段 | 必填 | 说明 |
 |---|---|---|
 | `slug` | 是 | 节点唯一标识；引用 `agent_specs` 条目时须与条目 slug 一致 |
-| `type` | 是 | 节点类型：内置 `analyst/debater/judge/trader/summarizer/terminal` 或注册表自定义类型 |
+| `type` | 是 | 节点类型：内置 `analyst/debater/judge/trader/summarizer/terminal/service` 或注册表自定义类型（`service` 见 §5 示例三） |
 | `execution` | 否 | `tool_loop` / `single_turn`；缺省取节点类型注册项默认执行语义 |
 | `memory` | 否 | `bull/bear/invest_judge/trader/risk_manager` 之一（记忆槽） |
 | `node_name` | 是 | 旧英文执行节点名（进度 / 计时 / 事件显示锚点） |
@@ -258,6 +258,36 @@ store.save_workflow_spec(spec_dict)          # 或 POST /api/workflows
 
 - 无 `terminal` 字段：校验通过，执行后状态带 `terminal_mode: "none"`。
 - `summary` 输入槽名 `notes`/`context` 非固定 4 键：报告进入 `<other_reports>`，标量进入 `<extra_inputs>`。
+
+### 示例三：确定性服务流程（`service` 节点，不调用 LLM）
+
+`service` 是内置注册的节点类型（`app/engine/orchestrator/workflow/service_nodes.py`），
+处理函数按节点 `slug` 注册（`register_service_handler(slug, async_handler)`），
+handler 接收 `{params, ticker, trade_date, state, service_results}`，返回
+`{"report": str, "data": Any}`；执行更新写 `reports[report_keys]` 与
+`service_results[slug]`（可供下游节点经 `payload["service_results"]` 读取）。
+`service_params` 从执行参数 `PipelineDeps.config["service_params"]` 传入。
+
+内置种子（`config/seeds/workflows.json`，`spec.builtin=false`，DB 由 seeder 作为预置管理）：
+
+| slug | 节点序列 | 处理函数 | 用途 |
+|---|---|---|---|
+| `flow-screening` | `screening-run` | `screening_run_handler` | 策略模板 / 条件 DSL 筛选（`service_params` 传 `strategy_id` 或 `conditions`） |
+| `flow-verification` | `verification-score` → `verification-review` | `verification_score_handler` / `verification_review_handler` | 验证任务评分与人工审核（`task_id` 等） |
+| `flow-review-learning` | `review-create` → `review-promote` | `review_create_handler` / `review_promote_handler` | 复盘记录生成 → 晋升知识条目（下游自动取上游 `record_id`） |
+
+运行方式：
+
+```bash
+curl -X POST http://localhost:8000/api/workflows/flow-screening/run \
+  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
+  -d '{"service_params": {"conditions": {"logic":"AND","children":[{"field":"pe_ttm","operator":"<=","value":20}]}, "limit": 20}}'
+```
+
+或代码内 `app.services.workflow_runner_service.run_service_workflow(slug, service_params)`。
+自定义处理函数只需 `register_service_handler("my-node", handler)` 并在规格中写
+`"type": "service", "slug": "my-node"`，无需改核心编排代码；无法解析的 handler 名会在
+执行时抛 `RuntimeError`。验收见 `tests/engine/workflow/test_service_workflow_nodes.py`。
 
 ## 6. 测试与验证命令
 

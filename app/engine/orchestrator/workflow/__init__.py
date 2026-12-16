@@ -6,4 +6,7 @@
 - store:     agent_specs / workflow_specs 两集合的 DB 存取（tombstone 防复活）
 - validator: 结构与 registry 锚点校验
 - loader:    默认工作流装配（spec 来源 = store）
+- service_nodes: service 节点类型（确定性服务流程接入扩展点）
 """
+
+from . import service_nodes as _service_nodes  # noqa: F401  (导入即注册 service 节点类型)

@@ -240,6 +240,147 @@
           }
         }
       ]
+    },
+    {
+      "version": 1,
+      "slug": "flow-screening",
+      "name": "筛选策略执行",
+      "description": "服务节点工作流：策略模板/条件 DSL 筛选并持久化运行记录",
+      "enabled": true,
+      "builtin": false,
+      "nodes": [
+        {
+          "slug": "screening-run",
+          "type": "service",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Screening Run",
+          "event_key": "screening_run",
+          "report_keys": [
+            "screening_result"
+          ],
+          "terminal": false,
+          "builtin": false
+        }
+      ],
+      "stages": [
+        {
+          "id": "screening",
+          "optional": false,
+          "event_phase": "screening",
+          "mode": "single",
+          "node": "screening-run",
+          "inputs": {}
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "slug": "flow-verification",
+      "name": "预测验证评分与审核",
+      "description": "服务节点工作流：验证任务结果对照评分 → 人工审核（分析阶段使用工作流 as_of 任务）",
+      "enabled": true,
+      "builtin": false,
+      "nodes": [
+        {
+          "slug": "verification-score",
+          "type": "service",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Verification Score",
+          "event_key": "verification_score",
+          "report_keys": [
+            "verification_score_result"
+          ],
+          "terminal": false,
+          "builtin": false
+        },
+        {
+          "slug": "verification-review",
+          "type": "service",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Verification Review",
+          "event_key": "verification_review",
+          "report_keys": [
+            "verification_review_result"
+          ],
+          "terminal": false,
+          "builtin": false
+        }
+      ],
+      "stages": [
+        {
+          "id": "verification-score",
+          "optional": false,
+          "event_phase": "verification",
+          "mode": "single",
+          "node": "verification-score",
+          "inputs": {}
+        },
+        {
+          "id": "verification-review",
+          "optional": false,
+          "event_phase": "verification_review",
+          "mode": "single",
+          "node": "verification-review",
+          "inputs": {}
+        }
+      ]
+    },
+    {
+      "version": 1,
+      "slug": "flow-review-learning",
+      "name": "复盘与知识沉淀",
+      "description": "服务节点工作流：从验证生成复盘记录 → 晋升为待审核知识条目",
+      "enabled": true,
+      "builtin": false,
+      "nodes": [
+        {
+          "slug": "review-create",
+          "type": "service",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Review Create",
+          "event_key": "review_create",
+          "report_keys": [
+            "review_create_result"
+          ],
+          "terminal": false,
+          "builtin": false
+        },
+        {
+          "slug": "review-promote",
+          "type": "service",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Review Promote",
+          "event_key": "review_promote",
+          "report_keys": [
+            "review_promote_result"
+          ],
+          "terminal": false,
+          "builtin": false
+        }
+      ],
+      "stages": [
+        {
+          "id": "review-create",
+          "optional": false,
+          "event_phase": "review",
+          "mode": "single",
+          "node": "review-create",
+          "inputs": {}
+        },
+        {
+          "id": "review-promote",
+          "optional": false,
+          "event_phase": "review_promote",
+          "mode": "single",
+          "node": "review-promote",
+          "inputs": {}
+        }
+      ]
     }
   ]
 }

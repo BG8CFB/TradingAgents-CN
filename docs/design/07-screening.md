@@ -58,7 +58,7 @@
 - 与数据层：全部字段经 `DataInterface`/`screening_query` 标准库读取；`date`（基准日）与 `adj`（复权）参数在 DB 路径生效。
 - 与工作流/预测验证：筛选结果行提供「验证」入口跳转 `/verification?symbol=&market=` 并预填历史时点验证表单（`frontend/src/views/Screening/index.vue:goVerify`、`Verification/index.vue` onMounted 预填）；「分析」入口沿用既有跳转。
 - 与知识库：策略结果页展示相关经验条目为可选增强（未实现，列为后续建议；知识与复盘闭环已在 `/knowledge` 与 `/verification` 打通）。
-- 筛选流程注册为工作流定义：当前以服务节点形态可经 `register_node_type` 扩展接入（见 `docs/how-to-add-workflow.md` 示例二），未作为内置种子规格迁移；列为方向六迁移遗留项。
+- 筛选流程注册为工作流定义：种子工作流 `flow-screening`（节点 `screening-run`，service 类型）在 `config/seeds/workflows.json`，处理器 `app/services/workflow_service_nodes.py::screening_run_handler`，可经 `POST /api/workflows/flow-screening/run`（`service_params` 传 `strategy_id` 或 `conditions` DSL）执行；验收测试 `tests/engine/workflow/test_service_workflow_nodes.py`。
 
 ## 7. API 变更摘要（`app/routers/screening.py`）
 

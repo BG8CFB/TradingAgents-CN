@@ -101,6 +101,14 @@ class DryRunPayload(BaseModel):
     params: Optional[Dict[str, Any]] = None
 
 
+class ServiceRunPayload(BaseModel):
+    """service 节点工作流运行入参：节点处理函数参数与上下文标的。"""
+
+    service_params: Dict[str, Any] = Field(default_factory=dict)
+    ticker: str = ""
+    trade_date: str = ""
+
+
 def _stage_summary(spec: WorkflowSpec) -> List[Dict[str, Any]]:
     return [{"id": s.id, "mode": s.mode, "optional": bool(s.optional)} for s in spec.stages]
 
@@ -533,6 +541,36 @@ async def dry_run_workflow(
     data: Dict[str, Any] = {"valid": not errors, "errors": errors}
     if plan is not None and spec is not None:
         data["plan"] = _dry_run_plan_summary(plan, spec, spec_hash)
+    return {"success": True, "data": data}
+
+
+@router.post("/{slug}/run")
+async def run_service_workflow_endpoint(
+    payload: Optional[ServiceRunPayload] = None,
+    slug: str = FastAPIPath(..., min_length=1),
+    user: dict = Depends(get_current_user),
+):
+    """执行纯 service 节点工作流（筛选/验证评分审核/复盘沉淀），返回报告与结构化结果。"""
+    from app.engine.orchestrator.workflow.compiler import CompileError
+    from app.services.workflow_runner_service import (
+        ServiceWorkflowError,
+        run_service_workflow,
+    )
+
+    _require_doc(slug)
+    try:
+        data = await run_service_workflow(
+            slug,
+            payload.service_params if payload else {},
+            ticker=payload.ticker if payload else "",
+            trade_date=payload.trade_date if payload else "",
+        )
+    except WorkflowLoadError as exc:
+        raise HTTPException(status_code=404, detail=safe_error_message(exc, "工作流不存在"))
+    except (ServiceWorkflowError, WorkflowValidationError, CompileError) as exc:
+        raise HTTPException(status_code=422, detail=safe_error_message(exc, "工作流执行参数非法"))
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail=safe_error_message(exc, "工作流执行失败"))
     return {"success": True, "data": data}
 
 
