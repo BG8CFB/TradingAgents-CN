@@ -46,13 +46,13 @@ class TestNormalizeSymbol:
 # ============================================================================
 class TestParsePublishTs:
     def test_iso_with_t(self):
-        assert parse_publish_ts("2024-06-01T10:00:00") == 1717236000.0
+        assert parse_publish_ts("2024-06-01T10:00:00") == 1717207200.0  # 北京时间 10:00
 
     def test_space_format(self):
-        assert parse_publish_ts("2024-06-01 10:00:00") == 1717236000.0
+        assert parse_publish_ts("2024-06-01 10:00:00") == 1717207200.0
 
     def test_date_only(self):
-        assert parse_publish_ts("2024-06-01") == 1717200000.0
+        assert parse_publish_ts("2024-06-01") == 1717171200.0
 
     def test_invalid_returns_none(self):
         assert parse_publish_ts(None) is None
@@ -64,6 +64,16 @@ class TestParsePublishTs:
         eod = end_of_day_ts("2024-06-01")
         assert eod > day
         assert eod - day == 86399.0
+        # 北京时间日终 = 上海时区 23:59:59（等价 UTC 15:59:59）
+        assert eod == 1717257599.0
+
+    def test_aware_next_day_early_morning_excluded_from_previous_day(self):
+        """北京时间次日 00:30 的新闻不得被前一日 as_of 截断点包含（防前视）。"""
+        cutoff = end_of_day_ts("2024-06-01")
+        next_early = parse_publish_ts("2024-06-02T00:30:00+08:00")
+        assert next_early > cutoff
+        same_day_late = parse_publish_ts("2024-06-01T23:59:00+08:00")
+        assert same_day_late <= cutoff
 
 
 # ============================================================================
