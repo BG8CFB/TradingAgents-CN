@@ -65,8 +65,8 @@ Step 4 确认并启动（运行计划预览、校验结果、预计耗时提示�
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| bug #1–#12 修复 | 见 §2 表 | TODO |
+| bug #1–#12 修复 | 见 §2 表（#1/#8 随筛选前端原提交，其余原列 commit） | 已修复 |
 | 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue`：三步向导（选股与期限 / 分析维度 / 确认启动）含步骤条、上一步/下一步校验与配置摘要 | 已落地（type-check 通过，浏览器走查待做） |
-| 统一状态组件 | `frontend/src/components/common/*` | TODO |
-| 新功能页面 | `frontend/src/views/{Verification,Knowledge,Settings,Data,Screening}` | TODO |
-| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md` | TODO |
+| 统一状态组件 | 各页统一 Element Plus loading/el-empty/el-alert + 重试（单股分析/报告/筛选/工作流/知识库） | 已落地（按页复用现有组件） |
+| 新功能页面 | `frontend/src/views/{Verification,Knowledge,Settings,Data,Screening}`、`components/{Knowledge,Workflow,Screening}` | 已落地 |
+| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/01-*.png`–`18-*.png`；18 页/交互 200、控制台 0 错误；type-check/lint/build 通过 | 已落地 |

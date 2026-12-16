@@ -1,0 +1,89 @@
+# Web 界面真实浏览器走查记录（方向二验收）
+
+> 日期：2026-12-17
+> 环境：Docker 开发栈（`tradingagents-dev-frontend` / `tradingagents-dev-backend` / `tradingagents-dev-mongodb` / `tradingagents-dev-redis`），前端 `http://localhost:3000`，后端 `http://localhost:8000`。
+> 工具：Alpine `chromium 159.0.8154.58` + 独立目录 `/tmp/e2e-node/node_modules/playwright-core@1.66.0`（不写入 `frontend/package.json`，不改动项目依赖），容器内 `node` 脚本驱动截屏与点击。安装 CJK 字体 `font-noto-cjk` 用于截屏渲染中文。
+> 说明：环境此前缺少 Chrome 可执行文件，本记录是首次可运行真实浏览器走查后的现状截图；新增页面没有更早的「改动前」页面可对比，登录页在修复前的现象以文本证据记录在 §5。
+
+## 1. 方法
+
+走查脚本 `/tmp/ta_walkthrough.cjs`（临时脚本，不进入仓库）与交互脚本 `/tmp/ta_interact.cjs`：
+
+1. 打开 `/login`，用开发环境默认管理员账号登录（账号密码取自项目 `CLAUDE.md` 开发说明，不在本文记录密码），等待跳转 `/dashboard`。
+2. 按页面清单逐页 `goto`，监听 `console`（error）与 `pageerror`，等待数据加载后全页截图，记录 HTTP 状态、页面标题、正文摘要、控制台错误数。
+3. 交互走查：
+   - 单股分析：填入 `000001` → 点击「下一步」进入第 2 步 → 再点击「下一步」进入第 3 步确认页；
+   - 筛选：切换「策略选股」「自定义条件」「运行历史」标签；
+   - 工作流管理：打开「版本历史」「试运行」「运行记录」抽屉/对话框；
+   - 知识库：打开「经验条目」的「新建条目」对话框。
+4. 静态与构建检查（容器内）：`npm run type-check`、`npm run lint`、`npm run build`。
+
+## 2. 页面走查结果（2026-12-17，控制台错误均 0）
+
+| # | 页面 | 路由 | HTTP | 标题 | console error | 截图 |
+|---|---|---|---|---|---|---|
+| 1 | 工作台 | `/dashboard` | 200 | 仪表板 - TradingAgents-CN | 0 | `screenshots/01-dashboard.png` |
+| 2 | 单股分析（向导第 2 步） | `/analysis/single` | 200 | 单股分析 - TradingAgents-CN | 0 | `screenshots/02-analysis-wizard-step2.png` |
+| 3 | 单股分析（向导第 3 步确认） | `/analysis/single` | 200 | 单股分析 - TradingAgents-CN | 0 | `screenshots/03-analysis-wizard-step3.png` |
+| 4 | 股票筛选（今日推荐） | `/screening` | 200 | 股票筛选 - TradingAgents-CN | 0 | `screenshots/04-screening-daily.png` |
+| 5 | 股票筛选（策略选股） | `/screening` tab | 200 | 股票筛选 - TradingAgents-CN | 0 | `screenshots/05-screening-strategy.png` |
+| 6 | 股票筛选（自定义条件） | `/screening` tab | 200 | 股票筛选 - TradingAgents-CN | 0 | `screenshots/06-screening-custom.png` |
+| 7 | 股票筛选（运行历史） | `/screening` tab | 200 | 股票筛选 - TradingAgents-CN | 0 | `screenshots/07-screening-runs.png` |
+| 8 | 数据中心 | `/data` | 200 | 数据中心 - TradingAgents-CN | 0 | `screenshots/08-data.png` |
+| 9 | 知识库·经验条目 | `/knowledge?tab=entries` | 200 | 知识库 - TradingAgents-CN | 0 | `screenshots/09-knowledge-entries.png` |
+| 10 | 知识库·复盘与改进 | `/knowledge?tab=review` | 200 | 知识库 - TradingAgents-CN | 0 | `screenshots/10-knowledge-review.png` |
+| 11 | 预测验证 | `/verification` | 200 | 预测验证 - TradingAgents-CN | 0 | `screenshots/11-verification.png` |
+| 12 | 工作流管理 | `/settings/workflows` | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/12-workflows.png` |
+| 13 | 工作流·版本历史抽屉 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/13-workflow-revisions.png` |
+| 14 | 工作流·试运行对话框 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/14-workflow-dryrun.png` |
+| 15 | 工作流·运行记录抽屉 | 同上交互 | 200 | 工作流管理 - TradingAgents-CN | 0 | `screenshots/15-workflow-runs.png` |
+| 16 | 任务中心 | `/tasks` | 200 | 任务中心 - TradingAgents-CN | 0 | `screenshots/16-tasks.png` |
+| 17 | 分析报告 | `/reports` | 200 | 分析报告 - TradingAgents-CN | 0 | `screenshots/17-reports.png` |
+| 18 | 知识库·新建条目对话框 | 同上交互 | 200 | 知识库 - TradingAgents-CN | 0 | `screenshots/18-knowledge-entry-dialog.png` |
+
+交互结果摘要（脚本真实输出）：
+
+- 策略选股页展示 6 个内置策略卡片：名称/描述/适用场景/风险提示/数据依赖/筛选条件；顶部 `交易日 2026-12-16`、`132 只`、`导出 CSV`、`导出 JSON`。
+- 自定义条件页展示「简单条件 / 高级条件构造器」切换、排序字段/方向、每页条数、排除规则（剔除 ST / 停牌 / 新股天数）与运行历史入口。
+- 工作流管理打开「试运行 · 默认四阶段分析」成功，显示分析师留空默认、可选阶段开关、试运行说明与「开始试运行」按钮。
+- 单股分析三步向导可前进：第 1 步填代码校验后进入第 2 步（分析师网格 + 阶段配置 + 预拉取开关），再进入第 3 步（配置确认描述表 + 运行计划预览 + 开始按钮）。
+- 知识库经验条目页展示过滤栏（语义/关键词检索、as_of、状态、归因分类、新建条目）与空态；点击「新建条目」弹出完整表单对话框。
+
+## 3. 静态与构建验证
+
+```bash
+docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run type-check && npm run lint'
+# vue-tsc --noEmit 通过；eslint 通过（exit 0）
+
+docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
+# ✓ built in 18.07s（exit 0）
+```
+
+## 4. 问题清单与处置
+
+| 问题 | 证据 | 处置 |
+|---|---|---|
+| 登录页未登录时调用 `/api/system/config/validate` 返回 401，浏览器控制台报 6 条 error | 首轮 `/login` 走查：`Failed to load resource: 401`、`检查配置失败: AxiosError ... /api/system/config/validate` | 修复 `frontend/src/App.vue:checkFirstTimeSetup`：无 `auth-token` 时直接返回、失败改 `console.debug` 不输出 error；修复后 `/login` 控制台错误 0（提交 `541495ef`） |
+| 首次 `npm install --no-save playwright-core` 使容器 `node_modules` 的 element-plus 升到 2.14.9，触发全站表格 slot 类型报错 | `vue-tsc` 报 `DefaultRow is not assignable to ...`（涉及 Knowledge/EntriesTab、TaskCenter、Verification 等） | 用 `npm ci` 恢复 `package-lock.json` 锁定版本（element-plus 2.14.0）；E2E 依赖改装到 `/tmp/e2e-node` 独立目录，与项目依赖隔离；恢复后 type-check 通过 |
+| 容器无 CJK 字体导致截图中文显示为空白 | 首轮截图中文全部不可见 | 在 dev 前端容器安装 `font-noto-cjk` 字体后重拍；不影响代码与构建产物 |
+| 开发后端在走查首轮期间恰逢 HK 数据补同步，选中「AI」板块时报「后端服务连接失败」 toast（请求超时） | 首轮 `/screening` 截图 toast；随后 `GET /api/screening/strategies` 200 0.017s，重拍正常 | 非页面缺陷；重拍截图正常，未改代码。列为运行期注意：后台同步抢占时前端超时提示需可重试（现有 NetworkStatus 带「重试连接」） |
+
+## 5. 第一次使用的新手视角走查
+
+- **可理解性**：单股分析三步向导每步有标题与说明；第 3 步集中展示股票代码、市场、日期、期限、工作流、分析师数量、预取开关与预计耗时，并有运行计划预览与错误提示，新用户不需要理解「阶段/spec」即可确认。筛选页把「排除规则」显式列出并显示各策略的适用场景、风险提示与数据依赖，降低对术语的误解。
+- **默认值与说明**：期限三档有说明；分析师网格默认选中并标记工作流必选节点；筛选「今日推荐」默认展示可直接查看的结果。
+- **空态与错误**：知识库经验条目空态有插画与「暂无知识条目」；报告加载失败有「重试」；知识库顶部提示「未配置向量模型」（说明当前检索降级为关键词）。
+- **仍可改进处（未阻塞验收）**：部分页面标题 emoji 依赖系统字体（无 emoji 字体时显示为方框，不影响文字）；工作流编辑页信息密度较高，适合高级用户；预测验证与知识库的数据需要真实任务/条目后才有列表内容，当前 dev 库为空态；建议后续为筛选结果增加走势图缩略与一键跳转分析。
+
+## 6. 文档—代码对应表
+
+| 设计条目 | 代码位置 | 状态 |
+|---|---|---|
+| 前端静态检查与构建 | `frontend/package.json`（type-check/lint/build 脚本） | 通过（18.07s build） |
+| 登录页控制台噪音修复 | `frontend/src/App.vue:checkFirstTimeSetup` | 已落地（541495ef） |
+| 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue` | 已落地（f7c7287e） |
+| 筛选页增强 | `frontend/src/views/Screening/*`、`frontend/src/components/Screening/*` | 已落地（656c5c1c） |
+| 知识库经验条目/复盘页 | `frontend/src/views/Knowledge/index.vue`、`components/Knowledge/{EntriesTab,ReviewTab}.vue` | 已落地（db15cd45） |
+| 工作流管理前端 | `frontend/src/views/Settings/Workflow*.vue`、`components/Workflow/*` | 已落地（5cc186fe） |
+| 预测验证前端 | `frontend/src/views/Verification/index.vue` | 已落地（3ad1f7cb） |
+| 走查截图 | `docs/research/screenshots/01-*.png` 至 `18-*.png` | 已保存 |

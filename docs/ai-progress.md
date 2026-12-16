@@ -58,6 +58,10 @@
 | 方向二 | 报告详情数据刷新提示 | 展示 prefetch_status 降级域/失败/跳过 | 指挥官 | `frontend/src/views/Reports/ReportDetail.vue` | type-check/lint 通过 | DONE | 453fd04a |
 | 方向一 | 更新策略配置与重试 | `update_strategy.yaml` 配置化 + `BaseSyncJob` 失败退避重试 + SYNC_RETRY 事件 | 指挥官 | `app/data/config/update_strategy.*`、`sync_job.py`、`test_update_strategy_retry.py` | 7 passed（含锁回归），ruff 通过 | DONE | bccaa696 |
 | 方向一 | 数据域规划文档 | 已落地 20 域 schema/唯一键/来源/频率/质量 + 缺失域 gap 台账 | 指挥官 | `docs/design/01-data-domains.md` | 与 schema/index_definitions 对照 | DONE | cc105850 |
+| 方向一 | 板块行情域/唯一数据流 | sector_quotes 标准域入数据层、工具改走 DataInterface、engine→sources import-linter 契约 | impl-sector-domain | schema/repo/adapter/refresh/config、china_market.py、pyproject.toml、测试 | 复核 45 passed（含 lint），lint-imports 3 kept 0 broken，ruff 通过 | DONE | 28f1b7f5 |
+| 方向一 | 数据域补全（公告/分红/股东/研报） | 4 个域 schema/仓储/adapter/读取/as_of/测试 | impl-data-domains-1 | app/data/** + tests + 01-data-domains.md | 待验收 | WIP | - |
+| 方向二 | 浏览器 E2E 走查 | 18 页/交互截图 + 新手视角走查 + 控制台 0 错误 + build | 指挥官 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/` | type-check/lint/build 通过，Chromium 实测 | DONE | 见 git log |
+| 方向三 | 真实端到端分析与 rubric 交叉评审 | 真实 LLM 分析 + 历史 as_of 分析 + 独立评审文档 | impl-real-analysis-review | `docs/research/2026-12-17-analysis-review.md` + 最小修复 | 待验收 | WIP | - |
 | 方向六/三 | golden 等价回归 | `tests/engine/workflow/test_golden_equivalence.py` 重跑 | 指挥官 | `/tmp/ta_golden.log` | 7 passed in 171.86s（horizon 改动前基线） | DONE | - |
 | 方向五 | 知识库条目 + 学习闭环后端 | 知识条目模型/治理/as_of 检索注入、复盘记录、改进动作、效果评估、API | impl-knowledge-loop | models/knowledge_entry|review、data/knowledge/entries、services、routers、测试 | 48 passed（复核），lint-imports 通过 | DONE | 0b3be0ff |
 | 方向四/五 | 学习闭环端到端验收 | 验证→结算→审核→复盘→promote→审核→检索注入→在线结算→get_eval→as_of 防泄漏 | impl-learning-loop-demo | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 指挥官复跑 40 passed（含知识/验证回归），ruff 通过 | DONE | 见 git log |
