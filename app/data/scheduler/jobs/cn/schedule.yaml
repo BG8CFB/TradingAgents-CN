@@ -104,3 +104,12 @@ margin_trading:
   timezone: "Asia/Shanghai"
   mode: incremental
   description: "每交易日 09:10 按日全市场同步上一交易日融资融券明细（交易所约 8:30 更新上一日数据，深交所/北交所周五数据下周一上午更新；来源 Tushare 融资融券交易明细文档 doc_id=59）"
+
+# 板块行情为当日快照：盘后 16:35 全量同步（晚于收盘日线 16:15 与板块数据发布）
+sector_quotes:
+  cron: "35 16 * * 1-5"
+  timezone: "Asia/Shanghai"
+  mode: full
+  description: "每交易日 16:35 全量同步行业/概念板块行情快照"
+  depends_on:
+    - daily_quotes

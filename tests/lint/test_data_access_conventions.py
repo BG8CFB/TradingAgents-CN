@@ -147,7 +147,6 @@ def test_exempt_files_snapshot():
         "engine/agents/utils/embedding_resolver.py",
         "engine/orchestrator/agents.py",
         "engine/orchestrator/workflow/store.py",
-        "engine/tools/datasources/china_market.py",
         "engine/tools/skill/state_store.py",
         "routers/cn/data_viewer.py",
         "routers/stocks.py",

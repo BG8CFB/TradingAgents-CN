@@ -1,12 +1,9 @@
 """
 中国A股市场工具 - 市场概览、龙虎榜、大宗交易
 
-主要数据通过 DataInterface 统一获取，走 FallbackRouter 自动降级。
-板块行情属于高频实时快照，通过东方财富 API 直接获取（不经过 DataInterface）。
+所有数据通过 DataInterface 统一获取，走 FallbackRouter 自动降级；
+板块行情走标准数据域 sector_quotes（上游源内回退封装在数据层）。
 """
-# data-access-exempt: 板块行情为高频实时快照，标准库无此 domain；akshare 板块接口
-# 在本环境实测不可用（ConnectionError），需 akshare 优先 + eastmoney 直连兜底双通道。
-# 若后续板块数据入标准库（market_quotes 扩展），应移除本豁免。
 
 import json
 import logging
@@ -26,14 +23,72 @@ from app.core.async_utils import run_async
 
 logger = logging.getLogger(__name__)
 
+_SECTOR_TOP_N = 5
+
+
+def _sector_change_text(value) -> str:
+    """板块涨跌幅展示：数值保留两位小数，缺失显示 N/A。"""
+    if value is None:
+        return "N/A"
+    try:
+        return f"{float(value):.2f}"
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _sector_line(row: dict) -> str:
+    """单条板块展示行（名称/涨跌幅，成交额存在时补充亿元口径）。"""
+    name = row.get("sector_name") or row.get("sector_code") or "N/A"
+    change = _sector_change_text(row.get("pct_chg"))
+    amount = row.get("amount")
+    amount_text = (
+        f"（成交额 {float(amount) / 1e8:.2f} 亿元）"
+        if isinstance(amount, (int, float))
+        else ""
+    )
+    return f"- {name}: {change}%{amount_text}"
+
+
+def _sort_sector_rows(rows: list) -> list:
+    """按涨跌幅降序（缺失值排末尾），返回新列表。"""
+    return sorted(
+        rows,
+        key=lambda r: (
+            isinstance(r.get("pct_chg"), (int, float)),
+            r.get("pct_chg") if isinstance(r.get("pct_chg"), (int, float)) else float("-inf"),
+        ),
+        reverse=True,
+    )
+
+
+def _format_sector_section(rows: list) -> str:
+    """把同一快照的板块记录渲染为原有 Markdown 结构（涨幅前5/跌幅前5）。"""
+    ordered = _sort_sector_rows(rows)
+    top = ordered[:_SECTOR_TOP_N]
+    bottom = ordered[-_SECTOR_TOP_N:]
+    data_date = max(
+        (str(r.get("trade_date") or "") for r in rows),
+        default="",
+    )
+    lines = ["## 板块表现", ""]
+    if data_date:
+        lines.append(f"*数据日期: {data_date}*")
+        lines.append("")
+    lines.append("### 涨幅前5")
+    lines.extend(_sector_line(r) for r in top)
+    lines.append("")
+    lines.append("### 跌幅前5")
+    lines.extend(_sector_line(r) for r in bottom)
+    return "\n".join(lines) + "\n"
+
 
 def get_china_market_overview(date: str = None, include_indices: bool = True, include_sectors: bool = True) -> str:
     """
     获取中国A股市场整体概览。
 
-    返回市场指数、板块表现等宏观市场数据。指数读取以 date 为历史时点（as_of）：
-    取基准日或之前最近交易日的指数数据，不读实时最新；历史基准日下不调用
-    实时板块接口（板块历史行情未入标准库，仅当日/最新分析保留实时快照）。
+    返回市场指数、板块表现等宏观市场数据。指数与板块读取均以 date 为历史
+    时点（as_of）：取基准日或之前最近交易日的标准库数据，不读实时最新。
+    历史基准日只读库（不触发刷新）；当日/最新分析在库空时经数据层按需刷新。
 
     Args:
         date: 查询日期，格式 YYYY-MM-DD，默认今天
@@ -108,81 +163,102 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
             logger.warning(f"获取指数数据异常: {e}")
 
     if include_sectors:
-        if historical:
-            # 板块行情是实时快照：历史基准日不得使用（防前视）
-            result_sections.append(
-                f"## 板块表现\n\n历史基准日 {date_day} 未使用实时板块行情（板块历史行情未纳入标准库）"
-            )
-        else:
-            try:
-                sector_df = None
-
-                # 板块行情是高频实时快照：优先 akshare 库（由其维护反爬），
-                # 失败时回退到数据层 eastmoney 直连通道（push2delay，实战验证过的替代路径）
-                try:
-                    import akshare as ak
-
-                    raw = ak.stock_board_industry_name_em()
-                    if raw is not None and not raw.empty:
-                        import pandas as pd
-
-                        sector_df = pd.DataFrame(raw)
-                        # akshare 返回中文列名（板块名称/涨跌幅/最新价等），直接使用
-                        sector_df = sector_df.sort_values("涨跌幅", ascending=False)
-                        logger.info(f"akshare 板块数据获取成功: {len(sector_df)} 条")
-                except Exception as e:
-                    logger.warning(f"akshare 板块数据获取失败，回退 eastmoney 直连: {e}")
-
-                if sector_df is None or sector_df.empty:
+        di = DataInterface.get_instance()
+        try:
+            if historical:
+                # 历史基准日只读 as_of 快照（<= 基准日），不触发刷新、不引入未来数据
+                envelope = run_async(
+                    di.read("CN", "sector_quotes", as_of=date_day)
+                )
+                rows = envelope.get("data") or []
+                if rows:
+                    result_sections.append(_format_sector_section(rows))
+                else:
+                    result_sections.append(
+                        f"## 板块表现\n\n历史基准日 {date_day} 无板块行情数据"
+                        "（未使用实时板块行情）"
+                    )
+            else:
+                # 当日快照：先读库；库空时经数据层按需刷新一次并重读
+                envelope = run_async(
+                    di.read(
+                        "CN", "sector_quotes",
+                        start_date=date_day, end_date=date_day,
+                    )
+                )
+                rows = envelope.get("data") or []
+                refresh_note = None
+                if not rows:
                     try:
-                        from app.data.sources.cn.eastmoney.direct import fetch_em_board_direct
-
-                        board_data = fetch_em_board_direct()
-                        if board_data:
-                            import pandas as pd
-
-                            sector_df = pd.DataFrame(board_data)
-                            sector_df = sector_df.rename(columns={"f14": "板块名称", "f3": "涨跌幅", "f2": "最新价"})
-                            sector_df = sector_df.sort_values("涨跌幅", ascending=False)
-                            logger.info(f"eastmoney 直连板块数据获取成功: {len(sector_df)} 条")
+                        refresh_result = run_async(
+                            di.refresh(
+                                "CN", "__all__", domains=["sector_quotes"],
+                                force=False, timeout=15,
+                            )
+                        )
+                        domain_result = (
+                            refresh_result.domains.get("sector_quotes")
+                            if refresh_result else None
+                        )
+                        if domain_result is not None and domain_result.status in (
+                            "failed", "timeout", "skipped",
+                        ):
+                            refresh_note = (
+                                f"板块行情刷新降级（{domain_result.status}: "
+                                f"{domain_result.error or '数据源不可用'}），"
+                                "以下为库内已有数据"
+                            )
+                        elif domain_result is not None and domain_result.status == "no_data":
+                            refresh_note = "板块行情数据源暂无新数据，以下为库内已有数据"
+                        envelope = run_async(
+                            di.read(
+                                "CN", "sector_quotes",
+                                start_date=date_day, end_date=date_day,
+                            )
+                        )
+                        rows = envelope.get("data") or []
                     except Exception as e:
-                        logger.warning(f"eastmoney 直连板块数据失败: {e}")
+                        logger.warning(f"[中国市场工具] 板块行情刷新失败，降级读库: {e}")
+                        refresh_note = f"板块行情刷新失败（{e}），以下为库内已有数据"
 
-                if sector_df is not None and not sector_df.empty:
-                    top_sectors = sector_df.head(5)
-                    bottom_sectors = sector_df.tail(5)
+                if not rows:
+                    # 当日无数据时回退到库内最近一个交易日快照
+                    envelope = run_async(
+                        di.read("CN", "sector_quotes", as_of=date_day)
+                    )
+                    rows = envelope.get("data") or []
+                    if rows and not refresh_note:
+                        refresh_note = "当日板块行情暂未入库，以下为库内最近交易日数据"
 
-                    sector_info = "## 板块表现\n\n"
-                    sector_info += "### 涨幅前5\n"
-                    for _, row in top_sectors.iterrows():
-                        name = row.get("板块名称", "N/A")
-                        change = row.get("涨跌幅", "N/A")
-                        sector_info += f"- {name}: {change}%\n"
-
-                    sector_info += "\n### 跌幅前5\n"
-                    for _, row in bottom_sectors.iterrows():
-                        name = row.get("板块名称", "N/A")
-                        change = row.get("涨跌幅", "N/A")
-                        sector_info += f"- {name}: {change}%\n"
-
-                    result_sections.append(sector_info)
-                elif not result_sections:
+                if rows:
+                    section = _format_sector_section(rows)
+                    if refresh_note:
+                        section = section.replace(
+                            "## 板块表现\n\n",
+                            f"## 板块表现\n\n{refresh_note}\n\n",
+                            1,
+                        )
+                    result_sections.append(section)
+                elif refresh_note:
+                    result_sections.append(
+                        f"## 板块表现\n\n{refresh_note}\n\n板块数据暂时无法获取 (空数据)"
+                    )
+                else:
                     result_sections.append("## 板块表现\n\n板块数据暂时无法获取 (空数据)")
-
-            except Exception as e:
-                logger.error(f"[中国市场工具] 获取板块数据失败: {e}", exc_info=True)
-                result_sections.append(f"## 板块表现\n\n获取失败: {e}")
+        except Exception as e:
+            logger.error(f"[中国市场工具] 获取板块数据失败: {e}", exc_info=True)
+            result_sections.append(f"## 板块表现\n\n获取失败: {e}")
 
     execution_time = (now_utc() - start_time).total_seconds()
     if historical:
         source_note = (
-            "指数取基准日或之前最近交易日的标准库数据（as_of 过滤）；"
-            "历史基准日不使用实时板块快照"
+            "指数与板块均取基准日或之前最近交易日的标准库数据（as_of 过滤），"
+            "不使用实时数据"
         )
     else:
         source_note = (
-            "标准数据库（DataInterface，自动降级）；板块行情为实时快照，"
-            "经标准字段（板块名称/涨跌幅/最新价）转换"
+            "标准数据库（DataInterface，自动降级）；板块行情为 sector_quotes "
+            "标准域当日快照，库空时经数据层按需刷新"
         )
 
     combined_result = f"""# 中国A股市场概览

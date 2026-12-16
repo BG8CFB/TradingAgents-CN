@@ -33,6 +33,7 @@ _SUPPORTED_SYNC_DOMAINS = {
     "connect_status",
     "southbound_holding",
     "pre_post_market",
+    "sector_quotes",
 }
 
 
@@ -295,6 +296,7 @@ class BaseSyncJob(ABC):
             DataDomain.DRAGON_TIGER.value,
             DataDomain.BLOCK_TRADE.value,
             DataDomain.NEWS.value,
+            DataDomain.SECTOR_QUOTES.value,
         )
 
     async def _get_symbols(self) -> list:

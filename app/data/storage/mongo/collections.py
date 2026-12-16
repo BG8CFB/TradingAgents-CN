@@ -30,6 +30,7 @@ _BUSINESS_COLLECTIONS: Dict[str, str] = {
     "factor_scores": "stock_factor_scores",
     "screening_recommendations": "screening_recommendations",
     "screening_insights": "screening_insights",
+    "sector_quotes": "sector_quotes",
 }
 
 # 元数据集合: 无市场后缀

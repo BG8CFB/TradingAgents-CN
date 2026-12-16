@@ -16,7 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import pandas as pd
 
 from app.data.sources.base.adapter import BaseAdapter
-from app.data.schema.base.types import _safe_float, _parse_date
+from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.daily_quotes import DailyQuotesSchema
 from app.data.schema.domains.daily_indicators import DailyIndicatorsSchema
@@ -29,6 +29,7 @@ from app.data.schema.domains.margin_trading import MarginTradingSchema
 from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
+from app.data.schema.domains.sector_quotes import SectorQuotesSchema
 
 logger = logging.getLogger(__name__)
 
@@ -856,4 +857,77 @@ class AKShareCNAdapter(BaseAdapter):
                 seller="" if seller is None else str(seller),
             ))
         _log_dropped("block_trade", len(df), missing)
+        return results
+
+    def adapt_sector_quotes(self, raw: Any) -> List[SectorQuotesSchema]:
+        """板块行情快照 → SectorQuotesSchema（行业/概念；成交额统一为元）。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results = []
+        missing: Dict[str, int] = {"sector_code": 0, "trade_date": 0}
+        for _, row in df.iterrows():
+            raw_code = _first_not_none(row, "sector_code", "板块代码", "code", "f12")
+            if isinstance(raw_code, float) and raw_code.is_integer():
+                raw_code = int(raw_code)
+            sector_code = "" if _is_missing(raw_code) else str(raw_code).strip()
+            if not sector_code:
+                missing["sector_code"] += 1
+                continue
+            td = _parse_date(
+                _first_not_none(row, "trade_date", "日期", "date")
+            )
+            if not td:
+                missing["trade_date"] += 1
+                continue
+
+            name = _first_not_none(row, "sector_name", "板块名称", "name", "f14")
+            sector_type = _first_not_none(row, "sector_type", "_sector_type")
+            leading = _first_not_none(
+                row, "leading_stock", "领涨股票", "f128"
+            )
+            _, amt_raw = _first_field(row, "amount", "成交额", "f6")
+            amount_unit = _first_not_none(row, "_amount_unit") or "元"
+            amount = _scale_value(
+                _safe_float(amt_raw),
+                amount_unit,
+                _AMOUNT_UNIT_FACTORS,
+                "元",
+            )
+            results.append(SectorQuotesSchema(
+                symbol=sector_code,
+                market="CN",
+                data_source="akshare",
+                sector_code=sector_code,
+                sector_name=None if _is_missing(name) else str(name),
+                sector_type=(
+                    None if _is_missing(sector_type) else str(sector_type).strip().lower()
+                ),
+                trade_date=td,
+                pct_chg=_safe_float(
+                    _first_not_none(row, "pct_chg", "涨跌幅", "f3")
+                ),
+                latest_price=_safe_float(
+                    _first_not_none(row, "latest_price", "最新价", "f2")
+                ),
+                amount=amount,
+                turnover_rate=_safe_float(
+                    _first_not_none(row, "turnover_rate", "换手率", "f8")
+                ),
+                up_count=_safe_int(
+                    _first_not_none(row, "up_count", "上涨家数", "f104")
+                ),
+                down_count=_safe_int(
+                    _first_not_none(row, "down_count", "下跌家数", "f105")
+                ),
+                leading_stock=(
+                    None if _is_missing(leading) else str(leading)
+                ),
+                leading_pct_chg=_safe_float(
+                    _first_not_none(
+                        row, "leading_pct_chg", "领涨股票-涨跌幅", "f136"
+                    )
+                ),
+            ))
+        _log_dropped("sector_quotes", len(df), missing)
         return results

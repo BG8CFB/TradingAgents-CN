@@ -62,7 +62,7 @@
 | 研报评级 `research_reports` | `symbol+report_id` | 机构、评级、目标价、发布日期、摘要 | AKShare 东财研报 | 每日 | 中 | 规划中 |
 | 宏观指标 `macro` | `indicator+period` | GDP/CPI/PPI/PMI/M2/LPR 等 | AKShare 宏观、东财 | 按发布日历 | 中 | 规划中 |
 | 概念题材 `concepts` | `concept_code+symbol` | 概念成分映射、概念行情 | AKShare 东财概念 | 每日 | 中 | 规划中 |
-| 板块行情 `sector_quotes` | `sector_code+trade_date` | 行业/概念板块涨跌、成交额、领涨股 | AKShare 东财板块 | 交易日盘后 | 高 | 规划中（`tools/datasources/china_market.py` 板块部分现走直连，待收口） |
+| 板块行情 `sector_quotes` | `sector_code+trade_date` | 行业/概念板块涨跌、成交额、领涨股 | AKShare 东财板块（源内东财直连兜底） | 交易日盘后（16:35，`schedule.yaml`） | 高 | 已落地（schema `app/data/schema/domains/sector_quotes.py`、仓储 `app/data/storage/mongo/repositories/sector_quotes_repo.py`、源适配 `app/data/sources/cn/akshare/api/sector_quotes.py`、工具 `app/engine/tools/datasources/china_market.py` 经 DataInterface；测试 `tests/data/test_sector_quotes_adapter.py`、`tests/engine/test_tool_asof_isolation.py`） |
 | 停复牌 `trading_suspensions` | `symbol+suspend_date` | 停牌原因、停牌时间、复牌时间 | Tushare `suspend_d`、AKShare | 每日 | 中 | 规划中（筛选排除规则暂用行情缺失/状态推断） |
 | 业绩预告/快报 `earnings_forecast` | `symbol+report_period+type` | 预告类型、净利润变动区间、披露日 | Tushare `forecast`/`express`、AKShare | 披露季每日 | 中 | 规划中 |
 

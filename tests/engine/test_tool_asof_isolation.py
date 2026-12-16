@@ -11,6 +11,8 @@ publish_time、指数按基准日或之前最近交易日且不走实时板块�
 
 import asyncio
 import json
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -19,9 +21,11 @@ from app.data.storage.mongo.collections import get_collection_name
 AS_OF = "2026-01-15"
 SYMS = ["900301", "900302", "900303", "900304", "900305"]
 INDEX_SYMS = ["000001.SH", "399001.SZ", "399006.SZ", "000001", "399001", "399006"]
+SECTOR_CODES = ["BKS901", "BKS902", "BKS903", "BKS904", "BKS905"]
 _SEED_DOMAINS = (
     "financial_data", "money_flow", "margin_trading", "block_trade",
     "dragon_tiger", "news", "index_quotes", "market_quotes", "daily_quotes",
+    "sector_quotes",
 )
 
 
@@ -41,7 +45,7 @@ async def tool_db(mongodb_available):
         for domain in _SEED_DOMAINS:
             for market in ("CN", "HK", "US"):
                 await db[get_collection_name(domain, market)].delete_many(
-                    {"symbol": {"$in": SYMS + INDEX_SYMS}}
+                    {"symbol": {"$in": SYMS + INDEX_SYMS + SECTOR_CODES}}
                 )
 
     await _cleanup()
@@ -315,3 +319,103 @@ async def test_china_market_overview_uses_historical_index_and_skips_realtime_se
     assert "3000.0" in data and "10000.0" in data and "2001.0" in data
     assert "9999" not in data and "8888" not in data and "7777" not in data
     assert "未使用实时板块行情" in data
+
+
+# ============================================================
+# 板块行情：标准域 sector_quotes 的历史基准日隔离与当日读取
+# ============================================================
+
+
+def _sector_doc(code, trade_date, name, pct_chg, amount=None, sector_type="industry"):
+    doc = {
+        "symbol": code, "market": "CN", "data_source": "test",
+        "sector_code": code, "sector_name": name, "sector_type": sector_type,
+        "trade_date": trade_date, "pct_chg": pct_chg, "latest_price": 1000.0,
+    }
+    if amount is not None:
+        doc["amount"] = amount
+    return doc
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_overview_historical_sectors_reads_as_of_only(tool_db):
+    from app.engine.tools.datasources.china_market import get_china_market_overview
+
+    await tool_db[get_collection_name("sector_quotes", "CN")].insert_many([
+        _sector_doc("BKS901", "2026-01-15", "历史领涨行业", 3.21, 1230000000.0),
+        _sector_doc("BKS902", "2026-01-15", "历史领跌概念", -1.23, 0.0, "concept"),
+        _sector_doc("BKS903", "2026-02-10", "未来板块", 9.99),
+    ])
+
+    out = await asyncio.to_thread(get_china_market_overview, AS_OF, False, True)
+    parsed = _parse(out)
+    assert parsed["status"] == "success", parsed
+    data = parsed["data"]
+    assert "## 板块表现" in data
+    assert "### 涨幅前5" in data and "### 跌幅前5" in data
+    assert "历史领涨行业" in data and "3.21" in data
+    assert "历史领跌概念" in data and "-1.23" in data
+    assert "成交额 12.30 亿元" in data
+    assert "成交额 0.00 亿元" in data  # 0 值保真
+    assert "未来板块" not in data and "9.99" not in data
+    assert "数据日期: 2026-01-15" in data
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_overview_historical_sectors_uses_latest_le_date(tool_db):
+    from app.engine.tools.datasources.china_market import get_china_market_overview
+
+    await tool_db[get_collection_name("sector_quotes", "CN")].insert_many([
+        _sector_doc("BKS904", "2026-01-14", "前日板块", 1.11),
+        _sector_doc("BKS905", "2026-01-16", "次日板块", 2.22),
+    ])
+
+    out = await asyncio.to_thread(get_china_market_overview, AS_OF, False, True)
+    data = _parse(out)["data"]
+    assert "前日板块" in data and "1.11" in data
+    assert "数据日期: 2026-01-14" in data
+    assert "次日板块" not in data and "2.22" not in data
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_overview_current_sectors_reads_db_without_refresh(tool_db):
+    from app.engine.tools.datasources.china_market import get_china_market_overview
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    await tool_db[get_collection_name("sector_quotes", "CN")].insert_many([
+        _sector_doc("BKS903", today, "今日领涨行业", 5.55, 500000000.0),
+    ])
+
+    out = await asyncio.to_thread(get_china_market_overview, today, False, True)
+    data = _parse(out)["data"]
+    assert "今日领涨行业" in data and "5.55" in data
+    assert "成交额 5.00 亿元" in data
+    assert f"数据日期: {today}" in data
+    assert "未使用实时板块行情" not in data
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_overview_current_degrades_to_db_when_refresh_skipped(tool_db):
+    """当日无数据且刷新被冷却跳过：不联网、降级展示库内最近交易日数据并给出说明。"""
+    from app.data.core.refresh_service import _cooldown_cache
+    from app.engine.tools.datasources.china_market import get_china_market_overview
+
+    today = datetime.now(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d")
+    await tool_db[get_collection_name("sector_quotes", "CN")].insert_one(
+        _sector_doc("BKS904", "2026-01-14", "库内旧快照板块", 1.11)
+    )
+    cooldown_key = "cooldown:CN:__all__:sector_quotes"
+    _cooldown_cache.clear()
+    _cooldown_cache.set(cooldown_key, True, ttl=300)
+    try:
+        out = await asyncio.to_thread(get_china_market_overview, today, False, True)
+    finally:
+        _cooldown_cache.clear()
+    data = _parse(out)["data"]
+    assert "库内旧快照板块" in data and "1.11" in data
+    assert "当日板块行情暂未入库，以下为库内最近交易日数据" in data
+    assert "数据日期: 2026-01-14" in data

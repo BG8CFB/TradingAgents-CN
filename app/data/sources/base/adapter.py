@@ -24,6 +24,7 @@ from app.data.schema.domains.margin_trading import MarginTradingSchema
 from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
+from app.data.schema.domains.sector_quotes import SectorQuotesSchema
 
 
 class BaseAdapter(ABC):
@@ -90,3 +91,7 @@ class BaseAdapter(ABC):
     def adapt_block_trade(self, raw: Any) -> List[BlockTradeSchema]:
         """将原始数据转换为 BlockTradeSchema 列表。"""
         raise NotImplementedError(f"{self.source_name} 不支持 block_trade")
+
+    def adapt_sector_quotes(self, raw: Any) -> List[SectorQuotesSchema]:
+        """将原始数据转换为 SectorQuotesSchema 列表。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 sector_quotes")

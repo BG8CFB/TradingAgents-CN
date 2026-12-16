@@ -61,6 +61,11 @@ markets:
         modes: [scheduled, manual]
       block_trade:
         modes: [scheduled, manual]
+      sector_quotes:
+        trading_day_only: true
+        modes: [scheduled, manual, on_demand_before_analysis]
+        timeout_seconds: 120
+        retry: {max_attempts: 2, backoff_seconds: [15]}
   HK:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}

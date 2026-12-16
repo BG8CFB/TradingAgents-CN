@@ -46,6 +46,8 @@ INTERFACE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "stock_margin_detail_szse": ("stock_margin_detail_szse",),
     "stock_dzjy_mrmx": ("stock_dzjy_mrmx",),
     "stock_lhb_detail_em": ("stock_lhb_detail_em",),
+    "stock_board_industry_name_em": ("stock_board_industry_name_em",),
+    "stock_board_concept_name_em": ("stock_board_concept_name_em",),
 }
 
 

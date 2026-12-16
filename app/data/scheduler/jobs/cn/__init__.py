@@ -174,6 +174,16 @@ class CNBlockTradeJob(BaseSyncJob):
         return _tz_from_schedule("block_trade")
 
 
+class CNSectorQuotesJob(BaseSyncJob):
+    """行业/概念板块行情快照同步 — 市场级批量（不查股票列表）。"""
+    def __init__(self):
+        super().__init__("CN", "sector_quotes")
+    def get_cron(self) -> str:
+        return _cron_from_schedule("sector_quotes")
+    def get_timezone(self) -> str:
+        return _tz_from_schedule("sector_quotes")
+
+
 def _backfill_alert(backfill) -> Optional[dict]:
     """因子补算结果 → 告警明细；无需告警返回 None。
 
@@ -242,6 +252,7 @@ _CN_JOBS = [
     CNMarginTradingJob,
     CNDragonTigerJob,
     CNBlockTradeJob,
+    CNSectorQuotesJob,
     CNFactorScoreJob,
 ]
 

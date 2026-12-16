@@ -18,6 +18,7 @@ _REQUIRED_FIELDS = {
     "financial_data": ["symbol", "report_period", "statement_type"],
     "market_quotes": ["symbol", "last_price"],
     "news": ["symbol", "title", "content_hash"],
+    "sector_quotes": ["symbol", "sector_code", "trade_date"],
 }
 
 # 价格字段 → 正数检查

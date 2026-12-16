@@ -26,6 +26,7 @@ class DataDomain(str, Enum):
     FACTOR_SCORES = "factor_scores"
     SCREENING_RECOMMENDATIONS = "screening_recommendations"
     SCREENING_INSIGHTS = "screening_insights"
+    SECTOR_QUOTES = "sector_quotes"
 
 
 class SemanticType(str, Enum):
@@ -59,6 +60,7 @@ DOMAIN_SEMANTIC_TYPE = {
     DataDomain.FACTOR_SCORES: SemanticType.TIMESERIES,
     DataDomain.SCREENING_RECOMMENDATIONS: SemanticType.SNAPSHOT,
     DataDomain.SCREENING_INSIGHTS: SemanticType.EVENT,
+    DataDomain.SECTOR_QUOTES: SemanticType.SNAPSHOT,
 }
 
 # 行情类数据域（非交易日跳过）
@@ -76,4 +78,5 @@ MARKET_DATA_DOMAINS = {
     DataDomain.DRAGON_TIGER,
     DataDomain.BLOCK_TRADE,
     DataDomain.FACTOR_SCORES,
+    DataDomain.SECTOR_QUOTES,
 }

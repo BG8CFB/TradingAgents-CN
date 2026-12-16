@@ -149,6 +149,12 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
         ([("trade_date", -1)], False),
         ([("updated_at", -1)], False),
     ],
+    "sector_quotes": [
+        # 板块行情快照：同板块同交易日只保留一份（行业/概念共用板块代码空间）
+        ([("sector_code", 1), ("trade_date", -1)], True),
+        ([("trade_date", -1)], False),
+        ([("updated_at", -1)], False),
+    ],
     # === 元数据集合（无市场后缀，三市场共用，market 字段区分） ===
     "sync_checkpoints": [
         ([("market", 1), ("domain", 1), ("source", 1)], True),

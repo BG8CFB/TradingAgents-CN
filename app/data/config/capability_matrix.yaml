@@ -50,6 +50,8 @@ CN:
   block_trade:
     tushare: full
     akshare: full
+  sector_quotes:
+    akshare: full
 
 HK:
   basic_info:

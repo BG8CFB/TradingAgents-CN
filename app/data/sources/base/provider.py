@@ -194,3 +194,11 @@ class BaseProvider(ABC):
             NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
         """
         raise NotImplementedError(f"{self.name} 不支持 get_index_quotes")
+
+    async def get_sector_quotes(self, symbol: str, start_date: str, end_date: str, **kwargs) -> pd.DataFrame:
+        """获取板块行情快照（行业/概念板块，symbol 为全市场批量口径）。
+
+        Raises:
+            NetworkError / DataFormatError / DataNotFoundError / DataSourceUnavailableError
+        """
+        raise NotImplementedError(f"{self.name} 不支持 get_sector_quotes")

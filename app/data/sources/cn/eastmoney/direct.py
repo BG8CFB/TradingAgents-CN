@@ -332,11 +332,11 @@ def _safe_int(v) -> Optional[int]:
         return int(float(v))
     except (ValueError, TypeError):
         return None
-def fetch_em_board_direct() -> Optional[Any]:
+def fetch_em_board_direct(sector_type: str = "industry") -> Optional[Any]:
     """
-    直接调用东方财富板块行情 API。
+    直接调用东方财富板块行情 API（行业/概念板块，数据层源内兜底）。
     使用 HTTP 协议绕过 TLS 指纹检测。
-    返回板块列表数据。
+    返回板块列表数据（f6 为成交额，单位元）。
     """
     import json
 
@@ -352,8 +352,9 @@ def fetch_em_board_direct() -> Optional[Any]:
         "fltt": "2",
         "invt": "2",
         "fid": "f3",
-        "fs": "m:90+t:2+f:!50",
-        "fields": "f2,f3,f4,f8,f12,f14",
+        # 行业板块 m:90+t:2，概念板块 m:90+t:3
+        "fs": "m:90+t:3+f:!50" if sector_type == "concept" else "m:90+t:2+f:!50",
+        "fields": "f2,f3,f4,f6,f8,f12,f14,f20,f104,f105,f128,f136",
     }
 
     headers = {
@@ -375,7 +376,9 @@ def fetch_em_board_direct() -> Optional[Any]:
 
             if data.get("data") and data["data"].get("diff"):
                 diff = data["data"]["diff"]
-                logger.info(f"东方财富板块直接 API 成功: {len(diff)} 条")
+                logger.info(
+                    f"东方财富板块直接 API 成功({sector_type}): {len(diff)} 条"
+                )
                 return diff
 
         except Exception as e:

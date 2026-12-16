@@ -48,6 +48,7 @@ _VISIBILITY_FIELD: Dict[str, str] = {
     "intraday_quotes": "datetime",
     "financial_data": "announce_date",
     "news": "publish_time",
+    "sector_quotes": "trade_date",
 }
 
 # 无时点字段/字段缺失时的兜底字段（仅用于 data_cutoff 与通用可见性判定）

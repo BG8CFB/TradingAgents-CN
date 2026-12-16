@@ -34,7 +34,7 @@
 ## 3. 标准数据域与集合（现状 + 需补全）
 
 现状 17 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 21 个业务集合（`app/data/storage/mongo/collections.py`）。
-需补全/补文档（按方向一 1.4 的完整数据域清单）：公告（独立域或 news.type=announcement 明确契约）、股东股本、分红送转、研报评级、宏观政策、概念题材、板块/行业行情、估值（daily_indicators 已含部分，明确字段）。
+需补全/补文档（按方向一 1.4 的完整数据域清单）：公告（独立域或 news.type=announcement 明确契约）、股东股本、分红送转、研报评级、宏观政策、概念题材、估值（daily_indicators 已含部分，明确字段）；板块/行业行情已落地为 `sector_quotes`（见 `01-data-domains.md` 与 §7 对应表）。
 每个域须登记：集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则、保留策略。以 `docs/design/01-data-domains.md` 子表/脚本生成待补。
 
 ### 3.1 数据源选型（汇总当前结论，v0.1）
@@ -113,7 +113,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 模板输入契约保留 | `app/engine/orchestrator/workflow/store.py` `_preserve_template_inputs`、`seeder.py`、`loader.py` `check_required_inputs` | 已落地（e5fc5ac6） |
 | 调度分布式锁 / 失败重试 / 更新策略配置 | 分布式锁：`app/data/scheduler/jobs/base/sync_job.py`（`lock:sync:{market}:{domain}`）；重试：`sync_job.py:_execute_unlocked/_execute_once`（SYNC_RETRY 事件）；策略配置：`app/data/config/update_strategy.yaml`、`update_strategy.py:get_update_strategy/get_retry_policy`；测试 `tests/data/test_update_strategy_retry.py` | 已落地（a8e38e31 + 本次提交） |
 | 数据版本与更正审计 | `app/data/storage/mongo/revisions.py`（`diff_records`/`record_changes`/`list_revisions`）、`repositories/base.py:_audit_revisions`（upsert_many 写入前比对）、`app/data/config/update_strategy.yaml` 各域 `revision_audit` 开关、`tests/data/test_data_revisions.py`；`basic_info` 仓储改走基类 | 已落地（daily_quotes/financial_data/adj_factors/daily_indicators/basic_info 开启；其余写入路径待按需纳入） |
-| 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/`、`sources/`、`china_market.py`、`agents.py` | TODO |
+| 板块行情域 / 唯一数据流改造 | `app/data/schema/domains/sector_quotes.py`、`app/data/storage/mongo/repositories/sector_quotes_repo.py`、`app/data/sources/cn/akshare/api/sector_quotes.py`、`app/data/sources/cn/eastmoney/direct.py`、`app/engine/tools/datasources/china_market.py`；契约 `pyproject.toml`（engine 禁 import `app.data.sources`）；测试 `tests/data/test_sector_quotes_adapter.py`、`tests/engine/test_tool_asof_isolation.py` | 已落地（`sector_quotes` 标准域 + 历史 as_of 隔离 + 唯一数据流） |
 | 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f） |
 
 ## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）

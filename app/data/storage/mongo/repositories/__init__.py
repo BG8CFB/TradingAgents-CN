@@ -22,3 +22,4 @@ from app.data.storage.mongo.repositories.pre_post_market_repo import PrePostMark
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo as FactorScoresRepo
 from app.data.storage.mongo.repositories.screening_recommendations_repo import ScreeningRecommendationsRepo as ScreeningRecommendationsRepo
 from app.data.storage.mongo.repositories.screening_insights_repo import ScreeningInsightsRepo as ScreeningInsightsRepo
+from app.data.storage.mongo.repositories.sector_quotes_repo import SectorQuotesRepo as SectorQuotesRepo

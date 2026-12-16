@@ -44,6 +44,7 @@ _SUPPORTED_ON_DEMAND_DOMAINS = {
     "margin_trading",
     "dragon_tiger",
     "block_trade",
+    "sector_quotes",
 }
 
 # 按日期增量刷新的域：{domain: (date_field, default_lookback_days)}

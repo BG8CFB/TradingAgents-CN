@@ -167,7 +167,7 @@ class Reader:
                 DragonTigerRepo, BlockTradeRepo,
                 ConnectStatusRepo, SouthboundHoldingRepo, PrePostMarketRepo,
                 FactorScoresRepo, ScreeningRecommendationsRepo,
-                ScreeningInsightsRepo, IndexQuotesRepo,
+                ScreeningInsightsRepo, IndexQuotesRepo, SectorQuotesRepo,
             )
 
             repo_map = {
@@ -192,6 +192,7 @@ class Reader:
                 "factor_scores": FactorScoresRepo,
                 "screening_recommendations": ScreeningRecommendationsRepo,
                 "screening_insights": ScreeningInsightsRepo,
+                "sector_quotes": SectorQuotesRepo,
             }
 
             repo_cls = repo_map.get(domain)
@@ -465,6 +466,25 @@ class Reader:
                         market, start, end, limit=limit,
                     )
 
+        elif domain == "sector_quotes":
+            sector_type = filters.get("sector_type")
+            start = normalize_day(start_date) if start_date else None
+            end = normalize_day(end_date) if end_date else None
+            if cutoff_day and (end is None or end > cutoff_day):
+                end = cutoff_day
+            if start and end and start > end:
+                data = []
+            elif start or end:
+                limit = filters.get("limit", 0)
+                data = await repo.get_by_date_range(
+                    market, start, end, sector_type=sector_type, limit=limit,
+                )
+            else:
+                # 无日期区间：取最近一个交易日的完整快照（as_of 时 <= cutoff_day）
+                data = await repo.get_latest_snapshot(
+                    market, on_or_before=end, sector_type=sector_type,
+                )
+
         elif domain == "connect_status":
             limit = filters.get("limit", 100)
             start = normalize_day(start_date) or "1970-01-01"
@@ -532,6 +552,7 @@ class Reader:
         "basic_info": "updated_at",
         "market_quotes": "updated_at",
         "connect_status": "updated_at",
+        "sector_quotes": "trade_date",
     }
 
     # read_latest_batch 单次 symbols 上限（防止超大 $in 拖垮查询计划）
