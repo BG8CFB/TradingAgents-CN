@@ -38,7 +38,10 @@
 | 全方向 | 设计文档 | 总体设计方案 + 各方向设计与文档—代码对应表 | 指挥官 | `docs/design/*.md` | 逐方向评审 | TODO | - |
 | 方向六 | 修复 required 契约丢失 | `replace_phase_agent_specs`/`save_agent_spec` 保留 `template_inputs`；旧 YAML 迁移补契约；loader 回落种子契约 | 指挥官 | store.py + seeder.py + loader.py + test_store.py | 2 个基线失败用例转绿（21 passed） | DONE | e5fc5ac6 |
 | 方向一 | AKShare adapter 口径 | 0 值吞掉/单位/缺键/announce_date | fix-akshare-adapter | adapter.py + api/* + 测试 | 56 passed，ruff 通过 | DONE | ab2c2984 |
-| 方向一 | AKShare 1.20.78 接口兼容 | 旧接口改名/移除兼容层 + 测试 | fix-akshare-compat | api/compat.py + 测试 | 容器内 pytest 通过 | WIP | - |
+| 方向一 | AKShare 1.20.78 接口兼容 | 旧接口改名/移除兼容层 + 测试 | fix-akshare-compat | api/compat.py + 10 个 api 模块 + 测试 | 66 passed，ruff 通过，无裸调用 | DONE | bc6a7f52 |
+| 方向二 | 前端 bug #4/#7 | 本地日期格式化、成交额文案口径 | 指挥官 | `datetime.ts`、`SingleAnalysis.vue`、`Screening/index.vue` | type-check/lint 通过 | DONE | 5208fae3 |
+| 方向二 | 前端 bug #9 | 分析师加载失败错误提示 + 重试 | 指挥官 | `SingleAnalysis.vue` | type-check/lint 通过 | DONE | 0a0fcb34 |
+| 方向三 | 提示词清洗+校验扩面+输出契约 | agents.json 清洗、validator 正文校验、structured_summary 新字段、analysis_reference 统一 | impl-analysis-contract | 种子/validator/submission/parts/summary_agent/前端 | 相关测试通过 | WIP | - |
 | 方向一/三/四 | as_of 契约与工具防前视 | 数据层 as_of、财务公告日、prefetch 隔离、analysis_date 校验、工具层 as_of | impl-as-of-contract | core/tools/models/services + 测试 | 容器内 pytest 通过 | WIP | - |
 | 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
 
