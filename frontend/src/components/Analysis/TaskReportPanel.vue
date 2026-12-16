@@ -135,7 +135,7 @@
 
       <!-- 数据来源与参考（analysis_reference 兼容对象数组与旧版字符串数组） -->
       <div
-        v-if="references.length || freshnessEntries.length || dataSourceList.length"
+        v-if="references.length || freshnessEntries.length || dataSourceList.length || experienceList.length"
         class="overview-section"
       >
         <h4 class="section-title">📚 数据来源与参考</h4>
@@ -154,6 +154,16 @@
               <li v-for="(src, idx) in dataSourceList" :key="idx">
                 {{ src.domain }}<span v-if="src.source">（{{ src.source }}）</span>
                 <span v-if="src.as_of"> · 截止 {{ src.as_of }}</span>
+              </li>
+            </ul>
+          </div>
+          <div v-if="experienceList.length" class="overview-summary">
+            <h5>引用的历史经验与规则:</h5>
+            <ul>
+              <li v-for="(exp, idx) in experienceList" :key="idx">
+                <strong v-if="exp.entry_id">{{ exp.entry_id }}</strong>
+                <span v-if="exp.entry_id && exp.text">：</span>
+                <span style="white-space: pre-wrap;">{{ exp.text }}</span>
               </li>
             </ul>
           </div>
@@ -398,6 +408,24 @@ const freshnessEntries = computed(() => {
     value: formatFreshnessValue(value),
   }))
 })
+const experienceList = computed<{ entry_id: string; text: string }[]>(() => {
+  const raw = structured.value?.experience_refs
+  if (!Array.isArray(raw)) return []
+  const items: { entry_id: string; text: string }[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      if (item.trim()) items.push({ entry_id: '', text: item })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const id = obj.entry_id == null ? '' : String(obj.entry_id)
+      const text = obj.lesson ?? obj.title ?? obj.summary ?? obj.rule ?? ''
+      const str = typeof text === 'object' ? JSON.stringify(text) : String(text ?? '')
+      if (id || str) items.push({ entry_id: id, text: str })
+    }
+  }
+  return items
+})
+
 const dataSourceList = computed<DataSourceItem[]>(() => {
   const raw = structured.value?.data_sources
   if (!Array.isArray(raw)) return []

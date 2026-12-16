@@ -278,6 +278,16 @@
           <p v-if="structuredSummary?.uncertainty">
             <strong>不确定性说明：</strong>{{ structuredSummary.uncertainty }}
           </p>
+          <div v-if="reportExperienceRefs.length" style="margin-top: 12px;">
+            <strong>引用的历史经验与规则：</strong>
+            <ul>
+              <li v-for="(exp, idx) in reportExperienceRefs" :key="idx">
+                <code v-if="exp.entry_id">{{ exp.entry_id }}</code>
+                <span v-if="exp.entry_id && exp.text">：</span>
+                <span style="white-space: pre-wrap;">{{ exp.text }}</span>
+              </li>
+            </ul>
+          </div>
           <div v-if="reportFreshnessEntries.length" style="margin-top: 12px;">
             <strong>数据新鲜度：</strong>
             <ul>
@@ -539,6 +549,23 @@ const structuredSummary = computed<Record<string, any> | null>(() => {
   return s && typeof s === 'object' && Object.keys(s).length ? s : null
 })
 const reportReferences = computed(() => normalizeReferences(structuredSummary.value?.analysis_reference))
+const reportExperienceRefs = computed<{ entry_id: string; text: string }[]>(() => {
+  const raw = structuredSummary.value?.experience_refs
+  if (!Array.isArray(raw)) return []
+  const items: { entry_id: string; text: string }[] = []
+  for (const item of raw) {
+    if (typeof item === 'string') {
+      if (item.trim()) items.push({ entry_id: '', text: item })
+    } else if (item && typeof item === 'object') {
+      const obj = item as Record<string, unknown>
+      const id = obj.entry_id == null ? '' : String(obj.entry_id)
+      const text = obj.lesson ?? obj.title ?? obj.summary ?? obj.rule ?? ''
+      const str = typeof text === 'object' ? JSON.stringify(text) : String(text ?? '')
+      if (id || str) items.push({ entry_id: id, text: str })
+    }
+  }
+  return items
+})
 const reportFreshnessEntries = computed(() => {
   const f = structuredSummary.value?.freshness
   if (!f || typeof f !== 'object' || Array.isArray(f)) return []
