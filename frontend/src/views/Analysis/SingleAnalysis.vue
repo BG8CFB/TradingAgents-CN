@@ -331,6 +331,7 @@ import StageSwitches, { type StageState } from '@/components/Workflow/StageSwitc
 import RunPlanPreview from '@/components/Workflow/RunPlanPreview.vue'
 import { workflowApi, type ValidateRunResult, type WorkflowSpecDto } from '@/api/workflows'
 import { loadStageToggles, saveStageToggles } from '@/utils/stageToggleMemory'
+import { formatLocalDate } from '@/utils/datetime'
 import { normalizeAnalystIds } from '@/constants/analysts'
 import { validateStockCode, getStockCodeFormatHelp } from '@/utils/stockValidator'
 import { normalizeMarketForAnalysis, getMarketByStockCode } from '@/utils/market'
@@ -877,7 +878,7 @@ const submitAnalysis = async () => {
       workflow_slug: workflowSlug.value || undefined,
       parameters: {
         market_type: analysisForm.market,
-        analysis_date: analysisDate.toISOString().split('T')[0],
+        analysis_date: formatLocalDate(analysisDate),
         selected_analysts: normalizeAnalystIds(analysisForm.selectedAnalysts), // 旧字段兼容
         // 工作流通用化新参数：selected_nodes 优先于 selected_analysts
         selected_nodes: normalizeAnalystIds(analysisForm.selectedAnalysts),

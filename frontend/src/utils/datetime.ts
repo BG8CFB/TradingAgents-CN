@@ -247,3 +247,14 @@ export function formatRelativeTime(dateStr: string | number | null | undefined):
     return String(dateStr)
   }
 }
+
+/**
+ * 把日期格式化为本地时区的 YYYY-MM-DD。
+ * 不能用 Date.prototype.toISOString()：它按 UTC 输出，UTC+8 的本地零点会变成前一天。
+ */
+export function formatLocalDate(date: Date | string | number): string {
+  const d = date instanceof Date ? date : new Date(date)
+  if (isNaN(d.getTime())) return ''
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`
+}

@@ -185,11 +185,11 @@
           </el-col>
 
           <el-col :span="8">
-            <el-form-item label="成交量">
-              <el-select v-model="filters.volumeLevel" placeholder="选择成交量水平">
-                <el-option label="活跃 (高成交量)" value="high" />
-                <el-option label="正常 (中等成交量)" value="medium" />
-                <el-option label="清淡 (低成交量)" value="low" />
+            <el-form-item label="成交额">
+              <el-select v-model="filters.volumeLevel" placeholder="选择成交额水平">
+                <el-option label="活跃 (高成交额)" value="high" />
+                <el-option label="正常 (中等成交额)" value="medium" />
+                <el-option label="清淡 (低成交额)" value="low" />
               </el-select>
             </el-form-item>
           </el-col>
@@ -545,12 +545,12 @@ const performScreening = async () => {
       children.push({ field: 'pct_chg', op: 'between', value: [lo, hi] })
     }
 
-    // 成交量条件（映射为成交额范围，单位：元）
+    // 成交额条件（单位：元）
     if (filters.volumeLevel) {
       const volumeRangeMap: Record<string, [number, number]> = {
-        high: [1000000000, Number.MAX_SAFE_INTEGER],    // 高成交量：>10亿元
-        medium: [300000000, 1000000000],                 // 中等成交量：3亿-10亿元
-        low: [0, 300000000]                              // 低成交量：<3亿元
+        high: [1000000000, Number.MAX_SAFE_INTEGER],    // 高成交额：>10亿元
+        medium: [300000000, 1000000000],                 // 中等成交额：3亿-10亿元
+        low: [0, 300000000]                              // 低成交额：<3亿元
       }
       const volumeRange = volumeRangeMap[filters.volumeLevel]
       if (volumeRange) {
