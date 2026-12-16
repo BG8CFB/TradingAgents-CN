@@ -539,19 +539,30 @@ class ExecutorMixin:
             _prefetch_enabled = True
             if request.parameters is not None:
                 _prefetch_enabled = bool(getattr(request.parameters, "prefetch_data", True))
+            prefetch_status: Dict[str, Any]
             if _prefetch_enabled:
                 update_progress_sync(10, "📊 预拉取股票数据...", "data_prefetch")
                 try:
                     _prefetch_symbol = self._normalize_symbol_for_data(request.get_symbol(), _market)
                     prefetch_result = self._prefetch_stock_data(_market, _prefetch_symbol)
                     logger.info(f"📊 [数据预拉取] 结果: {prefetch_result}")
+                    from app.services.analysis.prefetch import summarize_prefetch_result
+
+                    _refresh_result = getattr(self, "_last_refresh_result", None)
+                    prefetch_status = summarize_prefetch_result(_refresh_result, enabled=True)
                     # 预拉取后重新计算工具可用性
                     run_async(_cache.compute(_market, DATASOURCE_REGISTRY))
                     logger.info(f"📊 [工具可用性] 预拉取后重新计算: {_cache.all_results}")
                 except Exception as _prefetch_err:
                     logger.warning(f"⚠️ [数据预拉取] 失败（不影响分析，使用现有数据）: {_prefetch_err}")
+                    from app.services.analysis.prefetch import summarize_prefetch_result
+
+                    prefetch_status = summarize_prefetch_result(None, enabled=True, error=str(_prefetch_err))
                 update_progress_sync(12, "📊 数据预拉取完成", "data_prefetch_done")
             else:
+                from app.services.analysis.prefetch import summarize_prefetch_result
+
+                prefetch_status = summarize_prefetch_result(None, enabled=False)
                 logger.info("📊 [数据预拉取] 用户已关闭，直接使用库内数据")
                 update_progress_sync(12, "📊 跳过数据预拉取（使用库内数据）", "data_prefetch_skipped")
 
@@ -667,6 +678,8 @@ class ExecutorMixin:
                 # 期限贯通：结算登记从内存 result 直接读取（register_from_result），
                 # parameters 快照为 durable 备份；None=旧任务（结算回落默认 7 日）
                 "horizon": request.parameters.horizon if request.parameters else None,
+                # 分析前数据刷新状态（每域 status/record_count/error 与降级域清单）
+                "prefetch_status": prefetch_status,
             }
             return result
 

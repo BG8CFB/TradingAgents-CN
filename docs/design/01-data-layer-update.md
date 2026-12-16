@@ -97,7 +97,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 缺失公告日不得在 as_of 模式返回 | 同上 |
 | 分析日期不得晚于今天 | 模型校验测试 |
 | 调度防重（分布式锁） | `tests/data/test_scheduler_distributed_lock.py`（待建） |
-| 新鲜度/刷新失败可见 | 分析结果/prefetch 状态测试（待建） |
+| 新鲜度/刷新失败可见 | `app/services/analysis/prefetch.py:summarize_prefetch_result`、`executor.py` 落 result.prefetch_status、`reports.py` 存报告文档、`tests/services/test_analysis_prefetch_status.py` | 已落地（2 passed） |
 | 消费层无直连上游 | `tests/lint/test_data_access_conventions.py` + `lint-imports` |
 | 数据库只读探针 | `.ai_temp/` 脚本（用后删）记录于 ai-progress |
 | 本地回滚/回归 | 容器内 pytest 相关文件通过；ruff |

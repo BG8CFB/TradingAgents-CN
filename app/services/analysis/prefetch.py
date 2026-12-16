@@ -5,11 +5,50 @@
 """
 
 import logging
-from typing import Dict
+from datetime import datetime, timezone
+from typing import Any, Dict, List
 
 from app.data.core.interface import DataInterface
 
 logger = logging.getLogger(__name__)
+
+
+def summarize_prefetch_result(
+    result: Any, *, enabled: bool = True, error: str | None = None
+) -> Dict[str, Any]:
+    """把 DataInterface.refresh 结果整理为可落库/展示的分析前数据刷新状态快照。
+
+    状态：skipped（用户关闭）/ failed（刷新整体异常）/ completed；
+    domains 记录每域 status/record_count/error，degraded_domains 列出 failed/timeout/no_data，
+    供报告与任务详情展示「哪些域没有取到新鲜数据」。
+    """
+    domains: Dict[str, Dict[str, Any]] = {}
+    degraded: List[str] = []
+    if result is not None and getattr(result, "domains", None):
+        for domain, dr in result.domains.items():
+            status = getattr(dr, "status", "failed")
+            item = {
+                "status": status,
+                "record_count": int(getattr(dr, "record_count", 0) or 0),
+                "error": getattr(dr, "error", None),
+            }
+            domains[domain] = item
+            if status in ("failed", "timeout", "no_data"):
+                degraded.append(domain)
+    if not enabled:
+        status = "skipped"
+    elif error:
+        status = "failed"
+    else:
+        status = "completed"
+    return {
+        "enabled": enabled,
+        "status": status,
+        "error": error,
+        "checked_at": datetime.now(timezone.utc).isoformat(),
+        "domains": domains,
+        "degraded_domains": degraded,
+    }
 
 
 class PrefetchMixin:
@@ -45,6 +84,7 @@ class PrefetchMixin:
         from app.core.async_utils import run_async
 
         # 传入 domains=None，由 DataRefreshService 拉取全部支持的域
+        self._last_refresh_result = None
         di = DataInterface.get_instance()
         result = run_async(
             di.refresh(
@@ -55,6 +95,8 @@ class PrefetchMixin:
                 timeout=60,
             )
         )
+        # 供 executor 构建落库快照（_prefetch_stock_data 保持返回 domain→status 的原契约）
+        self._last_refresh_result = result
 
         # 记录结果摘要
         domain_statuses = {}

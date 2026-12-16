@@ -376,6 +376,8 @@ class ReportsMixin:
             }
             if workflow_snapshot is not None:
                 document["workflow_snapshot"] = workflow_snapshot
+            if isinstance(result.get("prefetch_status"), dict):
+                document["prefetch_status"] = result.get("prefetch_status")
 
             # 写入报告集合
             insert_result = await db.analysis_reports.insert_one(document)
