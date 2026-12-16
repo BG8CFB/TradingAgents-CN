@@ -133,6 +133,7 @@ export interface TaskOverview {
     market?: string
     industry?: string | null
     latest_price?: number | null
+    price_date?: string | null
   } | null
 }
 

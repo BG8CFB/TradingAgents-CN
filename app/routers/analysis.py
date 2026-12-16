@@ -1049,8 +1049,21 @@ async def get_task_overview(
             if isinstance(b, list):
                 b = b[0] if b else None
 
+            # 历史分析任务按任务基准日取价，避免展示分析日之后的「未来」收盘价
+            params = task.get("parameters") or {}
+            raw_analysis_date = params.get("analysis_date") if isinstance(params, dict) else None
+            as_of_date = None
+            if isinstance(raw_analysis_date, str) and len(raw_analysis_date) >= 10:
+                as_of_date = raw_analysis_date[:10]
+            elif hasattr(raw_analysis_date, "strftime"):
+                as_of_date = raw_analysis_date.strftime("%Y-%m-%d")
+
             latest = await di.read_latest(
-                market, "daily_quotes", symbol, projection={"close": 1}
+                market,
+                "daily_quotes",
+                symbol,
+                projection={"close": 1, "trade_date": 1},
+                as_of_date=as_of_date,
             )
 
             if b or latest:
@@ -1060,6 +1073,7 @@ async def get_task_overview(
                     "market": (b or {}).get("market") or task.get("market_type"),
                     "industry": (b or {}).get("industry"),
                     "latest_price": (latest or {}).get("close"),
+                    "price_date": (latest or {}).get("trade_date"),
                 }
     except Exception as e:
         logger.warning(f"⚠️ [OVERVIEW] 读取股票基础信息失败 task={task_id}: {e}")

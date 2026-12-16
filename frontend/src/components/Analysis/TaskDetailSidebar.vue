@@ -119,7 +119,7 @@
             <el-descriptions-item label="行业">
               <span class="stock-value">{{ overview.stock_info.industry || '—' }}</span>
             </el-descriptions-item>
-            <el-descriptions-item label="最新价">
+            <el-descriptions-item :label="priceDate ? `收盘价（${priceDate}）` : '最新价'">
               {{ latestPrice }}
             </el-descriptions-item>
           </el-descriptions>
@@ -350,6 +350,8 @@ const latestPrice = computed(() => {
   const p = props.overview?.stock_info?.latest_price
   return typeof p === 'number' ? p.toFixed(2) : '—'
 })
+
+const priceDate = computed(() => props.overview?.stock_info?.price_date || '')
 </script>
 
 <style scoped>
