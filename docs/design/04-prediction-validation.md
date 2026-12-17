@@ -105,4 +105,5 @@
 | 泄漏与评分测试 | `tests/services/test_verification_service.py`、`tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | 已落地（a13a8399） |
 | 验证→复盘→知识→评估闭环演示 | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 已落地 |
 | 到期自动对照评分 | `app/services/verification_service.py::score_due_tasks`、`app/worker/scheduler_setup.py::_run_verification_auto_score`、`app/core/config.py::VERIFICATION_AUTO_SCORE_ENABLED`、`tests/services/test_verification_auto_score.py` | 已落地 |
+| 验证任务默认模型解析 | `app/services/verification_service.py::_resolve_default_models`（优先引擎 `get_engine_clients().primary.model`，回退推荐模型；避免落到未配置默认模型报 401）、`tests/services/test_verification_default_models.py` | 已落地 |
 | 验证评分/审核工作流定义 | `config/seeds/workflows.json`（`flow-verification`）、`app/services/workflow_service_nodes.py::{verification_score_handler,verification_review_handler}`、`POST /api/workflows/flow-verification/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |
