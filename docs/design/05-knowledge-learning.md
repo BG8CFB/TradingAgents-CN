@@ -44,7 +44,8 @@
 - **as-of 防前视**：检索时只返回 `created_at <= as_of`（且来源任务 `as_of_date <= 当前分析 as_of`）的条目；条目生效日 `valid_from <= analysis_date`。
 - 注入控制：`top_k`（默认 3，可配）+ 每域最大字符数（默认 1500）+ 相似度阈值（默认 0.35）；拼装进分析师提示词为"历史经验参考"区块，只读；命中记录写入 `knowledge_injection_logs`/分析结果字段 `{entry_ids, scores, injected_chars}`。
 - 报告展示：分析师报告与最终摘要必须列出「引用的历史经验/规则」章节（区别于新闻语料 `[n]` 引用）；报告数据契约中新增 `experience_refs`。
-- 最小化当前 `FinancialSituationMemory` 重复：新条目库为权威，现有 `trader_memory` 反思写入改为同时生成 `knowledge_entries` 草稿（方向五闭环），避免双轨割裂。
+- 最小化当前 `FinancialSituationMemory` 重复：新条目库为权威，现有 `trader_memory` 反思写入同时生成 `knowledge_entries` 草稿（`SettlementService._create_reflection_knowledge_draft`：`origin=auto_draft`、`review_status=pending_review`、`attribution.category=other/sub_category=settlement_reflection`、`tags=["settlement-reflection"]`，按 `source.task_id` 幂等，待人工审核后才可被检索），避免双轨割裂。
+- 报告 `experience_refs` 服务端回填：`app/services/analysis/reports.py::_backfill_experience_refs` 在保存报告时按 `task_id` 读取 `knowledge_injection_logs`（`app/data/knowledge/entries.py::{list_injections,build_experience_refs}`），把实际注入过的条目按 `{entry_id, summary}` 合并进 `structured_summary.experience_refs`，不依赖模型自填。
 
 ## 5. 学习闭环
 
@@ -86,3 +87,5 @@
 | 测试 | `tests/services/test_learning_loop.py`、`tests/services/test_knowledge_entries.py`、`tests/routers/test_review_api.py`、`tests/routers/test_knowledge_api.py` | 已落地（0b3be0ff） |
 | 学习闭环端到端演示 | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 已落地（1 passed + 回归 62 passed，指挥官复核 40 passed） |
 | 复盘沉淀工作流定义 | `config/seeds/workflows.json`（`flow-review-learning`）、`app/services/workflow_service_nodes.py::{review_create_handler,review_promote_handler}`、`POST /api/workflows/flow-review-learning/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |
+| 结算反思→知识草稿 | `app/services/settlement_service.py::_create_reflection_knowledge_draft`、`tests/services/test_settlement_reflection_knowledge.py` | 已落地 |
+| 报告经验引用服务端回填 | `app/data/knowledge/entries.py::{list_injections,build_experience_refs}`、`app/services/analysis/reports.py::_backfill_experience_refs`、`tests/services/test_experience_refs_backfill.py` | 已落地 |

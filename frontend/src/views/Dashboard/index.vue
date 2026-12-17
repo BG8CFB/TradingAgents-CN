@@ -428,7 +428,7 @@ const shortcuts = [
   { label: '股票筛选', path: '/screening', icon: Search, bgColor: 'var(--el-color-success-light-9)', iconColor: 'var(--el-color-success)' },
   { label: '分析报告', path: '/reports', icon: Document, bgColor: 'var(--el-color-danger-light-9)', iconColor: 'var(--el-color-danger)' },
   { label: '任务中心', path: '/tasks', icon: List, bgColor: 'var(--el-fill-color)', iconColor: 'var(--el-text-color-secondary)' },
-  { label: '学习中心', path: '/learning', icon: Reading, bgColor: 'var(--el-color-primary-light-9)', iconColor: '#C5A55A' },
+  { label: '学习中心（教程）', path: '/learning', icon: Reading, bgColor: 'var(--el-color-primary-light-9)', iconColor: '#C5A55A' },
 ]
 
 // ==================== 生命周期 ====================

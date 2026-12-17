@@ -43,7 +43,7 @@
 
 | 条目 | 对应实现/证据位置 | 状态 |
 |---|---|---|
-| 维度 1 数据与证据（数值带来源、禁无依据统计） | `app/engine/orchestrator/workflow/validator.py:validate_analyst_prompt`、`config/seeds/agents.json`、`tests/engine/workflow/test_prompt_validation.py` | 已落地 |
+| 维度 1 数据与证据（数值带来源、禁无依据统计） | `app/engine/orchestrator/workflow/validator.py:validate_analyst_prompt`、`config/seeds/agents.json`、`tests/engine/test_tool_layer_states.py::test_all_seed_analyst_prompts_pass_validation` | 已落地 |
 | 维度 2 引用可追溯 | `app/engine/orchestrator/workflow/submission.py:normalize_analysis_reference`、`app/engine/prompts/parts.py`、`app/data/knowledge/entries.py:record_injection` | 已落地 |
 | 维度 3/7 逻辑一致性与期限贯通 | `app/engine/prompts/horizon.py`、`app/engine/agents/stage_3/risk_manager.py:build_risk_manager_system_prompt`、`app/engine/agents/stage_4/summary_agent.py:build_summary_system_prompt` | 已落地 |
 | 维度 4/6 风险、不确定性与合规 | `submission.py`（uncertainty/non_investment_advice 必填字段）、`summary_agent.py`、`frontend/src/components/Analysis/TaskReportPanel.vue`、`ReportDetail.vue` | 已落地 |

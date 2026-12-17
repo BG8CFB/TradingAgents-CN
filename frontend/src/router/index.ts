@@ -216,7 +216,7 @@ const routes: RouteRecordRaw[] = [
     name: 'Learning',
     component: () => import('@/layouts/BasicLayout.vue'),
     meta: {
-      title: '学习中心',
+      title: '学习中心（教程）',
       icon: 'Reading',
       requiresAuth: false,
       transition: 'fade'
@@ -227,7 +227,7 @@ const routes: RouteRecordRaw[] = [
         name: 'LearningHome',
         component: () => import('@/views/Learning/index.vue'),
         meta: {
-          title: '学习中心',
+          title: '学习中心（教程）',
           requiresAuth: false
         }
       },

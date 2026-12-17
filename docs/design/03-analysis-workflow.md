@@ -47,7 +47,7 @@
 ### 3.3 报告内容要求（所有节点）
 
 - 关键数值必须带来源（工具名/数据域/日期）；引用历史经验用 `experience_refs`；引用新闻语料沿用 `[n]` 引用校验。
-- 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。
+- 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。**执行口径**：摘要/结构化字段强制 `non_investment_advice=true` 并在前端渲染静态免责声明；各节点正文的逐篇免责声明由提示词引导，不做后处理强制改写（见 `ai-progress.md` 决策 P2-2）。
 - 投资期限锚点（`app/engine/prompts/horizon.py`）：mid/long 扩展到 risk-manager 与 summary（不注入风险组辩手）；short/None 保持零注入（golden 红线）。
 
 ## 4. 提示词清理与校验
@@ -59,9 +59,10 @@
 ## 5. 历史时点隔离（as_of）
 
 - 依赖方向一 §5.1 契约：数据层 `as_of`、财务 `announce_date`、新闻 `publish_time`、refreshed 不写未来数据。
+- 分析前预拉取（`prefetch._prefetch_stock_data`）在 `analysis_date` 给定时把该日期作为 `as_of` 传给 `DataInterface.refresh`（`executor._resolve_prefetch_as_of`），历史基准日首跑不会写入晚于基准日的记录；验证任务另以 `prefetch_data=False` 双保险。
 - 工具层统一从 `current_date`（`state["trade_date"]`）取基准日：`financial_data`、`fundamentals`、`money_flow`、`margin_trade`、`block_trade`、`basic_info`、`sentiment`、`china_market` 全部接入 as_of 过滤；`get_china_market_overview` 不再使用实时板块抓取（历史基准日）。
 - `AnalysisParameters.analysis_date` 后端校验不得晚于当日；统一校验测试。
-- 泄漏测试套件：`tests/services/test_asof_leakage.py` 覆盖行情/财务/公告/新闻/资金/两融/大宗/知识库/记忆在历史基准日下无未来数据。
+- 泄漏测试套件：`tests/data/test_as_of_read.py`、`tests/engine/test_tool_asof_isolation.py`、`tests/services/test_memory_asof.py`、`tests/services/test_verification_isolation.py` 覆盖行情/财务/公告/新闻/资金/两融/大宗/知识库/记忆在历史基准日下无未来数据。
 
 ## 6. 质量评审（rubric + 交叉评审）
 
@@ -77,7 +78,7 @@
 
 ## 7. 验收
 
-- 端到端真实分析覆盖代表性标的（大市值主板、创业板/科创板、北交所、ST/停牌边界各一），输出结构完整、可读、可追溯；
+- 端到端真实分析覆盖代表性标的（已跑样本 000001 深主板、600519 沪主板；创业板/科创板/北交所/ST·停牌边界样本列为待补，见 `ai-progress.md` 遗留项），输出结构完整、可读、可追溯；
 - 事件流与结果可复现（golden 等价测试通过；重跑同样输入一致）；
 - rubric 交叉评审通过并闭环（问题已修或记录）；
 - 提示词校验器全量通过；泄漏测试通过。

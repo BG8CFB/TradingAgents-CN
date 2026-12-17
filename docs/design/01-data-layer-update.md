@@ -28,12 +28,12 @@
 
 **三大消费入口边界**：
 - `DataInterface`：后端 API、分析引擎、内部工具的统一门面。
-- MCP：只包装 `DataInterface` 查询为工具，不重复实现取数。
-- Skill：能力包调 `DataInterface`/工具层，禁止直接访问上游。
+- MCP：只包装 `DataInterface` 查询为工具，不重复实现取数。实现 `app/llm/mcp/data_server.py`（`MCPServer` 注册 `list_data_domains`/`query_data` 两个工具，只调 `DataInterface`；支持 stdio 与 streamable-http，运行 `python -m app.llm.mcp.data_server --transport stdio`）；契约测试 `tests/data/test_mcp_data_server.py`（真实 MongoDB 测试库 + AST 禁直连源断言）。
+- Skill：能力包调 `DataInterface`/工具层，禁止直接访问上游。边界见 `docs/skill-architecture.md`「与数据层、工具层的边界」，lint 强制 `tests/lint/test_skill_data_access_conventions.py`。
 
 ## 3. 标准数据域与集合（现状 + 需补全）
 
-现状 26 个 schema 域（见 `app/data/schema/domains/__init__.py`）+ 26 个业务集合（`app/data/storage/mongo/collections.py`，另有元数据集合）。
+现状 25 个 schema 模块（`app/data/schema/domains/*.py`）+ 4 个骨架域 + 31 个业务集合（`app/data/storage/mongo/collections.py::_BUSINESS_COLLECTIONS`，另有元数据集合）。
 已落地：`sector_quotes` 板块行情、`dividend` 分红送配、`shareholder` 股东股本、`research_reports` 研报评级、`announcements` 公告元数据、`macro` 宏观指标、`concepts` 概念题材、`trading_suspensions` 停复牌、`earnings_forecast` 业绩预告的标准 schema/仓储/adapter/DataInterface 读取与按需刷新（`01-data-domains.md` §2/§4）。
 每个域的集合名、唯一键与索引、字段定义（中立命名）、更新频率、数据来源、质量校验规则在 `docs/design/01-data-domains.md` §4 台账登记，并由 `tests/data/test_index_definitions.py` 与 `tests/data/test_new_domains*_adapters.py` 钉住。
 
@@ -54,11 +54,11 @@
 更新模式：`scheduled`（定时）、`on_demand`（分析前按需）、`event`（事件驱动/人工触发）、`maintenance`（非交易日维护）。
 配置载体：各市场 `app/data/scheduler/jobs/<market>/schedule.yaml`（现状）+ 新增 `app/data/config/update_strategy.yaml`（域 → 模式/时间窗/优先级/并发/重试/补采/保留）。
 调度要点（现状缺口 → 目标）：
-1. 交易日历识别：`is_trading_day` 已有；补「盘前/盘中/盘后相位」与「非交易日维护任务」显式计划（`schedule.yaml` 中标注 `trading_day_only: false` 的维护任务）。
-2. 多实例防重：`SchedulerEngine._run_job_with_dependencies` 加 `DistributedLock("lock:sync:{market}:{domain}")`（Redis 优先、进程内存降级，与 `refresh_service` 现有锁同实现）；拿不到锁跳过并记 `sync_events`。
-3. 失败重试：在 `BaseSyncJob` 单次失败后按退避重试（次数/间隔读配置），仍失败记 `SYNC_FAILED` 并进重跑队列；巡检（`freshness_patrol`）继续负责跨日补偿。
-4. 幂等：唯一键 `$set+upsert`（已有），增量检查点（已有）；回溯补采参数（`start_date`/`end_date`）由管理 API 与调度 yaml 传入。
-5. 分析前刷新状态机：`prefetch` 返回每域 `{status: refreshed|fresh|stale|failed|timeout, data_cutoff}`，写入分析结果与事件流；失败/超时不静默（报告标注受影响域）；`force=False` 冷却与新鲜度判定解耦。
+1. 交易日历识别与相位：`is_trading_day` 已有；CN `schedule.yaml` 每个条目已加 `phase`（`pre_market`/`intraday`/`post_market`/`maintenance`）与 `trading_day_only` 元数据（测试 `tests/data/test_scheduler_schedule_phases.py` 校验覆盖与一致性）。是否按交易日跳过由 Job 读取 `update_strategy.yaml` 的 `trading_day_only` 决定（`is_trading_day_only`；自然日域 `trade_calendar`/`basic_info`/`financial_data`/`news` 为 false，非交易日照常维护）。A 股无半日市；半日市仅港美股场景，当前未纳入交易日历模型（记录为限制）。
+2. 多实例防重：`BaseSyncJob.execute` 与 `ComputeJob.execute` 均持有 `DistributedLock("lock:sync:{market}:{domain}")`（Redis 优先、进程内存降级）；拿不到锁返回 `skipped/locked` 并记 `SYNC_SKIPPED` 事件。
+3. 失败重试与失败语义：`BaseSyncJob`/`ComputeJob` 按 `update_strategy.yaml` 退避重试并写 `SYNC_RETRY`；全部标的失败（有失败且成功数为 0）不推进 checkpoint、写 `SYNC_FAILED` 返回 `failed`；部分失败保留成功数据并写 `SYNC_PARTIAL` 返回 `partial=True`；无 error 的 0 条视为合法空数据。调度引擎按返回值 `status == failed` 调 `monitor.on_task_complete(success=False)`。巡检（`freshness_patrol`）继续负责跨日补偿。
+4. 幂等：唯一键 `$set+upsert`（已有），增量检查点（已有）；回溯补采参数（`start_date`/`end_date`）由管理 API 与调度 yaml 传入。手动单域同步白名单与 `JobRegistry` 同源（`app/data/scheduler/jobs::registered_domains`），CN 新增 dividend/announcements/macro/concepts/trading_suspensions/earnings_forecast 6 个手动/按需投研域 Job；shareholder/research_reports 需指定 symbol，仅走单股 `refresh/{symbol}` 按需刷新（前端同步管理仅展示 `syncable_domains`）。
+5. 分析前刷新状态机：`summarize_prefetch_result` 输出 `{enabled, status, error, checked_at, domains: {domain: {status, record_count, error}}, degraded_domains}`（status 取刷新服务原始状态值），写入分析结果与事件流；失败/超时不静默（报告标注受影响域）；`force=False` 冷却与新鲜度判定解耦。
 6. 可观测：看板聚合 `sync_events`/`source_health`/域健康，提供域→任务级记录、耗时、数据量、失败原因；管理界面可查看并手动触发/重刷。
 （更新频率矩阵具体 cron 见 §附录 A 与 `docs/research/2026-12-17-research-data-update-timing.md` §6。）
 
@@ -97,7 +97,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 缺失公告日不得在 as_of 模式返回 | 同上 |
 | 分析日期不得晚于今天 | 模型校验测试 |
 | 调度防重（分布式锁） | `tests/data/test_scheduler_distributed_lock.py` |
-| 新鲜度/刷新失败可见 | `app/services/analysis/prefetch.py:summarize_prefetch_result`、`executor.py` 落 result.prefetch_status、`reports.py` 存报告文档、`tests/services/test_analysis_prefetch_status.py` | 已落地（2 passed） |
+| 新鲜度/刷新失败可见 | `app/services/analysis/prefetch.py::summarize_prefetch_result`、`executor.py` 落 result.prefetch_status、`reports.py` 存报告文档、`tests/services/test_analysis_prefetch_status.py` | 已落地（2 passed） |
 | 消费层无直连上游 | `tests/lint/test_data_access_conventions.py` + `lint-imports` |
 | 数据库只读探针 | `.ai_temp/` 脚本（用后删）记录于 ai-progress |
 | 本地回滚/回归 | 容器内 pytest 相关文件通过；ruff |
@@ -106,7 +106,7 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| as_of 读取契约 | `app/data/core/as_of.py`（`normalize_as_of` L103、`is_record_visible` L219、`compute_data_cutoff` L310）、`interface.py:125/227-228`、`reader.py`、`refresh_service.py:83` | 已落地（061b8d1f） |
+| as_of 读取契约 | `app/data/core/as_of.py`（`normalize_as_of`、`is_record_visible`、`compute_data_cutoff`）、`interface.py::read`、`reader.py`、`refresh_service.py::refresh` | 已落地（061b8d1f） |
 | financial_data 公告日字段映射 | `app/data/sources/cn/akshare/adapter.py`、`api/financial.py`（`announce_date`）、`tushare/adapter.py` | 已落地（ab2c2984、bc6a7f52） |
 | 0 值/单位/缺键口径 | `app/data/sources/cn/akshare/adapter.py`（`_first_not_none`、单位换算、缺键丢行）；`api/compat.py` 接口兼容层 | 已落地（ab2c2984、bc6a7f52） |
 | analysis_date 校验 | `app/models/analysis.py:86` `_validate_analysis_date_not_future` | 已落地（061b8d1f） |
@@ -117,6 +117,11 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 数据源选型文档 | `docs/design/01-data-source-selection.md` | 已落地（07de611f，v1.0 含跨源对拍记录） |
 | 新增八方数据域（分红/股东/研报/公告/宏观/概念/停复牌/业绩预告） | `app/data/schema/domains/{dividend,shareholder,research_reports,announcements,macro,concepts,trading_suspensions,earnings_forecast}.py`、`app/data/storage/mongo/repositories/*_repo.py`、`app/data/sources/cn/akshare/api/*.py`、`adapter.py`、`tests/data/test_new_domains*_adapters.py` | 已落地（55119dee、cc1833be；按需刷新） |
 | 新浪日线回退口径统一与跨源对拍 | `app/data/sources/cn/akshare/api/daily_quotes.py:_prepare_sina_daily_frame`、`adapter.py:_daily_turnover_rate`、`scripts/compare_cross_source_quotes.py`、`tests/data/test_akshare_adapter_units.py` | 已落地（793d97a7；实盘 5/5 日一致） |
+| 调度失败语义 / ComputeJob 锁与重试 / 配置化 trading_day_only / 相位元数据 | `app/data/scheduler/jobs/base/sync_job.py`、`compute_job.py`、`app/data/scheduler/engine.py`、`app/data/config/update_strategy.{yaml,py}`、`app/data/scheduler/jobs/cn/schedule.yaml`；测试 `tests/data/test_scheduler_{failure_semantics,engine_failure,compute_job,schedule_phases}.py`、`tests/data/test_update_strategy_retry.py` | 已落地 |
+| 手动单域同步暴露（含 6 个手动投研域） | `app/data/scheduler/jobs/__init__.py::registered_domains`、`jobs/cn/__init__.py`（CNDividendJob/CNAnnouncementsJob/CNMacroJob/CNConceptsJob/CNTradingSuspensionsJob/CNEarningsForecastJob）、`routers/{cn,hk,us}/sync.py`、`routers/{cn,hk,us}/data.py`（source-config `syncable_domains`）、`frontend/src/components/Data/SyncManager.vue`、`tests/data/test_manual_sync_domains.py` | 已落地 |
+| 分析前预拉取 as_of 透传 | `app/services/analysis/prefetch.py::_prefetch_stock_data`、`app/services/analysis/executor.py::_resolve_prefetch_as_of`、`tests/services/test_analysis_prefetch_status.py` | 已落地 |
+| MCP 数据查询入口 | `app/llm/mcp/data_server.py::{create_server,list_data_domains,query_data}`、`tests/data/test_mcp_data_server.py` | 已落地 |
+| Skill 数据访问边界 | `docs/skill-architecture.md`、`tests/lint/test_skill_data_access_conventions.py` | 已落地 |
 
 ## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）
 

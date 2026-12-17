@@ -6,7 +6,7 @@
 ## 1. 通用规则（对所有策略生效）
 
 - **数据快照**：策略基于 `stock_factor_scores` 最新交易日快照打分排序（`source: factor_scores`），依赖的原始域最新日期通过响应 `data_status` 展示（`period/freshness/latest_date`）。
-- **排除规则**（默认全部开启，可在运行请求中调整）：`exclude_st=true` 排除 ST/*ST 名称；`exclude_suspended=true` 排除停牌（行情缺当日或状态停牌）；`exclude_new_days=60` 排除上市不足 60 个自然日的新股；缺失因子字段不参与评分并在 `missing_fields` 标注。响应 `exclusions` 返回各规则排除计数。
+- **排除规则**（默认全部开启，可在运行请求中调整）：`exclude_st=true` 排除 ST/*ST 名称；`exclude_suspended=true` 排除停牌（行情缺当日或状态停牌）；`exclude_new_days=60` 排除上市不足 60 个交易日的新股；缺失因子字段不参与评分并在 `missing_fields` 标注。响应 `exclusions` 返回各规则排除计数。
 - **评分**：每个策略按 `style` 选取评分权重（见 §3），在满足硬条件的股票中按综合分从高到低取 `top_n`；响应 item 带 `score`、`score_*`、`factors`、`signals`、`signal_items` 与逐条件 `hits`（解释为何命中）。
 - **缺失/陈旧数据**：依赖 `financial_data` 的策略在财务数据未同步时会返回 0 条并在 `data_status` 标示财务域未就绪；不会把缺失值当作 0 参与比较（`missing_fields` 明确列出）。
 - **风险提示**：所有策略输出仅为量化筛选结果，不构成投资建议；每个策略的 `risks` 随结果一并返回并在前端展示。

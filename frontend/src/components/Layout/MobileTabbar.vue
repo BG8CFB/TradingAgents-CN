@@ -87,7 +87,7 @@ const moreItems = [
   { path: '/favorites', label: '我的自选', icon: Star },
   { path: '/reports', label: '分析报告', icon: TrendCharts },
   { path: '/data', label: '数据中心', icon: Coin },
-  { path: '/learning', label: '学习中心', icon: Reading },
+  { path: '/learning', label: '学习中心（教程）', icon: Reading },
   { path: '/knowledge', label: '知识库', icon: Collection },
   { path: '/settings', label: '系统设置', icon: Setting },
   { path: '/about', label: '关于', icon: InfoFilled }

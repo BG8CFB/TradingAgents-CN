@@ -52,10 +52,10 @@
       <template #title>预测验证</template>
     </el-menu-item>
 
-    <!-- 学习中心 -->
+    <!-- 学习中心（教程） -->
     <el-menu-item index="/learning">
       <el-icon><Reading /></el-icon>
-      <template #title>学习中心</template>
+      <template #title>学习中心（教程）</template>
     </el-menu-item>
 
     <!-- 知识库 -->

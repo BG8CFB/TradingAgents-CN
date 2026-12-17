@@ -50,7 +50,7 @@ strategies:
 
   - id: trend_pullback
     name: 强趋势回调买点
-    description: 中期趋势向上，短期回调 5%-8% 但未破 MA20，顺势低吸
+    description: 中期趋势向上，近 5 日回调（-8%～0%）但未破 MA20，顺势低吸
     style: short_term
     top_n: 30
     risks: 趋势拐头或跌破 MA20 时可能由回调转为下跌；强势股补跌风险需结合行业与大盘判断。

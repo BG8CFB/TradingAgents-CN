@@ -30,10 +30,9 @@ Web 界面清晰、可靠、好操作：新手能完成单股分析全流程；�
 
 ### 3.1 单股分析向导（`/analysis/single`）
 
-Step 1 选股（代码/市场/快捷从筛选/自选带入，格式校验、示例提示）
-Step 2 分析设置（历史日期默认今天、投资期限三档含说明、工作流、分析师选择、阶段开关）
-Step 3 数据与模型（prefetch 开关说明、模型选择，折叠高级项）
-Step 4 确认并启动（运行计划预览、校验结果、预计耗时提示）
+Step 1 选股与期限（代码/市场/快捷从筛选/自选带入，格式校验、示例提示、分析日期默认今天、投资期限三档含说明）
+Step 2 分析维度（工作流、分析师选择、阶段开关、prefetch 开关说明、模型选择，折叠高级项）
+Step 3 确认并启动（配置摘要、运行计划预览、校验结果、预计耗时提示）
 → 任务详情：实时进度（阶段/节点状态）→ 结果报告（结论摘要优先：信号/置信度/核心依据 → 分层展开：关键指标、数据引用与来源、风险、不确定性、辩论过程、最终决策、历史经验引用、数据截止/新鲜度、非投资建议）。
 
 ### 3.2 统一样式规范
@@ -49,14 +48,14 @@ Step 4 确认并启动（运行计划预览、校验结果、预计耗时提示�
 | 预测验证 | `/verification`（列表/创建/详情/审核/统计） | 方向四 API |
 | 经验知识库 | `/knowledge` 增「经验条目」「复盘与改进」页签；`/learning` 改名「学习中心（教程）」 | 方向五 API |
 | 工作流管理增强 | `/settings/workflows` 版本历史/回滚/克隆/启停/试运行/运行记录 | 方向六 API |
-| 数据更新状态 | `/data` 增各域最近更新时间/新鲜度/数据版本/手动重刷 | 方向一 API |
+| 数据更新状态 | `/data` 增各域最近更新时间/新鲜度/健康状态/手动触发同步 | 方向一 API |
 | 筛选增强 | `/screening` 嵌套条件/排序分页/导出/缺失说明/策略文档 | 方向七 |
 | 报告审核/详情增强 | `/reports/view/:id`、任务详情增数据截止/新鲜度/不确定性/证据引用 | 方向三 |
 
 ## 5. 验收
 
 1. 真实浏览器走通关键端到端路径（chrome-devtools 驱动）：登录 → 单股分析向导 → 任务详情/报告/下载；筛选 → 跳转分析；工作流编辑/校验/保存 → 运行；验证任务创建 → 审核；知识库条目审核。
-2. 改动前后截图对比存入 `docs/research/screenshots/`（或 `.ai_temp` 清理后只留必要截图）。
+2. 改动前后截图对比：新增页面在改造前不存在，只保留现状截图；既有页面的修复（登录页 401 噪音、筛选错误提示等）以走查文档中的文本证据/交互记录为准（见 `ui-walkthrough.md` §4）。后续视觉改动再补齐前后对比。
 3. `cd frontend && npm run type-check && npm run lint && npm run build` 通过；页面无控制台错误。
 4. 以「第一次使用的新手」视角做可用性走查并记录结论（`docs/research/2026-12-17-ui-walkthrough.md`）。
 5. 全部已知 bug 清单关闭（有修复 commit）。
@@ -66,7 +65,7 @@ Step 4 确认并启动（运行计划预览、校验结果、预计耗时提示�
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
 | bug #1–#12 修复 | 见 §2 表（#1/#8 随筛选前端原提交，其余原列 commit） | 已修复 |
-| 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue`：三步向导（选股与期限 / 分析维度 / 确认启动）含步骤条、上一步/下一步校验与配置摘要 | 已落地（type-check 通过，浏览器走查待做） |
+| 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue`：三步向导（选股与期限 / 分析维度 / 确认启动）含步骤条、上一步/下一步校验与配置摘要 | 已落地（f7c7287e；type-check/lint/build 通过；浏览器走查见 `ui-walkthrough.md` 第 2 步/第 3 步截图 02/03） |
 | 统一状态组件 | 各页统一 Element Plus loading/el-empty/el-alert + 重试（单股分析/报告/筛选/工作流/知识库） | 已落地（按页复用现有组件） |
 | 新功能页面 | `frontend/src/views/{Verification,Knowledge,Settings,Data,Screening}`、`components/{Knowledge,Workflow,Screening}` | 已落地 |
-| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/01-*.png`–`18-*.png`；18 页/交互 200、控制台 0 错误；type-check/lint/build 通过 | 已落地 |
+| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/01-*.png`–`21-*.png` 及 `14b-*.png`（共 22 张）；21 页/交互 200、控制台 0 错误；type-check/lint/build 通过 | 已落地（现状截图 + 文本证据；新增页无改版前旧截图，见下） |

@@ -41,7 +41,7 @@
 | 集合 | 唯一键/索引 | 用途 |
 |---|---|---|
 | `sync_checkpoints` | `market+domain+source` | 各域同步检查点（增量水位、状态、条数、耗时） |
-| `sync_events` | `market+created_at`、`event_type`、`domain+timestamp` | 同步事件流（START/SUCCESS/FAILED/回退/熔断/重试/完成通知） |
+| `sync_events` | `market+created_at`、`event_type`、`domain+timestamp` | 同步事件流（START/SUCCESS/FAILED/SKIPPED/PARTIAL/RETRY/回退/熔断/完成通知） |
 | `source_health` | `market+source+domain` | 源健康度（熔断态、成功率、延迟） |
 | `system_configs` / `system_secrets` | `version` / `name` | 系统配置与密钥引用 |
 | `agent_specs` / `workflow_specs` / `workflow_revisions` | slug + revision | 智能体/工作流注册表（方向六） |
@@ -77,8 +77,8 @@
 | 文档条目 | 代码位置 | 状态 |
 |---|---|---|
 | 公共字段与中立命名 | `app/data/schema/base/common_fields.py:34` `CommonFields` | 已落地 |
-| 已落地 26 个数据域 schema | `app/data/schema/domains/*.py`（26 文件，含 sector_quotes 与 2026-12-17 新增 8 域） | 已落地 |
-| 唯一键与索引 | `app/data/storage/mongo/index_definitions.py:27-190` `INDEX_DEFINITIONS`、`get_unique_key:244` | 已落地 |
+| 已落地 25 个数据域 schema | `app/data/schema/domains/*.py`（25 文件，含 sector_quotes 与 2026-12-17 新增 8 域；另有 4 个骨架域 `connect_status`/`southbound_holding`/`pre_post_market`/`tushare_universe` 仅有集合与同步骨架） | 已落地 |
+| 唯一键与索引 | `app/data/storage/mongo/index_definitions.py::INDEX_DEFINITIONS`、`::get_unique_key` | 已落地 |
 | 新鲜度规则 | `app/data/config/freshness_rules.yaml`、`app/data/core/reader.py:_load_freshness_rules` | 已落地 |
 | 调度时间表 | `app/data/scheduler/jobs/{cn,hk,us}/schedule.yaml`、`app/data/scheduler/engine.py` | 已落地 |
 | 市场扩展枚举/注册 | `app/data/core/domain.py`、`app/data/sources/{cn,hk,us}/`、`app/data/schema/domains/` | 已落地（HK/US 骨架） |

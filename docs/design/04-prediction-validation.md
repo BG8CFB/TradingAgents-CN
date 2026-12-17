@@ -76,12 +76,12 @@
 | GET | `/statistics` | 统计看板（方向命中率/区间命中率/校准/样本汇总；按期限/置信度/判定） |
 | GET | `/tasks/{id}/export?format=md|csv|json` | 导出报告/对照数据 |
 
-调度：每日结算任务后，对到期 `analyzed` 任务的 `scored` 自动执行对照评分（复用 `settlement_service.run_settlement_job` 或独立 job）。
+调度：每日结算任务后，对到期 `analyzed` 任务自动执行对照评分——`app/worker/scheduler_setup.py` 注册每日 21:00 `verification_auto_score_daily`（开关 `VERIFICATION_AUTO_SCORE_ENABLED`，排在 20:30 `decision_settlement_daily` 之后），调用 `VerificationService.score_due_tasks`（逐条复用 `score_task`，幂等、单条失败不中断）。
 与结算页关系：`decision_settlements.channel="backtest"` 写入路径打通；`/settlement` 页显示记录。
 
 ## 5. 前端（方向二联动）
 
-- 路由 `/verification`：创建表单（选股/市场/历史日期/期限/工作流参数）→ 任务列表与状态 → 详情页（当时报告、数据截止时间、真实走势对照图、事件对照、初步评分、人工审核表单）→ 统计看板页签 + 导出按钮。
+- 路由 `/verification`：创建表单（选股/市场/历史日期/期限/工作流参数）→ 任务列表与状态 → 详情页（当时报告、数据截止时间、真实结果对照指标、事件对照、初步评分、人工审核表单）→ 统计看板页签 + 导出按钮（走势图表为后续增强项，当前展示对照数值与事件摘要）。
 - 工作流定义：分析阶段通过验证任务 `parameters.workflow_slug` 指定分析工作流（缺省 `default-4stage`，as_of 隔离由任务分析日期保证）；评分与审核阶段注册为种子工作流 `flow-verification`（`verification-score` → `verification-review`，service 节点），可经 `POST /api/workflows/flow-verification/run` 传 `service_params.task_id` 等执行（`app/services/workflow_service_nodes.py`）。
 - 审核字段：判定（准确/部分准确/不准确单选框）、理由文本域、可控因素多选（数据缺失/信息滞后/推理偏差/规则缺陷/外部事件/模型局限/其他）、复核状态。
 - 复现要求：页面可完整完成「创建 → 查看进度 → 读报告 → 审核 → 统计」。
@@ -104,4 +104,5 @@
 | 前端页面 | `frontend/src/views/Verification/index.vue`、`frontend/src/api/verification.ts`、路由 `/verification`、侧栏/移动导航入口 | 已落地（3ad1f7cb） |
 | 泄漏与评分测试 | `tests/services/test_verification_service.py`、`tests/services/test_verification_isolation.py`、`tests/routers/test_verification_api.py` | 已落地（a13a8399） |
 | 验证→复盘→知识→评估闭环演示 | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 已落地 |
+| 到期自动对照评分 | `app/services/verification_service.py::score_due_tasks`、`app/worker/scheduler_setup.py::_run_verification_auto_score`、`app/core/config.py::VERIFICATION_AUTO_SCORE_ENABLED`、`tests/services/test_verification_auto_score.py` | 已落地 |
 | 验证评分/审核工作流定义 | `config/seeds/workflows.json`（`flow-verification`）、`app/services/workflow_service_nodes.py::{verification_score_handler,verification_review_handler}`、`POST /api/workflows/flow-verification/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |
