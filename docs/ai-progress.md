@@ -250,7 +250,7 @@
 |---|---|---|---|
 | 1 | 编译器 | 任意阶段可显式 `enabled=false` 跳过，全部关闭才报「至少需要启用一个阶段」；pool 批空 selected 语义保持 | 本轮提交 |
 | 2 | 输入契约降级 | `render_template` 空 dict 走 missing_policy；`pipeline.run_pipeline` 将 `check_required_inputs` 改为 warning 日志不中断；`POST /api/workflows/validate-run` 返回 `warnings` 而非 `errors`（`valid` 仍为 true） | 本轮提交 |
-| 3 | 前端 | `StageSwitches` 全阶段开关（分析师阶段由上方勾选决定并禁用单独开关）、关闭时保留/隐藏轮次提示；`SingleAnalysis`/`BatchAnalysis` 全阶段状态、v2 记忆键、已启用/已跳过摘要、非阻断警告、`buildStageOverrides` 发送全部阶段且 analysts 不发 enabled；`NodeSelectGrid` 支持 `validationWarnings`；`RunPlanPreview` 与警告文案去掉「校验拦截」旧口径；`api/workflows.ts` 类型补 warnings | 本轮提交 |
+| 3 | 前端 | 单股向导由 3 步合并为 2 步（「选股与分析配置」+「确认启动」），智能体选择与阶段开关/辩论轮次直接显示在第 1 步，不再藏在需先填代码才能进入的第 2 步；`StageSwitches` 全阶段开关（分析师阶段由上方勾选决定并禁用单独开关）、关闭时保留/隐藏轮次提示；`SingleAnalysis`/`BatchAnalysis` 全阶段状态、v2 记忆键、已启用/已跳过摘要、非阻断警告、`buildStageOverrides` 发送全部阶段且 analysts 不发 enabled；`NodeSelectGrid` 支持 `validationWarnings`；`RunPlanPreview` 与警告文案去掉「校验拦截」旧口径；`api/workflows.ts` 类型补 warnings | 本轮提交 |
 | 4 | 测试与文档 | 新增 `tests/engine/workflow/test_stage_selection.py`；更新 `test_workflows_api.py`、`test_compiler_plan.py`、`test_golden_equivalence.py`（改为降级验证）、`test_horizons.py` 注释；文档 `03-analysis-workflow.md` §9、`06-workflow-engine.md`、`02-web-ui.md`、`ui-walkthrough.md` §10；截图 35–38 | 本轮提交 |
 
 ### 10.2 验证记录

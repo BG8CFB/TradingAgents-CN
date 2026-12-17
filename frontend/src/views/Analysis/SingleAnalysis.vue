@@ -43,8 +43,7 @@
             </template>
 
             <el-steps :active="currentStep" finish-status="success" align-center class="wizard-steps">
-              <el-step title="选股与期限" description="代码、分析日期、投资期限与工作流" />
-              <el-step title="分析维度" description="分析师、深度阶段与数据刷新" />
+              <el-step title="选股与分析配置" description="代码/期限/工作流、勾选分析师、开关阶段与辩论轮次" />
               <el-step title="确认启动" description="检查运行计划并开始分析" />
             </el-steps>
 
@@ -136,7 +135,7 @@
               </div>
 
               <!-- 智能体选择（工作流感知的裁剪区） -->
-              <div v-show="currentStep === 1" class="form-section">
+              <div v-show="currentStep === 0" class="form-section">
                 <h4 class="section-title"><el-icon><User /></el-icon> 智能体选择 <span class="section-hint">点击卡片勾选参与本次分析的分析师</span></h4>
                 <el-alert
                   v-if="analystLoadError"
@@ -165,7 +164,7 @@
               </div>
 
               <!-- 后续阶段配置 -->
-              <div v-show="currentStep === 1" class="form-section">
+              <div v-show="currentStep === 0" class="form-section">
                 <div class="section-header">
                   <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">所有阶段均可按需开启/关闭；分析师阶段由上方勾选决定，辩论阶段可调轮次</span></h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
@@ -198,7 +197,7 @@
               </div>
 
               <!-- 确认启动 -->
-              <div v-show="currentStep === 2" class="form-section">
+              <div v-show="currentStep === 1" class="form-section">
                 <h4 class="section-title"><el-icon><CircleCheck /></el-icon> 确认分析配置</h4>
                 <el-descriptions :column="2" border size="small" class="wizard-summary">
                   <el-descriptions-item label="股票代码">{{ analysisForm.stockCode || '未填写' }}</el-descriptions-item>
@@ -246,7 +245,7 @@
               </div>
 
               <!-- 操作按钮 -->
-              <div v-show="currentStep === 2" class="form-section">
+              <div v-show="currentStep === 1" class="form-section">
                 <div class="action-buttons" style="display: flex; justify-content: center; align-items: center; width: 100%; text-align: center;">
                   <el-button
                     type="primary"
@@ -265,8 +264,8 @@
 
               <!-- 向导导航 -->
               <div class="wizard-nav">
-                <el-button v-if="currentStep > 0" size="large" @click="currentStep--">上一步</el-button>
-                <el-button v-if="currentStep < 2" type="primary" size="large" @click="goNextStep">下一步</el-button>
+                <el-button v-if="currentStep === 1" size="large" @click="currentStep = 0">上一步</el-button>
+                <el-button v-if="currentStep === 0" type="primary" size="large" @click="goNextStep">下一步</el-button>
               </div>
 
             </el-form>
@@ -460,30 +459,24 @@ const horizonLabel = computed(() => HORIZON_OPTIONS.find((o) => o.value === anal
 // 进行中任务提示（onMounted 轻量检查缓存发现 running 任务时展示，点击跳转详情页）
 const runningTaskId = ref('')
 const goNextStep = async () => {
-  if (currentStep.value === 0) {
-    const code = analysisForm.stockCode.trim()
-    if (!code) {
-      ElMessage.warning('请先填写股票代码')
-      return
-    }
-    validateStockCodeInput()
-    if (stockCodeError.value) {
-      return
-    }
-    currentStep.value = 1
+  const code = analysisForm.stockCode.trim()
+  if (!code) {
+    ElMessage.warning('请先填写股票代码')
     return
   }
-  if (currentStep.value === 1) {
-    if (!analysisForm.selectedAnalysts.length) {
-      ElMessage.warning('请至少选择一个分析师维度')
-      return
-    }
-    if (!enabledStageLabels.value) {
-      ElMessage.warning('请至少启用一个阶段')
-      return
-    }
-    currentStep.value = 2
+  validateStockCodeInput()
+  if (stockCodeError.value) {
+    return
   }
+  if (!analysisForm.selectedAnalysts.length) {
+    ElMessage.warning('请至少选择一个分析师维度')
+    return
+  }
+  if (!enabledStageLabels.value) {
+    ElMessage.warning('请至少启用一个阶段')
+    return
+  }
+  currentStep.value = 1
 }
 
 const goToRunningTask = () => {
