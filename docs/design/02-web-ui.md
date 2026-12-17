@@ -68,4 +68,4 @@ Step 3 确认并启动（配置摘要、运行计划预览、校验结果、预�
 | 单股分析向导 | `frontend/src/views/Analysis/SingleAnalysis.vue`：三步向导（选股与期限 / 分析维度 / 确认启动）含步骤条、上一步/下一步校验与配置摘要 | 已落地（f7c7287e；type-check/lint/build 通过；浏览器走查见 `ui-walkthrough.md` 第 2 步/第 3 步截图 02/03） |
 | 统一状态组件 | 各页统一 Element Plus loading/el-empty/el-alert + 重试（单股分析/报告/筛选/工作流/知识库） | 已落地（按页复用现有组件） |
 | 新功能页面 | `frontend/src/views/{Verification,Knowledge,Settings,Data,Screening}`、`components/{Knowledge,Workflow,Screening}` | 已落地 |
-| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/01-*.png`–`21-*.png` 及 `14b-*.png`（共 22 张）；21 页/交互 200、控制台 0 错误；type-check/lint/build 通过 | 已落地（现状截图 + 文本证据；新增页无改版前旧截图，见下） |
+| 走查记录与截图 | `docs/research/2026-12-17-ui-walkthrough.md`、`docs/research/screenshots/01-*.png`–`21-*.png`、`14b-*.png` 及响应式 `resp-*.png` 10 张（共 32 张）；21 页/交互 200、控制台 0 错误；响应式 10 页×3 宽度 30 组合均 200 无横向溢出；type-check/lint/build 通过 | 已落地（现状截图 + 文本证据；新增页无改版前旧截图，见下） |

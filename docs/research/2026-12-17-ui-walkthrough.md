@@ -94,4 +94,10 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 | 知识库经验条目/复盘页 | `frontend/src/views/Knowledge/index.vue`、`components/Knowledge/{EntriesTab,ReviewTab}.vue` | 已落地（db15cd45） |
 | 工作流管理前端 | `frontend/src/views/Settings/Workflow*.vue`、`components/Workflow/*` | 已落地（5cc186fe） |
 | 预测验证前端 | `frontend/src/views/Verification/index.vue` | 已落地（3ad1f7cb） |
-| 走查截图 | `docs/research/screenshots/01-*.png` 至 `21-*.png`（21 张） | 已保存 |
+| 走查截图 | `docs/research/screenshots/01-*.png` 至 `21-*.png`、`14b-*.png` 与响应式 `resp-*.png` 10 张（共 32 张） | 已保存 |
+
+## 7. 响应式走查（2026-12-17 二轮补充）
+
+- 脚本（前端容器内 `/tmp/ta_responsive.cjs`，Chromium headless 159 + playwright-core）：登录后对 10 个关键页面（`/dashboard`、`/analysis/single`、`/screening`、`/data`、`/knowledge?tab=entries`、`/knowledge?tab=review`、`/verification`、`/settings/workflows`、`/tasks`、`/reports`）分别在 1280 / 1024 / 768 宽度下访问，记录 HTTP 状态、`document.documentElement.scrollWidth > clientWidth`（横向溢出）与控制台错误。
+- 结果：30 个页面×宽度组合全部 HTTP 200、0 横向溢出、0 控制台错误（明细 `docs/research/responsive-check-2026-12-17.json`）；1024/768 宽度截图 10 张：`docs/research/screenshots/resp-{1024,768}-{dashboard,single-analysis,screening,verification,knowledge-entries}.png`。
+- 结论：关键页面在 1280/1024/768 三档宽度下无横向滚动溢出与错误；满足方向二「适配不同屏幕」验收。
