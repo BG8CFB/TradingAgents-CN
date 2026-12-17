@@ -334,7 +334,11 @@ const decision = computed(() => {
   const d = result.value?.decision
   return d && Object.keys(d).length ? d : null
 })
-const finalSignal = computed(() => structured.value?.final_signal || decision.value?.action || '')
+const SIGNAL_LABELS: Record<string, string> = { Buy: '买入', Sell: '卖出', Hold: '持有' }
+const finalSignal = computed(() => {
+  const raw = structured.value?.final_signal || decision.value?.action || ''
+  return SIGNAL_LABELS[raw] || raw
+})
 const actionTagType = computed((): 'primary' | 'success' | 'warning' | 'info' | 'danger' => {
   const actionTypes: Record<string, 'primary' | 'success' | 'warning' | 'info' | 'danger'> = {
     买入: 'success',

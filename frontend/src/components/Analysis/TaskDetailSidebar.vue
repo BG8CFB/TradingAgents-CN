@@ -189,9 +189,11 @@ const stageOverrides = computed<Record<string, StageOverrideEntry> | null>(() =>
 
 // stage id → 侧栏展示名（自定义 stage id 原样展示）
 const STAGE_LABELS: Record<string, string> = {
-  research_debate: '研究辩论',
+  analysts: '分析师团队',
+  research_debate: '研究辩论（多空对抗）',
+  trader: '交易员决策',
   risk_debate: '风险管理辩论',
-  trader: '交易决策',
+  summary: '总结报告',
 }
 
 // ── 执行计划：按任务提交参数（stage_overrides / selected_nodes）与当前工作流定义推导 ──

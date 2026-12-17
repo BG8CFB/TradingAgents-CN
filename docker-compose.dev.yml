@@ -69,6 +69,10 @@ services:
       dockerfile: docker/Dockerfile.backend
     container_name: tradingagents-dev-backend
     restart: unless-stopped
+    # nas.aonas.cn 的公共 DNS 指向已退役的 192.168.5.100，容器内直连会 Connection error；
+    # 钉到当前 dev 桥接网关（可用 docker inspect 查看），宿主机 CLIProxyAPI 监听 11434。
+    extra_hosts:
+      - "nas.aonas.cn:172.23.0.1"
     ports:
       - "8000:8000"
     volumes:

@@ -271,3 +271,20 @@
 - `StageSwitches.vue`：列表式阶段编排（一行一阶段，左描述右开关/状态，辩论轮次内联），分析师阶段显示「由上方勾选决定」；跳过项虚线弱化；去重说明文字。
 - `SingleAnalysis.vue` / `BatchAnalysis.vue`：确认页/批量页警告使用摘要、删重复警告块、文案精简、批量阶段摘要样式补齐。
 - 验证：`npm run type-check`、`eslint`、`npm run build`（`✓ built in 17.19s`）通过；宿主 Chromium 实测首屏可见卡片与阶段编排、关闭 3 个阶段后计划 2 组 9 单元、浅色对比度最低 4.78、无控制台错误；截图 `docs/research/screenshots/39..42-*.png`。
+## 12. 六轮：分析任务卡死排障与真实报告验证（2026-12-17）
+
+> 触发：用户点击「开始分析」后界面一直停在初始进度。排查任务 `5c7f3f5b-2433-4219-ad26-d8b7e8f1ac94`（603997 继峰股份，default-4stage，5 分析师/两轮辩论 1 轮），发现进度 15%、日志反复 `openai._base_client Retrying` / `LLMError Connection error`。
+
+### 12.1 根因与修复
+
+- 根因：前一轮重建后端容器后，`/etc/hosts` 的 `nas.aonas.cn` 映射丢失，容器 DNS 解析回 `192.168.5.100`（被 NAS 防火墙拦截），CLIProxyAPI 实际监听在宿主桥接网关 `172.23.0.1:11434`。直连测试：加 hosts 前容器内 LLM 请求 Connection error；追加 `172.23.0.1 nas.aonas.cn` 后同配置 `POST /v1/chat/completions` 返回 200；卡住的任务在 17:03:37 自动恢复调用并最终完成。
+- 持久化：`docker-compose.dev.yml` 后端服务新增 `extra_hosts: ["nas.aonas.cn:172.23.0.1"]`（dev 网络子网 172.23.0.0/16）；当前容器已实时写入 `/etc/hosts` 并完成任务，后续重建后端容器自动带上映射。
+- 顺带修复任务详情展示：`TaskDetailSidebar.vue` 阶段标签补全（analysts/summary 不再显示英文 id）；`TaskReportPanel.vue` 将 `Buy/Hold/Sell` 映射为 `买入/持有/卖出`（此前显示英文 Buy 且标签颜色未命中）。
+
+### 12.2 真实分析运行结果与报告验证
+
+- 任务：`5c7f3f5b-2433-4219-ad26-d8b7e8f1ac94`，603997 继峰股份，2026-12-17，短线，default-4stage，5 位分析师（缺 fundamentals-analyst），研究/风险辩论各 1 轮，模型 Qwen4-35B-A3B；17:03:53 恢复执行 → 17:20:19 完成（约 16.5 分钟；总 execution_time 2085s 含卡住等待）；276 条事件（19 agent_start / 19 agent_end / 17 report_ready），2,202,319 tokens。
+- 结果：`status=completed`，`progress=100`；`decision={action:"买入", target_price:11.51, confidence:0.62, risk_score:0.6, submission_source:"structured"}`；`structured_summary` 14 键齐全，`final_signal=Buy` ↔ 决策「买入」，`model_confidence=62` ↔ `confidence_score=62.0`，`risk_assessment={level:Medium, score:6.0}` ↔ 顶层 `risk_level=中等`，`non_investment_advice=true`，`data_cutoff=2026-12-17`，`freshness` 14 项、`data_sources` 8 项、`uncertainty` 327 字，`degraded=false`。
+- 报告：`analysis_reports.reports` 16 篇（5 分析师 + 多空 2 + 研究裁决 + 交易员 + 风险三方 3 + 风控裁决 + 别名文档 3），全部 ≥4.5KB 且 16/16 含免责声明；无「必需输入/占位」串。`get_task_result_data` 返回完整 14 键 `structured_summary` + 16 篇 reports；真实浏览器打开任务详情页显示已完成、分析倾向「买入」、模型置信度 62.0%、风险评分 Medium、数据截止 2026-12-17、无 pageerror/控制台错误；截图 `docs/research/screenshots/43-task-603997-completed.png`。
+- 报告披露的已知数据限制（未伪造）：603997 日线缺 2026-10-01~12-02 约 40 个交易日（完整度 68%），MA60 缺失、分钟线无数据、大宗交易接口失败；用户本次未选基本面分析师，报告如实写明「基本面报告完全缺失」并按占位降级——验证了自由选择分析师/阶段的降级路径在真实任务中生效。
+- 说明：界面侧栏「执行计划 0 / 6 个分析师」是任务恢复/展示沿用旧参数形态的计数差异（报告侧实际执行 5 位分析师并齐全产出 5 篇报告），不影响分析与报告；后续可单独对齐 id 归一化。
