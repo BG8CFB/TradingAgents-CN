@@ -288,3 +288,9 @@
 - 报告：`analysis_reports.reports` 16 篇（5 分析师 + 多空 2 + 研究裁决 + 交易员 + 风险三方 3 + 风控裁决 + 别名文档 3），全部 ≥4.5KB 且 16/16 含免责声明；无「必需输入/占位」串。`get_task_result_data` 返回完整 14 键 `structured_summary` + 16 篇 reports；真实浏览器打开任务详情页显示已完成、分析倾向「买入」、模型置信度 62.0%、风险评分 Medium、数据截止 2026-12-17、无 pageerror/控制台错误；截图 `docs/research/screenshots/43-task-603997-completed.png`。
 - 报告披露的已知数据限制（未伪造）：603997 日线缺 2026-10-01~12-02 约 40 个交易日（完整度 68%），MA60 缺失、分钟线无数据、大宗交易接口失败；用户本次未选基本面分析师，报告如实写明「基本面报告完全缺失」并按占位降级——验证了自由选择分析师/阶段的降级路径在真实任务中生效。
 - 说明：界面侧栏「执行计划 0 / 6 个分析师」是任务恢复/展示沿用旧参数形态的计数差异（报告侧实际执行 5 位分析师并齐全产出 5 篇报告），不影响分析与报告；后续可单独对齐 id 归一化。
+
+### 12.3 外部域名访问 3000 端口修复（2026-12-17）
+
+- 现象：经 `nas.aonas.cn:3000` 访问被 Vite 6 拒绝：`Blocked request. This host ("nas.aonas.cn") is not allowed.`。
+- 修复：`frontend/vite.config.ts` 的 `server.allowedHosts` 增加 `nas.aonas.cn`、`.bg8cfb.cn`，并支持 `VITE_ALLOWED_HOSTS` 逗号分隔追加；保留默认 Host 校验，未放开任意 Host。
+- 验证：重启前端容器后，`Host: nas.aonas.cn:3000` / `nas.bg8cfb.cn:3000` / `192.168.5.110:3000` 均 200，未知 Host `evil.example` 仍 403；`/api` 代理可达后端（未登录返回 401）。

@@ -81,6 +81,15 @@ export default defineConfig({
   server: {
     host: '0.0.0.0',
     port: 3000,
+    // 反代/外部域名访问校验：默认只放行本机；NAS 常用域名走白名单，不整体关闭 Host 校验
+    allowedHosts: [
+      'nas.aonas.cn',
+      '.bg8cfb.cn',
+      ...(process.env.VITE_ALLOWED_HOSTS || '')
+        .split(',')
+        .map((host) => host.trim())
+        .filter(Boolean),
+    ],
     hmr: {
       overlay: false
     },
