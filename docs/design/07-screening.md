@@ -38,7 +38,7 @@
 
 ## 4. 多因子打分
 
-- 复用 `app/data/factors/scoring.py`（行业内百分位 + 三风格权重，配置 `config/screening/strategies.yaml`）；自定义条件筛选传 `score_style`（short_term/balanced/value）时，`StrategyService.enrich_items_with_factor_scores` 从 `factor_scores` 读取同源预计算分并补齐 `score`/三风格分组分/`factors`（缺失因子行 `score=None` 且在 `missing_fields` 标注 `score_<style>`，不伪造），未显式排序时按分数降序全局分页，响应与 `screening_runs` 保留 `score_style`。前端仅在策略页提供风格选择，自定义条件页为 API-only（默认排序仍为 `total_mv`，避免误导）。
+- 复用 `app/data/factors/scoring.py`（行业内百分位 + 三风格权重，配置 `config/screening/strategies.yaml`）；自定义条件筛选传 `score_style`（short_term/balanced/value）时，`StrategyService.enrich_items_with_factor_scores` 从 `factor_scores` 读取同源预计算分并补齐 `score`/三风格分组分/`factors`（缺失因子行 `score=None` 且在 `missing_fields` 标注 `score_<style>`，不伪造），未显式排序时按分数降序全局分页，响应与 `screening_runs` 保留 `score_style`。前端策略页与自定义条件页均提供风格选择（自定义页选择后提交 `score_style` 并展示「多因子分」列；排序仍按用户选择的排序字段，`score_style` 不改变显式排序）。
 - 自定义策略模板：`screening_strategy_templates` 集合（或 `strategies.yaml` 用户扩展），支持保存/克隆/编辑/删除自定义策略（字段：id,name,style,description,risks,applicable_scene,conditions,filters,score_style,top_n）；预设策略保持 YAML 内置只读。
 - 策略文档：`docs/design/07-screening-strategies.md` 写每个预设策略的含义、适用场景、风险提示、依赖数据域与更新时效，前端页面展示。
 

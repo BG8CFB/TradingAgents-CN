@@ -246,7 +246,17 @@
 
             <el-divider content-position="left">排序、分页与排除规则</el-divider>
             <el-row :gutter="24">
-              <el-col :span="8">
+              <el-col :span="6">
+                <el-form-item label="多因子打分">
+                  <el-select v-model="queryOptions.score_style" placeholder="不启用" clearable>
+                    <el-option label="不启用" value="" />
+                    <el-option label="短线 short_term" value="short_term" />
+                    <el-option label="均衡 balanced" value="balanced" />
+                    <el-option label="价值 value" value="value" />
+                  </el-select>
+                </el-form-item>
+              </el-col>
+              <el-col :span="6">
                 <el-form-item label="排序字段">
                   <el-select v-model="queryOptions.sortField" filterable placeholder="选择排序字段">
                     <el-option
@@ -258,7 +268,7 @@
                   </el-select>
                 </el-form-item>
               </el-col>
-              <el-col :span="8">
+              <el-col :span="6">
                 <el-form-item label="排序方向">
                   <el-select v-model="queryOptions.sortDirection">
                     <el-option label="降序（从高到低）" value="desc" />
@@ -266,7 +276,7 @@
                   </el-select>
                 </el-form-item>
               </el-col>
-              <el-col :span="8">
+              <el-col :span="6">
                 <el-form-item label="每页条数">
                   <el-select v-model="pageSize" @change="handleSizeChange">
                     <el-option :value="20" label="20 条/页" />
@@ -468,6 +478,13 @@
                   </template>
                 </el-table-column>
 
+                <el-table-column v-if="queryOptions.score_style" prop="score" label="多因子分" width="100" align="right">
+                  <template #default="{ row }">
+                    <span v-if="row.score !== null && row.score !== undefined">{{ row.score?.toFixed(1) }}</span>
+                    <span v-else class="text-gray">-</span>
+                  </template>
+                </el-table-column>
+
                 <el-table-column prop="total_mv" label="市值" width="120" align="right">
                   <template #default="{ row }">
                     {{ formatMarketCap(row.total_mv) }}
@@ -644,6 +661,7 @@ import RunHistory from '@/components/Screening/RunHistory.vue'
 type ScreeningResultRow = StockInfo & {
   hits: ScreeningHit[]
   missing_fields: string[]
+  score?: number | null
 }
 
 // 四 Tab 状态：默认落在今日推荐（AI），策略选股/自定义条件/运行历史按需进入
@@ -714,6 +732,7 @@ const filters = reactive({
 const queryOptions = reactive({
   sortField: 'total_mv',
   sortDirection: 'desc' as 'asc' | 'desc',
+  score_style: '' as '' | 'short_term' | 'balanced' | 'value',
   exclude_st: true,
   exclude_suspended: true,
   exclude_new_days: 60
@@ -804,7 +823,8 @@ const mapResultRow = (item: ScreeningRunItem): ScreeningResultRow => {
     dea: toNumber(raw.dea),
     macd_hist: toNumber(raw.macd_hist),
     hits: Array.isArray(raw.hits) ? raw.hits as ScreeningHit[] : [],
-    missing_fields: Array.isArray(raw.missing_fields) ? raw.missing_fields as string[] : []
+    missing_fields: Array.isArray(raw.missing_fields) ? raw.missing_fields as string[] : [],
+    score: toNumber(raw.score)
   }
   return result
 }
@@ -886,7 +906,8 @@ const runQuery = async () => {
     offset: (currentPage.value - 1) * pageSize.value,
     exclude_st: queryOptions.exclude_st,
     exclude_suspended: queryOptions.exclude_suspended,
-    exclude_new_days: queryOptions.exclude_new_days
+    exclude_new_days: queryOptions.exclude_new_days,
+    score_style: queryOptions.score_style || undefined
   }
   lastPayload.value = payload
   lastRuleFlags.value = {
