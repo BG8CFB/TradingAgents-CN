@@ -106,4 +106,5 @@
 | 验证→复盘→知识→评估闭环演示 | `tests/services/test_learning_loop_e2e.py`、`docs/research/2026-12-17-learning-loop-demo.md` | 已落地 |
 | 到期自动对照评分 | `app/services/verification_service.py::score_due_tasks`、`app/worker/scheduler_setup.py::_run_verification_auto_score`、`app/core/config.py::VERIFICATION_AUTO_SCORE_ENABLED`、`tests/services/test_verification_auto_score.py` | 已落地 |
 | 验证任务默认模型解析 | `app/services/verification_service.py::_resolve_default_models`（优先引擎 `get_engine_clients().primary.model`，回退推荐模型；避免落到未配置默认模型报 401）、`tests/services/test_verification_default_models.py` | 已落地 |
+| 真实界面端到端闭环 | `docs/research/2026-12-17-ui-walkthrough.md` §8、`docs/research/screenshots/22-*.png`–`26-*.png`、任务 `36cd69ba-01a3-4129-aace-431f6e28dbc8`（300750，2026-12-04，quick-2stage） | 已落地（创建→真实 LLM 分析→对照评分→人工复核→统计，控制台 0 错误） |
 | 验证评分/审核工作流定义 | `config/seeds/workflows.json`（`flow-verification`）、`app/services/workflow_service_nodes.py::{verification_score_handler,verification_review_handler}`、`POST /api/workflows/flow-verification/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |

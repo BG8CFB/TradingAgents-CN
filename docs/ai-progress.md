@@ -76,8 +76,7 @@
 | 方向六 | 执行计划快照冻结 spec | CompiledPlan.spec_snapshot 入快照，overview 返回 workflow_snapshot，前端优先用快照 | 指挥官 | plan.py/compiler.py/tasks.py/TaskDetailSidebar.vue/analysis.ts | 27 passed，前端 type-check 通过 | DONE | 3a13f443 |
 | 方向二 | 登录页控制台噪音 | 未登录跳过配置校验请求（401 noise） | 指挥官 | App.vue | Chromium 登录页 console error 0 | DONE | 541495ef |
 | 方向二 | 前端 bug #3 | 失败任务重试接口 + 前端调用 | 指挥官 | `retry.py`、`routers/analysis.py`、`TaskCenter.vue`、`api/analysis.ts` | 1 passed + tests/lint 11 passed | DONE | 3e364bc4 |
-| 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（9 份） | 含契约/验收/对应表 | DONE（v0.1） | 2610d2fd / 07de611f |
-
+| 全方向 | 设计文档 | 方向一/二/三/四/五/六/七设计 + 数据源选型 + 质量 rubric | 指挥官 | `docs/design/*.md`（11 份） | 含契约/验收/对应表 | DONE | 2610d2fd / 07de611f |
 | 方向一 | 其余四个数据域接入 | macro/concepts/trading_suspensions/earnings_forecast schema/仓储/adapter/as_of/读取/刷新/配置/测试 | impl-data-domains-2 | app/data/**、tests/data/test_new_domains2_adapters.py、01-data-domains.md | 指挥官复核 200 passed（含 lint），真实网络探针 macro/suspensions/earnings_forecast 通过（concepts 遇东财限流，代码/列映射已核对），ruff/lint-imports 通过 | DONE | cc1833be |
 | 方向一 | 新浪日线回退口径统一 + 跨源对拍 | pre_close 由前一日补齐（回看 20 日）、change/pct_chg 计算、换手率小数×100；`scripts/compare_cross_source_quotes.py` | 指挥官 | `api/daily_quotes.py`、`adapter.py`、`tests/data/test_akshare_adapter_units.py`、`scripts/compare_cross_source_quotes.py` | 26 passed；实盘对拍 000001 2026-12-10~16 AKShare(Sina 回退) vs BaoStock 5/5 日一致 | DONE | 793d97a7 |
 | 方向六 | 服务节点工作流与流程迁移 | service 节点类型 + 5 个 handler + runner/API + `flow-screening`/`flow-verification`/`flow-review-learning` 种子 | 指挥官 | `workflow/service_nodes.py`、`services/workflow_service_nodes.py`、`services/workflow_runner_service.py`、`routers/workflows.py`、`config/seeds/workflows.json`、`test_service_workflow_nodes.py`、`test_workflows_api.py` | 6 新用例 + 37 API 用例 passed，ruff/lint-imports/tests/lint 通过；doc 06/07/04/05 与 how-to-add-workflow 已更新 | DONE | 0cb2806d |
@@ -124,20 +123,20 @@
 
 | 方向 | 验收项 | 结果 | 证据 |
 |---|---|---|---|
-| 方向一 | 分层/唯一数据流/消费边界 | 达成 | 26 个数据域 schema + 仓储 + adapter；`DataInterface` 统一门面；import-linter 3 条契约（routers→storage/sources、engine→storage、engine→sources）`3 kept, 0 broken`；`tests/lint` 11 passed |
+| 方向一 | 分层/唯一数据流/消费边界 | 达成 | 25 个 schema 模块 + 4 个骨架域 + 31 个业务集合（仓储/adapter）；`DataInterface` 统一门面；import-linter 3 条契约（routers→storage/sources、engine→storage、engine→sources）`3 kept, 0 broken`；`tests/lint` 11 passed |
 | 方向一 | 数据域规划与落地 | 达成 | 新增 sector_quotes、dividend、shareholder、research_reports、announcements、macro、concepts、trading_suspensions、earnings_forecast 共 9 域；`docs/design/01-data-domains.md` §4/§6 与 `test_new_domains*_adapters.py`（30+30 用例核心）对齐；真实网络探针 macro/suspensions/earnings_forecast 通过（concepts 遇东财限流，已记录） |
 | 方向一 | 数据源统一口径与选型 | 达成（含已知限制） | `01-data-source-selection.md` v1.0；AKShare 0 值/单位/缺键、1.20.78 兼容层；新浪回退口径统一（pre_close/turnover 等）后 `scripts/compare_cross_source_quotes.py` 实盘 000001 5/5 日一致；concepts 真实源受限与跨源仅 5 日样本列为限制 |
 | 方向一 | 更新策略/调度/锁/重试/审计/as_of/新鲜度 | 达成 | `update_strategy.yaml` + 重试退避 + `SYNC_RETRY`；`sync_job` 分布式锁回归；`data_revisions` 字段级审计 15 passed；as_of 全链（`061b8d1f`）与 `prefetch_status` + 报告提示；历史时点探针（600519 @2026-09-30）无未来数据 |
-| 方向二 | 页面盘点与 bug 修复 | 达成 | `02-web-ui.md` bug #1–#12 全部关闭；`2026-12-17-ui-walkthrough.md` 19+ 页面/交互真实 Chromium 走查 21 张截图、console error 0（登录页修复后 0） |
+| 方向二 | 页面盘点与 bug 修复 | 达成 | `02-web-ui.md` bug #1–#12 全部关闭；`2026-12-17-ui-walkthrough.md` 19+ 页面/交互真实 Chromium 走查；响应式 10 页×3 宽度 30 组合全过；预测验证真实端到端（创建→分析→评分→复核→统计）通过；共 37 张截图、console error 0（登录页修复后 0） |
 | 方向二 | 单股分析向导/新页面/统一状态 | 达成 | 三步向导 `f7c7287e`；预测验证、知识库条目/复盘、工作流管理、筛选构造器、数据同步状态页面均已落地；报告分层与 `prefetch_status`、`experience_refs` 展示 |
 | 方向二 | 静态门禁 | 达成 | 前端容器 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 17.34s`） |
 | 方向三 | 提示词清洗/输出契约/期限贯通/as_of | 达成 | `agents.json` 清洗与校验器扩面（136 passed）；`structured_summary` 字段与 `analysis_reference`；horizon 锚点扩到 risk-manager/summary（mid/long 103 次贯通可查）；`as_of` 工具全覆盖 |
-| 方向三 | 真实端到端分析与交叉评审 | 达成 | 样本一 000001（2026-12-17 short）29/35、样本二 600519（2026-09-30 mid as_of）31/35，均通过；发现 P0-1/P0-2/P1-1/P1-2/P1-3 全部修复并复核 26 passed；遗留 P2-1/P2-2/P2-3 已记录 |
-| 方向四 | 预测验证全链 | 达成 | 后端服务/模型/路由/测试（114 passed；评审复核 16 passed 含修复）；前端 `/verification` 创建→报告→对照→审核→统计→导出走查与截图；as_of 隔离探针 + 泄漏测试；验证评分/审核已迁移 service 工作流 `flow-verification` |
-| 方向五 | 知识库与学习闭环 | 达成 | 条目生命周期/治理/检索 as_of/注入日志/效果评估（48 passed 复核）；复盘→promote→审核→检索注入→在线结算→get_eval 端到端演示 1 passed + 回归 40/62 passed；前端条目与复盘页签浏览器走查通过；复盘沉淀迁移 `flow-review-learning` |
-| 方向六 | 工作流模块化与扩展 | 达成 | 声明式 spec→compile→execute；注册表/agent-free/版本/回滚/克隆/启停/试运行/运行记录/管理 UI；扩展性测试 16 用例；golden 等价 7 passed（198.72s）；service 节点 + 筛选/验证/复盘流程定义 0cb2806d；`how-to-add-workflow.md` 含示例一/二/三与对应表 |
-| 方向七 | 筛选体系 | 达成 | DSL/多因子/策略模板/自定义/排序分页/排除规则/缺失规则/解释/存储导出；后端复核 91 passed；前端构造器/策略说明文档/浏览器走查 0 错误；筛选→验证入口预填实测 600519；策略说明 `07-screening-strategies.md` |
-| 全方向 | 文档—代码对应表与 git 纪律 | 达成 | 9 份设计文档均含对应表且无 TODO 残留；74 次原子提交（4190aeb6..0cb2806d + 最终文档提交）；未 push；`docker-compose.dev.yml` 未提交未改动 |
+| 方向三 | 真实端到端分析与交叉评审 | 达成 | 样本一 000001（2026-12-17 short）29/35、样本二 600519（2026-09-30 mid as_of）31/35，均通过；第三真实端到端 300750 创业板（2026-12-04 short，quick-2stage，验证流程，报告 15 键契约与逐篇免责声明核实）；P0/P1 全部修复，P2-1/P2-2 二轮已修（b4ceb328），P2-3（历史报告顶层旧派生值）记录 |
+| 方向四 | 预测验证全链 | 达成 | 后端服务/模型/路由/测试（含默认模型解析 `3bc3585d`、到期自动评分 `9c54694d`）；真实浏览器端到端任务 `36cd69ba-01a3-4129-aace-431f6e28dbc8`（300750，2026-12-04，Hold/42，+1.13%，reviewed 部分准确，0 控制台错误，截图 22–26）；as_of 隔离探针 + 泄漏测试；验证评分/审核已迁移 service 工作流 `flow-verification` |
+| 方向五 | 知识库与学习闭环 | 达成 | 条目生命周期/治理/检索 as_of/注入日志/效果评估；服务端注入回填 `experience_refs` 与结算反思自动生成知识草稿（9c54694d）；复盘→promote→审核→检索注入→在线结算→get_eval 端到端演示通过；前端条目与复盘页签浏览器走查通过；复盘沉淀迁移 `flow-review-learning` |
+| 方向六 | 工作流模块化与扩展 | 达成 | 声明式 spec→compile→execute；注册表/agent-free/版本/回滚/克隆/启停/试运行/运行记录/管理 UI；扩展性测试 16 用例；golden 等价 7 passed；内置 quick-2stage（双分析师→trader→summary，3ef24d32）真实跑通；service 节点 + 筛选/验证/复盘流程定义；`how-to-add-workflow.md` 含示例一/二/三/四与对应表 |
+| 方向七 | 筛选体系 | 达成 | DSL/多因子/策略模板/自定义/排序分页/排除规则/缺失规则/解释/存储导出；自定义条件页支持 score_style 与多因子得分列（3ef24d32/332d97e1）；前端构造器/策略说明文档/浏览器走查 0 错误；筛选→验证入口预填实测 600519；策略说明 `07-screening-strategies.md` |
+| 全方向 | 文档—代码对应表与 git 纪律 | 达成 | 11 份设计文档均含对应表且无 TODO 残留；二轮增补提交见 §8.1；累计以 `git rev-list --count 4190aeb6..HEAD` 为准；未 push；`docker-compose.dev.yml` 未提交未改动 |
 
 ### 遗留与限制（如实记录）
 
@@ -145,7 +144,8 @@
 2. 概念题材真实全市场拉取受东财临时限流，未在本次完成全量实网验证（列映射/解析/存储有单测，其余三域实网探针通过）。
 3. 数据域按需刷新已接通，macro/concepts/停复牌/业绩预告及投研四域未新增定时 Job（更新策略配置为 manual/on_demand，理由见 01-data-layer-update.md §4）。
 4. 元学习/知识注入效果仅完成合成闭环演示，真实模型在知识库非空时的在线增益需后续积累真实复盘样本后再评估。
-5. 评审遗留：short 档 3 日 vs 7 日期限表述混用（风控已显式调和，保留 golden 基线）、逐篇报告正文免责声明不统一（摘要 `non_investment_advice=true`）、历史报告顶层 confidence/risk 为旧值（新任务已修复派生）。
+5. 评审遗留：short 档 3 日 vs 7 日期限混用与逐篇报告缺免责声明二轮已修（b4ceb328）；历史报告顶层 confidence/risk 仍为旧派生值（仅存量数据，新任务已修）。
+8. 开发库 `sector_quotes`、`index_daily_quotes` 为空（东财限流 / Tushare 指数不可用），验证任务基准与超额收益显示 `—`；真实端到端仅覆盖 000001/600519/300750，科创板、北交所、ST/停牌边界未实跑；验证详情无 K 线图（文本指标）；区间缺口补采未实现（仅全量模式与单股 history_days）。
 6. 测试库隔离纪律执行后，开发库因子表 `stock_factor_scores` 仅回算恢复 2026-12-03~12-16，早于该区间的历史因子行无法确认是否曾存在（已列风险）。
 7. 多文档事务路径在本机单机 MongoDB 上无法执行（项目既有限制），本任务未新增依赖事务的路径。
 
@@ -163,3 +163,50 @@
 | golden 等价 | `tests/engine/workflow/test_golden_equivalence.py` | `7 passed in 198.72s`（feat/workflow 与快照改动后复跑） |
 
 未运行范围说明：integration 标记用例与 slow/ai 标记用例未全量重跑；本次已通过各方向针对性测试（验证/知识/学习闭环/工作流/筛选/数据/分析评审）覆盖新增与修改路径，紧邻的全量 integration 套件仍依赖外部数据源与 LLM，易受外部限流影响，保留为后续 CI 验证项。
+
+## 8. 二轮复核与增补（2026-12-17，指挥官亲审）
+
+> 触发：对上一轮「最终验收」做独立复核（2 个只读审计子代理：需求覆盖审计 + 文档—代码一致性审计），不采信任何自述，逐项用代码/测试/实网探针复核后修复并提交。
+
+### 8.1 本轮发现并关闭的缺口
+
+| # | 方向 | 缺口（审计证据） | 处置 | 提交 |
+|---|---|---|---|---|
+| 1 | 一 | BaseSyncJob 逐 symbol 失败仍推进 checkpoint 且返回 success；引擎按执行完成判成功，失败态被记成功 | 全失败不推进 checkpoint 返回 failed（写 `SYNC_FAILED`）；部分失败写 `SYNC_PARTIAL` 返回 partial；引擎按 `result.status` 判定 monitor 成败；新增 4 个测试文件 | cdc19d3e |
+| 2 | 一 | ComputeJob（factor_scores）无分布式锁、无退避重试 | 接入 `lock:sync:{market}:{domain}` 与 `get_retry_policy` + `SYNC_RETRY`/`SYNC_SKIPPED`，与 BaseSyncJob 一致；测试覆盖 | cdc19d3e |
+| 3 | 一 | `update_strategy.yaml` 的 `trading_day_only` 无读取方；CN schedule 无相位元数据 | `is_trading_day_only` 驱动 Base/Compute Job 跳过逻辑；CN 全部条目补 `phase`（pre_market/intraday/post_market/maintenance）与 `trading_day_only`，测试校验一致 | cdc19d3e |
+| 4 | 一 | 手动同步白名单只 7 域（前端 capability_matrix 有 23 域），新 8 投研域无调度暴露 | 白名单与 JobRegistry 同源 `registered_domains`；新增 6 个手动投研域 Job（dividend/announcements/macro/concepts/trading_suspensions/earnings_forecast）；source-config 返回 `syncable_domains`，前端只展示可同步域；shareholder/research_reports 仅走单股按需刷新；`CNMacroJob` 实网执行 3392 条入库验证；`CNSectorQuotesJob` 实网失败路径按新语义返回 failed 且不推进 checkpoint（东财限流） | cdc19d3e |
+| 5 | 一 | 历史基准日分析首跑预取未传 `as_of`，可能写入未来数据 | `executor::_resolve_prefetch_as_of` → `_prefetch_stock_data(as_of=...)` → `di.refresh(as_of=...)`；测试覆盖 datetime/str/None 与透传 | cdc19d3e |
+| 6 | 一 | 更正审计只开 7/26 域，其余域历史更正可无痕覆盖 | 历史/基本面/事件域全部开启 `revision_audit`（含 HK/US 历史域）；实时快照/流式新闻/可重算派生域显式排除并注释理由；配置测试 | cdc19d3e |
+| 7 | 一 | MCP 只有外部消费客户端，无本项目数据查询入口 | 新增 `app/llm/mcp/data_server.py`（MCPServer，`list_data_domains`/`query_data` 仅转发 DataInterface，支持 stdio / streamable-http）；契约测试含 AST 禁直连与真实 Mongo 读写/as_of/截断 | 5fbad2d8 |
+| 8 | 一 | Skill 数据访问边界未文档化、无 lint | `docs/skill-architecture.md` 新增边界章节；`tests/lint/test_skill_data_access_conventions.py` 扫描 skill 脚本禁 SDK/数据层内部/HTTP 客户端 | 5fbad2d8 |
+| 9 | 四 | 验证任务到期无自动对照评分 | `VerificationService.score_due_tasks` + `scheduler_setup` 每日 21:00 job（`VERIFICATION_AUTO_SCORE_ENABLED`，晚于 20:30 结算）+ 4 用例 | 9c54694d |
+| 10 | 四 | 验证任务不传模型时落到未配置默认模型（qwen-turbo 401） | `_resolve_default_models` 优先取引擎 `get_engine_clients().primary.model`，回退推荐模型；测试断言任务快照带模型 | 3bc3585d |
+| 11 | 五 | 报告 `experience_refs` 仅靠 LLM 自填，无服务端回填 | `reports._backfill_experience_refs` 按 task_id 读 `knowledge_injection_logs` 合并去重回填（保留 LLM 自填优先）；4 用例 | 9c54694d |
+| 12 | 五 | 结算反思只写 trader_memory，未按设计生成知识草稿 | `_create_reflection_knowledge_draft` 生成 auto_draft/pending_review 草稿（`settlement-reflection` 标签、按 source.task_id 幂等），不影响反思状态；3 用例 | 9c54694d |
+| 13 | 七 | 自定义条件路径无多因子打分 | `StrategyService.enrich_items_with_factor_scores` 复用 factor_scores 已算三风格分，缺失不伪造并标 `missing_fields`，无显式排序按分数全局分页；前端自定义条件页补风格选择与得分列 | 3ef24d32 / 332d97e1 |
+| 14 | 六 | 只有 default-4stage 一种分析流；flow-* 种子 builtin 标记与 store 不一致 | 新增内置 `quick-2stage`（双分析师→trader→summary）种子；所有种子 unified builtin=true；锚点校验对 default 要求全集、其他内置分析流子集锚定、service 流跳过；测试 | 3ef24d32 |
+| 15 | 三 | short 档「3 日 vs 7 日」混用；逐篇报告缺免责声明 | 短线资金分析师提示词去掉固定 3 日持仓，改为遵循任务投资期限；报告保存对缺声明正文自动追加统一免责声明（已含不重复）；测试 | b4ceb328 |
+| 16 | 二 | 768/1024/1280 响应式无实测 | 10 页面×3 宽度 = 30 组合真实 Chromium 检查：全部 200、无横向溢出、0 控制台错误；10 张截图 + JSON 结果 | 7f185e77 |
+| 17 | 全 | 文档多处以旧计数/旧文件名/过期状态描述 | 修正数据域/集合计数（25 schema+4 骨架+31 集合）、截图数、测试路径、向导步骤、策略口径、学习中心菜单名、对应表行号改符号；设计文档与实现对齐 | 19bf7ca9 / cd29bbdd |
+
+### 8.2 二轮验证记录（指挥官亲跑）
+
+- 新增/相关目标测试：调度/同步/手动域/审计/prefetch（44 passed）；Agent 1 全套 136 passed；验证/知识/学习闭环 16 passed + 回归 61 passed；Agent 3 工作流/筛选/lint 145 passed；MCP/Skill 6 passed；免责声明/结果字段 7 passed；默认模型 29 passed；`ruff check app/ tests/` 全部 `All checks passed`；`lint-imports` 3 kept 0 broken。
+- 前端：容器内 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 16.86s`）。
+- 实网探针：`CNMacroJob` 手动同步成功写入 3392 条（开发库 `stock_macro`）；`CNSectorQuotesJob` 受东财限流返回 failed（未推进 checkpoint，验证新失败语义）。
+- 响应式：`docs/research/responsive-check-2026-12-17.json` 30/30 通过。
+- 二轮收尾全量回归（隔离库 `tradingagents_test_final2`，排除 golden 文件单跑）：`1 failed, 2945 passed, 5 skipped, 634 deselected in 604.67s`；唯一失败 `tests/core/test_core_config.py::TestSettingsDefaults::test_mongodb_database_default` 是隔离库名 `tradingagents_test_final2` 不在用例允许的 `tradingagents` / `tradingagents_test` 内，并非功能回归——用允许库名单跑该文件 `36 passed`（1.91s）；`tests/engine/workflow/test_golden_equivalence.py` 单独跑 `7 passed in 156.05s`（全量合跑时该文件在外网 TLS 阻塞，已知外网问题，见 AGENTS.md 项目经验）。
+- 二轮收尾静态与前端：`ruff check app/ tests/ scripts/` → `All checks passed!`；`lint-imports` → `Contracts: 3 kept, 0 broken.`；前端容器 `npm run type-check` / `npm run lint` / `npm run build` 全部 exit 0（`✓ built in 17.64s`）。
+- 预测验证真实浏览器端到端：任务 `36cd69ba-01a3-4129-aace-431f6e28dbc8`（300750，创业板，2026-12-04，短线 7 日，quick-2stage，自动解析模型 Qwen4-35B-A3B）；关联分析任务 `9d4e7d8a-d770-4616-877c-f5c594cc5b72` 真实 LLM 完成（约 7 分钟）；报告 `structured_summary` 15 键、三篇报告免责声明齐全；UI 对照评分后 `scored`（Hold 置信度 42，目标 211.65，止损 199；入场 2026-12-07 @203.0、出场 2026-12-15 @205.3，收益 +1.13%，回撤 -3.02%，基准/超额 `—`）；UI 复核选「部分准确」+ 可控因素（数据缺失、模型局限）→ `reviewed`，审核人 admin，时间 2026-12-17T09:33:52+08:00；统计页显示样本/结算/已审核；控制台 0 错误；截图 `docs/research/screenshots/22-*.png`–`26-*.png`；首轮 401 失败试验任务（`7274299b-...`）已从开发库清理。
+
+### 8.3 二轮自主裁定
+
+| 事项 | 裁定 | 理由 |
+|---|---|---|
+| 手动域同步范围 | 6 个全市场可拉取投研域注册手动 Job；shareholder/research_reports 仅单股按需 | 二者需 symbol，全市场逐股 5590 次请求不可行；单股 `refresh/{symbol}` 已覆盖 |
+| 更正审计排除域 | market_quotes / news / factor_scores（及派生快照）不开启 | 高频观测流与可重算派生分会产生海量非更正修订；历史/基本面/事件域全部开启 |
+| 审计提示词/报告正文旧口径 | 短线固定 3 日改遵循期限锚点；报告正文缺免责声明由保存层补脚注 | 解决评审 P2-1/P2-2，且不改历史报告与 golden 事件形状 |
+| 验证任务模型 | 优先引擎实际解析模型（`get_engine_clients`），而非首启用模型推荐 | 开发环境首启用模型未配置 key，会 401；引擎解析与真实分析一致 |
+| MCP 运行方式 | 独立进程入口（stdio 或 streamable-http），不改 FastAPI 生命周期 | 薄适配层，避免耦合主服务启动；工具直调 DataInterface |
+| quick-2stage 内置锚点 | default-4stage 严格 9 节点全集；其他内置分析流仅校验自身节点子集；纯 service 流跳过 | 允许不同深度内置流存在，同时保持 default 黄金基线锚点 |

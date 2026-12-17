@@ -94,10 +94,21 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 | 知识库经验条目/复盘页 | `frontend/src/views/Knowledge/index.vue`、`components/Knowledge/{EntriesTab,ReviewTab}.vue` | 已落地（db15cd45） |
 | 工作流管理前端 | `frontend/src/views/Settings/Workflow*.vue`、`components/Workflow/*` | 已落地（5cc186fe） |
 | 预测验证前端 | `frontend/src/views/Verification/index.vue` | 已落地（3ad1f7cb） |
-| 走查截图 | `docs/research/screenshots/01-*.png` 至 `21-*.png`、`14b-*.png` 与响应式 `resp-*.png` 10 张（共 32 张） | 已保存 |
+| 走查截图 | `docs/research/screenshots/01-*.png` 至 `26-*.png`、`14b-*.png` 与响应式 `resp-*.png` 10 张（共 37 张；22–26 为预测验证真实端到端走查） | 已保存 |
 
 ## 7. 响应式走查（2026-12-17 二轮补充）
 
 - 脚本（前端容器内 `/tmp/ta_responsive.cjs`，Chromium headless 159 + playwright-core）：登录后对 10 个关键页面（`/dashboard`、`/analysis/single`、`/screening`、`/data`、`/knowledge?tab=entries`、`/knowledge?tab=review`、`/verification`、`/settings/workflows`、`/tasks`、`/reports`）分别在 1280 / 1024 / 768 宽度下访问，记录 HTTP 状态、`document.documentElement.scrollWidth > clientWidth`（横向溢出）与控制台错误。
 - 结果：30 个页面×宽度组合全部 HTTP 200、0 横向溢出、0 控制台错误（明细 `docs/research/responsive-check-2026-12-17.json`）；1024/768 宽度截图 10 张：`docs/research/screenshots/resp-{1024,768}-{dashboard,single-analysis,screening,verification,knowledge-entries}.png`。
 - 结论：关键页面在 1280/1024/768 三档宽度下无横向滚动溢出与错误；满足方向二「适配不同屏幕」验收。
+
+## 8. 预测验证真实端到端走查（2026-12-17 二轮补充）
+
+- 脚本（前端容器内 `/tmp/ta_verification_e2e.cjs`，Chromium headless 159 + playwright-core）：登录后进入 `/verification`，在创建表单真实提交：股票 `300750`（创业板）、市场 CN、决策日 `2026-12-04`、期限 短线(7日)、工作流 `quick-2stage`；未手选模型，由后端解析引擎默认模型（修复 `3bc3585d`）。
+- 创建结果：验证任务 `36cd69ba-01a3-4129-aace-431f6e28dbc8`，`parameters` 快照自动带 `analyst_model=Qwen4-35B-A3B`、`debate_model=Qwen4-35B-A3B`；关联分析任务 `9d4e7d8a-d770-4616-877c-f5c594cc5b72` 经 4 次定时轮询后状态 `analyzed`、进度 100（约 7 分钟，真实 LLM 分析）。
+- 报告契约复核（开发库只读探针）：`structured_summary` 含 15 键（`analysis_reference`/`data_cutoff`/`experience_refs`/`final_signal`/`non_investment_advice` 等），`final_signal=Hold`、`non_investment_advice=true`、`data_cutoff=2026-12-04`；`reports` 三篇（`market_report`/`short_term_capital_report`/`trader_investment_plan`）全部含免责声明（`disclaimer_missing=[]`）。
+- UI「对照评分」：状态变 `scored`；决策 Hold、置信度 42、目标价 211.65、止损 199；结果结算：入场 2026-12-07 @203、出场 2026-12-15 @205.3、收益 +1.13%、最大回撤 -3.02%；基准/超额收益显示 `—`（开发库 `index_daily_quotes` 为空，如实展示缺失而非伪造）；事件 0；方向/区间初判 `—`（Hold 不判方向）。
+- UI 人工复核：审核结论选「部分准确」，填写理由（Hold 与实际小幅上行 +1.13% 偏离轻微、目标价未触及、数据缺口与模型局限影响），可控因素勾选「数据缺失」「模型局限」，保存后点「确认复核」→ 状态 `reviewed`，审核人 `admin`，`reviewed_at=2026-12-17T09:33:52+08:00`，列表行显示「已审核 / 部分准确」。
+- 统计页签：显示样本总数 2、已结算 1、Hold 1、已审核 1、平均收益 +1.13%（走查后清理了首轮 401 失败试验任务 `7274299b-9f49-4ed2-88fb-23cde90e97da` 及其分析任务 `3ade7528-07cc-47bb-a3be-f1338c514f5e`，开发库保留本次成功闭环 1 条）。
+- 截图 5 张：`screenshots/22-verification-create-form.png`（创建表单）、`23-verification-scored-list.png`（已对照评分列表）、`24-verification-detail-scored.png`（评分详情）、`25-verification-reviewed-drawer.png`（人工复核抽屉）、`26-verification-stats.png`（统计页签）。
+- 控制台 0 错误。说明：验证详情页当前为文本指标展示（无 K 线图），与 `docs/design/04-prediction-validation.md` 一致；创业板样本已通过 quick-2stage 真实端到端覆盖。
