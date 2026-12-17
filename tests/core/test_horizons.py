@@ -55,7 +55,7 @@ class TestMaxWaitDays:
 
 class TestDefaultPool:
     def test_every_tier_keeps_required_sources(self):
-        # market/short-term-capital 是 trader/bull/bear 的 required_sources，裁了编译期拒绝
+        # market/short-term-capital 是 trader/bull/bear 的 required_sources，裁了按警告降级（不再编译期拒绝）
         for pool in HORIZON_DEFAULT_POOL.values():
             assert "market-analyst" in pool
             assert "short-term-capital-analyst" in pool

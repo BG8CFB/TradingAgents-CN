@@ -5,7 +5,8 @@
   省略 = 现状动态收集语义）、field 槽（str 点路径 → 标量/嵌套值）、
   all_upstream 选择器（宽松模式全量报告）
 - prompt 占位符（{{inputs.槽名}}）替换与缺槽降级文案（missing_policy）
-- required_sources 编译期 fail-fast（裁掉必需分析师 → 拒绝任务，L263 行为变更）
+- required_sources 编译期检查（裁掉必需分析师 → 产出提示，下游缺失输入按
+  missing_policy 降级；用户可自由选择分析师集合）
 
 纯函数（黑板 state 为 plain dict 入参）；显示名走 registry 单一权威表。
 连线声明本身的合法性（可达性/槽覆盖）在 validator，不在此重复。
@@ -111,8 +112,7 @@ def render_template(
 ) -> str:
     """{{inputs.槽名}} 占位符替换。
 
-    - 槽值缺失（None）→ required 契约由编译期 fail-fast 把关，此处按
-      missing_policy/默认占位降级（required 槽理论上到不了这里）
+    - 槽值缺失（None / 空报告集合）→ 按 missing_policy/默认占位降级
     - 报告集合值 → format_report_bundle 段落；其余 → str()
     - 未连线的未知槽名 → 保留原文（占位符笔误由库保存时的「占位符↔契约一一匹配」
       校验暴露，渲染器不做静默吞并）
@@ -127,7 +127,7 @@ def render_template(
         if value is None:
             return missing_value(slots.get(name))
         if isinstance(value, dict):
-            return format_report_bundle(value)
+            return format_report_bundle(value) if value else missing_value(slots.get(name))
         return str(value)
 
     return _PLACEHOLDER.sub(_sub, text)
@@ -168,7 +168,7 @@ def check_required_sources(
             for key in entry.get("required_sources", ()):
                 if key not in produced:
                     errors.append(
-                        f"节点 '{slug}' 的必需输入 '{key}' 未由计划内上游产出（检查是否裁掉了必需的分析师）"
+                        f"节点 '{slug}' 的必需输入 '{key}' 未由计划内上游产出（缺失时下游按占位降级）"
                     )
 
     def _node_output_keys(stage: Any, slug: str) -> Tuple[str, ...]:

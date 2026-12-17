@@ -304,6 +304,7 @@ async def validate_run(payload: ValidateRunPayload, user: dict = Depends(get_cur
     from app.engine.orchestrator.workflow.spec import CompileParams
 
     errors: List[str] = []
+    warnings: List[str] = []
     plan = None
     try:
         spec, _ = load_workflow_by_slug(payload.workflow_slug)
@@ -312,11 +313,12 @@ async def validate_run(payload: ValidateRunPayload, user: dict = Depends(get_cur
             stage_overrides=dict(payload.stage_overrides),
         )
         plan = compile_workflow(spec, params)
-        errors.extend(check_required_inputs(spec, plan))
+        # 输入契约缺失仅作提示：用户可自由选择分析师与阶段，缺失由下游占位降级
+        warnings.extend(check_required_inputs(spec, plan))
     except (WorkflowLoadError, CompileError, WorkflowValidationError) as e:
         errors.append(str(e))
 
-    data: Dict[str, Any] = {"valid": not errors, "errors": errors}
+    data: Dict[str, Any] = {"valid": not errors, "errors": errors, "warnings": warnings}
     if plan is not None:
         data["plan"] = _plan_summary(plan)
     return {"success": True, "data": data}

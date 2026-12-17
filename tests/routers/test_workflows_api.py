@@ -295,8 +295,8 @@ async def test_validate_run_full_selection_ok(authed_client, workflow_env):
 
 
 @pytest.mark.asyncio
-async def test_validate_run_required_conflict(authed_client, workflow_env):
-    """裁掉 market-analyst → bull-researcher/trader 的 required market_report 缺失"""
+async def test_validate_run_missing_required_source_is_warning(authed_client, workflow_env):
+    """裁掉 market-analyst 不再拦截：valid=True，market_report 缺失降级为 warnings"""
     selected = [s for s in PHASE1_SLUGS if s != "market-analyst"]
     resp = await authed_client.post(
         "/api/workflows/validate-run",
@@ -304,8 +304,52 @@ async def test_validate_run_required_conflict(authed_client, workflow_env):
     )
     assert resp.status_code == 200
     data = resp.json()["data"]
+    assert data["valid"] is True
+    assert data["errors"] == []
+    assert any("market_report" in w for w in data["warnings"])
+    assert data["plan"]["total_units"] > 0
+
+
+@pytest.mark.asyncio
+async def test_validate_run_disable_optional_like_stages(authed_client, workflow_env):
+    """非 optional 阶段（trader / summary）也能按用户选择关闭，编译结果不含该阶段"""
+    resp = await authed_client.post(
+        "/api/workflows/validate-run",
+        json={
+            "workflow_slug": BUILTIN_SLUG,
+            "selected_nodes": list(PHASE1_SLUGS),
+            "stage_overrides": {"trader": {"enabled": False}, "summary": {"enabled": False}},
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    stage_ids = [s["stage_id"] for s in data["plan"]["stages"]]
+    assert "trader" not in stage_ids
+    assert "summary" not in stage_ids
+    assert "analysts" in stage_ids
+
+
+@pytest.mark.asyncio
+async def test_validate_run_disable_all_stages_rejected(authed_client, workflow_env):
+    resp = await authed_client.post(
+        "/api/workflows/validate-run",
+        json={
+            "workflow_slug": BUILTIN_SLUG,
+            "selected_nodes": list(PHASE1_SLUGS),
+            "stage_overrides": {
+                "analysts": {"enabled": False},
+                "research_debate": {"enabled": False},
+                "trader": {"enabled": False},
+                "risk_debate": {"enabled": False},
+                "summary": {"enabled": False},
+            },
+        },
+    )
+    assert resp.status_code == 200
+    data = resp.json()["data"]
     assert data["valid"] is False
-    assert any("market_report" in e for e in data["errors"])
+    assert any("至少" in e for e in data["errors"])
 
 
 @pytest.mark.asyncio

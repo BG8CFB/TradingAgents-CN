@@ -95,6 +95,8 @@ export interface ValidateRunPayload {
 export interface ValidateRunResult {
   valid: boolean
   errors: string[]
+  /** 输入契约提示（非阻断）：缺少的必需报告键将在下游按缺失占位降级 */
+  warnings?: string[]
   plan?: {
     stages: { stage_id: string; kind: string; nodes: string[] }[]
     total_units: number

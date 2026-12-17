@@ -240,3 +240,26 @@
 2. **HK/US 市场数据**：本次用户截图范围为 A 股；HK 4/11、US 4/10 健康（`daily_quotes`/`adj_factors`/`daily_indicators`/`market_quotes` 等开发库无数据），属既有开发库数据稀疏，不在本次修复范围，保持如实显示。
 3. 其余 22 域已通过真实拉取/刷新或口径对齐恢复健康，未修改业务数据造假；`shareholder`/`research_reports` 为按需域，按代表性标的真实拉取入库。
 4. 全量后端测试在三轮未重跑（仅跑受影响子集 + 静态检查）；已提交改动不动分析引擎/调度核心路径。
+## 10. 四轮：单股/批量分析自由选择分析师与阶段（2026-12-17）
+
+> 触发：用户反馈「想要让用户可以自己决定选择哪些分析师和阶段」，深度复盘发现三处阻塞：`check_required_inputs` 在编译点直接抛 `CompileError` 拦截裁掉市场/短线资金分析师的组合；编译器禁止关闭非 optional 阶段（analysts/trader/summary）；前端仅 optional 阶段有开关且默认关闭、stage_overrides 只覆盖 optional 阶段。
+
+### 10.1 完成项
+
+| # | 范围 | 处置 | 提交 |
+|---|---|---|---|
+| 1 | 编译器 | 任意阶段可显式 `enabled=false` 跳过，全部关闭才报「至少需要启用一个阶段」；pool 批空 selected 语义保持 | 本轮提交 |
+| 2 | 输入契约降级 | `render_template` 空 dict 走 missing_policy；`pipeline.run_pipeline` 将 `check_required_inputs` 改为 warning 日志不中断；`POST /api/workflows/validate-run` 返回 `warnings` 而非 `errors`（`valid` 仍为 true） | 本轮提交 |
+| 3 | 前端 | `StageSwitches` 全阶段开关（分析师阶段由上方勾选决定并禁用单独开关）、关闭时保留/隐藏轮次提示；`SingleAnalysis`/`BatchAnalysis` 全阶段状态、v2 记忆键、已启用/已跳过摘要、非阻断警告、`buildStageOverrides` 发送全部阶段且 analysts 不发 enabled；`NodeSelectGrid` 支持 `validationWarnings`；`RunPlanPreview` 与警告文案去掉「校验拦截」旧口径；`api/workflows.ts` 类型补 warnings | 本轮提交 |
+| 4 | 测试与文档 | 新增 `tests/engine/workflow/test_stage_selection.py`；更新 `test_workflows_api.py`、`test_compiler_plan.py`、`test_golden_equivalence.py`（改为降级验证）、`test_horizons.py` 注释；文档 `03-analysis-workflow.md` §9、`06-workflow-engine.md`、`02-web-ui.md`、`ui-walkthrough.md` §10；截图 35–38 | 本轮提交 |
+
+### 10.2 验证记录
+
+- 后端（隔离库 `tradingagents_test_stage/_wf/_sel2/_wf2/_golden`）：`test_stage_selection.py` 5 passed；`test_workflows_api.py` 41 passed；`test_compiler_plan.py + test_loader_validator.py` 60 passed；`test_inputs.py + test_spec_model.py + tests/core/test_horizons.py` 61 passed；`tests/engine/workflow/`（排除 golden/stage_selection）266 passed；`TestRequiredInputsGracefulDegradation` 2 passed。
+- 前端：容器内 `npm run type-check`、`eslint`（6 个改动文件）、`npm run build` exit 0（`✓ built in 17.65s`）。
+- 真实浏览器：单股页只选 2 位新闻/情绪分析师 → valid + 黄色契约警告可继续；关闭交易员/风险辩论/总结 → 计划 2 组 7 单元、摘要正确、提交 payload 中 `selected_nodes` 与 `stage_overrides`（含 `rounds:2`、三个 `enabled:false`）正确；批量页同样通过；0 pageerror、0 业务控制台错误；截图 `docs/research/screenshots/35..38-*.png`。
+
+### 10.3 说明
+
+- 未选市场技术/短线资金分析师时，研究辩论/交易员提示词中的对应报告以缺失占位/缺失提示降级，不再拒绝执行；这符合“用户自由决定”的目标，但产出质量取决于所选分析师覆盖度。
+- 旧版阶段开关记忆键（仅 optional 阶段、默认关闭）已丢弃，本次升级为 `workflow_stage_toggles:v2:`，避免旧状态导致阶段被意外关闭。

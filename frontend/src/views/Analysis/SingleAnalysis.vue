@@ -157,6 +157,7 @@
                   :agents="analysts"
                   :display-names="stageAgentNames"
                   :validation-errors="runErrors"
+                  :validation-warnings="runWarnings"
                   :disabled-stage-ids="skippedStageIds"
                   @update:selected="onSelectedNodesChange"
                 />
@@ -166,7 +167,7 @@
               <!-- 后续阶段配置 -->
               <div v-show="currentStep === 1" class="form-section">
                 <div class="section-header">
-                  <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">开启可选阶段后可设置辩论轮次；固定阶段不可关闭</span></h4>
+                  <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">所有阶段均可按需开启/关闭；分析师阶段由上方勾选决定，辩论阶段可调轮次</span></h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
                     <el-icon><Timer /></el-icon>
                     <span>预计总耗时: <strong>{{ estimatedTotalTime }}</strong> 分钟</span>
@@ -207,8 +208,22 @@
                   <el-descriptions-item label="工作流">{{ workflowSlug || '默认工作流' }}</el-descriptions-item>
                   <el-descriptions-item label="分析师数量">{{ analysisForm.selectedAnalysts.length }} 个</el-descriptions-item>
                   <el-descriptions-item label="分析前获取最新数据">{{ analysisForm.prefetchData ? '开启' : '关闭（使用库内现有数据）' }}</el-descriptions-item>
-                  <el-descriptions-item label="预计耗时">{{ estimatedTotalTime }} 分钟</el-descriptions-item>
+                  <el-descriptions-item label="已启用阶段">{{ enabledStageLabels || '无' }}</el-descriptions-item>
+                  <el-descriptions-item label="已跳过阶段">{{ skippedStageLabels || '无' }}</el-descriptions-item>
+                  <el-descriptions-item label="预计耗时" :span="2">{{ estimatedTotalTime }} 分钟</el-descriptions-item>
                 </el-descriptions>
+                <el-alert
+                  v-if="runWarnings.length"
+                  type="warning"
+                  show-icon
+                  :closable="false"
+                  style="margin: 12px 0;"
+                  title="输入契约提示（不影响提交，缺失报告将在下游按缺失占位降级）"
+                >
+                  <ul style="margin: 4px 0 0 18px; padding: 0;">
+                    <li v-for="(warn, idx) in runWarnings" :key="idx">{{ warn }}</li>
+                  </ul>
+                </el-alert>
                 <el-alert
                   v-if="runErrors.length"
                   type="warning"
@@ -403,6 +418,7 @@ import StageSwitches, { type StageState } from '@/components/Workflow/StageSwitc
 import RunPlanPreview from '@/components/Workflow/RunPlanPreview.vue'
 import { workflowApi, type ValidateRunResult, type WorkflowSpecDto } from '@/api/workflows'
 import { loadStageToggles, saveStageToggles } from '@/utils/stageToggleMemory'
+import { stageDisplayLabelWithMode } from '@/utils/workflowStageLabels'
 import { formatLocalDate } from '@/utils/datetime'
 import { normalizeAnalystIds } from '@/constants/analysts'
 import { validateStockCode, getStockCodeFormatHelp } from '@/utils/stockValidator'
@@ -460,6 +476,10 @@ const goNextStep = async () => {
   if (currentStep.value === 1) {
     if (!analysisForm.selectedAnalysts.length) {
       ElMessage.warning('请至少选择一个分析师维度')
+      return
+    }
+    if (!enabledStageLabels.value) {
+      ElMessage.warning('请至少启用一个阶段')
       return
     }
     currentStep.value = 2
@@ -598,13 +618,27 @@ const workflowSlug = ref('')
 const workflowSpec = ref<WorkflowSpecDto | null>(null)
 const stageStates = ref<Record<string, StageState>>({})
 const runErrors = ref<string[]>([])
+const runWarnings = ref<string[]>([])
 const runPlan = ref<ValidateRunResult['plan'] | undefined>(undefined)
 
-/** 被跳过的组（optional 且未启用）：NodeSelectGrid 灰显其成员选择 */
+/** 被跳过的阶段（用户显式关闭）：NodeSelectGrid 灰显其成员选择 */
 const skippedStageIds = computed(() =>
   (workflowSpec.value?.stages || [])
-    .filter((s) => s.optional && stageStates.value[s.id]?.enabled !== true)
+    .filter((s) => s.mode !== 'parallel_batch' && stageStates.value[s.id]?.enabled === false)
     .map((s) => s.id),
+)
+
+const enabledStageLabels = computed(() =>
+  (workflowSpec.value?.stages || [])
+    .filter((s) => s.mode === 'parallel_batch' || stageStates.value[s.id]?.enabled !== false)
+    .map((s) => stageDisplayLabelWithMode(s))
+    .join('、'),
+)
+const skippedStageLabels = computed(() =>
+  (workflowSpec.value?.stages || [])
+    .filter((s) => s.mode !== 'parallel_batch' && stageStates.value[s.id]?.enabled === false)
+    .map((s) => stageDisplayLabelWithMode(s))
+    .join('、'),
 )
 
 /** 可裁剪成员 = 各 parallel_batch 阶段的成员（pool → 全体分析师；显式枚举 → refs） */
@@ -621,26 +655,24 @@ const prunableSlugs = (spec: WorkflowSpecDto): Set<string> => {
   return prunable
 }
 
-/** 加载工作流 spec：重置阶段开关（optional 阶段取用户上次记忆，缺省关闭；
+/** 加载工作流 spec：重置阶段开关（全部阶段取用户上次记忆，缺省启用；
  * 轮数取记忆 ?? spec 声明），并把已选分析师裁剪到新工作流的可裁剪集合 */
 const applyWorkflowSpec = (spec: WorkflowSpecDto) => {
   workflowSpec.value = spec
   const remembered = loadStageToggles(spec.slug)
   const nextStates: Record<string, StageState> = {}
   for (const stage of spec.stages) {
-    if (stage.optional) {
-      const memo = remembered[stage.id]
-      nextStates[stage.id] = {
-        enabled: memo?.enabled ?? false,
-        rounds: memo?.rounds ?? stage.rounds ?? 1,
-      }
+    const memo = remembered[stage.id]
+    nextStates[stage.id] = {
+      enabled: stage.mode === 'parallel_batch' ? true : (memo?.enabled ?? true),
+      rounds: memo?.rounds ?? stage.rounds ?? 1,
     }
   }
   stageStates.value = nextStates
   saveStageToggles(
     spec.slug,
     nextStates,
-    spec.stages.filter((s) => s.optional).map((s) => s.id),
+    spec.stages.map((s) => s.id),
   )
 
   const prunable = prunableSlugs(spec)
@@ -657,11 +689,13 @@ const fetchWorkflowSpec = async (slug: string) => {
     console.error('获取工作流详情失败', error)
     workflowSpec.value = null
     runErrors.value = ['工作流加载失败，请刷新重试']
+    runWarnings.value = []
   }
 }
 
 watch(workflowSlug, (slug) => {
   runErrors.value = []
+  runWarnings.value = []
   runPlan.value = undefined
   fetchWorkflowSpec(slug)
 })
@@ -682,6 +716,7 @@ const validateRun = async () => {
       stage_overrides: buildStageOverrides(),
     })
     runErrors.value = res.data?.valid ? [] : res.data?.errors || []
+    runWarnings.value = res.data?.valid ? res.data?.warnings || [] : []
     runPlan.value = res.data?.plan
   } catch (error) {
     // 校验接口异常不阻塞提交（后端提交时仍会校验）
@@ -730,18 +765,20 @@ const onStageStatesChange = (states: Record<string, StageState>) => {
     saveStageToggles(
       workflowSpec.value.slug,
       states,
-      workflowSpec.value.stages.filter((s) => s.optional).map((s) => s.id),
+      workflowSpec.value.stages.map((s) => s.id),
     )
   }
   scheduleValidateRun()
 }
 
-/** 新参数 stage_overrides：optional 阶段的开关与轮次（优先于旧 phaseN_* 映射） */
+/** 新参数 stage_overrides：各阶段开关与辩论轮次（优先于旧 phaseN_* 映射） */
 const buildStageOverrides = (): Record<string, { enabled?: boolean; rounds?: number }> => {
   const overrides: Record<string, { enabled?: boolean; rounds?: number }> = {}
   for (const [stageId, state] of Object.entries(stageStates.value)) {
     const stage = workflowSpec.value?.stages.find((s) => s.id === stageId)
-    const entry: { enabled?: boolean; rounds?: number } = { enabled: state.enabled }
+    // 分析师阶段由勾选列表决定，不发送 enabled，避免与 selected_nodes 冲突
+    const entry: { enabled?: boolean; rounds?: number } =
+      stage?.mode === 'parallel_batch' ? {} : { enabled: state.enabled !== false }
     if (stage?.mode === 'debate') entry.rounds = state.rounds
     overrides[stageId] = entry
   }
@@ -769,7 +806,7 @@ const estimatedTotalTime = computed(() => {
   let total = 5
   for (const stage of spec.stages) {
     const state = stageStates.value[stage.id]
-    const enabled = stage.optional ? state?.enabled === true : true
+    const enabled = stage.mode === 'parallel_batch' ? true : state?.enabled !== false
     if (!enabled) continue
     if (stage.mode === 'debate') total += 3 * (state?.rounds ?? stage.rounds ?? 1) + 1
     else if (stage.mode === 'single') total += 2
@@ -965,7 +1002,7 @@ const submitAnalysis = async () => {
   }
 
   if (runErrors.value.length) {
-    ElMessage.error(`当前选择不满足工作流依赖：${runErrors.value[0]}`)
+    ElMessage.error(`当前配置无法执行：${runErrors.value[0]}`)
     return
   }
 
@@ -987,7 +1024,7 @@ const submitAnalysis = async () => {
         selected_analysts: normalizeAnalystIds(analysisForm.selectedAnalysts), // 旧字段兼容
         // 工作流通用化新参数：selected_nodes 优先于 selected_analysts
         selected_nodes: normalizeAnalystIds(analysisForm.selectedAnalysts),
-        // optional 阶段开关/轮次（优先于下方 phaseN_* 旧映射）
+        // 各阶段开关/轮次（优先于下方 phaseN_* 旧映射）
         stage_overrides: buildStageOverrides(),
         // 投资期限（short/mid/long；后端 None/short=旧行为零漂移）
         horizon: analysisForm.horizon,

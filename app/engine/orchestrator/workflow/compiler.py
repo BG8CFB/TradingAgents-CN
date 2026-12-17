@@ -275,7 +275,8 @@ def compile_workflow(
 ) -> CompiledPlan:
     """编译：按 params 裁剪 spec 阶段/轮数/并发 → 有序执行计划（纯函数）。
 
-    - 阶段启停：override.enabled 显式优先，缺省启用；关闭非 optional 阶段 = CompileError
+    - 阶段启停：override.enabled 显式优先，缺省启用；任意阶段均可由用户显式关闭
+      （跳过阶段后下游缺报告由输入解析按 missing_policy 降级），但至少保留一个阶段
     - pool 批阶段：selected_nodes 为子集（保持提交序；空集留给装配层报错，与现状一致）；
       显式 nodes 枚举的批阶段不受 selected_nodes 影响（P5 自定义工作流语义）
     - 未知 stage id 的 override 条目忽略（兼容映射针对默认工作流 stage id）
@@ -285,8 +286,6 @@ def compile_workflow(
         override = params.stage_overrides.get(stage.id)
         enabled = override.enabled if (override is not None and override.enabled is not None) else True
         if not enabled:
-            if not stage.optional:
-                raise CompileError(f"阶段 '{stage.id}' 非 optional，不可通过运行参数关闭")
             continue
         event_phase = stage.event_phase or stage.id
 
@@ -360,6 +359,9 @@ def compile_workflow(
                     inputs=tuple(stage.inputs.items()),
                 )
             )
+
+    if not stages_out:
+        raise CompileError("至少需要启用一个阶段")
 
     return CompiledPlan(
         workflow_slug=spec.slug,

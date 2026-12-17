@@ -37,6 +37,8 @@
 
 ### 3.3 阶段与终端
 
+- 运行期可由用户在任意阶段设置 `enabled=false` 跳过（含原先 non-optional 的 trader/summary/analysts）；至少保留一个阶段；跳过阶段不产出报告，下游 `required_sources` 缺失由 `missing_policy` 占位降级（`validate-run` 只返回 warnings，不再阻断提交，2026-12-17）。
+
 - `terminal` 对非分析类工作流可缺省：`TerminalSpec` 变为可选；无终端时结果 `decision` 为空并标记 `terminal=none`。
 - `summary_node` 可缺省；摘要节点输入槽由 spec 声明（支持任意 `report_keys`），不再固定 4 键。
 - 辩论 sides 允许任何节点（含 phase1 分析师），校验只要求 sides≥2、judge 必填且类型合法。

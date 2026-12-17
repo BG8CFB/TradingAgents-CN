@@ -134,3 +134,13 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
   - 静态：前端容器 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 17.36s`）。
 - 最终数据状态：`get_domain_health("CN")` 与 `/data` 页面横幅均为 `all_healthy`（健康 23 · 降级 0 · 异常 0 · 未知 0，共 23 域），23 张卡片中文名与业务描述齐全（`missingDesc=0`）；concepts 经同花顺概念成分页真实抓取入库 10669 条（244/375 概念，其余 145 个遇同花顺 HTTP 403 未完成，详见 `docs/ai-progress.md` §9.3）。
 - 仍知晓的限制：东财 push2 在容器 IPv4 出口不可达、同花顺高频抓取后短暂反爬；HK/US 开发库数据稀疏（4/11、4/10 健康）属既有状态；火狐/Safari 未实测；ECharts 图表系列色未纳入文本扫描。
+## 10. 单股/批量分析自由选择分析师与阶段（2026-12-17 补测）
+
+- 单股 `/analysis/single`（1440×1000，Chromium 真实浏览器）：
+  - Step 2 默认 5 个阶段卡片全部启用，分析师阶段开关禁用并提示由上方勾选决定，其余 4 个开关可点；两个辩论阶段轮次输入可见且可编辑。
+  - 取消市场技术/中国市场/短线资金，仅保留财经新闻 + 新闻舆情情绪两位分析师：`validate-run` 返回 `valid=true` 与 `warnings`（提示 bull/bear 缺 `market_report`、`short_term_capital_report` 将在下游占位降级），界面显示黄色「输入契约提示（可继续提交，缺失的报告将在下游按缺失占位降级）」，下一步可进入确认页。
+  - 关闭交易员决策、风险管理辩论、总结报告：卡片显示关闭态，「风险管理辩论」轮次控件隐藏并提示开启后可调；底部摘要「已启用阶段：分析师团队、研究辩论（多空对抗） · 已跳过阶段：交易员决策、风险管理辩论、总结报告」；确认页摘要与运行计划预览「将执行 2 组 · 7 个执行单元 · 跳过 · 交易员决策/风险管理辩论/总结报告」；研究辩论轮次设为 2。
+  - 提交请求（浏览器拦截记录，页面拦截后返回假 task_id 仅验证 payload）：`selected_nodes=["financial_news","social_media"]`、`stage_overrides={"analysts":{},"research_debate":{"enabled":true,"rounds":2},"trader":{"enabled":false},"risk_debate":{"enabled":false,"rounds":1},"summary":{"enabled":false}}`、`phase2_enabled=true`、`phase3_enabled=false`；无 pageerror / 控制台业务错误（仅假 task_id 详情页 404 预期报错）。
+  - 截图：`docs/research/screenshots/35-single-free-selection-step1.png`（仅 2 位分析师 + 契约提示）、`36-single-free-selection-stages-off.png`（关闭 3 个阶段）、`37-single-free-selection-step2.png`（确认页与计划预览）。
+- 批量 `/analysis/batch`：默认 5 阶段全开；仅保留 2 位新闻/情绪分析师并关闭交易员、总结后，出现契约提示、已启用/已跳过摘要与计划预览「将执行 3 组 · 14 个执行单元」，控制台无错误；截图 `38-batch-free-selection.png`。
+- 后端对应验证：`tests/engine/workflow/test_stage_selection.py` 5 passed（104.95s）；`tests/routers/test_workflows_api.py` 41 passed；`tests/engine/workflow/test_compiler_plan.py + test_loader_validator.py` 60 passed；`tests/engine/workflow/test_inputs.py + test_spec_model.py + tests/core/test_horizons.py` 61 passed；`tests/engine/workflow/`（排除 golden 与新增 stage_selection）266 passed（300.72s）；`TestRequiredInputsGracefulDegradation` 2 passed（99.56s）；前端 `npm run type-check` / `eslint` / `npm run build` 通过（`✓ built in 17.65s`）。

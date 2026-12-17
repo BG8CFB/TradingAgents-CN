@@ -4,7 +4,7 @@
       v-for="(stage, idx) in specStages"
       :key="stage.id"
       class="stage-card"
-      :class="{ enabled: states[stage.id]?.enabled, locked: !stage.optional }"
+      :class="{ enabled: isStageEnabled(stage), locked: stage.mode === 'parallel_batch' }"
     >
       <div class="stage-head">
         <div class="stage-title">
@@ -13,19 +13,23 @@
           <el-tag size="small" effect="plain">{{ MODE_LABEL[stage.mode] || stage.mode }}</el-tag>
           <el-tag v-if="hasTerminalMember(stage)" size="small" type="warning" effect="plain">含终点</el-tag>
         </div>
-        <el-tooltip v-if="!stage.optional" :content="lockReason(stage)" placement="top">
-          <span class="stage-lock" :aria-label="lockReason(stage)">🔒</span>
+        <el-tooltip
+          v-if="stage.mode === 'parallel_batch'"
+          content="分析师阶段由上方勾选的分析师决定（至少 1 位）"
+          placement="top"
+        >
+          <span class="stage-lock" aria-label="分析师阶段由上方勾选决定">ℹ️</span>
         </el-tooltip>
         <el-switch
-          :model-value="stage.optional ? states[stage.id]?.enabled : false"
-          :disabled="!stage.optional"
+          :model-value="isStageEnabled(stage)"
+          :disabled="stage.mode === 'parallel_batch'"
           :aria-label="`开关阶段 ${stage.id}`"
           @update:model-value="(v) => toggle(stage.id, v)"
         />
       </div>
       <div class="stage-desc">{{ stageDesc(stage) }}</div>
       <div v-if="stage.mode === 'debate'" class="stage-rounds">
-        <template v-if="states[stage.id]?.enabled">
+        <template v-if="isStageEnabled(stage)">
           <span class="label">辩论轮次：</span>
           <el-input-number
             :model-value="states[stage.id]?.rounds ?? stage.rounds ?? 1"
@@ -44,8 +48,8 @@
       class="stage-behavior-note"
       type="info"
       :closable="false"
-      title="跳过行为说明"
-      description="跳过的组不产生任何报告（报告页不会出现该组内容）；下游引用该组产出时自动降级（如缺少研究辩论裁决时，交易员输入显示「暂无研究部主管裁决」）；必需输入缺失会被提交前校验拦截。并行批中取消勾选某智能体 = 本次分析不运行该智能体。"
+      title="阶段开关说明"
+      description="除分析师阶段外，每个阶段都可按需开启或关闭；关闭后不产出该组报告，下游引用处自动降级为缺失占位（如缺少研究辩论裁决时交易员输入显示「暂无研究部主管裁决」），不会拦截提交。分析师阶段由上方勾选的分析师决定（至少选 1 位）；辩论阶段开启后可调整辩论轮次。"
     />
   </div>
 </template>
@@ -54,9 +58,9 @@
 import type { NodeSpecDto, StageSpecDto } from '@/api/workflows'
 import { stageDisplayLabelWithMode, stageMemberName } from '@/utils/workflowStageLabels'
 
-/** spec 驱动的阶段开关（承接旧 phase2/3 交互；阶段元数据不再硬编码）：
- * 全部阶段列表——optional 可开关；非 optional 灰显锁定并给出原因；
- * states 只持有 optional 阶段条目（非 optional 永不发 enabled:false，防后端编译拒绝）。 */
+/** spec 驱动的阶段开关（用户可自由启停任意阶段并调整辩论轮次）：
+ * 除 parallel_batch 分析师阶段（由分析师勾选决定）外，其余阶段均可开关；
+ * states 覆盖全部阶段，缺省启用；关闭阶段由编译期跳过、下游缺失输入按占位降级。 */
 
 export interface StageState {
   enabled: boolean
@@ -83,6 +87,8 @@ const MODE_LABEL: Record<string, string> = {
 }
 
 const stageLabel = (stage: StageSpecDto) => stageDisplayLabelWithMode(stage)
+const isStageEnabled = (stage: StageSpecDto) =>
+  stage.mode === 'parallel_batch' ? true : props.states[stage.id]?.enabled !== false
 
 /** 组成员 slug（终点检测用；pool 动态成员不含 terminal 节点，跳过不误判） */
 const memberSlugsOf = (stage: StageSpecDto): string[] => {
@@ -96,31 +102,25 @@ const memberSlugsOf = (stage: StageSpecDto): string[] => {
 const hasTerminalMember = (stage: StageSpecDto) =>
   memberSlugsOf(stage).some((slug) => props.specNodes?.find((n) => n.slug === slug)?.terminal === true)
 
-const lockReason = (stage: StageSpecDto): string => {
-  const stageIndex = props.specStages.findIndex((s) => s.id === stage.id)
-  if (stageIndex === 0) return '起点组：为下游提供基础产出，不可跳过'
-  if (hasTerminalMember(stage)) return '含终点节点（最终决策写入者），不可跳过'
-  return '工作流编辑器未将该组标记为可选（可在编辑器组属性中开启）'
-}
 
 const stageDesc = (stage: StageSpecDto) => {
   if (stage.mode === 'debate') {
     const members = memberSlugsOf(stage).map((slug) => stageMemberName(slug, props.displayNames)).join('、')
-    const base = `辩手：${members || '（待补）'}；开启后可设置辩论轮次，关闭则跳过该阶段`
-    return hasTerminalMember(stage) ? `${base}；跳过后最终报告将缺少该组决策字段` : base
+    const base = `辩手：${members || '（待补）'}；开启后可设置辩论轮次，关闭后跳过本阶段`
+    return hasTerminalMember(stage) ? `${base}；跳过后最终决策将回退到交易员计划/默认观望` : base
   }
   if (stage.mode === 'parallel_batch') {
-    return stage.optional ? '可选阶段：关闭后跳过整个分析师团队；单个分析师在上方勾选' : '固定执行阶段：分析师可在上方逐个勾选'
+    return '分析师阶段：由上方勾选的分析师决定（至少 1 位）'
   }
   if (stage.mode === 'single') {
     const node = stage.node ? stageMemberName(stage.node, props.displayNames) : ''
-    return `${stage.optional ? '可选阶段' : '固定执行阶段'}${node ? `：${node}` : ''}`
+    return `单智能体${node ? `：${node}` : ''}；关闭后跳过本阶段`
   }
-  return stage.optional ? '可选阶段：关闭后本次分析跳过' : '固定执行阶段'
+  return '关闭后跳过本阶段'
 }
 
 const patch = (stageId: string, update: Partial<StageState>) => {
-  const base = props.states[stageId] || { enabled: false, rounds: 1 }
+  const base = props.states[stageId] || { enabled: true, rounds: 1 }
   emit('update:states', { ...props.states, [stageId]: { ...base, ...update } })
 }
 
@@ -152,7 +152,7 @@ const setRounds = (stageId: string, v: number | undefined) => {
   }
 
   &.locked {
-    background-color: var(--el-fill-color-light);
+    border-style: dashed;
   }
 }
 

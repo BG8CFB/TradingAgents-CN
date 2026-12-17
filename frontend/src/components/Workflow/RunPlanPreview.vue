@@ -7,7 +7,7 @@
       <span class="rp-skips">
         <el-tag v-for="s in skipped" :key="s.id" size="small" type="warning" effect="plain">跳过 · {{ stageLabel(s) }}</el-tag>
       </span>
-      <span class="rp-note">被跳过的组不产出报告，下游引用处自动降级；必需输入缺失会被校验拦截</span>
+      <span class="rp-note">被跳过的组不产出报告，下游引用处自动降级；缺少必需输入时按缺失占位降级（不拦截提交）</span>
     </template>
   </div>
 </template>

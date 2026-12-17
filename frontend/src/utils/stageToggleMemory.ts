@@ -1,8 +1,9 @@
 /**
  * 阶段开关记忆（localStorage，按用户 × 工作流 slug 隔离）：
- * 记住用户在分析页对各 optional 阶段的开/关与辩论轮次，刷新/再次进入时恢复。
+ * 记住用户在分析页对各阶段的开关与辩论轮次，刷新/再次进入时恢复。
  * 单股/批量两页同 slug 共享（有意设计——同一工作流的偏好一致）。
  * 读取时按当前 spec 的有效 stageId 过滤，免疫工作流编辑后的脏数据。
+ * v2 键：阶段开关放开为全部阶段可配置，旧版仅 optional 阶段默认关闭的记忆不再沿用。
  */
 
 import { useAuthStore } from '@/stores/auth'
@@ -15,7 +16,7 @@ export interface RememberedStageToggle {
 function storageKey(): string {
   // 与任务缓存同款用户隔离（useAuthStore().user?.id；未登录回落 guest 桶）
   const userId = useAuthStore().user?.id
-  return `workflow_stage_toggles:${userId || 'guest'}`
+  return `workflow_stage_toggles:v2:${userId || 'guest'}`
 }
 
 type MemoryShape = Record<string, Record<string, RememberedStageToggle>>

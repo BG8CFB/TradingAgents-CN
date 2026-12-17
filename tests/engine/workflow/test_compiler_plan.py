@@ -235,10 +235,23 @@ class TestLegacyParams:
 
 
 class TestCompileRejections:
-    def test_non_optional_stage_cannot_disable(self, spec):
-        params = CompileParams(stage_overrides={"summary": StageOverride(enabled=False)})
-        with pytest.raises(CompileError, match="非 optional"):
-            compile_workflow(spec, params)
+    def test_any_stage_can_disable_except_all(self, spec):
+        # 用户可自由关闭任意阶段（含原 non-optional 的 trader/summary），计划中不再包含
+        params = params_from_legacy_config({}, ["market-analyst"])
+        params.stage_overrides.update(
+            {
+                "trader": StageOverride(enabled=False),
+                "summary": StageOverride(enabled=False),
+            }
+        )
+        plan = compile_workflow(spec, params)
+        stage_ids = [s.stage_id for s in plan.stages]
+        assert "trader" not in stage_ids
+        assert "summary" not in stage_ids
+        assert "analysts" in stage_ids
+        all_off = {s.id: StageOverride(enabled=False) for s in spec.stages}
+        with pytest.raises(CompileError, match="至少需要启用一个阶段"):
+            compile_workflow(spec, CompileParams(stage_overrides=all_off))
 
     def test_unknown_report_view(self, spec):
         drifted = spec.model_copy(

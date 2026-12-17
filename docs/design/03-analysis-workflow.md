@@ -95,3 +95,12 @@
 | as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 已落地（061b8d1f） |
 | 期限锚点扩到 risk-manager/summary | `app/engine/prompts/horizon.py`（risk_manager/summary 角色）、`stage_3/risk_manager.py:build_risk_manager_system_prompt`、`stage_4/summary_agent.py:build_summary_system_prompt`、`workflow/node_types.py` 透传 horizon；测试 `tests/engine/workflow/test_horizon_prompt.py` | 已落地（eeca4a1b） |
 | rubric 文档与评审 | `docs/design/03-analysis-quality-rubric.md`、`docs/research/2026-12-17-analysis-review.md` | 已落地（真实端到端 000001/600519 各 1 次，独立评审 29/35、31/35 通过；修复 P0-1/P0-2/P1-1/P1-2/P1-3） |
+| 自由选择分析师与阶段 | `app/engine/orchestrator/workflow/{compiler,inputs}.py`、`app/engine/orchestrator/pipeline.py`、`app/routers/workflows.py`、`frontend/src/components/Workflow/{StageSwitches,NodeSelectGrid,RunPlanPreview}.vue`、`frontend/src/views/Analysis/{SingleAnalysis,BatchAnalysis}.vue`、`frontend/src/utils/stageToggleMemory.ts` | 已落地（见 §9） |
+## 9. 用户自由选择分析师与阶段（2026-12-17）
+
+目标：单股/批量分析中，用户可自由勾选任意分析师子集（至少 1 位），并自由开启/关闭任意阶段（分析师阶段由所选分析师决定；其余阶段均可开关，至少保留 1 个启用阶段；辩论阶段可调轮次）。
+
+- **编译层**（`app/engine/orchestrator/workflow/compiler.py`）：移除「非 optional 阶段不可关闭」限制，任意阶段 `stage_overrides[stage_id].enabled=false` 均编译跳过；所有阶段都被关闭时抛 `CompileError("至少需要启用一个阶段")`。pool 批阶段空 `selected_nodes` 语义保持不变（留给装配层）。
+- **输入契约降级**（`inputs.py::render_template`、`pipeline.py`、`routers/workflows.py::validate_run`）：`check_required_inputs` 不再阻断任务；缺失报告键由 `missing_policy` / 占位文本降级（空 dict 报告集合也走缺失占位），`validate-run` 返回 `warnings` 而非 `errors`，任务照常执行。
+- **前端**（`StageSwitches.vue`、`NodeSelectGrid.vue`、`SingleAnalysis.vue`、`BatchAnalysis.vue`、`stageToggleMemory.ts`）：全部阶段默认启用并均有开关（分析师阶段随上方分析师勾选控制并禁用单独开关）；开关记忆升级为 v2 键；确认页展示已启用/已跳过阶段；输入契约提示以非阻断警告呈现，提交仅被结构性编译错误拦截。
+- **测试**：`tests/engine/workflow/test_stage_selection.py`（任意分析师子集、关闭 trader/summary、关闭 risk_debate、全部关闭拒绝、编译不含 trader）；`tests/routers/test_workflows_api.py`（validate-run 警告语义与阶段关闭）；`tests/engine/workflow/test_golden_equivalence.py::TestRequiredInputsGracefulDegradation`；`tests/engine/workflow/test_compiler_plan.py::test_any_stage_can_disable_except_all`。

@@ -302,32 +302,27 @@ class TestGoldenEquivalence:
         assert "params" in snap and "compiled_at" in snap, f"[{scenario_name}] 快照字段不全: {sorted(snap)}"
 
 
-class TestRequiredInputsFailFast:
-    """L263 行为变更：裁掉 required 槽来源（市场技术/短线资金）→ 编译期拒绝任务。
+class TestRequiredInputsGracefulDegradation:
+    """裁掉 required 槽来源（市场技术/短线资金）不再编译期拒绝，改为缺失占位降级执行。"""
 
-    此前裁掉会静默跑出劣质报告；P3 起在 run_pipeline 编译点 fail-fast。
-    """
-
-    async def test_cut_required_analyst_rejected(self):
-        from app.engine.orchestrator.workflow.compiler import CompileError
-
+    async def test_cut_required_analyst_runs_degraded(self):
         deps = PipelineDeps(
             analyst_client=_FixedReplyClient("分析师报告。"),
             debate_client=_FixedReplyClient("阶段输出。"),
             toolkit=None,
             config={"phase2_enabled": True, "phase3_enabled": True},
         )
-        with pytest.raises(CompileError) as exc_info:
-            await run_pipeline(
-                deps,
-                "000001",
-                "2024-12-31",
-                selected_analysts=["market-analyst"],  # 缺短线资金
-                event_sink=_ListSink(),
-            )
-        message = str(exc_info.value)
-        assert "short_term_capital_report" in message
-        assert "必需输入" in message
+        state = await run_pipeline(
+            deps,
+            "000001",
+            "2024-12-31",
+            selected_analysts=["market-analyst"],  # 缺短线资金
+            event_sink=_ListSink(),
+        )
+        assert "market_report" in state
+        assert not state.get("short_term_capital_report")
+        # 缺失输入不中断流水线，仍产出完整决策字段
+        assert state.get("final_trade_decision") or state.get("trader_investment_plan")
 
     async def test_legal_minimal_subset_accepted(self):
         """市场技术 + 短线资金 = 合法最小子集，正常跑完（不抛 CompileError）"""

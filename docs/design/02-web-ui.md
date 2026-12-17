@@ -31,7 +31,7 @@ Web 界面清晰、可靠、好操作：新手能完成单股分析全流程；�
 ### 3.1 单股分析向导（`/analysis/single`）
 
 Step 1 选股与期限（代码/市场/快捷从筛选/自选带入，格式校验、示例提示、分析日期默认今天、投资期限三档含说明）
-Step 2 分析维度（工作流、分析师选择、阶段开关、prefetch 开关说明、模型选择，折叠高级项）
+Step 2 分析维度（工作流、分析师选择——任意子集至少 1 位、阶段开关——全部阶段可启停且默认启用、辩论轮次、prefetch 开关说明、模型选择，折叠高级项；缺失输入契约以非阻断警告展示）
 Step 3 确认并启动（配置摘要、运行计划预览、校验结果、预计耗时提示）
 → 任务详情：实时进度（阶段/节点状态）→ 结果报告（结论摘要优先：信号/置信度/核心依据 → 分层展开：关键指标、数据引用与来源、风险、不确定性、辩论过程、最终决策、历史经验引用、数据截止/新鲜度、非投资建议）。
 
@@ -73,5 +73,6 @@ Step 3 确认并启动（配置摘要、运行计划预览、校验结果、预�
 | 响应式走查 | `docs/research/2026-12-17-ui-walkthrough.md` §7、`docs/research/responsive-check-2026-12-17.json`、`docs/research/screenshots/resp-*.png`（10 张） | 已落地（30 组合 200/无溢出/0 控制台错误） |
 | 深浅主题对比度与可读性 | `frontend/src/styles/{theme,dark-theme}.scss`（语义基色 + `light-3..9` 深色混色 + `--app-*` 令牌）、`frontend/src/stores/app.ts`（主题持久化）、`frontend/src/components/Layout/HeaderActions.vue`（服务端偏好同步）、全站 33 个页面/组件硬编码颜色替换；明细 `docs/research/2026-12-17-ui-walkthrough.md` §9、`docs/research/ui-audit-2026-12-17/*.json` | 已落地（28 路由×2 主题对比度违规 0，最低 4.68 浅 / 5.18 深；响应式 78 项无溢出） |
 | 单股/批量分析交互修复 | `frontend/src/views/Analysis/{SingleAnalysis,BatchAnalysis}.vue`、`frontend/src/components/Workflow/{NodeSelectGrid,StageSwitches,RunPlanPreview}.vue`、`frontend/src/utils/workflowStageLabels.ts`（阶段/成员中文名）、`frontend/src/components/DeepModelSelector.vue`（loading） | 已落地（真实浏览器：6 分析师可勾选、可选阶段可开关、辩论轮次可调并进入运行计划；浅/深截图 27–30） |
+| 自由选择分析师与阶段 | `StageSwitches.vue`（含 trader/summary 在内全部阶段可开关）、`SingleAnalysis.vue`/`BatchAnalysis.vue`（已启用/已跳过阶段摘要、非阻断契约警告、v2 记忆键）、`api/workflows.ts`（warnings） | 已落地（真实浏览器：只选 2 位新闻/情绪分析师 → valid + 警告可继续；关闭交易员/风险辩论/总结 → 计划 2 组 7 单元，提交 payload 含 `stage_overrides` 与 `rounds=2`；批量页同样可用；截图 35–38） |
 | 数据域业务描述与中文名（前端） | `app/data/core/domain_meta.py` 经 dashboard/source-config 下发；`frontend/src/components/Data/DataOverview.vue`、`SourceConfig.vue`、`frontend/src/api/marketData.ts` | 已落地（23 域卡片中文名与描述齐全，`missingDesc=0`；浅/深主题横幅均为「市场数据全部健康 健康 23 · 降级 0 · 异常 0」；截图 31–32） |
 | 学习中心菜单区分 | `frontend/src/components/Layout/{SidebarMenu,MobileTabbar}.vue`、`frontend/src/router/index.ts`、`frontend/src/views/Dashboard/index.vue`（「学习中心（教程）」） | 已落地 |

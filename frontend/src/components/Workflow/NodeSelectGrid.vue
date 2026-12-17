@@ -7,9 +7,19 @@
       :closable="false"
       show-icon
       class="grid-alert"
-      title="当前选择不满足工作流依赖"
+      title="当前选择无法执行"
     >
       <div v-for="err in validationErrors" :key="err" class="err-line">{{ err }}</div>
+    </el-alert>
+    <el-alert
+      v-if="(validationWarnings || []).length"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="grid-alert"
+      title="输入契约提示（可继续提交，缺失的报告将在下游按缺失占位降级）"
+    >
+      <div v-for="warn in validationWarnings" :key="warn" class="err-line">{{ warn }}</div>
     </el-alert>
 
     <!-- 按 spec 阶段顺序分段 -->
@@ -22,7 +32,6 @@
       <div class="stage-bar">
         <span class="stage-no">{{ idx + 1 }}</span>
         <span class="stage-name">{{ stageDisplayLabel(stage) }}</span>
-        <span v-if="stage.optional" class="stage-optional-hint">可选阶段（在下方「阶段开关」启用）</span>
         <el-tag size="small" effect="plain">{{ MODE_LABEL[stage.mode] || stage.mode }}</el-tag>
         <el-tag v-if="isStageSkipped(stage)" size="small" type="info" effect="plain">已跳过</el-tag>
       </div>
@@ -121,6 +130,8 @@ const props = defineProps<{
   /** slug → 显示名（锁定节点展示；缺省回退 node_name/slug） */
   displayNames?: Record<string, string>
   validationErrors?: string[]
+  /** 输入契约提示（非阻断）：缺少的报告键由下游 missing_policy/占位降级 */
+  validationWarnings?: string[]
   /** 已被阶段开关跳过的组 id：整组灰显禁点（已勾选保留不清除，裁剪由 stage_overrides 在编译期完成） */
   disabledStageIds?: string[]
 }>()

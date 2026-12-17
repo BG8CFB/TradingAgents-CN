@@ -262,13 +262,14 @@ async def run_pipeline(
             spec, spec_hash = load_workflow_by_slug(workflow_slug)
             params = params_from_legacy_config(config, selected_analysts)
             plan = compile_workflow(spec, params, spec_hash=spec_hash)
-            # required 输入 fail-fast（§4.6 L263 行为变更）：裁掉必需分析师在编译期
-            # 拒绝任务（此前静默跑出劣质报告）；契约读 agent_specs 库
-            required_errors = check_required_inputs(spec, plan)
-            if required_errors:
-                from .workflow.compiler import CompileError
-
-                raise CompileError("；".join(required_errors))
+            # 输入契约提示：裁掉必需分析师不再拒绝任务（用户可自由选择分析师与阶段），
+            # 缺失报告由下游输入解析按 missing_policy/占位降级；提示写入日志便于排障
+            required_warnings = check_required_inputs(spec, plan)
+            if required_warnings:
+                logger.warning(
+                    "⚠️ [orchestrator] 所选分析师/阶段缺少部分契约输入，将按缺失占位降级执行: %s",
+                    "；".join(required_warnings),
+                )
             # 执行计划快照：任务启动即冻结（spec_hash + params），编辑库中 spec/智能体
             # 不影响在跑任务；随 state 导出，由服务层持久化到 workflow_snapshot 字段
             state["_plan_snapshot"] = plan.snapshot()
