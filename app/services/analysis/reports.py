@@ -307,7 +307,7 @@ class ReportsMixin:
             timestamp = now_utc()
             analysis_id = result.get("analysis_id") or f"{stock_symbol}_{timestamp.strftime('%Y%m%d_%H%M%S')}"
 
-            # 处理 reports，确保为字符串内容，避免空值
+            # 处理 reports，确保为字符串内容，避免空值；逐篇补合规免责声明（已有则不重复）
             raw_reports = result.get("reports") or {}
             cleaned_reports: Dict[str, str] = {}
             if isinstance(raw_reports, dict):
@@ -320,6 +320,8 @@ class ReportsMixin:
                         # 对非字符串内容进行 JSON 序列化，保持可读
                         content = json.dumps(value, ensure_ascii=False, indent=2)
                     if content:
+                        if "不构成投资建议" not in content and "非投资建议" not in content:
+                            content = f"{content}\n\n---\n> 免责声明：本报告由 AI 生成，仅供研究参考，不构成任何投资建议。"
                         cleaned_reports[key] = content
 
             # 关键字段兜底

@@ -47,7 +47,7 @@
 ### 3.3 报告内容要求（所有节点）
 
 - 关键数值必须带来源（工具名/数据域/日期）；引用历史经验用 `experience_refs`；引用新闻语料沿用 `[n]` 引用校验。
-- 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。**执行口径**：摘要/结构化字段强制 `non_investment_advice=true` 并在前端渲染静态免责声明；各节点正文的逐篇免责声明由提示词引导，不做后处理强制改写（见 `ai-progress.md` 决策 P2-2）。
+- 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。**执行口径**：摘要/结构化字段强制 `non_investment_advice=true` 并在前端渲染静态免责声明；各节点正文除提示词引导外，报告保存路径 `app/services/analysis/reports.py::_save_analysis_result_web_style` 会对缺少「不构成投资建议/非投资建议」字样的报告自动追加统一免责声明脚注（已含则不重复，测试 `tests/services/test_report_disclaimer.py`）。
 - 投资期限锚点（`app/engine/prompts/horizon.py`）：mid/long 扩展到 risk-manager 与 summary（不注入风险组辩手）；short/None 保持零注入（golden 红线）。
 
 ## 4. 提示词清理与校验
@@ -88,6 +88,8 @@
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
 | structured_summary 新字段 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/prompts/parts.py`、`summary_agent.py`；前端 `TaskReportPanel.vue`/`ReportDetail.vue` 展示 | 已落地（20f71f0c） |
+| 逐篇报告免责声明后处理 | `app/services/analysis/reports.py::_save_analysis_result_web_style`（缺声明时追加统一脚注）、`tests/services/test_report_disclaimer.py` | 已落地 |
+| 短线期限口径统一 | `config/seeds/agents.json`（短线资金分析师去掉固定「3 日内」持仓周期，改为遵循任务投资期限锚点） | 已落地 |
 | analysis_reference 归一 | `submission.py:normalize_analysis_reference`、`parts.py`、前端 `normalizeReferences` | 已落地（20f71f0c） |
 | 提示词清洗 + 校验扩面 | `config/seeds/agents.json`（7 条 roleDefinition）、`validator.validate_analyst_prompt`（正文全文 + 规则白名单） | 已落地（20f71f0c） |
 | as_of 工具全覆盖 | `app/engine/tools/datasources/*` | 已落地（061b8d1f） |
