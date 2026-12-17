@@ -147,6 +147,16 @@ async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_ba
     )
     logger.info("选股每日推荐任务已注册: 每交易日 20:47")
 
+    # ── 验证任务到期自动对照评分（排在 main.py 20:30 决策结算 job 之后）──
+    if getattr(settings, "VERIFICATION_AUTO_SCORE_ENABLED", True):
+        add_resilient_job(
+            scheduler, _run_verification_auto_score,
+            CronTrigger(hour=21, minute=0, timezone=tz),
+            id="verification_auto_score_daily",
+            name="验证任务到期自动评分",
+        )
+        logger.info("验证到期自动评分已配置: 每日 21:00")
+
     # ── 港股全量同步（通过 SchedulerEngine 已自动注册，此处仅注册状态检查等辅助任务）──
     _register_hk_auxiliary_jobs(scheduler)
     _register_us_auxiliary_jobs(scheduler)
@@ -272,6 +282,18 @@ async def _run_kb_incremental_index():
         logger.info("知识库增量索引完成: %s", summary)
     except Exception as e:
         logger.error(f"知识库增量索引失败: {e}", exc_info=True)
+
+
+async def _run_verification_auto_score():
+    """验证任务到期自动评分（失败只记日志，次日批次自然重试）。"""
+    try:
+        from app.services.verification_service import get_verification_service
+
+        stats = await get_verification_service().score_due_tasks()
+        if any(stats.values()):
+            logger.info("验证到期自动评分完成: %s", stats)
+    except Exception as e:
+        logger.error(f"验证到期自动评分失败: {e}", exc_info=True)
 
 
 async def _run_cn_integrity_check():

@@ -107,6 +107,14 @@ async def _seed_rising(db, symbol: str, days: list, start_price: float = 10.0):
 async def _cleanup(real_mongo_db):
     yield
     db = real_mongo_db
+    # 反思会同步生成 knowledge_entries 草稿，测试后按假标的清理条目与修订
+    edocs = await db["knowledge_entries"].find(
+        {"source.symbol": FAKE_STOCK}, {"entry_id": 1}
+    ).to_list(length=None)
+    eids = [d["entry_id"] for d in edocs if d.get("entry_id")]
+    if eids:
+        await db["knowledge_entry_revisions"].delete_many({"entry_id": {"$in": eids}})
+        await db["knowledge_entries"].delete_many({"entry_id": {"$in": eids}})
     await db["decision_settlements"].delete_many({"symbol": FAKE_STOCK})
     await db[get_collection_name("daily_quotes", "CN")].delete_many({"symbol": FAKE_STOCK})
     # 清理本测试写入 trader_memory 的文档（按 symbol metadata 精确删）

@@ -733,6 +733,89 @@ class SettlementService:
 
     # ── 结算反思（记忆闭环写路径）──
 
+    async def _create_reflection_knowledge_draft(
+        self, rec: Dict[str, Any], lesson: str
+    ) -> Optional[str]:
+        """把结算反思生成 knowledge_entries 草稿（pending_review / auto_draft）。
+
+        幂等：同一结算记录（source.task_id 精确匹配 + settlement-reflection 标签）已有
+        auto_draft 条目时复用其 entry_id，不重复创建。草稿状态不进入检索注入，
+        须经人工审核通过（approved）后才生效。失败向上抛出，由调用方降级处理。
+        """
+        from app.core.horizons import HORIZON_DAYS
+        from app.services.knowledge_entry_service import KnowledgeEntryService
+
+        source_task_id = str(rec.get("task_id") or rec.get("_id"))
+        symbol = rec.get("symbol")
+        market = str(rec.get("market") or "").strip().upper() or None
+        horizon_days = int(rec.get("horizon_days") or DEFAULT_HORIZON_DAYS)
+        days_to_horizon = {v: k for k, v in HORIZON_DAYS.items()}
+        horizon = days_to_horizon.get(horizon_days, f"{horizon_days}d")
+
+        svc = KnowledgeEntryService()
+        existing = await svc.list_entries(
+            task_id=source_task_id,
+            symbol=str(symbol) if symbol else None,
+            tag="settlement-reflection",
+            page_size=50,
+        )
+        for item in existing.get("items") or []:
+            src = item.get("source") or {}
+            if (
+                item.get("origin") == "auto_draft"
+                and src.get("type") == "analysis"
+                and str(src.get("task_id") or "") == source_task_id
+            ):
+                return item.get("entry_id")
+
+        parts = [f"{rec.get('signal')} 预测结算"]
+        if rec.get("stated_confidence") is not None:
+            parts.append(f"置信度 {rec.get('stated_confidence')}")
+        if rec.get("return_pct") is not None:
+            parts.append(f"收益 {rec.get('return_pct')}%")
+        if rec.get("alpha_pct") is not None:
+            parts.append(f"超额 {rec.get('alpha_pct')}%")
+        if rec.get("direction_hit") is not None:
+            parts.append(f"方向命中={rec.get('direction_hit')}")
+        detail = "；".join(parts)[:4000]
+
+        payload = {
+            "source": {
+                "type": "analysis",
+                "task_id": source_task_id,
+                "symbol": symbol,
+                "market": market,
+                "as_of_date": rec.get("decision_date"),
+            },
+            "scene": {
+                "horizon": horizon,
+                "tags": ["settlement-reflection"],
+            },
+            "attribution": {
+                "category": "other",
+                "sub_category": "settlement_reflection",
+                "detail": detail,
+            },
+            "lesson": lesson,
+            "applicability": {
+                "markets": [market] if market else [],
+                "horizons": [horizon] if horizon else [],
+                "industries": [],
+                "strategies": [],
+            },
+            "confidence": 0.5,
+            "tags": ["settlement-reflection"],
+            "origin": "auto_draft",
+            "review_status": "pending_review",
+        }
+        entry = await svc.create_entry(
+            payload,
+            actor="settlement_reflector",
+            review_status="pending_review",
+            origin="auto_draft",
+        )
+        return entry.get("entry_id")
+
     async def reflect_on_settlements(
         self, limit: int = 100, reflector_factory=None
     ) -> Dict[str, int]:
@@ -747,6 +830,8 @@ class SettlementService:
         - 教训写入带 metadata（decision_date / resolution_date=exit_date / symbol /
           signal / user_id），读侧 fetch_memory_brief(as_of) 按 resolution_date
           防前视（历史日期分析看不到当时未揭晓的教训）
+        - 同步生成 knowledge_entries 草稿（origin=auto_draft，review_status=pending_review，
+          待人工审核后才可被检索注入）；同一结算记录幂等复用，草稿创建失败只记日志
         - 反思失败不回滚结算，只置 failed
 
         Args:
@@ -833,6 +918,16 @@ class SettlementService:
                 )
                 stats["failed"] += 1
                 continue
+
+            # 同步生成知识草稿（avoid 双轨割裂）：草稿失败不影响记忆写入与反思状态
+            try:
+                draft_id = await self._create_reflection_knowledge_draft(rec, lesson)
+                if draft_id:
+                    stats["knowledge_drafts"] = stats.get("knowledge_drafts", 0) + 1
+            except Exception:
+                logger.warning(
+                    f"反思知识草稿创建失败(忽略) task={rec.get('task_id')}", exc_info=True
+                )
 
             await db[self.collection].update_one(
                 {"_id": rec["_id"]},

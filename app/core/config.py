@@ -75,6 +75,8 @@ class Settings(BaseSettings):
 
     # 结算后自动反思并写入交易记忆（trader_memory）：每日 settled 记录 × 1 次廉价 LLM 调用
     SETTLEMENT_REFLECTION_ENABLED: bool = Field(default=True)
+    # 验证任务到期自动对照评分（每日 job，排在结算 job 之后）
+    VERIFICATION_AUTO_SCORE_ENABLED: bool = Field(default=True)
     # NoDecode：关闭 pydantic-settings 源层对 List[str] 的强 JSON 解析
     # （否则裸 `*` 等写法在 EnvSettingsSource 阶段就抛 SettingsError），
     # 原始字符串交由下方 _parse_str_list 宽容解析

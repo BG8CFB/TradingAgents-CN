@@ -255,6 +255,45 @@ class ReportsMixin:
             logger.error(f"❌ 保存分模块报告失败: {e}", exc_info=True)
             return {}
 
+    async def _backfill_experience_refs(self, task_id: str, structured_summary: Any) -> Any:
+        """把该任务注入过的历史经验补进 structured_summary.experience_refs。
+
+        服务端以 knowledge_injection_logs 为准补齐模型自填：LLM 自填条目原样保留且
+        优先，按 entry_id 去重后追加注入台账中缺失的条目（形状 {entry_id, summary}）。
+        注入台账无记录或无需补充时，原值原样返回。
+        """
+        if not task_id or not isinstance(structured_summary, dict):
+            return structured_summary
+        try:
+            from app.data.knowledge import entries as kb_entries
+
+            injected = await asyncio.to_thread(kb_entries.build_experience_refs, task_id)
+        except Exception as e:  # noqa: BLE001 - 回填是增强路径，失败不阻断保存
+            logger.warning(f"⚠️ 历史经验引用回填失败 task={task_id}: {e}")
+            return structured_summary
+        if not injected:
+            return structured_summary
+        existing = structured_summary.get("experience_refs")
+        refs = list(existing) if isinstance(existing, list) else []
+        seen = {
+            str(item.get("entry_id") or "")
+            for item in refs
+            if isinstance(item, dict)
+        }
+        appended = False
+        for item in injected:
+            eid = str(item.get("entry_id") or "")
+            if not eid or eid in seen:
+                continue
+            refs.append({"entry_id": eid, "summary": str(item.get("summary") or "")})
+            seen.add(eid)
+            appended = True
+        if not appended:
+            return structured_summary
+        enriched = dict(structured_summary)
+        enriched["experience_refs"] = refs
+        return enriched
+
     async def _save_analysis_result_web_style(
         self,
         task_id: str,
@@ -325,6 +364,7 @@ class ReportsMixin:
                 logger.warning(f"⚠️ token 用量回填失败 task={task_id}: {usage_err}")
             execution_time = result.get("execution_time", 0)
             structured_summary = result.get("structured_summary") or {}
+            structured_summary = await self._backfill_experience_refs(task_id, structured_summary)
             market_type = result.get("market_type") or result.get("parameters", {}).get("market_type") or "A股"
 
             # 执行计划快照提取：任务文档存 workflow_snapshot（冻结的 spec 版本 + 编译参数，

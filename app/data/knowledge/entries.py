@@ -660,6 +660,56 @@ def query_injection_logs(
         return []
 
 
+def list_injections(task_id: Optional[str]) -> List[Dict[str, Any]]:
+    """按 task_id 查询注入台账（按注入时间升序；只读，精确匹配保证任务隔离）。"""
+    if not task_id:
+        return []
+    try:
+        cursor = (
+            _get_sync_db()[INJECTION_LOG_COLLECTION]
+            .find({"task_id": str(task_id)}, {"_id": 0})
+            .sort("created_ts", 1)
+        )
+        return list(cursor)
+    except Exception as e:  # noqa: BLE001
+        logger.warning(f"[kb-entries] 注入台账按任务查询失败 task_id={task_id}: {e}")
+        return []
+
+
+def build_experience_refs(task_id: Optional[str]) -> List[Dict[str, str]]:
+    """汇总某任务注入过的历史经验，返回 [{entry_id, summary}]（去重、保持注入顺序）。
+
+    注入台账只存 entry_ids，这里回查 knowledge_entries 取 lesson 摘要；条目记录
+    缺失时 summary 留空但仍保留 entry_id，以体现真实注入清单。
+    """
+    logs = list_injections(task_id)
+    entry_ids: List[str] = []
+    seen = set()
+    for log in logs:
+        for raw in log.get("entry_ids") or []:
+            eid = str(raw or "").strip()
+            if eid and eid not in seen:
+                seen.add(eid)
+                entry_ids.append(eid)
+    if not entry_ids:
+        return []
+    entries: Dict[str, Dict[str, Any]] = {}
+    try:
+        docs = _get_sync_db()[ENTRY_MONGO_COLLECTION].find(
+            {"entry_id": {"$in": entry_ids}}, {"_id": 0, "entry_id": 1, "lesson": 1}
+        )
+        entries = {str(d.get("entry_id")): d for d in docs}
+    except Exception as e:  # noqa: BLE001 - 回查失败仍返回 entry_id（summary 为空）
+        logger.warning(f"[kb-entries] 读取注入经验条目失败 task_id={task_id}: {e}")
+    return [
+        {
+            "entry_id": eid,
+            "summary": _preview(str((entries.get(eid) or {}).get("lesson") or "")),
+        }
+        for eid in entry_ids
+    ]
+
+
 def load_all_entries_sync() -> List[Dict[str, Any]]:
     """同步读取全部条目（重建索引用）。"""
     try:

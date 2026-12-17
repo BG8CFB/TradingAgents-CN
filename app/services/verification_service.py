@@ -866,6 +866,49 @@ class VerificationService:
             "task": self._to_out(doc).model_dump(),
         }
 
+    async def score_due_tasks(self, limit: int = 200) -> Dict[str, int]:
+        """批量对到期 analyzed 任务执行对照评分（每日调度入口）。
+
+        只查询 status=="analyzed" 的任务并逐条复用 score_task：
+        - 未到期（scored=False / reason=not_due）计入 skipped，状态保持 analyzed；
+        - 评分成功计入 scored（状态转 scored）；
+        - 单条异常计 failed 并继续，不中断其余任务。
+        已 scored/reviewed 不在查询范围内，重复调用幂等。
+
+        Returns:
+            {"checked": 扫描数, "scored": 评分成功数, "skipped": 未到期数, "failed": 异常数}
+        """
+        stats = {"checked": 0, "scored": 0, "skipped": 0, "failed": 0}
+        await self._ensure_indexes()
+        batch = max(1, int(limit or 200))
+        cursor = (
+            self._coll()
+            .find({"status": "analyzed"}, {"_id": 0, "task_id": 1})
+            .sort("created_at", 1)
+            .limit(batch)
+        )
+        docs = await cursor.to_list(length=batch)
+        for doc in docs:
+            stats["checked"] += 1
+            task_id = doc.get("task_id")
+            if not task_id:
+                stats["failed"] += 1
+                logger.warning(f"验证自动评分跳过：任务缺少 task_id doc={doc}")
+                continue
+            try:
+                res = await self.score_task(str(task_id))
+            except Exception as e:  # noqa: BLE001 - 单条失败不影响批次其余任务
+                stats["failed"] += 1
+                logger.warning(f"验证自动评分单条失败(继续) task_id={task_id}: {e}")
+                continue
+            if res.get("scored"):
+                stats["scored"] += 1
+            else:
+                stats["skipped"] += 1
+        if any(stats.values()):
+            logger.info(f"验证到期自动评分完成: {stats}")
+        return stats
+
     # ── 人工审核 ──────────────────────────────────────────────────────
 
     async def review_task(
