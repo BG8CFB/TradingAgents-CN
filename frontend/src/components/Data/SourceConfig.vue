@@ -17,7 +17,7 @@
     <transition name="fade">
       <div v-if="unhealthySources.length > 0" class="health-alerts">
         <div class="alert-header">
-          <el-icon :size="18" color="#E57373"><WarningFilled /></el-icon>
+          <el-icon :size="18" color="var(--el-color-danger)"><WarningFilled /></el-icon>
           <span>{{ unhealthySources.length }} 个数据源出现异常，已触发熔断或处于半开状态</span>
         </div>
         <div class="alert-list">
@@ -189,26 +189,6 @@ import type { MarketCode } from '@/api/marketData'
 
 const props = defineProps<{ market: MarketCode }>()
 
-const DOMAIN_DESCRIPTIONS: Record<string, string> = {
-  basic_info: '包含股票代码、名称、所属行业、上市状态等静态信息，是系统构建标的池的基础前提。',
-  daily_quotes: '每日开高低收（OHLC）、成交量、成交额等核心行情数据，主要用于技术分析和趋势回测。',
-  daily_indicators: '市盈率(PE)、市净率(PB)、换手率、总市值等每日动态更新的衍生估值和流动性指标。',
-  adj_factors: '前复权/后复权因子数据，用于修复因分红派息、拆股等引起的K线价格跳空，保证收益率计算正确。',
-  financial_data: '利润表、资产负债表、现金流量表等定期财报数据，用于基本面深度分析与排雷。',
-  market_quotes: '盘中实时行情快照，提供最新的买卖盘口和现价，用于高频监控和交易决策。',
-  news: '与标的相关的财经新闻、公司公告和舆情动态，用于情绪分析和事件驱动策略。',
-  trade_calendar: '交易所的开市、休市日历安排，用于对齐不同市场的时间序列和排除非交易日。',
-  corporate_actions: '分红、派息、拆股、合股等公司行为的具体记录，用于追溯资本变动历史。',
-  intraday_quotes: '分时级别的 Tick/分钟线行情数据，提供更细粒度的盘中价格走势，用于日内分析和高频策略。',
-  money_flow: '个股及行业板块的主力资金流入流出数据，用于判断资金动向和市场热点轮动。',
-  margin_trading: '融资融券余额、买入偿还等两融数据，用于衡量市场杠杆水平和多空力量对比。',
-  dragon_tiger: '交易所公开披露的龙虎榜数据，记录活跃营业部买卖明细，用于跟踪游资与机构动向。',
-  block_trade: '达到大宗交易门槛的大额成交记录，包含成交价、成交量、买卖方席位等信息。',
-  connect_status: '沪港通/深港通互联互通额度使用情况，用于监控跨境资金通道状态。',
-  southbound_holding: '南向资金持股明细，反映内地投资者对港股的持仓变动和配置偏好。',
-  pre_post_market: '美股盘前盘后交易行情数据，用于追踪非常规交易时段的价格波动。',
-}
-
 interface SourceInfo {
   name: string
   level: string
@@ -227,6 +207,7 @@ const loading = ref(false)
 const matrixRows = ref<Record<string, Record<string, string>>>({})
 const priorities = ref<Record<string, string[]>>({})
 const healthData = ref<SourceHealthItem[]>([])
+const domainMeta = ref<Record<string, { label: string; description: string }>>({})
 
 // 编辑优先级
 const showEditor = ref(false)
@@ -249,8 +230,8 @@ const marketFlag = computed(() => {
   return '🌐'
 })
 
-function domainLabel(domain: string) { return DOMAIN_LABELS[domain] || domain }
-function domainDescription(domain: string) { return DOMAIN_DESCRIPTIONS[domain] || '该数据域提供相关的专业数据支撑。' }
+function domainLabel(domain: string) { return domainMeta.value[domain]?.label || DOMAIN_LABELS[domain] || domain }
+function domainDescription(domain: string) { return domainMeta.value[domain]?.description || '该数据域提供相关的专业数据支撑。' }
 function formatPercent(v: number) { return (v * 100).toFixed(1) + '%' }
 
 function levelInfo(level: string) {
@@ -294,6 +275,7 @@ async function loadConfig() {
     if (configRes.status === 'fulfilled' && configRes.value.success) {
       matrixRows.value = configRes.value.data?.capability_matrix || {}
       priorities.value = configRes.value.data?.priorities || {}
+      domainMeta.value = configRes.value.data?.domain_meta || {}
     }
 
     if (healthRes.status === 'fulfilled' && healthRes.value.success) {
@@ -379,9 +361,10 @@ onMounted(loadConfig)
   color: #fff;
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
 
-  &.cn { background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%); }
-  &.hk { background: linear-gradient(135deg, #B76E79 0%, #9E5A66 100%); }
-  &.us { background: linear-gradient(135deg, #B8A070 0%, #9E9688 100%); }
+  // 白色文字需在各渐变停靠点 ≥ 4.5 对比度，故在深浅主题下统一使用加深的金/玫瑰/暖灰渐变
+  &.cn { background: linear-gradient(135deg, #8A6A2F 0%, #6A5121 100%); }
+  &.hk { background: linear-gradient(135deg, #9A5661 0%, #7A424C 100%); }
+  &.us { background: linear-gradient(135deg, #7E6E4C 0%, #6B6458 100%); }
 
   .market-icon {
     font-size: 48px;
@@ -408,8 +391,8 @@ onMounted(loadConfig)
 
 /* ── 健康告警 ── */
 .health-alerts {
-  background: #FBE8E8;
-  border-left: 4px solid #E57373;
+  background: var(--el-color-danger-light-9);
+  border-left: 4px solid var(--el-color-danger);
   border-radius: 8px;
   padding: 16px 24px;
   box-shadow: 0 2px 12px rgba(229, 115, 115, 0.1);
@@ -420,7 +403,7 @@ onMounted(loadConfig)
     gap: 10px;
     font-weight: 600;
     font-size: 15px;
-    color: #E57373;
+    color: var(--el-color-danger);
     margin-bottom: 16px;
   }
 
@@ -437,7 +420,7 @@ onMounted(loadConfig)
     background: var(--el-bg-color);
     padding: 12px 16px;
     border-radius: 8px;
-    border: 1px solid #ffcdd2;
+    border: 1px solid var(--el-color-danger-light-7);
 
     .alert-info {
       display: flex;
@@ -453,12 +436,12 @@ onMounted(loadConfig)
       gap: 16px;
       .metric-badge {
         font-size: 13px;
-        color: #555;
-        background: #fdfdfd;
+        color: var(--el-text-color-regular);
+        background: var(--el-fill-color-light);
         padding: 4px 10px;
         border-radius: 6px;
-        border: 1px solid #eee;
-        .text-danger { color: #E57373; }
+        border: 1px solid var(--el-border-color-lighter);
+        .text-danger { color: var(--el-color-danger); }
       }
     }
   }
@@ -585,13 +568,13 @@ onMounted(loadConfig)
         color: var(--el-color-primary);
         .step-rank {
           background: var(--el-color-primary);
-          color: #fff;
+          color: var(--app-btn-on-color);
         }
       }
     }
 
     .chain-arrow { color: var(--el-text-color-placeholder); }
-    .no-priority { font-size: 13px; color: #ef4444; }
+    .no-priority { font-size: 13px; color: var(--el-color-danger); }
   }
 
   .capability-section {
@@ -613,8 +596,8 @@ onMounted(loadConfig)
       font-weight: 600;
       border: 1px solid transparent;
 
-      &.full { background: #E4EFDF; color: #7CB342; border-color: #a7f3d0; }
-      &.partial { background: #F9F2E3; color: #D4AF37; border-color: #fde68a; }
+      &.full { background: var(--el-color-success-light-9); color: var(--el-color-success); border-color: var(--el-color-success-light-7); }
+      &.partial { background: var(--el-color-warning-light-9); color: var(--el-color-warning); border-color: var(--el-color-warning-light-7); }
       &.none { background: var(--el-fill-color-lighter); color: var(--el-text-color-placeholder); border-color: var(--el-border-color-lighter); text-decoration: line-through; }
     }
   }
@@ -668,7 +651,7 @@ onMounted(loadConfig)
   border-radius: 8px;
   transition: all 0.2s;
 
-  &:hover { background: #fff; border-color: var(--el-color-primary-light-5); box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
+  &:hover { background: var(--el-fill-color-light); border-color: var(--el-color-primary-light-5); box-shadow: 0 2px 8px rgba(0,0,0,0.05); }
 
   .editor-item-left {
     display: flex;
@@ -681,13 +664,13 @@ onMounted(loadConfig)
       width: 24px;
       height: 24px;
       background: var(--el-border-color);
-      color: #fff;
+      color: var(--el-text-color-primary);
       border-radius: 6px;
       font-weight: 700;
       font-size: 12px;
       margin-right: 12px;
 
-      &.is-first { background: var(--el-color-success); }
+      &.is-first { background: var(--el-color-success); color: var(--app-btn-on-color); }
     }
 
     .editor-source { font-weight: 600; font-size: 15px; color: var(--el-text-color-primary); }

@@ -312,7 +312,8 @@ const toggleExpand = (name: string) => {
 }
 
 const getIconColor = (name: string) => {
-  const colors = ['#3b82f6', '#eab308', '#a855f7', '#06b6d4', '#ec4899', '#f97316']
+  // 均为与白色文字对比度 ≥ 4.5 的深色，浅色/深色主题下图标文字都清晰
+  const colors = ['#2563eb', '#a16207', '#7e22ce', '#0e7490', '#be185d', '#c2410c']
   let hash = 0
   for (let i = 0; i < name.length; i++) {
     hash = name.charCodeAt(i) + ((hash << 5) - hash)
@@ -468,15 +469,9 @@ onMounted(() => {
 }
 
 .add-btn {
-  background-color: #f3f4f6;
+  background-color: var(--el-fill-color);
   border: none;
-  color: #1f2937;
-}
-
-/* Dark mode adjustments for buttons if needed */
-:deep(.dark) .add-btn {
-  background-color: #374151;
-  color: #e5e7eb;
+  color: var(--el-text-color-primary);
 }
 
 .server-list {
@@ -530,7 +525,7 @@ onMounted(() => {
   align-items: center;
   justify-content: center;
   font-weight: 600;
-  color: white;
+  color: #FFFFFF;
   font-size: 16px;
 }
 
@@ -554,11 +549,11 @@ onMounted(() => {
 }
 
 .status-check.danger {
-  color: #ef4444;
+  color: var(--el-color-danger);
 }
 
 .status-check.info {
-  color: #6b7280;
+  color: var(--el-color-info);
 }
 
 .status-check.unknown {
@@ -571,19 +566,19 @@ onMounted(() => {
 }
 
 .status-text.success {
-  color: #10b981;
+  color: var(--el-color-success);
 }
 
 .status-text.warning {
-  color: #eab308;
+  color: var(--el-color-warning);
 }
 
 .status-text.danger {
-  color: #ef4444;
+  color: var(--el-color-danger);
 }
 
 .status-text.info {
-  color: #6b7280;
+  color: var(--el-color-info);
 }
 
 .type-tag {

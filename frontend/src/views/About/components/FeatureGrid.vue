@@ -100,14 +100,14 @@ const tagType = (variant: FeatureItem['variant']): 'primary' | 'success' | 'warn
         align-items: center;
         justify-content: center;
         font-size: 22px;
-        color: white;
+        color: var(--app-btn-on-color);
         flex-shrink: 0;
 
-        &.primary { background: linear-gradient(135deg, var(--el-color-primary), #b8943f); }
-        &.success { background: linear-gradient(135deg, var(--el-color-success), #52c41a); }
-        &.warning { background: linear-gradient(135deg, var(--el-color-warning), #faad14); }
-        &.info { background: linear-gradient(135deg, var(--el-color-info), #1890ff); }
-        &.danger { background: linear-gradient(135deg, var(--el-color-danger), #ff4d4f); }
+        &.primary { background: var(--el-color-primary); }
+        &.success { background: var(--el-color-success); }
+        &.warning { background: var(--el-color-warning); }
+        &.info { background: var(--el-color-info); }
+        &.danger { background: var(--el-color-danger); }
       }
 
       h3 {

@@ -1,0 +1,77 @@
+{
+  "generatedAt": "2026-12-17T02:46:30.053Z",
+  "themes": {
+    "light": {
+      "_state": {
+        "dark": false,
+        "stored": "light"
+      },
+      "/settings/mcp": {
+        "total": 38,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/database": {
+        "total": 101,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      }
+    },
+    "dark": {
+      "_state": {
+        "dark": true,
+        "stored": "dark"
+      },
+      "/settings/mcp": {
+        "total": 38,
+        "minRatio": 5.18,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/database": {
+        "total": 101,
+        "minRatio": 6.01,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      }
+    }
+  },
+  "login": {
+    "light": {
+      "total": 15,
+      "minRatio": 4.68,
+      "violationCount": 0,
+      "moderateCount": 0,
+      "pageOverflow": false,
+      "violations": [],
+      "moderate": []
+    },
+    "dark": {
+      "total": 15,
+      "minRatio": 4.68,
+      "violationCount": 0,
+      "moderateCount": 0,
+      "pageOverflow": false,
+      "violations": [],
+      "moderate": []
+    }
+  }
+}

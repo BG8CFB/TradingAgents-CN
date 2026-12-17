@@ -33,7 +33,7 @@
     <div class="analysis-container">
       <el-row :gutter="24">
         <!-- 左侧：基础配置 -->
-        <el-col :span="18">
+        <el-col :xs="24" :sm="24" :md="24" :lg="18" :xl="18">
           <el-card class="main-form-card" shadow="hover">
             <template #header>
               <div class="card-header">
@@ -51,7 +51,7 @@
             <el-form :model="analysisForm" label-width="100px" class="analysis-form">
               <!-- 股票信息 -->
               <div v-show="currentStep === 0" class="form-section">
-                <h4 class="section-title">📊 股票信息</h4>
+                <h4 class="section-title"><el-icon><TrendCharts /></el-icon> 股票信息</h4>
                 <el-row :gutter="16">
                   <el-col :span="12">
                     <el-form-item label="股票代码" required>
@@ -90,15 +90,15 @@
                       >
                         <el-option label="🇨🇳 A股市场" value="A股">
                           <span>🇨🇳 A股市场</span>
-                          <span style="color: #909399; font-size: 12px; margin-left: 8px;">（6位数字）</span>
+                          <span style="color: var(--el-text-color-secondary); font-size: 12px; margin-left: 8px;">（6位数字）</span>
                         </el-option>
                         <el-option label="🇺🇸 美股市场" value="美股">
                           <span>🇺🇸 美股市场</span>
-                          <span style="color: #909399; font-size: 12px; margin-left: 8px;">（1-5个字母）</span>
+                          <span style="color: var(--el-text-color-secondary); font-size: 12px; margin-left: 8px;">（1-5个字母）</span>
                         </el-option>
                         <el-option label="🇭🇰 港股市场" value="港股">
                           <span>🇭🇰 港股市场</span>
-                          <span style="color: #909399; font-size: 12px; margin-left: 8px;">（1-5位数字）</span>
+                          <span style="color: var(--el-text-color-secondary); font-size: 12px; margin-left: 8px;">（1-5位数字）</span>
                         </el-option>
                       </el-select>
                     </el-form-item>
@@ -137,7 +137,7 @@
 
               <!-- 智能体选择（工作流感知的裁剪区） -->
               <div v-show="currentStep === 1" class="form-section">
-                <h4 class="section-title">👥 智能体选择</h4>
+                <h4 class="section-title"><el-icon><User /></el-icon> 智能体选择 <span class="section-hint">点击卡片勾选参与本次分析的分析师</span></h4>
                 <el-alert
                   v-if="analystLoadError"
                   :title="analystLoadError"
@@ -165,8 +165,8 @@
 
               <!-- 后续阶段配置 -->
               <div v-show="currentStep === 1" class="form-section">
-                <div class="section-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-                  <h4 class="section-title" style="margin: 0;">🚀 深度分析阶段</h4>
+                <div class="section-header">
+                  <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">开启可选阶段后可设置辩论轮次；固定阶段不可关闭</span></h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
                     <el-icon><Timer /></el-icon>
                     <span>预计总耗时: <strong>{{ estimatedTotalTime }}</strong> 分钟</span>
@@ -176,7 +176,7 @@
                 <!-- 数据预拉取开关 -->
                 <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; margin-bottom: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px;">
                   <div style="display: flex; align-items: center; gap: 6px;">
-                    <span style="font-size: 14px; font-weight: 600;">📊 分析前获取最新数据</span>
+                    <span style="font-size: 14px; font-weight: 600;"><el-icon style="vertical-align: -2px; margin-right: 4px;"><TrendCharts /></el-icon>分析前获取最新数据</span>
                     <el-tooltip content="开启后，分析开始前会先从数据源拉取该股票的最新数据（日线、财务、新闻等）到标准库；关闭则直接使用库内已有数据，速度更快" placement="top">
                       <el-icon style="color: var(--el-text-color-secondary); cursor: help;"><QuestionFilled /></el-icon>
                     </el-tooltip>
@@ -189,14 +189,16 @@
                     :spec-stages="workflowSpec.stages"
                     :spec-nodes="workflowSpec.nodes"
                     :states="stageStates"
+                    :display-names="stageAgentNames"
                     @update:states="onStageStatesChange"
                   />
                 </div>
+                <el-skeleton v-else :rows="3" animated />
               </div>
 
               <!-- 确认启动 -->
               <div v-show="currentStep === 2" class="form-section">
-                <h4 class="section-title">✅ 确认分析配置</h4>
+                <h4 class="section-title"><el-icon><CircleCheck /></el-icon> 确认分析配置</h4>
                 <el-descriptions :column="2" border size="small" class="wizard-summary">
                   <el-descriptions-item label="股票代码">{{ analysisForm.stockCode || '未填写' }}</el-descriptions-item>
                   <el-descriptions-item label="市场">{{ analysisForm.market }}</el-descriptions-item>
@@ -257,7 +259,7 @@
         </el-col>
 
         <!-- 右侧：高级配置 -->
-        <el-col :span="6">
+        <el-col :xs="24" :sm="24" :md="24" :lg="6" :xl="6" class="config-col">
           <el-card class="config-card" shadow="hover">
             <template #header>
               <div class="card-header">
@@ -269,7 +271,19 @@
             <div class="config-content">
               <!-- AI模型配置 -->
               <div class="config-section">
-                <h4 class="config-title">🤖 AI模型配置</h4>
+                <h4 class="config-title"><el-icon><Cpu /></el-icon> AI 模型配置</h4>
+                <el-alert
+                  v-if="modelLoadError"
+                  :title="modelLoadError"
+                  type="warning"
+                  show-icon
+                  :closable="false"
+                  class="model-load-alert"
+                >
+                  <template #default>
+                    <el-button size="small" link type="primary" @click="initializeModelSettings">重试</el-button>
+                  </template>
+                </el-alert>
                 <div class="model-config">
                   <div class="model-item">
                     <div class="model-label">
@@ -278,7 +292,7 @@
                         <el-icon class="help-icon"><InfoFilled /></el-icon>
                       </el-tooltip>
                     </div>
-                    <el-select v-model="modelSettings.analystModel" size="small" style="width: 100%" filterable>
+                    <el-select v-model="modelSettings.analystModel" size="small" style="width: 100%" filterable :loading="modelsLoading" placeholder="请选择分析师模型">
                       <el-option
                         v-for="model in availableModels"
                         :key="`quick-${model.provider}/${model.model_name}`"
@@ -306,7 +320,7 @@
                             >
                               ⚡分析师
                             </el-tag>
-                            <span style="font-size: 12px; color: #909399;">{{ model.provider }}</span>
+                            <span style="font-size: 12px; color: var(--el-text-color-secondary);">{{ model.provider }}</span>
                           </div>
                         </div>
                       </el-option>
@@ -320,14 +334,14 @@
                         <el-icon class="help-icon"><InfoFilled /></el-icon>
                       </el-tooltip>
                     </div>
-                    <DeepModelSelector v-model="modelSettings.debateModel" :available-models="availableModels" type="debate" size="small" width="100%" />
+                    <DeepModelSelector v-model="modelSettings.debateModel" :available-models="availableModels" type="debate" size="small" width="100%" :loading="modelsLoading" placeholder="请选择辩论推理模型" />
                   </div>
                 </div>
               </div>
 
               <!-- 分析选项 -->
               <div class="config-section">
-                <h4 class="config-title">⚙️ 分析选项</h4>
+                <h4 class="config-title"><el-icon><Setting /></el-icon> 分析选项</h4>
                 <div class="option-list">
                   <div class="option-item">
                     <div class="option-info">
@@ -367,6 +381,11 @@ import {
   WarningFilled,
   Timer,
   QuestionFilled,
+  User,
+  Setting,
+  DataAnalysis,
+  CircleCheck,
+  Cpu,
 } from '@element-plus/icons-vue'
 import { analysisApi, type SingleAnalysisRequest } from '@/api/analysis'
 import { stocksApi } from '@/api/stocks'
@@ -546,6 +565,8 @@ const fetchAnalysts = async () => {
 }
 
 // 模型设置（初始为空，由后端设置或第一个启用模型填充）
+const modelsLoading = ref(false)
+const modelLoadError = ref('')
 const modelSettings = ref({
   analystModel: '',
   debateModel: ''
@@ -1016,6 +1037,8 @@ const submitAnalysis = async () => {
 
 // 初始化模型设置
 const initializeModelSettings = async () => {
+  modelsLoading.value = true
+  modelLoadError.value = ''
   try {
     // 获取默认模型
     const defaultModels = await configApi.getDefaultModels()
@@ -1030,18 +1053,16 @@ const initializeModelSettings = async () => {
     const firstModel = availableModels.value[0]?.model_name || ''
     if (!modelSettings.value.analystModel) modelSettings.value.analystModel = firstModel
     if (!modelSettings.value.debateModel) modelSettings.value.debateModel = firstModel
-
-    if (import.meta.env.DEV) {
-      console.log('加载模型配置成功:', {
-        quick: modelSettings.value.analystModel,
-        deep: modelSettings.value.debateModel,
-        available: availableModels.value.length
-      })
+    if (availableModels.value.length === 0) {
+      modelLoadError.value = '未获取到可用模型，请先在「系统设置 → 模型配置」中启用模型'
     }
   } catch (error) {
     console.error('加载默认模型配置失败:', (error as any)?.message || error)
     modelSettings.value.analystModel = ''
     modelSettings.value.debateModel = ''
+    modelLoadError.value = '模型配置加载失败，请检查后端服务后重试'
+  } finally {
+    modelsLoading.value = false
   }
 }
 
@@ -1169,12 +1190,13 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
   }
 
   .page-header {
-    margin-bottom: 32px;
+    margin-bottom: 24px;
 
     .header-content {
       background: var(--el-bg-color);
-      padding: 32px;
+      padding: 28px 32px;
       border-radius: 16px;
+      border: 1px solid var(--el-border-color-lighter);
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
     }
 
@@ -1182,7 +1204,7 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
       .page-title {
         display: flex;
         align-items: center;
-        font-size: 32px;
+        font-size: 30px;
         font-weight: 700;
         color: var(--el-text-color-primary);
         margin: 0 0 8px 0;
@@ -1194,8 +1216,8 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
       }
 
       .page-description {
-        font-size: 16px;
-        color: #64748b;
+        font-size: 15px;
+        color: var(--el-text-color-secondary);
         margin: 0;
       }
     }
@@ -1204,24 +1226,27 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
   .analysis-container {
     .main-form-card, .config-card {
       border-radius: 16px;
-      border: none;
+      border: 1px solid var(--el-border-color-lighter);
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
 
       :deep(.el-card__header) {
-        background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%);
-        color: white;
+        background: var(--app-card-header-bg, linear-gradient(135deg, #9e7e3e 0%, #6f5524 100%));
+        color: var(--app-card-header-color, #fff8e7);
         border-radius: 16px 16px 0 0;
-        padding: 20px 24px;
+        padding: 18px 24px;
+        border-bottom: 1px solid var(--el-border-color-lighter);
 
         .card-header {
           display: flex;
           justify-content: space-between;
           align-items: center;
+          gap: 12px;
 
           h3 {
             margin: 0;
             font-size: 18px;
             font-weight: 600;
+            color: inherit;
           }
         }
       }
@@ -1233,18 +1258,43 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
 
     .analysis-form {
       .form-section {
-        margin-bottom: 32px;
+        margin-bottom: 28px;
         width: 100%;
         display: flex;
         flex-direction: column;
+      }
+
+      .section-title {
+        display: flex;
+        align-items: center;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 16px;
+        font-weight: 600;
+        color: var(--el-text-color-primary);
+        margin: 0 0 14px 0;
+        padding-bottom: 8px;
+        border-bottom: 1px solid var(--el-border-color);
+      }
+
+      .section-hint {
+        font-size: 12px;
+        font-weight: 400;
+        color: var(--el-text-color-secondary);
+      }
+
+      .section-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: flex-start;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin-bottom: 14px;
 
         .section-title {
-          font-size: 16px;
-          font-weight: 600;
-          color: var(--el-text-color-primary);
-          margin: 0 0 16px 0;
-          padding-bottom: 8px;
-          border-bottom: 2px solid #e2e8f0;
+          margin-bottom: 0;
+          flex: 1;
+          min-width: 260px;
         }
       }
 
@@ -1256,7 +1306,7 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
 
         &.is-error {
           :deep(.el-input__inner) {
-            border-color: #E57373;
+            border-color: var(--el-color-danger);
           }
         }
       }
@@ -1267,7 +1317,7 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
         gap: 4px;
         margin-top: 8px;
         font-size: 12px;
-        color: #E57373;
+        color: var(--el-color-danger);
 
         .el-icon {
           font-size: 14px;
@@ -1280,94 +1330,10 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
         gap: 4px;
         margin-top: 8px;
         font-size: 12px;
-        color: #7CB342;
+        color: var(--el-color-success);
 
         .el-icon {
           font-size: 14px;
-        }
-      }
-
-      .prompt-helper {
-        margin-top: 8px;
-        color: #94a3b8;
-        font-size: 12px;
-      }
-
-      .analysts-grid {
-        display: grid;
-        grid-template-columns: repeat(auto-fit, minmax(280px, 1fr));
-        gap: 16px;
-
-        .analyst-card {
-          display: flex;
-          align-items: center;
-          padding: 16px;
-          border: 2px solid #e2e8f0;
-          border-radius: 12px;
-          cursor: pointer;
-          transition: all 0.3s ease;
-
-          &:hover {
-            border-color: var(--el-color-primary);
-            transform: translateY(-2px);
-            box-shadow: 0 4px 12px rgba(197, 165, 90, 0.15);
-          }
-
-          &.active {
-            border-color: var(--el-color-primary);
-            background: linear-gradient(135deg, var(--el-color-primary-light-9) 0%, #f5edd6 100%);
-            color: #7a6530;
-            transform: translateY(-2px);
-            box-shadow: 0 8px 25px rgba(197, 165, 90, 0.15);
-          }
-
-          &.disabled {
-            opacity: 0.5;
-            cursor: not-allowed;
-
-            &:hover {
-              transform: none;
-              box-shadow: none;
-              border-color: #e2e8f0;
-            }
-          }
-
-          .analyst-avatar {
-            width: 48px;
-            height: 48px;
-            border-radius: 50%;
-            background: rgba(255, 255, 255, 0.2);
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            margin-right: 16px;
-            font-size: 20px;
-          }
-
-          .analyst-content {
-            flex: 1;
-
-            .analyst-name {
-              font-weight: 600;
-              margin-bottom: 4px;
-            }
-
-            .analyst-desc {
-              font-size: 12px;
-              opacity: 0.8;
-            }
-          }
-
-          .analyst-check {
-            .check-icon {
-              font-size: 20px;
-              color: var(--el-color-primary);
-            }
-          }
-
-          &.active .analyst-check .check-icon {
-            color: #7a6530;
-          }
         }
       }
     }
@@ -1387,6 +1353,10 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
             gap: 8px;
           }
 
+          .model-load-alert {
+            margin-bottom: 12px;
+          }
+
           .model-config {
             .model-item {
               margin-bottom: 16px;
@@ -1397,10 +1367,10 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
                 justify-content: space-between;
                 margin-bottom: 8px;
                 font-size: 13px;
-                color: #374151;
+                color: var(--el-text-color-regular);
 
                 .help-icon {
-                  color: #9ca3af;
+                  color: var(--el-text-color-secondary);
                   cursor: help;
                 }
               }
@@ -1413,7 +1383,7 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
               align-items: center;
               justify-content: space-between;
               padding: 12px 0;
-              border-bottom: 1px solid #f3f4f6;
+              border-bottom: 1px solid var(--el-border-color-lighter);
 
               &:last-child {
                 border-bottom: none;
@@ -1423,227 +1393,59 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
                 .option-name {
                   font-size: 14px;
                   font-weight: 500;
-                  color: #374151;
+                  color: var(--el-text-color-regular);
                   display: block;
-                  margin-bottom: 2px;
-                }
-
-                .option-desc {
-                  font-size: 12px;
-                  color: #6b7280;
                 }
               }
             }
           }
-
-          .custom-input {
-            :deep(.el-textarea__inner) {
-              border-radius: 8px;
-              border: 1px solid #d1d5db;
-
-              &:focus {
-                border-color: #C5A55A;
-                box-shadow: 0 0 0 3px rgba(197, 165, 90, 0.1);
-              }
-            }
-          }
-
-          .input-help {
-            font-size: 12px;
-            color: #6b7280;
-            margin-top: 8px;
-          }
-
-          .action-buttons {
-            display: flex !important;
-            justify-content: center !important;
-            align-items: center !important;
-            margin-top: 24px !important;
-            width: 100% !important;
-            text-align: center !important;
-
-            .submit-btn.el-button {
-              width: 280px !important;
-              height: 56px !important;
-              font-size: 18px !important;
-              font-weight: 700 !important;
-              background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
-              border: none !important;
-              border-radius: 16px !important;
-              transition: all 0.3s ease !important;
-              box-shadow: 0 4px 15px rgba(197, 165, 90, 0.2) !important;
-              min-width: 280px !important;
-              max-width: 280px !important;
-
-              &:hover {
-                transform: translateY(-3px) !important;
-                box-shadow: 0 12px 30px rgba(197, 165, 90, 0.4) !important;
-                background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
-              }
-
-              &:disabled {
-                opacity: 0.6 !important;
-                transform: none !important;
-                box-shadow: 0 4px 15px rgba(197, 165, 90, 0.1) !important;
-              }
-
-              .el-icon {
-                margin-right: 8px !important;
-                font-size: 20px !important;
-              }
-
-              span {
-                font-size: 18px !important;
-                font-weight: 700 !important;
-              }
-            }
-          }
-        }
-      }
-    }
-
-    .action-section {
-      margin-top: 24px;
-      display: flex;
-      gap: 16px;
-
-      .submit-btn {
-        flex: 1;
-        height: 48px;
-        font-size: 16px;
-        font-weight: 600;
-        background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%);
-        border: none;
-        border-radius: 12px;
-        transition: all 0.3s ease;
-
-        &:hover {
-          transform: translateY(-2px);
-          box-shadow: 0 8px 25px rgba(197, 165, 90, 0.3);
-        }
-
-        &:disabled {
-          opacity: 0.6;
-          transform: none;
-          box-shadow: none;
-        }
-      }
-
-      .reset-btn {
-        height: 48px;
-        font-size: 16px;
-        border-radius: 12px;
-        border: 2px solid #e5e7eb;
-        color: #6b7280;
-        transition: all 0.3s ease;
-
-        &:hover {
-          border-color: #d1d5db;
-          color: #374151;
-          transform: translateY(-1px);
         }
       }
     }
   }
 }
 
-/* 阶段配置样式 */
+.time-estimate {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 13px;
+  background: var(--el-color-success-light-9);
+  border: 1px solid var(--el-color-success-light-5);
+  padding: 4px 12px;
+  border-radius: 12px;
+  color: var(--el-color-success);
+  white-space: nowrap;
+}
+
 .phases-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-  gap: 16px;
+  display: block;
+  margin-bottom: 8px;
+}
 
-  .phase-card {
-    border: 2px solid #e2e8f0;
-    border-radius: 12px;
-    padding: 16px;
-    transition: all 0.3s ease;
-    background: #f8fafc;
-
-    &:hover {
-      border-color: #cbd5e1;
-      transform: translateY(-2px);
-    }
-
-    &.enabled {
-      background: var(--el-bg-color);
-      border-color: #C5A55A;
-      box-shadow: 0 4px 12px rgba(197, 165, 90, 0.1);
-
-      .phase-header .phase-title {
-        color: #C5A55A;
-      }
-    }
-
-    .phase-header {
-      margin-bottom: 12px;
-
-      .phase-title-row {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-        margin-bottom: 8px;
-
-        .phase-title {
-          font-weight: 600;
-          font-size: 15px;
-          color: var(--el-text-color-primary);
-        }
-      }
-
-      .phase-desc {
-        font-size: 12px;
-        color: #64748b;
-        line-height: 1.5;
-        min-height: 36px;
-      }
-    }
-
-    .phase-body {
-      padding-top: 12px;
-      border-top: 1px solid #e2e8f0;
-      animation: fadeIn 0.3s ease;
-
-      .phase-agents {
-        margin-bottom: 12px;
-
-        .label {
-          font-size: 12px;
-          color: #64748b;
-          margin-bottom: 6px;
-          display: block;
-        }
-
-        .agent-tags {
-          display: flex;
-          flex-wrap: wrap;
-          gap: 6px;
-        }
-      }
-
-      .phase-rounds {
-        display: flex;
-        justify-content: space-between;
-        align-items: center;
-
-        .label {
-          font-size: 12px;
-          color: #64748b;
-        }
-      }
-    }
+@media (max-width: 1199px) {
+  .config-col {
+    margin-top: 16px;
   }
 }
 
-@keyframes fadeIn {
-  from { opacity: 0; transform: translateY(-5px); }
-  to { opacity: 1; transform: translateY(0); }
-}
+@media (max-width: 768px) {
+  .single-analysis {
+    padding: 12px;
 
+    .page-header .header-content {
+      padding: 20px;
+    }
+
+    .page-header .title-section .page-title {
+      font-size: 24px;
+    }
+  }
+}
 </style>
 
 <style>
-/* 全局样式确保按钮样式生效 */
+/* 全局样式确保提交按钮在任意主题下对比度达标 */
 .action-buttons {
   display: flex !important;
   justify-content: center !important;
@@ -1657,7 +1459,8 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
   height: 56px !important;
   font-size: 18px !important;
   font-weight: 700 !important;
-  background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+  background: var(--app-primary-button-bg, linear-gradient(135deg, #c5a55a 0%, #9e7e3e 100%)) !important;
+  color: var(--app-on-gold, #1a1714) !important;
   border: none !important;
   border-radius: 16px !important;
   transition: all 0.3s ease !important;
@@ -1666,35 +1469,39 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
   max-width: 280px !important;
 }
 
-.large-analysis-btn.el-button:hover {
-  transform: translateY(-3px) !important;
-  box-shadow: 0 12px 30px rgba(197, 165, 90, 0.4) !important;
-  background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+.large-analysis-btn.el-button:hover,
+.large-analysis-btn.el-button:focus {
+  transform: translateY(-2px) !important;
+  box-shadow: 0 10px 24px rgba(197, 165, 90, 0.35) !important;
+  color: var(--app-on-gold, #1a1714) !important;
 }
 
 .large-analysis-btn.el-button:disabled {
   opacity: 0.6 !important;
   transform: none !important;
-  box-shadow: 0 4px 15px rgba(197, 165, 90, 0.1) !important;
+  box-shadow: none !important;
 }
 
 .large-analysis-btn.el-button .el-icon {
   margin-right: 8px !important;
   font-size: 20px !important;
+  color: inherit !important;
 }
 
 .large-analysis-btn.el-button span {
   font-size: 18px !important;
   font-weight: 700 !important;
+  color: inherit !important;
 }
-
 
 .wizard-steps {
-  margin: 0 0 20px;
+  margin: 0 0 22px;
 }
+
 .wizard-summary {
   margin-bottom: 12px;
 }
+
 .wizard-nav {
   display: flex;
   justify-content: center;

@@ -82,11 +82,11 @@ import { TECH_STACK } from '../constants'
         align-items: center;
         justify-content: center;
         font-size: 20px;
-        color: white;
+        color: var(--app-btn-on-color);
 
-        &.frontend { background: linear-gradient(135deg, #7CB342, #6B6358); }
-        &.backend { background: linear-gradient(135deg, #E57373, #C5A55A); }
-        &.ai { background: linear-gradient(135deg, #C5A55A, #7CB342); }
+        &.frontend { background: var(--el-color-success); }
+        &.backend { background: var(--el-color-danger); }
+        &.ai { background: var(--el-color-primary); }
       }
 
       h3 {

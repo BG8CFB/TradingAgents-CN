@@ -15,6 +15,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { StageSpecDto, ValidateRunResult } from '@/api/workflows'
+import { stageDisplayLabelWithMode } from '@/utils/workflowStageLabels'
 
 /** validate-run 执行计划摘要：展示裁剪后的实际执行规模与被跳过的组。
  * 跳过 = 编译期裁剪（不在 plan.stages 中），确定性推导，无需连线解析。 */
@@ -28,18 +29,7 @@ const skipped = computed(() =>
   props.specStages.filter((s) => !props.plan?.stages.some((p) => p.stage_id === s.id)),
 )
 
-const MODE_LABEL: Record<string, string> = {
-  parallel_batch: '并行批',
-  debate: '辩论',
-  single: '单智能体',
-}
-
-const stageLabel = (stage: StageSpecDto) =>
-  stage.id === 'research_debate'
-    ? '研究辩论'
-    : stage.id === 'risk_debate'
-      ? '风险管理辩论'
-      : `${stage.id}（${MODE_LABEL[stage.mode] || stage.mode}）`
+const stageLabel = (stage: StageSpecDto) => stageDisplayLabelWithMode(stage)
 </script>
 
 <style lang="scss" scoped>

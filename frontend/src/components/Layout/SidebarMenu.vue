@@ -131,7 +131,8 @@ import {
   Reading,
   Setting,
   InfoFilled,
-  Collection
+  Collection,
+  Coin
 } from '@element-plus/icons-vue'
 
 const route = useRoute()

@@ -84,24 +84,24 @@ html.dark {
 
     .hero-section .hero-actions .el-button {
       &.el-button--primary {
-        background: white !important;
-        color: var(--el-color-primary) !important;
+        background: var(--el-color-primary) !important;
+        color: var(--app-btn-on-color) !important;
         border: none !important;
-        &:hover { background: rgba(255, 255, 255, 0.9) !important; }
-        .el-icon { color: var(--el-color-primary) !important; }
+        &:hover { background: var(--el-color-primary-dark-2) !important; }
+        .el-icon { color: var(--app-btn-on-color) !important; }
       }
       &:not(.el-button--primary) {
         background: rgba(255, 255, 255, 0.1) !important;
-        color: white !important;
-        border: 1px solid rgba(255, 255, 255, 0.3) !important;
+        color: var(--app-card-header-color) !important;
+        border: 1px solid rgba(242, 226, 188, 0.3) !important;
         &:hover { background: rgba(255, 255, 255, 0.2) !important; }
-        .el-icon { color: white !important; }
+        .el-icon { color: var(--app-card-header-color) !important; }
       }
     }
 
     .hero-visual .stat-item .stat-number,
     .hero-visual .stat-item .stat-label {
-      color: white !important;
+      color: var(--el-text-color-primary) !important;
     }
   }
 
@@ -153,10 +153,11 @@ html.dark {
     opacity: 1;
   }
 
-  // 禁用态不至于完全看不见
-  .el-button.is-disabled,
+  // 禁用态不至于完全看不见；带语义类型的按钮由 theme.scss 的禁用态变量提供有色浅底，不在此覆盖
+  .el-button.is-disabled:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info),
+  .el-button.is-disabled:not(.el-button--primary):not(.el-button--success):not(.el-button--warning):not(.el-button--danger):not(.el-button--info):hover,
   .el-input.is-disabled .el-input__inner {
-    color: var(--el-text-color-placeholder) !important;
+    color: var(--el-text-color-secondary) !important;
   }
 
   // 弹出层（下拉/日期/选择器）背景统一

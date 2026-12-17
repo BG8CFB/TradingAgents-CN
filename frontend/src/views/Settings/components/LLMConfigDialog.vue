@@ -60,7 +60,7 @@
             >
               <div style="display: flex; flex-direction: column;">
                 <span>{{ model.label }}</span>
-                <span style="font-size: 12px; color: #909399;">代码: {{ model.value }}</span>
+                <span style="font-size: 12px; color: var(--el-text-color-secondary);">代码: {{ model.value }}</span>
               </div>
             </el-option>
           </el-select>
@@ -819,7 +819,7 @@ onMounted(() => {
 }
 
 .text-gray-500 {
-  color: #6b7280;
+  color: var(--el-text-color-secondary);
   font-size: 12px;
 }
 
@@ -831,7 +831,7 @@ onMounted(() => {
 
 .role-hint {
   font-size: 12px;
-  color: #909399;
+  color: var(--el-text-color-secondary);
   margin-left: 4px;
 }
 

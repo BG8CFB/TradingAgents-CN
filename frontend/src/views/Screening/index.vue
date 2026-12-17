@@ -94,7 +94,7 @@
                       :disabled="industryOptions.length === 0"
                     >
                       <template #empty>
-                        <p style="padding: 10px; color: #909399; text-align: center; font-size: 13px;">
+                        <p style="padding: 10px; color: var(--el-text-color-secondary); text-align: center; font-size: 13px;">
                           暂无行业数据，请先同步基础数据
                         </p>
                       </template>
@@ -1404,11 +1404,11 @@ onActivated(() => {
   }
 
   .text-red {
-    color: #E57373;
+    color: var(--el-color-danger);
   }
 
   .text-green {
-    color: #7CB342;
+    color: var(--el-color-success);
   }
 }
 </style>

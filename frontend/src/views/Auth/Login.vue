@@ -604,7 +604,7 @@ onUnmounted(() => {
   p {
     margin: 0;
     font-size: 12px;
-    color: rgba(255, 254, 249, 0.25);
+    color: rgba(255, 254, 249, 0.65);
   }
 }
 
@@ -731,7 +731,7 @@ onUnmounted(() => {
   }
 
   :deep(.el-input__prefix .el-icon) {
-    color: $login-gold-muted;
+    color: var(--el-color-primary);
     transition: color 0.3s ease;
   }
 
@@ -743,7 +743,7 @@ onUnmounted(() => {
     color: $login-text-primary;
 
     &::placeholder {
-      color: $login-text-muted;
+      color: $login-text-secondary;
     }
   }
 }
@@ -760,7 +760,7 @@ onUnmounted(() => {
   }
 
   :deep(.el-checkbox__input.is-checked + .el-checkbox__label) {
-    color: $login-gold-dark;
+    color: var(--el-color-primary);
   }
 
   :deep(.el-checkbox__inner) {
@@ -836,8 +836,8 @@ onUnmounted(() => {
   width: 100%;
 
   .dev-hint {
-    color: $login-gold-muted !important;
-    opacity: 0.8;
+    color: var(--el-color-primary) !important;
+    opacity: 1;
   }
 }
 
@@ -851,7 +851,7 @@ onUnmounted(() => {
     margin: 0;
     font-size: 11px;
     line-height: 1.7;
-    color: $login-text-muted;
+    color: $login-text-secondary;
     text-align: center;
   }
 }
@@ -1016,6 +1016,67 @@ onUnmounted(() => {
   }
 }
 
+/* ==================== Dark Theme ==================== */
+:global(html.dark .login-form-side) {
+  background: linear-gradient(180deg, #141218 0%, #0C0A0F 100%);
+}
+
+:global(html.dark .login-card) {
+  background: rgba(28, 24, 28, 0.9);
+  border-color: rgba(212, 186, 122, 0.28);
+  box-shadow:
+    0 4px 6px rgba(0, 0, 0, 0.2),
+    0 12px 40px rgba(0, 0, 0, 0.45),
+    0 0 0 1px rgba(255, 255, 255, 0.04) inset;
+}
+
+:global(html.dark .card-header h2) {
+  color: var(--el-text-color-primary);
+}
+
+:global(html.dark .card-header p) {
+  color: var(--el-text-color-secondary);
+}
+
+:global(html.dark .login-form .el-form-item__label) {
+  color: var(--el-text-color-regular);
+}
+
+:global(html.dark .login-form .el-checkbox__label) {
+  color: var(--el-text-color-regular);
+}
+
+:global(html.dark .login-form .el-input__wrapper) {
+  background: rgba(255, 255, 255, 0.06);
+  border-bottom-color: rgba(212, 186, 122, 0.3);
+
+  &:hover {
+    background: rgba(255, 255, 255, 0.09);
+    border-bottom-color: rgba(212, 186, 122, 0.55);
+  }
+}
+
+:global(html.dark .login-form .el-input.is-focus .el-input__wrapper) {
+  background: rgba(255, 255, 255, 0.1);
+  border-bottom-color: var(--el-color-primary);
+}
+
+:global(html.dark .login-form .el-input__inner) {
+  color: var(--el-text-color-primary);
+
+  &::placeholder {
+    color: var(--el-text-color-placeholder);
+  }
+}
+
+:global(html.dark .login-form .el-input__prefix .el-icon) {
+  color: var(--el-color-primary);
+}
+
+:global(html.dark .card-footer .disclaimer) {
+  color: var(--el-text-color-secondary);
+}
+
 @media (max-width: 768px) {
   .login-page {
     flex-direction: column;
@@ -1065,7 +1126,7 @@ onUnmounted(() => {
   }
 
   .card-footer .disclaimer {
-    color: rgba(255, 254, 249, 0.25);
+    color: rgba(255, 254, 249, 0.65);
   }
 }
 

@@ -94,7 +94,7 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 | 知识库经验条目/复盘页 | `frontend/src/views/Knowledge/index.vue`、`components/Knowledge/{EntriesTab,ReviewTab}.vue` | 已落地（db15cd45） |
 | 工作流管理前端 | `frontend/src/views/Settings/Workflow*.vue`、`components/Workflow/*` | 已落地（5cc186fe） |
 | 预测验证前端 | `frontend/src/views/Verification/index.vue` | 已落地（3ad1f7cb） |
-| 走查截图 | `docs/research/screenshots/01-*.png` 至 `26-*.png`、`14b-*.png` 与响应式 `resp-*.png` 10 张（共 37 张；22–26 为预测验证真实端到端走查） | 已保存 |
+| 走查截图 | `docs/research/screenshots/01-*.png` 至 `34-*.png`、`14b-*.png` 与响应式 `resp-*.png` 10 张（共 45 张；22–26 为预测验证真实端到端走查，27–34 为深浅双主题可读性与单股/批量分析交互） | 已保存 |
 
 ## 7. 响应式走查（2026-12-17 二轮补充）
 
@@ -112,3 +112,24 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
 - 统计页签：显示样本总数 2、已结算 1、Hold 1、已审核 1、平均收益 +1.13%（走查后清理了首轮 401 失败试验任务 `7274299b-9f49-4ed2-88fb-23cde90e97da` 及其分析任务 `3ade7528-07cc-47bb-a3be-f1338c514f5e`，开发库保留本次成功闭环 1 条）。
 - 截图 5 张：`screenshots/22-verification-create-form.png`（创建表单）、`23-verification-scored-list.png`（已对照评分列表）、`24-verification-detail-scored.png`（评分详情）、`25-verification-reviewed-drawer.png`（人工复核抽屉）、`26-verification-stats.png`（统计页签）。
 - 控制台 0 错误。说明：验证详情页当前为文本指标展示（无 K 线图），与 `docs/design/04-prediction-validation.md` 一致；创业板样本已通过 quick-2stage 真实端到端覆盖。
+
+## 9. 深浅双主题可读性与单股分析交互修复（2026-12-17 三轮补充）
+
+问题来源：用户截图反馈深色主题下文字看不清、数据域卡片缺业务描述、单股分析无法选择智能体/阶段/辩论轮次。
+
+- 根因（已实测定位）：
+  1. `frontend/src/styles/theme.scss` 的 `html.dark` 段把 Element Plus `light-3..light-9` 写成了浅色值，深色下这些变量被当作浅底使用（标签/提示/选中卡片/侧栏激活项），与浅色文字叠加后对比度 1.0–2.5；组件内还有大量硬编码 `#64748b/#6b7280/#374151/#909399` 与金色渐变配白字（表头 2.2）。
+  2. 单股分析第二步的选中卡片 `.node-card.active` 使用 `--el-color-primary-light-9` 作背景 + 浅色文字，深色下实测对比度 1.02，卡片像空白，用户无法辨认/勾选；阶段标题此前显示英文 stage id（`analysts`/`research_debate` 等），辩论轮次输入只在开启后用普通 `el-input-number` 且禁用态 aria 状态存在残留。
+  3. 数据域卡片名与描述由前端本地映射，9 个新增数据域（sector_quotes、dividend、shareholder、research_reports、announcements、macro、concepts、trading_suspensions、earnings_forecast）及 index_quotes/factor_scores 缺条目，显示英文键和「暂无业务描述」。
+  4. `toggleTheme()` 未写 localStorage，刷新后主题丢失；HeaderActions 切换主题未同步服务端偏好。
+- 修复：
+  - 主题令牌与全站替换：深浅主题重算语义基色与 `light-3..light-9`（深色为与暗底混色），新增 `--app-on-gold`、`--app-primary-button-bg`、`--app-card-header-bg/color` 等令牌；33 个前端文件将硬编码浅色/白色替换为语义变量；登录页补齐深色模式；主题切换持久化并同步用户偏好。详见 `docs/design/02-web-ui.md` 对应表与 `docs/research/ui-audit-2026-12-17/`。
+  - 单股/批量分析：卡片表头改用 `--app-card-header-*`；阶段名与成员展示中文化（`frontend/src/utils/workflowStageLabels.ts`，覆盖分析师团队/研究辩论/交易员决策/风险管理辩论/总结报告）；阶段区块标题改为「阶段开关与辩论轮次」，辩论轮次在开启可选阶段后可用；选中卡片增加圆形勾选指示；模型加载失败给出可见提示与重试；窄屏（<1200px）右栏自动下移；修复侧栏 `Coin` 图标未导入的控制台警告。
+  - 数据域元数据：`app/data/core/domain_meta.py` 作为 label/description 后端唯一来源，dashboard 与 source-config 下发；前端优先渲染后端元数据。
+- 浏览器验证（Chromium 159 + playwright-core，前端容器内真实登录）：
+  - 自动对比度扫描（28 路由 × 浅/深两主题，可见文本节点，最近非透明背景）：浅色违规（<4.5）549 → 0（最低 4.68），深色 215 → 0（最低 5.18）；`/settings/mcp`、`/settings/database` 两个设置页指挥官独立复扫两主题均 0 违规。扫描明细 `docs/research/ui-audit-2026-12-17/{audit-before,audit-final-verified,audit-extra}.json`。
+  - 响应式：13 路由 × 2 主题 × 3 宽度（1280/1024/768）共 78 项，全部 `scrollWidth <= clientWidth`，无横向溢出（`docs/research/ui-audit-2026-12-17/responsive-results.json`）。
+  - 单股分析交互（浅/深各跑一遍）：填 000001 → 第二步显示 6 个分析师卡片（默认 5 选中）与 5 个阶段卡片；点击未选中的「短线资金分析师」后 active 6；开启「研究辩论」开关后辩论轮次输入出现并可改为 2；下一步摘要显示「分析师数量 6 个」「预计耗时 16 分钟」，运行计划显示「将执行 4 组 · 15 个执行单元」且跳过风险管理辩论；阶段标题中文可读，无 pageerror/console error。浅色实测对比度：选中卡片名称 15.69、描述 5.2，阶段描述 5.45，提示 Alert 6.14，模型标签 9.38，主色选中单选 5.4；深色实测（独立脚本）：卡片名称 13.69、描述 7.68，阶段标题 14.89，Alert 6.75，单选 9.83。
+  - 数据页 `/data`：23 张域卡片全部显示中文名称与业务描述（`missingDesc=0`，无英文键原始标签）；截图 `screenshots/27..34-*.png`（单股浅/深、批量浅/深、数据域浅/深、工作台浅/深）。
+  - 静态：前端容器 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 17.36s`）。
+- 仍知晓的限制：概念题材（concepts）真实数据拉取受东方财富 push2 临时限流影响，修复验证期间该域仍为 `no_data`（详见 `docs/ai-progress.md` §9 最新状态）；火狐/Safari 未实测；ECharts 图表系列色未纳入文本扫描。

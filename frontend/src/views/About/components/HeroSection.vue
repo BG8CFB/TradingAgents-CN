@@ -63,11 +63,11 @@ const openDocs = () => {
 
 <style lang="scss" scoped>
 .hero-section {
-  background: linear-gradient(135deg, var(--el-color-primary) 0%, #9E7E3E 100%);
+  background: var(--app-card-header-bg);
   border-radius: 16px;
   padding: 48px 40px;
   margin-bottom: 48px;
-  color: white;
+  color: var(--app-card-header-color);
   position: relative;
   overflow: hidden;
 
@@ -112,7 +112,7 @@ const openDocs = () => {
       font-size: 20px;
       font-weight: 500;
       margin: 0 0 16px;
-      opacity: 0.9;
+      color: var(--app-card-header-color);
     }
 
     .hero-notice {
@@ -121,12 +121,12 @@ const openDocs = () => {
       gap: 8px;
       font-size: 14px;
       line-height: 1.6;
-      opacity: 0.85;
       margin-bottom: 12px;
       max-width: 560px;
+      color: var(--app-card-header-color);
 
       .el-icon { margin-top: 3px; flex-shrink: 0; }
-      strong { opacity: 1; }
+      strong { color: var(--app-card-header-color); }
     }
 
     .hero-acknowledgment {
@@ -134,7 +134,7 @@ const openDocs = () => {
       align-items: center;
       gap: 8px;
       font-size: 14px;
-      opacity: 0.9;
+      color: var(--app-card-header-color);
       margin-bottom: 28px;
       padding: 10px 14px;
       background: rgba(255, 255, 255, 0.1);
@@ -143,16 +143,16 @@ const openDocs = () => {
       border: 1px solid rgba(255, 255, 255, 0.2);
       width: fit-content;
 
-      .el-icon { font-size: 16px; color: #ffd700; }
+      .el-icon { font-size: 16px; color: currentColor; }
 
       a {
-        color: white;
+        color: var(--app-card-header-color);
         text-decoration: none;
         font-weight: 500;
-        border-bottom: 1px solid rgba(255, 255, 255, 0.3);
+        border-bottom: 1px solid currentColor;
         transition: border-color 0.3s;
 
-        &:hover { border-bottom-color: white; }
+        &:hover { border-bottom-color: currentColor; }
       }
     }
 
@@ -176,8 +176,8 @@ const openDocs = () => {
 
       .el-button:not(.el-button--primary) {
         background: rgba(255, 255, 255, 0.1);
-        color: white;
-        border: 1px solid rgba(255, 255, 255, 0.3);
+        color: var(--app-card-header-color);
+        border: 1px solid currentColor;
         backdrop-filter: blur(10px);
 
         &:hover { background: rgba(255, 255, 255, 0.2); transform: translateY(-2px); }

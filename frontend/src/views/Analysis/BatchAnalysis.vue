@@ -23,7 +23,7 @@
         >
           <template #title>
             <span style="font-size: 14px;">
-              <strong>⚠️ 重要提示：</strong>本工具为股票分析学习研究工具，不具备证券投资咨询资质。所有分析结果由 AI 基于历史数据自动生成，仅供学习研究，不构成任何投资建议或决策依据。投资有风险，入市需谨慎。
+              <strong>重要提示：</strong>本工具为股票分析学习研究工具，不具备证券投资咨询资质。所有分析结果由 AI 基于历史数据自动生成，仅供学习研究，不构成任何投资建议或决策依据。投资有风险，入市需谨慎。
             </span>
           </template>
         </el-alert>
@@ -37,7 +37,7 @@
           <el-card class="stock-list-card" shadow="hover">
             <template #header>
               <div class="card-header">
-                <h3>📋 股票列表</h3>
+                <h3>股票列表</h3>
                 <el-tag :type="stockCodes.length > 0 ? 'success' : 'info'" size="small">
                   {{ stockCodes.length }} 只股票
                 </el-tag>
@@ -103,11 +103,11 @@
       <!-- 分析配置区域 -->
       <el-row :gutter="24" style="margin-top: 24px;">
         <!-- 左侧：分析配置 -->
-        <el-col :span="18">
+        <el-col :xs="24" :sm="24" :md="24" :lg="18" :xl="18">
           <el-card class="config-card" shadow="hover">
             <template #header>
               <div class="card-header">
-                <h3>⚙️ 分析配置</h3>
+                <h3>分析配置</h3>
                 <el-tag type="primary" size="small">批量设置</el-tag>
               </div>
             </template>
@@ -115,7 +115,7 @@
             <el-form :model="batchForm" label-width="100px" class="batch-form">
               <!-- 基础信息 -->
               <div class="form-section">
-                <h4 class="section-title">📋 基础信息</h4>
+                <h4 class="section-title">基础信息</h4>
                 <el-form-item label="批次标题" required>
                   <el-input
                     v-model="batchForm.title"
@@ -147,7 +147,7 @@
                       {{ opt.label }}
                     </el-radio-button>
                   </el-radio-group>
-                  <div class="form-tip" style="width: 100%; font-size: 12px; color: #909399; margin-top: 4px;">
+                  <div class="form-tip" style="width: 100%; font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;">
                     买卖建议、止盈止损与结算阅卷均按所选期限的交易日窗口执行
                   </div>
                 </el-form-item>
@@ -155,7 +155,7 @@
 
               <!-- 分析师选择 -->
               <div class="form-section">
-                <h4 class="section-title">👥 分析师团队</h4>
+                <h4 class="section-title">分析师团队</h4>
                 <div class="analysts-selection">
                   <NodeSelectGrid
                     v-if="workflowSpec"
@@ -174,7 +174,7 @@
               <!-- 后续阶段配置 -->
               <div class="form-section">
                 <div class="section-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-                  <h4 class="section-title" style="margin: 0;">🚀 深度分析阶段</h4>
+                  <h4 class="section-title" style="margin: 0;">阶段开关与辩论轮次</h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
                     <el-icon><Timer /></el-icon>
                     <span>预计总耗时: <strong>{{ estimatedTotalTime }}</strong> 分钟</span>
@@ -186,6 +186,7 @@
                     :spec-stages="workflowSpec.stages"
                     :spec-nodes="workflowSpec.nodes"
                     :states="stageStates"
+                    :display-names="stageAgentNames"
                     @update:states="onStageStatesChange"
                   />
                 </div>
@@ -218,11 +219,11 @@
         </el-col>
 
         <!-- 右侧：高级配置 -->
-        <el-col :span="6">
+        <el-col :xs="24" :sm="24" :md="24" :lg="6" :xl="6" class="config-col">
           <el-card class="advanced-config-card" shadow="hover">
             <template #header>
               <div class="card-header">
-                <h3>🔧 高级配置</h3>
+                <h3>高级配置</h3>
               </div>
             </template>
 
@@ -236,7 +237,7 @@
 
               <!-- 分析选项 -->
               <div class="config-section">
-                <h4 class="config-title">⚙️ 分析选项</h4>
+                <h4 class="config-title">分析选项</h4>
                 <div class="analysis-options">
                   <div class="option-item">
                     <el-select v-model="batchForm.language" size="small" style="width: 100%">
@@ -932,13 +933,13 @@ const submitBatchAnalysis = async () => {
 
         .title-icon {
           margin-right: 12px;
-          color: #C5A55A;
+          color: var(--el-color-primary);
         }
       }
 
       .page-description {
         font-size: 16px;
-        color: #64748b;
+        color: var(--el-text-color-secondary);
         margin: 0;
       }
     }
@@ -951,10 +952,11 @@ const submitBatchAnalysis = async () => {
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
 
       :deep(.el-card__header) {
-        background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%);
-        color: white;
+        background: var(--app-card-header-bg, linear-gradient(135deg, #9e7e3e 0%, #6f5524 100%));
+        color: var(--app-card-header-color, #fff8e7);
         border-radius: 16px 16px 0 0;
-        padding: 20px 24px;
+        padding: 18px 24px;
+        border-bottom: 1px solid var(--el-border-color-lighter);
 
         .card-header {
           display: flex;
@@ -965,6 +967,7 @@ const submitBatchAnalysis = async () => {
             margin: 0;
             font-size: 18px;
             font-weight: 600;
+            color: inherit;
           }
         }
       }
@@ -981,10 +984,11 @@ const submitBatchAnalysis = async () => {
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.08);
 
       :deep(.el-card__header) {
-        background: linear-gradient(135deg, #D4AF37 0%, #9E7E3E 100%);
-        color: white;
+        background: var(--app-card-header-bg, linear-gradient(135deg, #9e7e3e 0%, #6f5524 100%));
+        color: var(--app-card-header-color, #fff8e7);
         border-radius: 16px 16px 0 0;
-        padding: 20px 24px;
+        padding: 18px 24px;
+        border-bottom: 1px solid var(--el-border-color-lighter);
 
         .card-header {
           display: flex;
@@ -995,6 +999,7 @@ const submitBatchAnalysis = async () => {
             margin: 0;
             font-size: 18px;
             font-weight: 600;
+            color: inherit;
           }
         }
       }
@@ -1011,13 +1016,20 @@ const submitBatchAnalysis = async () => {
             margin-bottom: 0;
           }
 
+          .config-title {
+            font-size: 14px;
+            font-weight: 600;
+            color: var(--el-text-color-primary);
+            margin: 0 0 12px 0;
+          }
+
           .analysis-options {
             .option-item {
               display: flex;
               align-items: flex-start;
               gap: 12px;
               padding: 12px 0;
-              border-bottom: 1px solid #f3f4f6;
+              border-bottom: 1px solid var(--el-border-color-lighter);
 
               &:last-child {
                 border-bottom: none;
@@ -1030,13 +1042,13 @@ const submitBatchAnalysis = async () => {
                 .option-name {
                   font-size: 14px;
                   font-weight: 500;
-                  color: #374151;
+                  color: var(--el-text-color-regular);
                   margin-bottom: 2px;
                 }
 
                 .option-desc {
                   font-size: 12px;
-                  color: #6b7280;
+                  color: var(--el-text-color-secondary);
                 }
               }
             }
@@ -1052,13 +1064,13 @@ const submitBatchAnalysis = async () => {
         .stock-textarea {
           :deep(.el-textarea__inner) {
             border-radius: 12px;
-            border: 2px solid #e2e8f0;
+            border: 2px solid var(--el-border-color);
             font-family: 'Monaco', 'Menlo', 'Ubuntu Mono', monospace;
             font-size: 14px;
             line-height: 1.6;
 
             &:focus {
-              border-color: #C5A55A;
+              border-color: var(--el-color-primary);
               box-shadow: 0 0 0 3px rgba(197, 165, 90, 0.1);
             }
           }
@@ -1113,7 +1125,7 @@ const submitBatchAnalysis = async () => {
           color: var(--el-text-color-primary);
           margin: 0 0 16px 0;
           padding-bottom: 8px;
-          border-bottom: 2px solid #e2e8f0;
+          border-bottom: 1px solid var(--el-border-color);
         }
       }
 
@@ -1132,12 +1144,12 @@ const submitBatchAnalysis = async () => {
               }
 
               :deep(.el-checkbox__input.is-checked .el-checkbox__inner) {
-                background-color: #C5A55A;
-                border-color: #C5A55A;
+                background-color: var(--el-color-primary);
+                border-color: var(--el-color-primary);
               }
 
               :deep(.el-checkbox__input.is-checked + .el-checkbox__label) {
-                color: #C5A55A;
+                color: var(--el-color-primary);
               }
 
               .analyst-info {
@@ -1147,12 +1159,12 @@ const submitBatchAnalysis = async () => {
 
                 .analyst-name {
                   font-weight: 500;
-                  color: #374151;
+                  color: var(--el-text-color-regular);
                 }
 
                 .analyst-desc {
                   font-size: 12px;
-                  color: #6b7280;
+                  color: var(--el-text-color-secondary);
                 }
               }
             }
@@ -1174,7 +1186,8 @@ const submitBatchAnalysis = async () => {
         height: 56px !important;
         font-size: 18px !important;
         font-weight: 700 !important;
-        background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+        background: var(--app-primary-button-bg, linear-gradient(135deg, #c5a55a 0%, #9e7e3e 100%)) !important;
+        color: var(--app-on-gold, #1a1714) !important;
         border: none !important;
         border-radius: 16px !important;
         transition: all 0.3s ease !important;
@@ -1185,7 +1198,7 @@ const submitBatchAnalysis = async () => {
         &:hover {
           transform: translateY(-3px) !important;
           box-shadow: 0 12px 30px rgba(197, 165, 90, 0.4) !important;
-          background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+          background: var(--app-primary-button-bg, linear-gradient(135deg, #c5a55a 0%, #9e7e3e 100%)) !important;
         }
 
         &:disabled {
@@ -1197,106 +1210,36 @@ const submitBatchAnalysis = async () => {
         .el-icon {
           margin-right: 8px !important;
           font-size: 20px !important;
+          color: inherit !important;
         }
 
         span {
           font-size: 18px !important;
           font-weight: 700 !important;
+          color: inherit !important;
         }
       }
     }
   }
-  /* 阶段配置样式 */
   .phases-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
-    gap: 16px;
-
-    .phase-card {
-      border: 2px solid #e2e8f0;
-      border-radius: 12px;
-      padding: 16px;
-      transition: all 0.3s ease;
-      background: #f8fafc;
-
-      &:hover {
-        border-color: #cbd5e1;
-        transform: translateY(-2px);
-      }
-
-      &.enabled {
-        background: var(--el-bg-color);
-        border-color: #C5A55A;
-        box-shadow: 0 4px 12px rgba(197, 165, 90, 0.1);
-
-        .phase-header .phase-title {
-          color: #C5A55A;
-        }
-      }
-
-      .phase-header {
-        margin-bottom: 12px;
-
-        .phase-title-row {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          margin-bottom: 8px;
-
-          .phase-title {
-            font-weight: 600;
-            font-size: 15px;
-            color: var(--el-text-color-primary);
-          }
-        }
-
-        .phase-desc {
-          font-size: 12px;
-          color: #64748b;
-          line-height: 1.5;
-          min-height: 36px;
-        }
-      }
-
-      .phase-body {
-        padding-top: 12px;
-        border-top: 1px solid #e2e8f0;
-        animation: fadeIn 0.3s ease;
-
-        .phase-agents {
-          margin-bottom: 12px;
-
-          .label {
-            font-size: 12px;
-            color: #64748b;
-            margin-bottom: 6px;
-            display: block;
-          }
-
-          .agent-tags {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-          }
-        }
-
-        .phase-rounds {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-
-          .label {
-            font-size: 12px;
-            color: #64748b;
-          }
-        }
-      }
-    }
+    display: block;
+    margin-bottom: 12px;
   }
+}
 
-  @keyframes fadeIn {
-    from { opacity: 0; transform: translateY(-5px); }
-    to { opacity: 1; transform: translateY(0); }
+@media (max-width: 1199px) {
+  .config-col {
+    margin-top: 16px;
+  }
+}
+
+@media (max-width: 768px) {
+  .batch-analysis {
+    padding: 12px;
+
+    .page-header .header-content {
+      padding: 20px;
+    }
   }
 }
 </style>
@@ -1316,7 +1259,8 @@ const submitBatchAnalysis = async () => {
   height: 56px !important;
   font-size: 18px !important;
   font-weight: 700 !important;
-  background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+  background: var(--app-primary-button-bg, linear-gradient(135deg, #c5a55a 0%, #9e7e3e 100%)) !important;
+  color: var(--app-on-gold, #1a1714) !important;
   border: none !important;
   border-radius: 16px !important;
   transition: all 0.3s ease !important;
@@ -1325,10 +1269,12 @@ const submitBatchAnalysis = async () => {
   max-width: 320px !important;
 }
 
-.large-batch-btn.el-button:hover {
+.large-batch-btn.el-button:hover,
+.large-batch-btn.el-button:focus {
+  color: var(--app-on-gold, #1a1714) !important;
   transform: translateY(-3px) !important;
   box-shadow: 0 12px 30px rgba(197, 165, 90, 0.4) !important;
-  background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%) !important;
+  background: var(--app-primary-button-bg, linear-gradient(135deg, #c5a55a 0%, #9e7e3e 100%)) !important;
 }
 
 .large-batch-btn.el-button:disabled {
@@ -1340,10 +1286,12 @@ const submitBatchAnalysis = async () => {
 .large-batch-btn.el-button .el-icon {
   margin-right: 8px !important;
   font-size: 20px !important;
+  color: inherit !important;
 }
 
 .large-batch-btn.el-button span {
   font-size: 18px !important;
   font-weight: 700 !important;
+  color: inherit !important;
 }
 </style>

@@ -65,6 +65,7 @@ import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useAppStore } from '@/stores/app'
 import { useNotificationStore } from '@/stores/notifications'
 import { useAuthStore } from '@/stores/auth'
+import { authApi } from '@/api/auth'
 import { storeToRefs } from 'pinia'
 import {
   Sunny,
@@ -83,7 +84,20 @@ const filter = ref<'all' | 'unread'>('all')
 let timerCount: any = null
 let timerList: any = null
 
-const toggleTheme = () => { appStore.toggleTheme() }
+// 切换主题后同步到用户偏好：登录状态下刷新页面时 auth store 会从服务端偏好回填主题，
+// 仅写 localStorage 会被覆盖；同步失败不影响本地主题切换。
+const toggleTheme = async () => {
+  appStore.toggleTheme()
+  if (!authStore.isAuthenticated) return
+  try {
+    const response = await authApi.updateUserInfo({ preferences: { ui_theme: appStore.theme } })
+    if (response.success && response.data && authStore.user) {
+      authStore.user = { ...authStore.user, ...response.data }
+    }
+  } catch (error) {
+    console.warn('同步主题偏好失败，仅保留本地主题设置:', error)
+  }
+}
 const toggleFullscreen = () => {
   if (document.fullscreenElement) document.exitFullscreen()
   else document.documentElement.requestFullscreen()

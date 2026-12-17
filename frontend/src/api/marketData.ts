@@ -64,6 +64,8 @@ export interface DomainHealth {
   domain: string
   status: DomainHealthStatus
   reason: string
+  label?: string
+  description?: string
   record_count: number
   coverage: number | null
   last_sync_time: string | null
@@ -188,6 +190,17 @@ export const DOMAIN_LABELS: Record<string, string> = {
   connect_status: '互联互通',
   southbound_holding: '南向持股',
   pre_post_market: '盘前盘后',
+  index_quotes: '指数行情',
+  sector_quotes: '板块行情',
+  dividend: '分红送转',
+  shareholder: '股东股本',
+  research_reports: '研报评级',
+  announcements: '公司公告',
+  macro: '宏观指标',
+  concepts: '概念题材',
+  trading_suspensions: '停复牌',
+  earnings_forecast: '业绩预告',
+  factor_scores: '因子得分',
 }
 
 // ── Dashboard ──
@@ -209,7 +222,12 @@ export function resetCircuitBreaker(market: MarketCode, source: string, domain: 
 // ── Source Config ──
 
 export function getSourceConfig(market: MarketCode) {
-  return ApiClient.get<{ capability_matrix: CapabilityMatrix; priorities: Record<string, string[]>; syncable_domains?: string[] }>(`${base(market)}/source-config`)
+  return ApiClient.get<{
+    capability_matrix: CapabilityMatrix
+    priorities: Record<string, string[]>
+    syncable_domains?: string[]
+    domain_meta?: Record<string, { label: string; description: string }>
+  }>(`${base(market)}/source-config`)
 }
 
 export function updateSourcePriority(market: MarketCode, domain: string, priority: string[]) {

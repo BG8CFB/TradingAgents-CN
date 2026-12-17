@@ -428,7 +428,7 @@ const shortcuts = [
   { label: '股票筛选', path: '/screening', icon: Search, bgColor: 'var(--el-color-success-light-9)', iconColor: 'var(--el-color-success)' },
   { label: '分析报告', path: '/reports', icon: Document, bgColor: 'var(--el-color-danger-light-9)', iconColor: 'var(--el-color-danger)' },
   { label: '任务中心', path: '/tasks', icon: List, bgColor: 'var(--el-fill-color)', iconColor: 'var(--el-text-color-secondary)' },
-  { label: '学习中心（教程）', path: '/learning', icon: Reading, bgColor: 'var(--el-color-primary-light-9)', iconColor: '#C5A55A' },
+  { label: '学习中心（教程）', path: '/learning', icon: Reading, bgColor: 'var(--el-color-primary-light-9)', iconColor: 'var(--el-color-primary)' },
 ]
 
 // ==================== 生命周期 ====================
@@ -484,11 +484,11 @@ onActivated(() => {
   width: 48px;
   height: 48px;
   border-radius: 12px;
-  background: linear-gradient(135deg, var(--el-color-primary), var(--el-color-primary-light-3));
+  background: linear-gradient(135deg, var(--el-color-primary), var(--el-color-primary-dark-2));
   display: flex;
   align-items: center;
   justify-content: center;
-  color: #fff;
+  color: var(--app-btn-on-color);
 }
 
 .search-body {
@@ -576,9 +576,9 @@ onActivated(() => {
   }
 
   &--purple {
-    border-left: 4px solid #C5A55A;
-    .stat-icon { background: var(--el-color-primary-light-9); color: #C5A55A; }
-    .stat-value { color: #C5A55A; }
+    border-left: 4px solid var(--el-color-primary);
+    .stat-icon { background: var(--el-color-primary-light-9); color: var(--el-color-primary); }
+    .stat-value { color: var(--el-color-primary); }
   }
 
   &--red {
@@ -833,8 +833,8 @@ onActivated(() => {
         margin-top: 2px;
         font-weight: 500;
 
-        &.price-up { color: #E57373; }
-        &.price-down { color: #7CB342; }
+        &.price-up { color: var(--el-color-danger); }
+        &.price-down { color: var(--el-color-success); }
         &.price-flat { color: var(--el-text-color-secondary); }
       }
     }

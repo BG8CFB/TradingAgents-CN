@@ -5,6 +5,7 @@
     :size="size"
     filterable
     :placeholder="placeholder"
+    :loading="loading"
     @change="onChange"
   >
     <el-option
@@ -50,13 +51,15 @@ interface Props {
   type?: 'analyst' | 'debate'
   size?: 'large' | 'default' | 'small'
   width?: string
+  loading?: boolean
 }
 
 const props = withDefaults(defineProps<Props>(), {
   placeholder: '选择模型',
   type: 'debate',
   size: 'default',
-  width: '100%'
+  width: '100%',
+  loading: false
 })
 
 const emit = defineEmits<{

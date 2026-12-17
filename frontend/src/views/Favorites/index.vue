@@ -162,7 +162,7 @@
               size="small"
               :color="getTagColor(tag)"
               effect="dark"
-              :style="{ marginRight: '4px' }"
+              :style="{ marginRight: '4px', color: getTagTextColor(getTagColor(tag)) }"
             >
               {{ tag }}
             </el-tag>
@@ -205,7 +205,7 @@
               link
               size="small"
               @click="removeFavorite(row)"
-              style="color: #E57373;"
+              style="color: var(--el-color-danger);"
             >
               移除
             </el-button>
@@ -234,7 +234,7 @@
         </template>
         <template #tags="{ row }">
           <span v-if="row.tags?.length">
-            <el-tag v-for="tag in row.tags" :key="tag" size="small" :color="getTagColor(tag)" effect="dark" style="margin-right: 4px;">{{ tag }}</el-tag>
+            <el-tag v-for="tag in row.tags" :key="tag" size="small" :color="getTagColor(tag)" effect="dark" :style="{ marginRight: '4px', color: getTagTextColor(getTagColor(tag)) }">{{ tag }}</el-tag>
           </span>
           <span v-else>-</span>
         </template>
@@ -242,7 +242,7 @@
           <el-button link size="small" @click="editFavorite(row)">编辑</el-button>
           <el-button v-if="row.market === 'A股'" link size="small" style="color: var(--el-color-primary);" @click="showSingleSyncDialog(row)">同步</el-button>
           <el-button link size="small" @click="analyzeFavorite(row)">分析</el-button>
-          <el-button link size="small" style="color: #E57373;" @click="removeFavorite(row)">移除</el-button>
+          <el-button link size="small" style="color: var(--el-color-danger);" @click="removeFavorite(row)">移除</el-button>
         </template>
       </MobileTable>
 
@@ -277,7 +277,7 @@
             :placeholder="getStockCodePlaceholder()"
             @blur="fetchStockInfo"
           />
-          <div style="font-size: 12px; color: #909399; margin-top: 4px;">
+          <div style="font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px;">
             {{ getStockCodeHint() }}
           </div>
         </el-form-item>
@@ -365,7 +365,7 @@
               <el-input v-model="row._name" placeholder="标签名称" size="small" />
             </template>
             <template v-else>
-              <el-tag :color="row.color" effect="dark" style="margin-right:6px"></el-tag>
+              <el-tag :color="row.color" effect="dark" :style="{ marginRight: '6px', color: getTagTextColor(row.color) }"></el-tag>
               {{ row.name }}
             </template>
           </template>
@@ -408,7 +408,7 @@
             </template>
             <template v-else>
               <el-button link size="small" @click="editTag(row)">编辑</el-button>
-              <el-button link size="small" style="color:#E57373" @click="deleteTag(row)">删除</el-button>
+              <el-button link size="small" style="color: var(--el-color-danger);" @click="deleteTag(row)">删除</el-button>
             </template>
           </template>
         </el-table-column>
@@ -458,7 +458,7 @@
         </el-form-item>
         <el-form-item label="历史数据天数" v-if="batchSyncForm.syncTypes.includes('historical')">
           <el-input-number v-model="batchSyncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
-          <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+          <span style="margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12px;">
             (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
@@ -503,7 +503,7 @@
         </el-form-item>
         <el-form-item label="历史数据天数" v-if="singleSyncForm.syncTypes.includes('historical')">
           <el-input-number v-model="singleSyncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
-          <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+          <span style="margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12px;">
             (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
@@ -575,6 +575,19 @@ const favorites = ref<FavoriteItem[]>([])
 const userTags = ref<string[]>([])
 const tagColorMap = ref<Record<string, string>>({})
 const getTagColor = (name: string) => tagColorMap.value[name] || ''
+
+// 标签底色由用户自选，按底色亮度在深棕/白字之间切换，保证自定义标签文字可读
+const getTagTextColor = (color: string): string => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(color || '')
+  if (!m) return '#FFFFFF'
+  const n = parseInt(m[1], 16)
+  const lin = (v: number) => {
+    const c = v / 255
+    return c <= 0.03928 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4)
+  }
+  const lum = 0.2126 * lin((n >> 16) & 255) + 0.7152 * lin((n >> 8) & 255) + 0.0722 * lin(n & 255)
+  return lum > 0.23 ? '#1A1714' : '#FFFFFF'
+}
 
 const searchKeyword = ref('')
 const selectedTag = ref('')
@@ -1299,11 +1312,11 @@ onMounted(() => {
     }
 
     .text-red {
-      color: #E57373;
+      color: var(--el-color-danger);
     }
 
     .text-green {
-      color: #7CB342;
+      color: var(--el-color-success);
     }
   }
 }

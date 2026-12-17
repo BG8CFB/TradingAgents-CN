@@ -661,13 +661,13 @@ onMounted(() => {
 
 <style lang="scss" scoped>
 .form-help {
-  color: #909399;
+  color: var(--el-text-color-secondary);
   font-size: 12px;
   margin-left: 8px;
 }
 
 .form-tip {
-  color: #909399;
+  color: var(--el-text-color-secondary);
   font-size: 12px;
   margin-top: 4px;
   line-height: 1.5;

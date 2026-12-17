@@ -10,6 +10,7 @@
         <div class="stage-title">
           <span class="stage-no">{{ idx + 1 }}</span>
           {{ stageLabel(stage) }}
+          <el-tag size="small" effect="plain">{{ MODE_LABEL[stage.mode] || stage.mode }}</el-tag>
           <el-tag v-if="hasTerminalMember(stage)" size="small" type="warning" effect="plain">含终点</el-tag>
         </div>
         <el-tooltip v-if="!stage.optional" :content="lockReason(stage)" placement="top">
@@ -23,17 +24,20 @@
         />
       </div>
       <div class="stage-desc">{{ stageDesc(stage) }}</div>
-      <div v-if="stage.mode === 'debate' && states[stage.id]?.enabled" class="stage-rounds">
-        <span class="label">辩论轮次:</span>
-        <el-input-number
-          :model-value="states[stage.id]?.rounds ?? stage.rounds ?? 1"
-          :min="0"
-          :max="10"
-          size="small"
-          controls-position="right"
-          @update:model-value="(v) => setRounds(stage.id, v)"
-        />
-        <span class="rounds-hint">总发言轮 = 轮次 + 1</span>
+      <div v-if="stage.mode === 'debate'" class="stage-rounds">
+        <template v-if="states[stage.id]?.enabled">
+          <span class="label">辩论轮次：</span>
+          <el-input-number
+            :model-value="states[stage.id]?.rounds ?? stage.rounds ?? 1"
+            :min="0"
+            :max="10"
+            size="small"
+            controls-position="right"
+            @update:model-value="(v) => setRounds(stage.id, v)"
+          />
+          <span class="rounds-hint">总发言轮 = 轮次 + 1</span>
+        </template>
+        <span v-else class="rounds-hint">开启阶段后可调整辩论轮次</span>
       </div>
     </div>
     <el-alert
@@ -48,6 +52,7 @@
 
 <script setup lang="ts">
 import type { NodeSpecDto, StageSpecDto } from '@/api/workflows'
+import { stageDisplayLabelWithMode, stageMemberName } from '@/utils/workflowStageLabels'
 
 /** spec 驱动的阶段开关（承接旧 phase2/3 交互；阶段元数据不再硬编码）：
  * 全部阶段列表——optional 可开关；非 optional 灰显锁定并给出原因；
@@ -63,6 +68,8 @@ const props = defineProps<{
   states: Record<string, StageState>
   /** 节点定义（终点检测：含 terminal 成员的组锁定原因/跳过警示） */
   specNodes?: NodeSpecDto[]
+  /** 节点 slug → 中文显示名（辩论成员与单智能体展示用） */
+  displayNames?: Record<string, string>
 }>()
 
 const emit = defineEmits<{
@@ -75,12 +82,7 @@ const MODE_LABEL: Record<string, string> = {
   single: '单智能体',
 }
 
-const stageLabel = (stage: StageSpecDto) =>
-  stage.id === 'research_debate'
-    ? '研究辩论（多空对抗）'
-    : stage.id === 'risk_debate'
-      ? '风险管理辩论'
-      : `${stage.id}（${MODE_LABEL[stage.mode] || stage.mode}）`
+const stageLabel = (stage: StageSpecDto) => stageDisplayLabelWithMode(stage)
 
 /** 组成员 slug（终点检测用；pool 动态成员不含 terminal 节点，跳过不误判） */
 const memberSlugsOf = (stage: StageSpecDto): string[] => {
@@ -103,12 +105,18 @@ const lockReason = (stage: StageSpecDto): string => {
 
 const stageDesc = (stage: StageSpecDto) => {
   if (stage.mode === 'debate') {
-    const members = memberSlugsOf(stage).join('、')
-    const base = `辩手 ${members || '（待补）'} 轮次公平发言后裁决；关闭则跳过该阶段`
+    const members = memberSlugsOf(stage).map((slug) => stageMemberName(slug, props.displayNames)).join('、')
+    const base = `辩手：${members || '（待补）'}；开启后可设置辩论轮次，关闭则跳过该阶段`
     return hasTerminalMember(stage) ? `${base}；跳过后最终报告将缺少该组决策字段` : base
   }
-  if (!stage.optional) return '固定执行阶段'
-  return '可选阶段：关闭后本次分析跳过'
+  if (stage.mode === 'parallel_batch') {
+    return stage.optional ? '可选阶段：关闭后跳过整个分析师团队；单个分析师在上方勾选' : '固定执行阶段：分析师可在上方逐个勾选'
+  }
+  if (stage.mode === 'single') {
+    const node = stage.node ? stageMemberName(stage.node, props.displayNames) : ''
+    return `${stage.optional ? '可选阶段' : '固定执行阶段'}${node ? `：${node}` : ''}`
+  }
+  return stage.optional ? '可选阶段：关闭后本次分析跳过' : '固定执行阶段'
 }
 
 const patch = (stageId: string, update: Partial<StageState>) => {
@@ -144,7 +152,7 @@ const setRounds = (stageId: string, v: number | undefined) => {
   }
 
   &.locked {
-    opacity: 0.62;
+    background-color: var(--el-fill-color-light);
   }
 }
 

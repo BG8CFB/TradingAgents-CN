@@ -111,7 +111,7 @@
             <el-button v-if="row.status==='failed'" link size="small" @click="showErrorDetail(row)">查看错误</el-button>
             <el-button v-if="row.status==='failed'" link size="small" @click="retryTask(row)">重试</el-button>
             <el-button v-if="row.status==='processing' || row.status==='running' || row.status==='pending'" link size="small" @click="markAsFailed(row)">标记失败</el-button>
-            <el-button link size="small" @click="deleteTask(row)" style="color: #E57373;">删除</el-button>
+            <el-button link size="small" @click="deleteTask(row)" style="color: var(--el-color-danger);">删除</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -136,7 +136,7 @@
           <el-button v-if="row.status==='completed'" link size="small" @click="openResult(row)">结果</el-button>
           <el-button v-if="row.status==='completed'" link size="small" @click="openReport(row)">报告</el-button>
           <el-button v-if="row.status==='failed'" link size="small" @click="retryTask(row)">重试</el-button>
-          <el-button link size="small" style="color: #E57373;" @click="deleteTask(row)">删除</el-button>
+          <el-button link size="small" style="color: var(--el-color-danger);" @click="deleteTask(row)">删除</el-button>
         </template>
       </MobileTable>
 

@@ -706,7 +706,7 @@ onBeforeUnmount(() => {
           height: 32px;
           border-radius: 50%;
           background: var(--el-color-primary);
-          color: white;
+          color: var(--app-btn-on-color);
           display: flex;
           align-items: center;
           justify-content: center;

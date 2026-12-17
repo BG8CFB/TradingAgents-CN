@@ -336,7 +336,7 @@
         </el-form-item>
         <el-form-item label="历史数据天数" v-if="syncForm.syncTypes.includes('historical')">
           <el-input-number v-model="syncForm.days" :min="1" :max="SYNC_HISTORY_DAYS_MAX" />
-          <span style="margin-left: 10px; color: #909399; font-size: 12px;">
+          <span style="margin-left: 10px; color: var(--el-text-color-secondary); font-size: 12px;">
             (最多{{ SYNC_HISTORY_DAYS_MAX }}天，约10年)
           </span>
         </el-form-item>
@@ -1196,8 +1196,8 @@ function exportReport() {
 .price-row { display: flex; align-items: center; gap: 12px; }
 .price { font-size: 32px; font-weight: 800; }
 .change { font-size: 16px; font-weight: 700; }
-.up { color: #e53935; }
-.down { color: #16a34a; }
+.up { color: var(--el-color-danger); }
+.down { color: var(--el-color-success); }
 .stats { display: grid; grid-template-columns: repeat(8, 1fr); gap: 10px; margin-top: 6px; }
 .stats .item { display: flex; flex-direction: column; font-size: 12px; color: var(--el-text-color-secondary); }
 .stats .item b { color: var(--el-text-color-primary); font-size: 14px; }
@@ -1233,9 +1233,9 @@ function exportReport() {
 .news-item .meta { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; }
 
 .sentiment { font-size: 12px; }
-.sentiment.pos { color: #ef4444; }
-.sentiment.neu { color: #64748b; }
-.sentiment.neg { color: #10b981; }
+.sentiment.pos { color: var(--el-color-danger); }
+.sentiment.neu { color: var(--el-color-info); }
+.sentiment.neg { color: var(--el-color-success); }
 
 .facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .fact { display: flex; flex-direction: column; font-size: 12px; }
@@ -1408,7 +1408,7 @@ function exportReport() {
 
 /* 分析参考盒子 */
 .recommendation-box {
-  background: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%);
+  background: var(--app-card-header-bg);
   border-radius: 12px;
   padding: 20px 24px;
   box-shadow: 0 4px 16px rgba(197, 165, 90, 0.25);
@@ -1426,7 +1426,7 @@ function exportReport() {
   align-items: center;
   gap: 8px;
   margin-bottom: 16px;
-  color: rgba(255, 255, 255, 0.95);
+  color: var(--app-card-header-color);
   font-size: 15px;
   font-weight: 600;
 }
@@ -1436,14 +1436,14 @@ function exportReport() {
 }
 
 .recommendation-content {
-  background: rgba(255, 255, 255, 0.98);
+  background: var(--el-bg-color);
   border-radius: 8px;
   padding: 16px 20px;
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.1);
+  border: 1px solid var(--el-border-color-lighter);
 }
 
 .recommendation-text {
-  color: #1f2937;
+  color: var(--el-text-color-primary);
   font-size: 15px;
   line-height: 1.8;
   font-weight: 500;
@@ -1455,17 +1455,17 @@ function exportReport() {
 .recommendation-disclaimer {
   margin-top: 10px;
   padding-top: 10px;
-  border-top: 1px solid rgba(0, 0, 0, 0.06);
+  border-top: 1px solid var(--el-border-color-lighter);
   font-size: 12px;
-  color: #9e9688;
+  color: var(--el-text-color-secondary);
 }
 
 /* 分析摘要 */
 .summary-section {
   padding: 18px 20px;
-  background: #f8fafc;
+  background: var(--el-fill-color-light);
   border-radius: 8px;
-  border-left: 4px solid #C5A55A;
+  border-left: 4px solid var(--el-color-primary);
   margin-top: 16px;
 }
 
@@ -1475,17 +1475,17 @@ function exportReport() {
   gap: 8px;
   font-size: 15px;
   font-weight: 600;
-  color: #9E7E3E;
+  color: var(--el-color-primary);
   margin-bottom: 12px;
 }
 
 .summary-title .el-icon {
   font-size: 18px;
-  color: #C5A55A;
+  color: var(--el-color-primary);
 }
 
 .summary-text {
-  color: #334155;
+  color: var(--el-text-color-regular);
   line-height: 1.8;
   font-size: 14px;
   word-wrap: break-word;
@@ -1500,16 +1500,16 @@ function exportReport() {
   gap: 6px;
   margin-top: 12px;
   padding: 8px 12px;
-  background: #f0f9ff;
+  background: var(--el-color-info-light-9);
   border-radius: 6px;
-  border: 1px solid #bae6fd;
+  border: 1px solid var(--el-color-info-light-7);
   font-size: 13px;
-  color: #0369a1;
+  color: var(--el-color-info);
 }
 
 .sync-status .el-icon {
   font-size: 14px;
-  color: #0284c7;
+  color: var(--el-color-info);
 }
 
 .sync-info {

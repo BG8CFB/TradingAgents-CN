@@ -250,9 +250,9 @@ const formatSize = (bytes: number): string => {
 }
 
 const getProgressColor = (percentage: number): string => {
-  if (percentage < 50) return '#7CB342'
-  if (percentage < 80) return '#D4AF37'
-  return '#E57373'
+  if (percentage < 50) return 'var(--el-color-success)'
+  if (percentage < 80) return 'var(--el-color-warning)'
+  return 'var(--el-color-danger)'
 }
 
 const getCacheTypeTag = (type: string): 'primary' | 'success' | 'warning' | 'info' | 'danger' => {

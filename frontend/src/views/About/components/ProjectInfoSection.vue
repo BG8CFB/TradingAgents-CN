@@ -113,11 +113,11 @@ import { PROJECT_LINKS } from '../constants'
       align-items: center;
       justify-content: center;
       font-size: 24px;
-      color: white;
+      color: var(--app-btn-on-color);
       flex-shrink: 0;
 
-      &--primary { background: linear-gradient(135deg, var(--el-color-primary), #9E7E3E); }
-      &--success { background: linear-gradient(135deg, #7CB342, #A8CC5C); }
+      &--primary { background: var(--el-color-primary); }
+      &--success { background: var(--el-color-success); }
     }
 
     &__info {

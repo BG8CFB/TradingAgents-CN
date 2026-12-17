@@ -361,7 +361,7 @@ onUnmounted(() => {
           display: flex;
           gap: 16px;
           font-size: 12px;
-          color: #909399;
+          color: var(--el-text-color-secondary);
 
           .datasource-type {
             font-weight: 500;

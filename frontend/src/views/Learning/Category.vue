@@ -99,49 +99,49 @@ const categoryMap: Record<string, CategoryInfo> = {
     title: 'AI 基础知识',
     icon: '🤖',
     description: '了解大语言模型的核心概念与工作原理，掌握 AI 技术的基本脉络',
-    color: '#C5A55A'
+    color: 'var(--el-color-primary)'
   },
   'prompt-engineering': {
     title: '提示词工程',
     icon: '✍️',
     description: '学习编写高质量提示词的方法论，让 AI 更精准地完成分析任务',
-    color: '#7CB342'
+    color: 'var(--el-color-success)'
   },
   'model-selection': {
     title: '模型选择指南',
     icon: '🎯',
     description: '对比主流大语言模型的能力与成本，选择最适合的分析引擎',
-    color: '#D4AF37'
+    color: 'var(--el-color-warning)'
   },
   'analysis-principles': {
     title: 'AI 分析股票原理',
     icon: '📊',
     description: '深入理解多智能体协作机制，掌握 AI 驱动股票分析的底层逻辑',
-    color: '#5C9CE6'
+    color: 'var(--el-color-info)'
   },
   'risks-limitations': {
     title: '风险与局限性',
     icon: '⚠️',
     description: '正确认识 AI 辅助分析的边界与潜在风险，理性使用工具',
-    color: '#E57373'
+    color: 'var(--el-color-danger)'
   },
   'resources': {
     title: '源项目与论文',
     icon: '📖',
     description: 'TradingAgents 学术论文深度解读与项目资源索引',
-    color: '#B76E79'
+    color: 'var(--el-color-danger)'
   },
   'tutorials': {
     title: '实战教程',
     icon: '🎓',
     description: '从零开始使用本平台进行股票分析，跟着教程一步步操作',
-    color: '#9C6ADE'
+    color: 'var(--el-color-info)'
   },
   'faq': {
     title: '常见问题',
     icon: '❓',
     description: '快速找到关于功能使用、模型选择、分析结果等方面的解答',
-    color: '#9E9688'
+    color: 'var(--el-color-info)'
   }
 }
 
@@ -150,7 +150,7 @@ const categoryInfo = computed(() => {
     title: '未知分类',
     icon: '📚',
     description: '',
-    color: '#9E9688'
+    color: 'var(--el-color-info)'
   }
 })
 

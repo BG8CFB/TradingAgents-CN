@@ -157,6 +157,7 @@ function formatNumber(n: number): string {
   border-radius: 20px;
   overflow: hidden;
   margin-bottom: 24px;
+  background: linear-gradient(135deg, #0C0A0F 0%, #1A1520 50%, #2A2030 100%);
   box-shadow: 0 10px 30px rgba(45, 53, 97, 0.15);
 
   .hero-bg {
@@ -238,7 +239,7 @@ function formatNumber(n: number): string {
     &.active {
       background: rgba(255, 255, 255, 0.95);
       border-color: transparent;
-      color: var(--el-text-color-primary);
+      color: #1A1714;
       box-shadow: 0 4px 20px rgba(0, 0, 0, 0.2);
       font-weight: 600;
     }
@@ -277,10 +278,10 @@ function formatNumber(n: number): string {
     border-radius: 14px;
     flex-shrink: 0;
 
-    &.healthy { background: #e8f5e9; color: #7CB342; }
-    &.domains { background: #e3f2fd; color: #C5A55A; }
-    &.records { background: #fff3e0; color: #B76E79; }
-    &.sync { background: #f3e5f5; color: #9E7E3E; }
+    &.healthy { background: var(--el-color-success-light-9); color: var(--el-color-success); }
+    &.domains { background: var(--el-color-primary-light-9); color: var(--el-color-primary); }
+    &.records { background: var(--el-color-danger-light-9); color: var(--el-color-danger); }
+    &.sync { background: var(--el-color-warning-light-9); color: var(--el-color-warning); }
   }
 
   .stat-body {

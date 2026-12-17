@@ -313,7 +313,7 @@ onMounted(() => {
         gap: 8px;
 
         .category-desc {
-          color: #909399;
+          color: var(--el-text-color-secondary);
           font-size: 12px;
         }
       }
@@ -342,7 +342,7 @@ onMounted(() => {
         gap: 8px;
 
         .priority-info {
-          color: #909399;
+          color: var(--el-text-color-secondary);
           font-size: 12px;
         }
       }

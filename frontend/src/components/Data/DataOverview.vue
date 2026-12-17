@@ -163,7 +163,7 @@
           </el-tooltip>
         </div>
 
-        <p class="domain-business-desc">{{ domainDescription(card.domain) }}</p>
+        <p class="domain-business-desc">{{ card.description }}</p>
 
         <div class="card-metrics">
           <div class="metric-item">
@@ -197,7 +197,7 @@
             ></div>
           </div>
           <span class="bar-hint" v-if="card.completeness < 1">部分历史或罕见字段缺失</span>
-          <span class="bar-hint" style="color:#7CB342" v-else>数据结构极其完整</span>
+          <span class="bar-hint" style="color:var(--el-color-success)" v-else>数据结构极其完整</span>
         </div>
 
         <div class="card-actions">
@@ -269,27 +269,19 @@ const DOMAIN_ICON_MAP: Record<string, any> = {
   connect_status: markRaw(Connection),
   southbound_holding: markRaw(Coin),
   pre_post_market: markRaw(Monitor),
+  index_quotes: markRaw(DataLine),
+  sector_quotes: markRaw(DataAnalysis),
+  dividend: markRaw(Coin),
+  shareholder: markRaw(Coin),
+  research_reports: markRaw(DocumentChecked),
+  announcements: markRaw(Document),
+  macro: markRaw(DataAnalysis),
+  concepts: markRaw(Connection),
+  trading_suspensions: markRaw(WarningFilled),
+  earnings_forecast: markRaw(DataLine),
+  factor_scores: markRaw(DataAnalysis),
 }
 
-const DOMAIN_DESCRIPTIONS: Record<string, string> = {
-  basic_info: '构建本地标的池，存储股票代码、名称、行业及上市状态等底层基建信息。',
-  daily_quotes: '落地每日 OHLC、成交量等行情序列，是技术分析代理节点的核心输入。',
-  daily_indicators: '存储 PE、PB、换手率等估值指标，用于基本面筛股和流动性分析。',
-  adj_factors: '除权除息修复因子，保证收益率计算与长线趋势分析的准确性。',
-  financial_data: '定期财报资产负债、利润等三大表数据，支撑财务健康度排雷。',
-  market_quotes: '盘中实时快照数据缓存，提供当前最新盘口和现价。',
-  news: '财经新闻与舆情文本数据，用于大模型情绪分析与事件驱动打分。',
-  trade_calendar: '市场开闭市时间表，用于对齐时间序列和排除非交易日。',
-  corporate_actions: '分红、配股等公司行为记录，用于追溯资本变动。',
-  intraday_quotes: '分时 Tick/分钟线数据，提供细粒度盘中走势，用于日内分析。',
-  money_flow: '个股及板块主力资金流向数据，用于判断资金动向与热点轮动。',
-  margin_trading: '融资融券余额及买卖数据，衡量市场杠杆与多空力量对比。',
-  dragon_tiger: '龙虎榜营业部买卖明细，用于跟踪游资与机构动向。',
-  block_trade: '大宗交易记录，含成交价、量及买卖方席位信息。',
-  connect_status: '互联互通额度使用情况，监控跨境资金通道状态。',
-  southbound_holding: '南向资金持股明细，反映内地投资者持仓变动。',
-  pre_post_market: '美股盘前盘后交易行情，追踪非常规时段价格波动。',
-}
 
 interface DomainCard {
   domain: string
@@ -297,6 +289,7 @@ interface DomainCard {
   icon: any
   records: number
   lastUpdated: string | null
+  description: string
   freshness: string
   freshnessMinutes: number
   reason: string
@@ -376,10 +369,10 @@ const overallScore = computed(() => {
 
 const scoreColor = computed(() => {
   const s = overallScore.value ?? 0
-  if (s >= 95) return '#7CB342'
-  if (s >= 80) return '#C5A55A'
-  if (s >= 60) return '#D4AF37'
-  return '#E57373'
+  if (s >= 95) return 'var(--el-color-success)'
+  if (s >= 80) return 'var(--el-color-primary)'
+  if (s >= 60) return 'var(--el-color-warning)'
+  return 'var(--el-color-danger)'
 })
 
 const scoreLabel = computed(() => {
@@ -391,7 +384,7 @@ const scoreLabel = computed(() => {
 })
 
 function domainLabel(domain: string) { return DOMAIN_LABELS[domain] || domain }
-function domainDescription(domain: string) { return DOMAIN_DESCRIPTIONS[domain] || '暂无业务描述' }
+function domainDescription(_domain: string) { return '该数据域提供相关的专业数据支撑。' }
 
 function formatNumber(n: number): string {
   if (n >= 1_000_000) return (n / 1_000_000).toFixed(1) + 'M'
@@ -407,10 +400,10 @@ function freshnessClass(minutes: number): string {
 }
 
 function completenessColor(c: number): string {
-  if (c >= 0.99) return '#7CB342'
-  if (c >= 0.8) return '#C5A55A'
-  if (c >= 0.5) return '#D4AF37'
-  return '#E57373'
+  if (c >= 0.99) return 'var(--el-color-success)'
+  if (c >= 0.8) return 'var(--el-color-primary)'
+  if (c >= 0.5) return 'var(--el-color-warning)'
+  return 'var(--el-color-danger)'
 }
 
 function getRelativeTime(iso: string | null): { text: string; minutes: number } {
@@ -438,10 +431,10 @@ interface DashboardSummary {
 }
 
 function coverageColor(c: number): string {
-  if (c >= 0.99) return '#7CB342'
-  if (c >= 0.8) return '#C5A55A'
-  if (c >= 0.5) return '#D4AF37'
-  return '#E57373'
+  if (c >= 0.99) return 'var(--el-color-success)'
+  if (c >= 0.8) return 'var(--el-color-primary)'
+  if (c >= 0.5) return 'var(--el-color-warning)'
+  return 'var(--el-color-danger)'
 }
 
 const domainCards = computed<DomainCard[]>(() => {
@@ -463,7 +456,8 @@ const domainCards = computed<DomainCard[]>(() => {
 
     return {
       domain,
-      label: domainLabel(domain),
+      label: health?.label || domainLabel(domain),
+      description: health?.description || domainDescription(domain),
       icon: DOMAIN_ICON_MAP[domain] || markRaw(Document),
       records: health?.record_count ?? stat?.records ?? 0,
       lastUpdated,
@@ -664,7 +658,7 @@ const { lastRefreshTime } = usePolling(loadData, 60_000)
   align-items: center;
   gap: 24px;
   padding: 24px;
-  background: linear-gradient(to right, #ffffff, var(--el-bg-color));
+  background: linear-gradient(to right, var(--el-fill-color-light), var(--el-bg-color));
 }
 
 .score-ring {
@@ -866,9 +860,9 @@ const { lastRefreshTime } = usePolling(loadData, 60_000)
     border-color: var(--el-color-primary-light-5);
   }
 
-  &.state-healthy { border-top: 4px solid #7CB342; }
-  &.state-warning { border-top: 4px solid #D4AF37; }
-  &.state-error { border-top: 4px solid #E57373; }
+  &.state-healthy { border-top: 4px solid var(--el-color-success); }
+  &.state-warning { border-top: 4px solid var(--el-color-warning); }
+  &.state-error { border-top: 4px solid var(--el-color-danger); }
 }
 
 .card-header {
@@ -919,9 +913,9 @@ const { lastRefreshTime } = usePolling(loadData, 60_000)
     color: var(--el-text-color-primary);
     line-height: 1.3;
 
-    &.color-success { color: #7CB342; }
-    &.color-warning { color: #D4AF37; }
-    &.color-danger { color: #E57373; }
+    &.color-success { color: var(--el-color-success); }
+    &.color-warning { color: var(--el-color-warning); }
+    &.color-danger { color: var(--el-color-danger); }
   }
 
   .metric-label {

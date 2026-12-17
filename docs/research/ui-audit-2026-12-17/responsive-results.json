@@ -1,0 +1,626 @@
+[
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1280,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 1024,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "light",
+    "width": 768,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1280,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 1280,
+    "clientWidth": 1280
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 1024,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 1024,
+    "clientWidth": 1024
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/dashboard",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/analysis/batch",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/screening",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/data",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/knowledge?tab=entries",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/verification",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/settings/workflows",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/tasks",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/reports",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/learning",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/about",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/settings/mcp",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  },
+  {
+    "theme": "dark",
+    "width": 768,
+    "route": "/settings/database",
+    "overflow": false,
+    "scrollWidth": 768,
+    "clientWidth": 768
+  }
+]

@@ -112,27 +112,26 @@ export const useAppStore = defineStore('app', {
       this.loadingProgress = Math.max(0, Math.min(100, progress))
     },
     
-    // 切换主题
+    // 切换主题（循环 light → dark → auto），并持久化到 localStorage
     toggleTheme() {
       const themes: Array<'light' | 'dark' | 'auto'> = ['light', 'dark', 'auto']
       const currentIndex = themes.indexOf(this.theme)
       this.theme = themes[(currentIndex + 1) % themes.length]
       this.applyTheme()
     },
-    
+
     // 设置主题
     setTheme(theme: 'light' | 'dark' | 'auto') {
       this.theme = theme
       this.applyTheme()
-      // 同步到 localStorage
-      localStorage.setItem('app-theme', theme)
     },
-    
-    // 应用主题
+
+    // 应用主题并写入 localStorage，确保页面刷新后保持当前选择
     applyTheme() {
       const isDark = this.isDarkTheme
       document.documentElement.classList.toggle('dark', isDark)
-      
+      localStorage.setItem('app-theme', this.theme)
+
       // 更新meta标签
       const themeColorMeta = document.querySelector('meta[name="theme-color"]')
       if (themeColorMeta) {

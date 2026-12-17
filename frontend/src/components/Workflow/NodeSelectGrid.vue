@@ -21,7 +21,8 @@
     >
       <div class="stage-bar">
         <span class="stage-no">{{ idx + 1 }}</span>
-        <span class="stage-name">{{ stage.id }}</span>
+        <span class="stage-name">{{ stageDisplayLabel(stage) }}</span>
+        <span v-if="stage.optional" class="stage-optional-hint">可选阶段（在下方「阶段开关」启用）</span>
         <el-tag size="small" effect="plain">{{ MODE_LABEL[stage.mode] || stage.mode }}</el-tag>
         <el-tag v-if="isStageSkipped(stage)" size="small" type="info" effect="plain">已跳过</el-tag>
       </div>
@@ -42,7 +43,7 @@
             <div class="node-name">{{ node.name }}</div>
             <div class="node-desc">{{ node.description }}</div>
           </div>
-          <div class="node-check">
+          <div class="node-check" :class="{ checked: selected.includes(node.slug) }">
             <el-icon v-if="selected.includes(node.slug)" class="check-icon"><Check /></el-icon>
           </div>
         </div>
@@ -96,6 +97,7 @@ import {
   InfoFilled,
 } from '@element-plus/icons-vue'
 import type { StageSpecDto, WorkflowSpecDto } from '@/api/workflows'
+import { stageDisplayLabel } from '@/utils/workflowStageLabels'
 
 /**
  * 阶段分组节点选择网格（§5.2③）：
@@ -206,7 +208,7 @@ const displayNames = computed(() => props.displayNames || {})
   &.skipped {
     .node-card,
     .locked-chip {
-      opacity: 0.45;
+      opacity: 0.65;
     }
 
     .node-card {
@@ -227,7 +229,8 @@ const displayNames = computed(() => props.displayNames || {})
   height: 20px;
   border-radius: 50%;
   background-color: var(--el-color-primary);
-  color: #fff;
+  color: var(--app-on-gold, #1a1714);
+  font-weight: 700;
   font-size: 12px;
   display: inline-flex;
   align-items: center;
@@ -238,6 +241,12 @@ const displayNames = computed(() => props.displayNames || {})
 .stage-name {
   font-size: 13px;
   font-weight: 600;
+  color: var(--el-text-color-primary);
+}
+
+.stage-optional-hint {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
 }
 
 .node-grid {
@@ -253,6 +262,8 @@ const displayNames = computed(() => props.displayNames || {})
   padding: 10px 12px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 10px;
+  background-color: var(--el-bg-color);
+  color: var(--el-text-color-primary);
   cursor: pointer;
   transition: all 0.15s ease;
 
@@ -302,10 +313,24 @@ const displayNames = computed(() => props.displayNames || {})
 
 .node-check {
   flex-shrink: 0;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1px solid var(--el-border-color);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: transparent;
+
+  &.checked {
+    background-color: var(--el-color-primary);
+    border-color: var(--el-color-primary);
+  }
 
   .check-icon {
-    color: var(--el-color-primary);
-    font-size: 16px;
+    color: var(--app-on-gold, #1a1714);
+    font-size: 14px;
+    font-weight: 700;
   }
 }
 

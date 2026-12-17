@@ -1,54 +1,68 @@
 // Champagne Gold + Warm White 主题
 // 覆盖 Element Plus CSS 自定义属性 + 自定义主题变量
+//
+// 对比度约定（WCAG 2.1）：
+// - 浅色模式：语义基色在 #FFFEF9 与自身 light-9 背景上均 ≥ 4.5；light-3..9 由基色与白色混合得到。
+// - 深色模式：语义基色为亮色，light-3..9 由基色与暗底 #141218 混合得到（官方深色规范），
+//   作为深色调背景；实心按钮/选中态使用深色文字（--app-btn-on-color）。
 
 // ========================
 // 浅色模式（默认）
 // ========================
 :root {
-  // --- Primary（香槟金）---
-  --el-color-primary: #C5A55A;
-  --el-color-primary-light-3: #D4BA7A;
-  --el-color-primary-light-5: #DCD0A0;
-  --el-color-primary-light-7: #E8DFC0;
-  --el-color-primary-light-8: #F0EAD5;
-  --el-color-primary-light-9: #F5F0E5;
-  --el-color-primary-dark-2: #9E7E3E;
+  // --- Primary（香槟金，文字/主色用深金以保证对比度）---
+  --el-color-primary: #856529;
+  --el-color-primary-light-3: #AA9369;
+  --el-color-primary-light-5: #C2B294;
+  --el-color-primary-light-7: #DAD1BF;
+  --el-color-primary-light-8: #E7E0D4;
+  --el-color-primary-light-9: #F3F0EA;
+  --el-color-primary-dark-2: #6A5121;
 
   // --- Success（暖绿）---
-  --el-color-success: #7CB342;
-  --el-color-success-light-3: #96C36A;
-  --el-color-success-light-5: #AFCE90;
-  --el-color-success-light-7: #C8DBB5;
-  --el-color-success-light-8: #D6E5CA;
-  --el-color-success-light-9: #E4EFDF;
-  --el-color-success-dark-2: #638F35;
+  --el-color-success: #44731E;
+  --el-color-success-light-3: #7C9D62;
+  --el-color-success-light-5: #A2B98E;
+  --el-color-success-light-7: #C7D5BC;
+  --el-color-success-light-8: #DAE3D2;
+  --el-color-success-light-9: #ECF1E8;
+  --el-color-success-dark-2: #365C18;
 
-  // --- Warning（亮金）---
-  --el-color-warning: #D4AF37;
-  --el-color-warning-light-3: #DEC468;
-  --el-color-warning-light-5: #E8D495;
-  --el-color-warning-light-7: #F0E2BC;
-  --el-color-warning-light-8: #F4EACF;
-  --el-color-warning-light-9: #F9F2E3;
-  --el-color-warning-dark-2: #AA8C2C;
+  // --- Warning（琥珀金）---
+  --el-color-warning: #8A6200;
+  --el-color-warning-light-3: #AD914D;
+  --el-color-warning-light-5: #C4B080;
+  --el-color-warning-light-7: #DCD0B2;
+  --el-color-warning-light-8: #E8E0CC;
+  --el-color-warning-light-9: #F3EFE6;
+  --el-color-warning-dark-2: #6E4E00;
 
   // --- Danger（暖红）---
-  --el-color-danger: #E57373;
-  --el-color-danger-light-3: #EC9696;
-  --el-color-danger-light-5: #F1B5B5;
-  --el-color-danger-light-7: #F6D0D0;
-  --el-color-danger-light-8: #F8DCDC;
-  --el-color-danger-light-9: #FBE8E8;
-  --el-color-danger-dark-2: #B75C5C;
+  --el-color-danger: #B83232;
+  --el-color-danger-light-3: #CD7070;
+  --el-color-danger-light-5: #DC9898;
+  --el-color-danger-light-7: #EAC2C2;
+  --el-color-danger-light-8: #F1D6D6;
+  --el-color-danger-light-9: #F8EAEA;
+  --el-color-danger-dark-2: #932828;
 
   // --- Info（暖灰）---
-  --el-color-info: #9E9688;
-  --el-color-info-light-3: #B5AEA4;
-  --el-color-info-light-5: #C9C4BC;
-  --el-color-info-light-7: #DDD9D3;
-  --el-color-info-light-8: #E6E3DE;
-  --el-color-info-light-9: #F0EEEB;
-  --el-color-info-dark-2: #7E786D;
+  --el-color-info: #5F574B;
+  --el-color-info-light-3: #8F8981;
+  --el-color-info-light-5: #AFABA5;
+  --el-color-info-light-7: #CFCDC9;
+  --el-color-info-light-8: #DFDDDB;
+  --el-color-info-light-9: #EFEEED;
+  --el-color-info-dark-2: #4C463C;
+
+  // --- Error（与 Danger 同色，覆盖 Element Plus 默认错误红）---
+  --el-color-error: #B83232;
+  --el-color-error-light-3: #CD7070;
+  --el-color-error-light-5: #DC9898;
+  --el-color-error-light-7: #EAC2C2;
+  --el-color-error-light-8: #F1D6D6;
+  --el-color-error-light-9: #F8EAEA;
+  --el-color-error-dark-2: #932828;
 
   // --- 背景色 ---
   --el-bg-color: #FFFEF9;
@@ -59,8 +73,8 @@
   --el-text-color-primary: #1A1714;
   --el-text-color-regular: #4A4540;
   --el-text-color-secondary: #6B6358;
-  --el-text-color-placeholder: #9E9688;
-  --el-text-color-disabled: #C0B8A8;
+  --el-text-color-placeholder: #6F675B;
+  --el-text-color-disabled: #A69E90;
 
   // --- 边框色 ---
   --el-border-color: #E8E0D5;
@@ -85,56 +99,89 @@
 
   // --- 蒙层 ---
   --el-mask-color: rgba(12, 10, 15, 0.5);
+
+  // --- 应用语义令牌 ---
+  // 主色实心背景上的文字（主按钮、圆形步骤标、勾选图标等）：浅色主色为深金，配白字
+  --app-on-gold: #FFFFFF;
+  // 主按钮金色渐变（供页面级主操作按钮复用，文字色配 --app-on-gold）
+  --app-primary-button-bg: linear-gradient(135deg, #856529 0%, #6A5121 100%);
+  // 实心语义按钮/单选选中态的文字色
+  --app-btn-on-color: #FFFFFF;
+  // 卡片表头（浅色：香槟金渐变 + 深棕字）
+  --app-card-header-bg: linear-gradient(135deg, #C5A55A 0%, #9E7E3E 100%);
+  --app-card-header-color: #1A1714;
+  --app-card-header-subcolor: #2E2820;
+  // Hero 区（金色渐变底 + 深棕字）
+  --app-hero-bg: var(--gradient-gold);
+  --app-hero-color: #1A1714;
+  --app-hero-muted: #1A1714;
+  --app-hero-panel-bg: rgba(255, 255, 255, 0.32);
+  --app-hero-panel-border: rgba(26, 23, 20, 0.2);
+  --app-hero-divider: rgba(26, 23, 20, 0.24);
+  --app-hero-orb: #F7E7CE;
+  // 浅色底上的金色强调文字
+  --app-gold-text: #856529;
+  // 主要按钮悬停/按下
+  --app-primary-hover-bg: #6A5121;
 }
 
 // ========================
 // 暗色模式
 // ========================
 html.dark {
-  // --- Primary（暗色下略微提亮）---
+  // --- Primary（暗色下提亮；light-3..9 为与暗底混合的深色调）---
   --el-color-primary: #D4BA7A;
-  --el-color-primary-light-3: #DCC68F;
-  --el-color-primary-light-5: #E4D2A5;
-  --el-color-primary-light-7: #ECDEBA;
-  --el-color-primary-light-8: #F0E6CA;
-  --el-color-primary-light-9: #F5EEDE;
-  --el-color-primary-dark-2: #B89A5F;
+  --el-color-primary-light-3: #9A885D;
+  --el-color-primary-light-5: #746649;
+  --el-color-primary-light-7: #4E4435;
+  --el-color-primary-light-8: #3A342C;
+  --el-color-primary-light-9: #272322;
+  --el-color-primary-dark-2: #DDC895;
 
   // --- Success ---
   --el-color-success: #8CC152;
-  --el-color-success-light-3: #7AB045;
-  --el-color-success-light-5: #A3CC6E;
-  --el-color-success-light-7: #BAD891;
-  --el-color-success-light-8: #C8DEA6;
-  --el-color-success-light-9: #D6E4BC;
-  --el-color-success-dark-2: #6B9A3A;
+  --el-color-success-light-3: #688C41;
+  --el-color-success-light-5: #506A35;
+  --el-color-success-light-7: #384629;
+  --el-color-success-light-8: #2C3524;
+  --el-color-success-light-9: #20241E;
+  --el-color-success-dark-2: #A3CD75;
 
   // --- Warning ---
   --el-color-warning: #DEC468;
-  --el-color-warning-light-3: #C9AD4D;
-  --el-color-warning-light-5: #E4CF82;
-  --el-color-warning-light-7: #EAD89E;
-  --el-color-warning-light-8: #F0E0B0;
-  --el-color-warning-light-9: #F5E8C3;
-  --el-color-warning-dark-2: #B09830;
+  --el-color-warning-light-3: #A18F50;
+  --el-color-warning-light-5: #796B40;
+  --el-color-warning-light-7: #514730;
+  --el-color-warning-light-8: #3C3628;
+  --el-color-warning-light-9: #282420;
+  --el-color-warning-dark-2: #E5D086;
 
   // --- Danger ---
   --el-color-danger: #EF8080;
-  --el-color-danger-light-3: #D06A6A;
-  --el-color-danger-light-5: #F29C9C;
-  --el-color-danger-light-7: #F5B5B5;
-  --el-color-danger-light-8: #F8C5C5;
-  --el-color-danger-light-9: #FBD5D5;
-  --el-color-danger-dark-2: #C86464;
+  --el-color-danger-light-3: #AD5F61;
+  --el-color-danger-light-5: #82494C;
+  --el-color-danger-light-7: #563337;
+  --el-color-danger-light-8: #40282D;
+  --el-color-danger-light-9: #2A1D22;
+  --el-color-danger-dark-2: #F29999;
 
   // --- Info ---
   --el-color-info: #B0A898;
-  --el-color-info-light-3: #9E9688;
-  --el-color-info-light-5: #C2BAAE;
-  --el-color-info-light-7: #D4CEC4;
-  --el-color-info-light-8: #E0DAD2;
-  --el-color-info-light-9: #ECE6DF;
-  --el-color-info-dark-2: #8A8275;
+  --el-color-info-light-3: #817B72;
+  --el-color-info-light-5: #625D58;
+  --el-color-info-light-7: #433F3E;
+  --el-color-info-light-8: #333032;
+  --el-color-info-light-9: #242125;
+  --el-color-info-dark-2: #C0B9AD;
+
+  // --- Error（与 Danger 同色）---
+  --el-color-error: #EF8080;
+  --el-color-error-light-3: #AD5F61;
+  --el-color-error-light-5: #82494C;
+  --el-color-error-light-7: #563337;
+  --el-color-error-light-8: #40282D;
+  --el-color-error-light-9: #2A1D22;
+  --el-color-error-dark-2: #F29999;
 
   // --- 背景色（暖暗色系）---
   --el-bg-color: #0C0A0F;
@@ -146,7 +193,7 @@ html.dark {
   --el-text-color-regular: #E6DAC2;
   --el-text-color-secondary: #C8B48C;
   --el-text-color-placeholder: #A89E8C;
-  --el-text-color-disabled: #5A5550;
+  --el-text-color-disabled: #8A8275;
 
   // --- 边框色 ---
   --el-border-color: #2A2520;
@@ -171,6 +218,27 @@ html.dark {
 
   // --- 蒙层 ---
   --el-mask-color: rgba(12, 10, 15, 0.7);
+
+  // --- 应用语义令牌 ---
+  // 深色主色为亮金，实心底上配深色文字
+  --app-on-gold: #1A1714;
+  --app-primary-button-bg: linear-gradient(135deg, #D4BA7A 0%, #B89A5F 100%);
+  // 深色模式语义按钮为亮色底，统一配深色文字
+  --app-btn-on-color: #141218;
+  // 卡片表头（深色：深金/深棕底 + 浅金字）
+  --app-card-header-bg: linear-gradient(135deg, #3B2F17 0%, #261E0F 100%);
+  --app-card-header-color: #F2E2BC;
+  --app-card-header-subcolor: #D8C49A;
+  // Hero 区（深色渐变底 + 浅色字）
+  --app-hero-bg: linear-gradient(135deg, #1A1520 0%, #0C0A0F 100%);
+  --app-hero-color: #F5F0E5;
+  --app-hero-muted: #EFE7D6;
+  --app-hero-panel-bg: rgba(212, 186, 122, 0.1);
+  --app-hero-panel-border: rgba(212, 186, 122, 0.28);
+  --app-hero-divider: rgba(212, 186, 122, 0.28);
+  --app-hero-orb: rgba(183, 110, 121, 0.25);
+  --app-gold-text: #D4BA7A;
+  --app-primary-hover-bg: #DDC895;
 }
 
 // ========================
@@ -184,7 +252,7 @@ html.dark {
   --gradient-rose-gold: linear-gradient(135deg, #C5A55A 0%, #B76E79 100%);
   --gradient-warm-silver: linear-gradient(135deg, #B8A070 0%, #9E9688 100%);
 
-  // 特殊色
+  // 特殊色（装饰性点缀，不用于正文）
   --color-rose-gold: #B76E79;
   --color-champagne: #F7E7CE;
   --color-warm-silver: #B8A070;
@@ -231,4 +299,99 @@ html.dark {
 // 标签圆角
 .el-tag {
   border-radius: 6px;
+}
+
+// ========================
+// 对比度保障（Element Plus 组件状态变量）
+// ========================
+// 使用 :root 前缀提高优先级，避免被按需注入的组件样式覆盖。
+
+// 实心语义按钮：文字色取主题令牌；悬停/按下改走 dark-2（浅色更深、深色更亮），保证文字对比度。
+$semantic-types: primary, success, warning, danger, info;
+@each $type in $semantic-types {
+  :root .el-button--#{$type}:not(.is-plain):not(.is-text):not(.is-link) {
+    --el-button-text-color: var(--app-btn-on-color);
+    --el-button-hover-text-color: var(--app-btn-on-color);
+    --el-button-active-text-color: var(--app-btn-on-color);
+    --el-button-disabled-text-color: var(--app-btn-on-color);
+    --el-button-hover-bg-color: var(--el-color-#{$type}-dark-2);
+    --el-button-hover-border-color: var(--el-color-#{$type}-dark-2);
+    --el-button-active-bg-color: var(--el-color-#{$type}-dark-2);
+    --el-button-active-border-color: var(--el-color-#{$type}-dark-2);
+  }
+
+  :root .el-button--#{$type}:not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled),
+  :root .el-button--#{$type}:not(.is-plain):not(.is-text):not(.is-link):is(:disabled, .is-disabled):hover {
+    --el-button-disabled-bg-color: var(--el-color-#{$type}-light-9);
+    --el-button-disabled-border-color: var(--el-color-#{$type}-light-7);
+    --el-button-disabled-text-color: var(--el-color-#{$type});
+    background-color: var(--el-color-#{$type}-light-9);
+    border-color: var(--el-color-#{$type}-light-7);
+    color: var(--el-color-#{$type});
+  }
+
+  :root .el-button--#{$type}.is-plain {
+    --el-button-hover-text-color: var(--app-btn-on-color);
+    --el-button-active-text-color: var(--app-btn-on-color);
+    --el-button-hover-bg-color: var(--el-color-#{$type});
+    --el-button-hover-border-color: var(--el-color-#{$type});
+  }
+
+  :root .el-button--#{$type}.is-text,
+  :root .el-button--#{$type}.is-link {
+    --el-button-text-color: var(--el-color-#{$type});
+    --el-button-hover-text-color: var(--el-color-#{$type});
+    --el-button-hover-link-text-color: var(--el-color-#{$type});
+    --el-button-active-text-color: var(--el-color-#{$type}-dark-2);
+  }
+}
+
+// 禁用按钮统一改为浅底有色字（见上方禁用态变量），不再整体降透明度，避免文字对比度被压到不可读
+:root body .el-button:disabled,
+:root body .el-button.is-disabled {
+  opacity: 1 !important;
+}
+
+// 单选框按钮选中态：浅色深金底白字，深色亮金底深字
+:root .el-radio-button {
+  --el-radio-button-checked-bg-color: var(--el-color-primary);
+  --el-radio-button-checked-border-color: var(--el-color-primary);
+  --el-radio-button-checked-text-color: var(--app-btn-on-color);
+}
+
+// 徽标：深浅主题都使用对应底色的可读文字色
+:root .el-badge__content {
+  color: var(--app-btn-on-color);
+}
+
+// 实心标签与 alert 深色变体：使用语义底色的可读文字色
+:root .el-tag--dark {
+  --el-tag-text-color: var(--app-btn-on-color);
+}
+
+:root .el-alert.is-dark {
+  color: var(--app-btn-on-color) !important;
+
+  .el-alert__title,
+  .el-alert__description,
+  .el-alert__close-btn {
+    color: var(--app-btn-on-color) !important;
+  }
+}
+
+// 开关激活态文字
+.el-switch__label.is-active {
+  color: var(--el-color-primary);
+}
+
+// 深色提示气泡：避免用浅色正文底当背景
+html.dark .el-popper.is-dark {
+  background-color: #2A2520 !important;
+  border-color: #3F382F !important;
+  color: #F5F0E5 !important;
+
+  .el-popper__arrow::before {
+    background-color: #2A2520 !important;
+    border-color: #3F382F !important;
+  }
 }

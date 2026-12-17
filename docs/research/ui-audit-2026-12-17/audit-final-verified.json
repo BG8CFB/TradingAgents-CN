@@ -1,0 +1,598 @@
+{
+  "generatedAt": "2026-12-17T02:42:46.901Z",
+  "themes": {
+    "light": {
+      "_state": {
+        "dark": false,
+        "stored": "light"
+      },
+      "/dashboard": {
+        "total": 86,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/analysis/batch": {
+        "total": 137,
+        "minRatio": 4.68,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/screening": {
+        "total": 312,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/data": {
+        "total": 270,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/knowledge?tab=entries": {
+        "total": 45,
+        "minRatio": 4.78,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/verification": {
+        "total": 67,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/workflows": {
+        "total": 134,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings": {
+        "total": 39,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/config": {
+        "total": 58,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/tasks": {
+        "total": 121,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/reports": {
+        "total": 112,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settlement": {
+        "total": 71,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/learning": {
+        "total": 97,
+        "minRatio": 4.68,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/favorites": {
+        "total": 46,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/about": {
+        "total": 107,
+        "minRatio": 4.68,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/analysis/single": {
+        "total": 61,
+        "minRatio": 4.68,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings?tab=appearance": {
+        "total": 38,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/mcp": {
+        "total": 38,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/agents": {
+        "total": 118,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/cache": {
+        "total": 68,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/usage": {
+        "total": 273,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/skills": {
+        "total": 44,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/database": {
+        "total": 101,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/scheduler": {
+        "total": 366,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/knowledge?tab=review": {
+        "total": 42,
+        "minRatio": 4.78,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/reports/token": {
+        "total": 327,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/stocks": {
+        "total": 19,
+        "minRatio": 5.16,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/ai-chat": {
+        "total": 36,
+        "minRatio": 4.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      }
+    },
+    "dark": {
+      "_state": {
+        "dark": true,
+        "stored": "dark"
+      },
+      "/dashboard": {
+        "total": 86,
+        "minRatio": 6.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/analysis/batch": {
+        "total": 137,
+        "minRatio": 6.65,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/screening": {
+        "total": 312,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/data": {
+        "total": 270,
+        "minRatio": 6.22,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/knowledge?tab=entries": {
+        "total": 45,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/verification": {
+        "total": 67,
+        "minRatio": 6.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/workflows": {
+        "total": 134,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings": {
+        "total": 39,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/config": {
+        "total": 59,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/tasks": {
+        "total": 121,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/reports": {
+        "total": 112,
+        "minRatio": 6.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settlement": {
+        "total": 71,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/learning": {
+        "total": 97,
+        "minRatio": 6.65,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/favorites": {
+        "total": 46,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/about": {
+        "total": 107,
+        "minRatio": 6.11,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/analysis/single": {
+        "total": 61,
+        "minRatio": 6.75,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings?tab=appearance": {
+        "total": 38,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/mcp": {
+        "total": 38,
+        "minRatio": 5.18,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/agents": {
+        "total": 118,
+        "minRatio": 6.4,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/cache": {
+        "total": 68,
+        "minRatio": 5.6,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/usage": {
+        "total": 273,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/skills": {
+        "total": 44,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/database": {
+        "total": 101,
+        "minRatio": 6.01,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/settings/scheduler": {
+        "total": 366,
+        "minRatio": 6.64,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/knowledge?tab=review": {
+        "total": 42,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/reports/token": {
+        "total": 327,
+        "minRatio": 7.02,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/stocks": {
+        "total": 19,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      },
+      "/ai-chat": {
+        "total": 36,
+        "minRatio": 7.14,
+        "violationCount": 0,
+        "moderateCount": 0,
+        "pageOverflow": false,
+        "violations": [],
+        "moderate": [],
+        "errors": []
+      }
+    }
+  },
+  "login": {
+    "light": {
+      "total": 15,
+      "minRatio": 4.68,
+      "violationCount": 0,
+      "moderateCount": 0,
+      "pageOverflow": false,
+      "violations": [],
+      "moderate": []
+    },
+    "dark": {
+      "total": 15,
+      "minRatio": 4.68,
+      "violationCount": 0,
+      "moderateCount": 0,
+      "pageOverflow": false,
+      "violations": [],
+      "moderate": []
+    }
+  },
+  "note": "extra routes (/settings/mcp, /settings/database) merged from audit-extra.json scanned after final fixes"
+}

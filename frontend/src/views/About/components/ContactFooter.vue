@@ -87,12 +87,12 @@ const year = new Date().getFullYear()
         justify-content: center;
         margin: 0 auto 18px;
         font-size: 22px;
-        color: white;
+        color: var(--app-btn-on-color);
 
-        &.qq { background: linear-gradient(135deg, #B8A070, #C5A55A); }
-        &.email { background: linear-gradient(135deg, #E57373, #C5A55A); }
-        &.wechat { background: linear-gradient(135deg, #7CB342, #A8CC5C); }
-        &.docs { background: linear-gradient(135deg, var(--el-color-primary), #9E7E3E); }
+        &.qq { background: var(--el-color-primary); }
+        &.email { background: var(--el-color-danger); }
+        &.wechat { background: var(--el-color-success); }
+        &.docs { background: var(--el-color-info); }
       }
 
       h4 {

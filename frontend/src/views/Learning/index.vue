@@ -256,8 +256,8 @@ const recommendedArticles = ref<RecommendedArticle[]>([
   {
     id: 'what-is-llm',
     category: 'AI 基础',
-    tagBg: 'rgba(197, 165, 90, 0.12)',
-    tagColor: '#C5A55A',
+    tagBg: 'var(--el-color-primary-light-9)',
+    tagColor: 'var(--el-color-primary)',
     title: '什么是大语言模型（LLM）？',
     description: '从零开始了解大语言模型的定义、工作原理和在股票分析中的应用场景',
     readTime: '10 分钟'
@@ -265,8 +265,8 @@ const recommendedArticles = ref<RecommendedArticle[]>([
   {
     id: 'multi-agent-system',
     category: 'AI 分析',
-    tagBg: 'rgba(92, 156, 230, 0.12)',
-    tagColor: '#5C9CE6',
+    tagBg: 'var(--el-color-info-light-9)',
+    tagColor: 'var(--el-color-info)',
     title: '多智能体系统详解',
     description: '了解本平台如何通过多个 AI 智能体协作，完成深度股票分析',
     readTime: '15 分钟'
@@ -274,8 +274,8 @@ const recommendedArticles = ref<RecommendedArticle[]>([
   {
     id: 'best-practices',
     category: '提示词',
-    tagBg: 'rgba(124, 179, 66, 0.12)',
-    tagColor: '#7CB342',
+    tagBg: 'var(--el-color-success-light-9)',
+    tagColor: 'var(--el-color-success)',
     title: '提示词工程最佳实践',
     description: '学习编写高质量提示词的核心原则，提升 AI 分析效果',
     readTime: '12 分钟'
@@ -317,7 +317,7 @@ const openArticle = (articleId: string) => {
   overflow: hidden;
   padding: 64px 32px 56px;
   text-align: center;
-  background: var(--gradient-gold);
+  background: var(--app-hero-bg);
 
   .hero-bg {
     position: absolute;
@@ -339,7 +339,7 @@ const openArticle = (articleId: string) => {
   }
   .hero-orb-2 {
     width: 200px; height: 200px;
-    background: #F7E7CE;
+    background: var(--app-hero-orb);
     bottom: -60px; right: 15%;
     animation: orbFloat 10s ease-in-out infinite reverse;
   }
@@ -360,11 +360,11 @@ const openArticle = (articleId: string) => {
   .hero-badge {
     display: inline-block;
     padding: 4px 16px;
-    background: rgba(255, 255, 255, 0.2);
-    border: 1px solid rgba(255, 255, 255, 0.3);
+    background: var(--app-hero-panel-bg);
+    border: 1px solid var(--app-hero-panel-border);
     border-radius: 20px;
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.9);
+    color: var(--app-hero-color);
     letter-spacing: 1px;
     margin-bottom: 20px;
     backdrop-filter: blur(4px);
@@ -373,14 +373,14 @@ const openArticle = (articleId: string) => {
   .hero-title {
     font-size: 42px;
     font-weight: 700;
-    color: #fff;
+    color: var(--app-hero-color);
     margin: 0 0 16px;
     letter-spacing: 2px;
   }
 
   .hero-desc {
     font-size: 17px;
-    color: rgba(255, 255, 255, 0.88);
+    color: var(--app-hero-muted);
     line-height: 1.6;
     margin: 0 0 36px;
   }
@@ -389,9 +389,9 @@ const openArticle = (articleId: string) => {
     display: inline-flex;
     align-items: center;
     gap: 24px;
-    background: rgba(255, 255, 255, 0.15);
+    background: var(--app-hero-panel-bg);
     backdrop-filter: blur(8px);
-    border: 1px solid rgba(255, 255, 255, 0.2);
+    border: 1px solid var(--app-hero-panel-border);
     border-radius: 16px;
     padding: 16px 36px;
   }
@@ -405,16 +405,16 @@ const openArticle = (articleId: string) => {
   .stat-num {
     font-size: 28px;
     font-weight: 700;
-    color: #fff;
+    color: var(--app-hero-color);
   }
   .stat-label {
     font-size: 13px;
-    color: rgba(255, 255, 255, 0.8);
+    color: var(--app-hero-muted);
   }
   .stat-divider {
     width: 1px;
     height: 32px;
-    background: rgba(255, 255, 255, 0.3);
+    background: var(--app-hero-divider);
   }
 }
 
@@ -573,7 +573,7 @@ const openArticle = (articleId: string) => {
     top: -1px;
     right: 20px;
     background: var(--gradient-gold);
-    color: #fff;
+    color: #1A1714;
     font-size: 11px;
     font-weight: 600;
     padding: 4px 12px;
@@ -689,53 +689,6 @@ const openArticle = (articleId: string) => {
     color: var(--el-text-color-disabled);
     transition: all 0.3s ease;
     flex-shrink: 0;
-  }
-}
-
-/* ── Dark Mode ── */
-:global(html.dark) {
-  .hero {
-    background: linear-gradient(135deg, #1A1520 0%, #0C0A0F 100%);
-
-    .hero-orb-1 { background: rgba(197, 165, 90, 0.15); }
-    .hero-orb-2 { background: rgba(183, 110, 121, 0.1); }
-    .hero-orb-3 { background: rgba(197, 165, 90, 0.08); }
-
-    .hero-badge {
-      background: rgba(197, 165, 90, 0.12);
-      border-color: rgba(197, 165, 90, 0.25);
-      color: var(--el-color-primary);
-    }
-
-    .hero-stats {
-      background: rgba(197, 165, 90, 0.08);
-      border-color: rgba(197, 165, 90, 0.15);
-    }
-  }
-
-  .pathway-card:hover {
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  }
-
-  .recommend-card:hover {
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.4);
-  }
-
-  .recommend-card.recommend-featured {
-    background: linear-gradient(
-      135deg,
-      var(--el-fill-color-blank) 0%,
-      rgba(197, 165, 90, 0.06) 100%
-    );
-  }
-
-  .recommend-card .recommend-tag {
-    background: rgba(197, 165, 90, 0.12) !important;
-    color: var(--el-color-primary) !important;
-  }
-
-  .link-card .link-icon {
-    background: rgba(197, 165, 90, 0.1);
   }
 }
 
