@@ -160,3 +160,10 @@ def test_intraday_quotes_on_demand_uses_trading_day_budget(calc):
     r = calc.evaluate("CN", "intraday_quotes", 176, RECENT, True, sources=[], now=NOW)
     assert r["status"] == "healthy"
     assert r["freshness"]["budget_hours"] == 72.0
+
+
+def test_market_quotes_daily_snapshot_not_stale_after_30min(calc):
+    """实时行情为交易日一次收盘快照，1 小时前入库不得判 stale（预算 72h）。"""
+    r = calc.evaluate("CN", "market_quotes", 5590, RECENT, True, sources=[], now=NOW)
+    assert r["status"] == "healthy"
+    assert r["freshness"]["budget_hours"] == 72.0

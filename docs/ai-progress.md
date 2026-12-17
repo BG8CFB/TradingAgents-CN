@@ -210,3 +210,33 @@
 | 验证任务模型 | 优先引擎实际解析模型（`get_engine_clients`），而非首启用模型推荐 | 开发环境首启用模型未配置 key，会 401；引擎解析与真实分析一致 |
 | MCP 运行方式 | 独立进程入口（stdio 或 streamable-http），不改 FastAPI 生命周期 | 薄适配层，避免耦合主服务启动；工具直调 DataInterface |
 | quick-2stage 内置锚点 | default-4stage 严格 9 节点全集；其他内置分析流仅校验自身节点子集；纯 service 流跳过 | 允许不同深度内置流存在，同时保持 default 黄金基线锚点 |
+
+## 9. 三轮：UI 可读性与单股分析交互修复 + 数据域补齐（2026-12-17）
+
+> 触发：用户截图反馈「A股市场数据部分异常（健康13/降级2/异常8）且业务描述都没有」「UI 严重看不清字、单股分析无法选择智能体/阶段/辩论轮次」。按全权模式直接修复并用真实浏览器与真实数据源验证。
+
+### 9.1 完成项
+
+| # | 范围 | 问题 | 处置 | 提交 |
+|---|---|---|---|---|
+| 1 | 数据域元数据 | 9 个新增域 + index_quotes/factor_scores 无中文名与业务描述（显示英文键与「暂无业务描述」） | 新增 `app/data/core/domain_meta.py` 作为唯一来源（28 域 label/description），`get_dashboard_payload` 为 health 条目附加 label/description，三市场 source-config 下发 `domain_meta`；前端 `DataOverview`/`SourceConfig` 优先渲染后端元数据、`marketData.ts` 标签表补全；`tests/data/test_domain_meta.py` 5 用例校验能力矩阵 CN/HK/US 每域非空 | 7849ff8e |
+| 2 | 数据域健康状态 | 8 域 no_data（sector_quotes/dividend/shareholder/research_reports/announcements/macro/concepts/trading_suspensions/earnings_forecast） | 真实拉取：`CNTradingSuspensionsJob`(6)、`CNEarningsForecastJob`(13932→7417 去重后)、`CNAnnouncementsJob`(909)、`CNDividendJob`(9234)、`CNSectorQuotesJob`(576) 成功；`shareholder` 按需刷新 000001/600519/300750（85+21+21=127 行，总 251）；`research_reports` 按需刷新 600519/300750（2+1 行，总 23）；`macro` 已有 3392 行；`concepts`：东财 push2 IPv4 出口不可达且 IPv6 拉取快触发限流，改用 AKShare 同花顺概念板块列表 + 同花顺概念成分页（分页 HTML）抓取 375 个概念（244 个成功拿到成分、145 个在抓到 10676 条后遇 HTTP 403），经标准 adapter 归一入库 10676 条（写入 10669 条，概念 10669 行，健康）；`app/data/sources/cn/akshare/api/concepts.py` 增加 EastMoney→push2delay→同花顺 三级兜底（列表与成分），供后续手动/按需同步使用 | 7849ff8e + 本轮数据实证 |
+| 3 | 数据域健康口径 | intraday_quotes / market_quotes 用 30 分钟或 5 分钟 time_window 预算，而实际是交易日收盘快照/按需刷新，快照入库半小时即长期 stale；research_reports/announcements/trading_suspensions/earnings_forecast 为手动/按需域却只有 4–24h 预算；Mongo 源健康快照 2 小时有效而 1 小时窗口指标已过期 | `freshness_rules.yaml`：CN intraday_quotes 与三市场 market_quotes 改 `trading_day_after_close`（健康预算 72h / HK/US 96h）；4 个手动域统一 168h 周级预算；`health.py::HEALTH_SNAPSHOT_MAX_AGE_HOURS` 1.0h 对齐 `source_health._WINDOW_SECONDS`；新增单测（intraday/market_quotes） | 本轮提交 |
+| 4 | 深浅主题可读性 | Element Plus 深色 light-3..9 被写成浅色导致选中卡片/Alert/Tag/侧栏激活项对比度 1.0–2.5；硬编码 `#64748b/#6b7280/#374151` 与金色渐变白字；主题切换刷新丢失 | 重算深浅主题语义基色与 light-3..9；`--app-on-gold/--app-primary-button-bg/--app-card-header-bg/color` 等令牌；全站 33 文件替换硬编码颜色；登录页补深色；`applyTheme` 写 localStorage、HeaderActions 同步服务端 `ui_theme` | 985f0e2f |
+| 5 | 单股/批量分析交互 | 选中分析师卡片浅底白字（深色对比度 1.02）像空白不可选；阶段名显示英文 id；辩论轮次在开启前不可见、开启后控件 `aria-disabled` 残留；模型选择无加载/失败提示；窄屏右栏挤压 | 阶段/成员中文名工具 `workflowStageLabels.ts`；标题改「阶段开关与辩论轮次」；辩论轮次开启后可调；阶段卡片与选中勾选指示重绘；模型选择 loading + 失败重试提示；<1200px 右栏下移；补侧栏 Coin 图标导入消除控制台警告；真实浏览器验证 6 分析师勾选、开启研究辩论、轮次 1→2 并进入运行计划（4 组 15 单元） | 985f0e2f |
+| 6 | 数据页展示 | 卡片中文名/描述缺失、部分文字低对比 | 后端元数据上线 + 主题令牌替换；真实浏览器 `/data` 23 张卡片 `missingDesc=0`、无英文原始标签 | 7849ff8e / 985f0e2f |
+
+### 9.2 三轮验证记录（指挥官亲跑）
+
+- 前端静态：容器内 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 17.36s`）。
+- 前端可读性：真实 Chromium 自动对比度扫描 28 路由 × 浅/深主题：浅色违规 549→0（最低 4.68），深色 215→0（最低 5.18）；响应式 13 路由×2 主题×3 宽度 78 项无横向溢出；指挥官独立复扫 `/settings/mcp`、`/settings/database` 两主题 0 违规；单股分析浅色实测对比度 5.2–15.69、深色 6.75–14.89，两主题真实交互均通过，无 pageerror/console error；截图与 JSON 见 `docs/research/screenshots/27..34-*.png`、`docs/research/ui-audit-2026-12-17/`。
+- 单股分析交互实测（Chromium）：填 000001 → 下一步显示 6 分析师卡片（默认 5 选中）与 5 阶段卡片；点击未选中的短线资金分析师 → active 6；开启研究辩论 → 辩论轮次输入出现，改为 2；下一步摘要「分析师数量 6 个」「预计耗时 16 分钟」，运行计划「将执行 4 组 · 15 个执行单元 · 跳过 · 风险管理辩论」。
+- 数据：`tests/data/test_domain_meta.py`、`test_domain_health.py`、`test_data_freshness.py`、`test_refresh_service.py`、`test_scheduler_failure_semantics.py`、`test_update_strategy_revision_audit.py` 共 59 passed（隔离库 `tradingagents_test_ui2`）；`ruff check` `All checks passed!`；`lint-imports` `3 kept, 0 broken`。
+- 真实数据域状态：`get_domain_health("CN")` 从 `健康 13 · 降级 2 · 异常 8` → 最终 `overall=all_healthy`，`健康 23 · 降级 0 · 异常 0 · 未知 0`（23/23）；真实浏览器 `/data` 浅/深主题横幅均为「A股 · 市场数据全部健康 健康 23 · 降级 0 · 异常 0 · 未知 0（共 23 个数据域）」，23 张卡片 `missingDesc=0`、无英文原始键；截图 `docs/research/screenshots/31-data-domains-light.png` / `32-data-domains-dark.png`（已更新）。
+
+### 9.3 未决与限制
+
+1. **concepts（概念题材）数据完整性**：东财 push2 在当前 NAS 容器 IPv4 出口不可达（主机 IPv6 可达但短时间多次请求即被限流/断连）；改用同花顺概念成分页抓取，375 个概念中 244 个成功（10676 条，入库 10669 条，健康），145 个在抓取过程中遇同花顺 HTTP 403（反爬），未完成全量；不伪造数据。`concepts.py` 已补 EastMoney→push2delay→同花顺 三级兜底，同花顺刚被高频抓取后临时返回反爬页，待冷却后可经界面/接口手动增量同步补齐。
+2. **HK/US 市场数据**：本次用户截图范围为 A 股；HK 4/11、US 4/10 健康（`daily_quotes`/`adj_factors`/`daily_indicators`/`market_quotes` 等开发库无数据），属既有开发库数据稀疏，不在本次修复范围，保持如实显示。
+3. 其余 22 域已通过真实拉取/刷新或口径对齐恢复健康，未修改业务数据造假；`shareholder`/`research_reports` 为按需域，按代表性标的真实拉取入库。
+4. 全量后端测试在三轮未重跑（仅跑受影响子集 + 静态检查）；已提交改动不动分析引擎/调度核心路径。

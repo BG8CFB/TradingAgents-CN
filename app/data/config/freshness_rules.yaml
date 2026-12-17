@@ -30,8 +30,11 @@ CN:
     rule_type: time_window
     threshold_hours: 2
   market_quotes:
-    rule_type: time_window
+    # 每交易日收盘后 15:05 全量收盘快照（schedule.yaml）：健康预算走交易日自然日预算（72h），
+    # 原 30 分钟 time_window 会让快照在当天即长期 stale
+    rule_type: trading_day_after_close
     threshold_minutes: 30
+    reference_time: "15:00"
   intraday_quotes:
     # 分时行情为按需刷新域（不排定时），健康预算与交易日收盘域一致（72h 自然日预算），
     # 避免仅在盘中按需使用过的数据在 30 分钟后长期被判 stale
@@ -66,10 +69,10 @@ CN:
     threshold_hours: 168  # 股东股本随季报披露，周级新鲜度
   research_reports:
     rule_type: time_window
-    threshold_hours: 24
+    threshold_hours: 168  # 手动/按需投研域：与更新策略 modes=manual/on_demand 对齐，周级新鲜度预算
   announcements:
     rule_type: time_window
-    threshold_hours: 4
+    threshold_hours: 168  # 手动/按需域：不再按 4 小时判 stale，周级预算
   macro:
     rule_type: time_window
     threshold_hours: 168  # 宏观指标按发布日历更新（GDP 季频、CPI/PPI/PMI 月频），周级新鲜度
@@ -79,10 +82,10 @@ CN:
     reference_time: "15:00"  # 概念成分快照日频，盘后更新
   trading_suspensions:
     rule_type: time_window
-    threshold_hours: 24  # 每日停复牌列表日频
+    threshold_hours: 168  # 手动/按需域：周级新鲜度预算
   earnings_forecast:
     rule_type: time_window
-    threshold_hours: 24  # 披露季每日盘后更新
+    threshold_hours: 168  # 手动/按需域：周级新鲜度预算
 
 HK:
   daily_quotes:
@@ -113,8 +116,10 @@ HK:
     rule_type: time_window
     threshold_hours: 1
   market_quotes:
-    rule_type: time_window
+    # 每交易日 16:01 全量收盘快照：交易日语义新鲜度（HK 96h 自然日预算）
+    rule_type: trading_day_after_close
     threshold_minutes: 30
+    reference_time: "16:00"
   connect_status:
     rule_type: time_window
     threshold_hours: 168  # 7 天，名单变更频率低
@@ -151,8 +156,10 @@ US:
     rule_type: time_window
     threshold_minutes: 30
   market_quotes:
-    rule_type: time_window
-    threshold_minutes: 5
+    # 每交易日 16:01 ET 全量收盘快照：交易日语义新鲜度（US 96h 自然日预算）
+    rule_type: trading_day_after_close
+    threshold_minutes: 30
+    reference_time: "16:00"
   pre_post_market:
     rule_type: time_window
     threshold_minutes: 5
