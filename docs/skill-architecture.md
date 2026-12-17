@@ -74,3 +74,26 @@ LLM 心算/金额计算易错，数值计算不依赖提示词，统一走确定
 - 工具：`calc_expression`（ast 白名单安全求值）、`pct_change`、`position_size`、`risk_reward`、`calc_pnl`、`compound`、`max_drawdown`、`var_95`
 - 注入：`build_analyst_specs` 无条件追加进每个分析师的 `callable_tools`（零 YAML 配置），执行走 runner 的 ad-hoc extra_defs 路径
 - 测试：`tests/engine/test_engine_builtin_calc.py`
+
+## 与数据层、工具层的边界（强制）
+
+Skill 是分析智能体使用的能力包，数据访问必须走单一数据链路，不得绕开数据层直连上游：
+
+| 能力 | 允许的入口 | 禁止的做法 |
+|---|---|---|
+| 标准数据读取（行情/财务/公告/新闻/资金/板块/宏观等） | `DataInterface.get_instance().read(...)` / `read_latest(...)`（支持 `as_of` 历史时点） | 在 Skill 脚本里 import `akshare` / `tushare` / `baostock` / `yfinance` / `finnhub` 或直接请求上游站点 |
+| 库空补数 | `DataInterface.refresh(...)` 或 `read(..., auto_refresh=True)`（由数据层内部走多源回退/熔断/限流/写库） | 脚本自行 requests/httpx 拉数后写库或直接返回 |
+| 数值/金额计算 | 内置计算工具（`calc_expression`、`pct_change`、`position_size` 等） | 提示词里口算或自写不可审计的计算 |
+| 应用层数据（任务/配置/知识条目） | 对应 service 层公开接口或 API | 直接 import `app.data.storage` / `app.data.processor` / `app.data.core.reader` |
+
+约束执行：`tests/lint/test_skill_data_access_conventions.py` 用 AST 扫描 `config/skills/**/scripts/*.py` 与 `app/engine/tools/skill/builtin/**/*.py`，禁止 import 数据源 SDK、数据层内部模块与 HTTP 客户端（`requests`/`httpx`/`curl_cffi`/`aiohttp`）。违反即测试失败。
+
+允许的写法示例（`scripts/entry.py`）：
+
+```python
+from app.data.core.interface import DataInterface
+
+async def get_quotes(symbol: str, as_of: str | None = None) -> dict:
+    di = DataInterface.get_instance()
+    return await di.read("CN", "daily_quotes", symbol=symbol, as_of=as_of)
+```
