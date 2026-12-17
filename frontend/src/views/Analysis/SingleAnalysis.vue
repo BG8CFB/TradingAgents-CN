@@ -136,7 +136,7 @@
 
               <!-- 智能体选择（工作流感知的裁剪区） -->
               <div v-show="currentStep === 0" class="form-section">
-                <h4 class="section-title"><el-icon><User /></el-icon> 智能体选择 <span class="section-hint">点击卡片勾选参与本次分析的分析师</span></h4>
+                <h4 class="section-title"><el-icon><User /></el-icon> 智能体选择 <span class="section-hint">点击卡片勾选参与本次分析的分析师，至少保留 1 位</span></h4>
                 <el-alert
                   v-if="analystLoadError"
                   :title="analystLoadError"
@@ -166,7 +166,7 @@
               <!-- 后续阶段配置 -->
               <div v-show="currentStep === 0" class="form-section">
                 <div class="section-header">
-                  <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">所有阶段均可按需开启/关闭；分析师阶段由上方勾选决定，辩论阶段可调轮次</span></h4>
+                  <h4 class="section-title"><el-icon><DataAnalysis /></el-icon> 阶段开关与辩论轮次 <span class="section-hint">按需开启或关闭各阶段，辩论阶段可调轮次</span></h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
                     <el-icon><Timer /></el-icon>
                     <span>预计总耗时: <strong>{{ estimatedTotalTime }}</strong> 分钟</span>
@@ -212,16 +212,14 @@
                   <el-descriptions-item label="预计耗时" :span="2">{{ estimatedTotalTime }} 分钟</el-descriptions-item>
                 </el-descriptions>
                 <el-alert
-                  v-if="runWarnings.length"
+                  v-if="warningSummary"
                   type="warning"
                   show-icon
                   :closable="false"
                   style="margin: 12px 0;"
-                  title="输入契约提示（不影响提交，缺失报告将在下游按缺失占位降级）"
+                  title="提示：部分步骤所需的报告未覆盖（可继续提交，缺失部分按占位降级）"
                 >
-                  <ul style="margin: 4px 0 0 18px; padding: 0;">
-                    <li v-for="(warn, idx) in runWarnings" :key="idx">{{ warn }}</li>
-                  </ul>
+                  <div style="font-size: 12px; line-height: 1.8;">{{ warningSummary }}</div>
                 </el-alert>
                 <el-alert
                   v-if="runErrors.length"
@@ -418,6 +416,7 @@ import RunPlanPreview from '@/components/Workflow/RunPlanPreview.vue'
 import { workflowApi, type ValidateRunResult, type WorkflowSpecDto } from '@/api/workflows'
 import { loadStageToggles, saveStageToggles } from '@/utils/stageToggleMemory'
 import { stageDisplayLabelWithMode } from '@/utils/workflowStageLabels'
+import { summarizeWorkflowWarnings } from '@/utils/workflowWarnings'
 import { formatLocalDate } from '@/utils/datetime'
 import { normalizeAnalystIds } from '@/constants/analysts'
 import { validateStockCode, getStockCodeFormatHelp } from '@/utils/stockValidator'
@@ -612,6 +611,7 @@ const workflowSpec = ref<WorkflowSpecDto | null>(null)
 const stageStates = ref<Record<string, StageState>>({})
 const runErrors = ref<string[]>([])
 const runWarnings = ref<string[]>([])
+const warningSummary = computed(() => summarizeWorkflowWarnings(runWarnings.value, stageAgentNames.value))
 const runPlan = ref<ValidateRunResult['plan'] | undefined>(undefined)
 
 /** 被跳过的阶段（用户显式关闭）：NodeSelectGrid 灰显其成员选择 */

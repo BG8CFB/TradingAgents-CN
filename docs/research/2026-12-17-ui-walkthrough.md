@@ -144,3 +144,11 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
   - 截图：`docs/research/screenshots/35-single-free-selection-step1.png`（仅 2 位分析师 + 契约提示）、`36-single-free-selection-stages-off.png`（关闭 3 个阶段）、`37-single-free-selection-step2.png`（确认页与计划预览）。
 - 批量 `/analysis/batch`：默认 5 阶段全开；仅保留 2 位新闻/情绪分析师并关闭交易员、总结后，出现契约提示、已启用/已跳过摘要与计划预览「将执行 3 组 · 14 个执行单元」，控制台无错误；截图 `38-batch-free-selection.png`。
 - 后端对应验证：`tests/engine/workflow/test_stage_selection.py` 5 passed（104.95s）；`tests/routers/test_workflows_api.py` 41 passed；`tests/engine/workflow/test_compiler_plan.py + test_loader_validator.py` 60 passed；`tests/engine/workflow/test_inputs.py + test_spec_model.py + tests/core/test_horizons.py` 61 passed；`tests/engine/workflow/`（排除 golden 与新增 stage_selection）266 passed（300.72s）；`TestRequiredInputsGracefulDegradation` 2 passed（99.56s）；前端 `npm run type-check` / `eslint` / `npm run build` 通过（`✓ built in 17.65s`）。
+## 11. 单股分析配置区视觉与交互重构（2026-12-17 用户反馈「不好看、不好操作」后）
+
+- 问题复盘：分析师区只应展示可勾选分析师，却把辩论/单智能体阶段重复铺成不可点灰块；阶段卡片高矮不一、大段说明占空间；缺失输入警告逐节点重复铺满屏幕；分析师卡片 4 列导致名称截断。
+- 重构：
+  - `NodeSelectGrid.vue`：只渲染 `parallel_batch` 智能体网格，移除重复阶段块；头部显示「已选 N / M 位」并提供「全选 / 清空」；分析师卡片 3 列（名称完整换行、support 键盘 Enter/Space）；提示警告经 `workflowWarnings.ts` 聚合为一条可读摘要（按缺失报告归类受影响节点）。
+  - `StageSwitches.vue`：改为单列紧凑列表式编排，顶部「阶段编排 · 已启用 N / M · 全部启用」；每行左侧序号/名称/类型标签/一句描述，右侧「已启用/已跳过」+ 开关；分析师阶段显示「由上方勾选决定」不重复给开关；辩论轮次内联显示；跳过项虚线弱化；底部一行脚注替代大段说明。
+  - `SingleAnalysis.vue` / `BatchAnalysis.vue`：确认页警告同步紧凑摘要；批量页移除重复警告块；文案精简。
+- 验证（宿主 Chromium + playwright-core 真实浏览器）：首屏直接可见 6 张分析师卡片与 5 行阶段编排（4 个开关、2 个辩论轮次输入）；清空后只选 2 位新闻/情绪分析师→计数「已选 2 / 6 位」、警告压缩为 2 行（87px）；关闭交易员/风险辩论/总结后列表行高 75/109/104px、摘要与计划正确；浅色主题新元素对比度最低 4.78（警告标题）、5.2（选中卡片描述），深色主题视觉正常；无 pageerror / 控制台错误；截图 `docs/research/screenshots/39-single-redesign-dark-analysts.png`–`42-single-redesign-dark-step2.png`。

@@ -175,25 +175,13 @@
               <!-- 后续阶段配置 -->
               <div class="form-section">
                 <div class="section-header" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-                  <h4 class="section-title" style="margin: 0;">阶段开关与辩论轮次 <span class="section-hint">所有阶段均可按需开启/关闭；分析师阶段由上方勾选决定，辩论阶段可调轮次</span></h4>
+                  <h4 class="section-title" style="margin: 0;">阶段开关与辩论轮次 <span class="section-hint">按需开启或关闭各阶段，辩论阶段可调轮次</span></h4>
                   <div class="time-estimate" style="display: flex; align-items: center; gap: 6px; font-size: 14px; background: var(--el-color-success-light-9); padding: 4px 12px; border-radius: 12px; color: var(--el-color-success);">
                     <el-icon><Timer /></el-icon>
                     <span>预计总耗时: <strong>{{ estimatedTotalTime }}</strong> 分钟</span>
                   </div>
                 </div>
                 
-                <el-alert
-                  v-if="runWarnings.length"
-                  type="warning"
-                  show-icon
-                  :closable="false"
-                  style="margin-bottom: 12px;"
-                  title="输入契约提示（不影响提交，缺失报告将在下游按缺失占位降级）"
-                >
-                  <ul style="margin: 4px 0 0 18px; padding: 0;">
-                    <li v-for="(warn, idx) in runWarnings" :key="idx">{{ warn }}</li>
-                  </ul>
-                </el-alert>
                 <div v-if="workflowSpec" class="phases-grid">
                   <StageSwitches
                     :spec-stages="workflowSpec.stages"
@@ -1281,6 +1269,13 @@ const submitBatchAnalysis = async () => {
     }
   }
 }
+.stage-summary-hint {
+  margin: 10px 0 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+
 </style>
 
 <style>

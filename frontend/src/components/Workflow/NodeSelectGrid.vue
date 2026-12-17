@@ -1,6 +1,5 @@
 <template>
   <div class="node-select-grid">
-    <!-- 裁剪校验反馈（validate-run 拒绝时红色提示，提交按钮由父级禁用） -->
     <el-alert
       v-if="(validationErrors || []).length"
       type="error"
@@ -12,45 +11,59 @@
       <div v-for="err in validationErrors" :key="err" class="err-line">{{ err }}</div>
     </el-alert>
     <el-alert
-      v-if="(validationWarnings || []).length"
+      v-if="warningSummary"
       type="warning"
       :closable="false"
       show-icon
       class="grid-alert"
-      title="输入契约提示（可继续提交，缺失的报告将在下游按缺失占位降级）"
+      title="提示：部分步骤所需的报告未覆盖（可继续提交，缺失部分按占位降级）"
     >
-      <div v-for="warn in validationWarnings" :key="warn" class="err-line">{{ warn }}</div>
+      <div class="err-line">{{ warningSummary }}</div>
     </el-alert>
 
-    <!-- 按 spec 阶段顺序分段 -->
     <div
-      v-for="(stage, idx) in spec.stages"
+      v-for="stage in selectableStages"
       :key="stage.id"
       class="stage-section"
       :class="{ skipped: isStageSkipped(stage) }"
     >
       <div class="stage-bar">
-        <span class="stage-no">{{ idx + 1 }}</span>
-        <span class="stage-name">{{ stageDisplayLabel(stage) }}</span>
-        <el-tag size="small" effect="plain">{{ MODE_LABEL[stage.mode] || stage.mode }}</el-tag>
-        <el-tag v-if="isStageSkipped(stage)" size="small" type="info" effect="plain">已跳过</el-tag>
+        <div class="stage-heading">
+          <span class="stage-no">{{ stageNo(stage) }}</span>
+          <span class="stage-name">{{ stageDisplayLabel(stage) }}</span>
+          <el-tag size="small" effect="plain" class="stage-mode-tag">
+            {{ MODE_LABEL[stage.mode] || stage.mode }}
+          </el-tag>
+          <el-tag v-if="isStageSkipped(stage)" size="small" type="info" effect="plain">已跳过</el-tag>
+        </div>
+        <div class="stage-actions">
+          <span class="stage-count">已选 {{ selectedCountIn(stage) }} / {{ batchMembers(stage).length }} 位</span>
+          <el-button size="small" text type="primary" @click="selectAll(stage)">全选</el-button>
+          <el-button size="small" text :disabled="selectedCountIn(stage) === 0" @click="clearStage(stage)">
+            清空
+          </el-button>
+        </div>
       </div>
 
-      <!-- 并行批：可裁剪成员（勾选态） -->
-      <div v-if="stage.mode === 'parallel_batch'" class="node-grid">
+      <div class="node-grid">
         <div
           v-for="node in batchMembers(stage)"
           :key="node.slug"
           class="node-card"
           :class="{ active: selected.includes(node.slug) }"
+          role="button"
+          tabindex="0"
+          :aria-pressed="selected.includes(node.slug)"
           @click="toggleNode(node.slug, stage)"
+          @keydown.enter.prevent="toggleNode(node.slug, stage)"
+          @keydown.space.prevent="toggleNode(node.slug, stage)"
         >
           <div class="node-avatar">
             <el-icon><component :is="resolveIcon(node.icon)" /></el-icon>
           </div>
           <div class="node-content">
             <div class="node-name">{{ node.name }}</div>
-            <div class="node-desc">{{ node.description }}</div>
+            <div class="node-desc" :title="node.description">{{ node.description }}</div>
           </div>
           <div class="node-check" :class="{ checked: selected.includes(node.slug) }">
             <el-icon v-if="selected.includes(node.slug)" class="check-icon"><Check /></el-icon>
@@ -62,33 +75,12 @@
           :image-size="48"
         />
       </div>
-
-      <!-- 辩论：成员锁定态展示 -->
-      <div v-else-if="stage.mode === 'debate'" class="locked-row">
-        <el-tooltip
-          v-for="slug in [...(stage.sides || []), stage.judge].filter((s): s is string => Boolean(s))"
-          :key="slug"
-          content="该工作流必选，不可取消"
-          placement="top"
-        >
-          <div class="locked-chip">
-            <el-icon class="lock-icon"><Lock /></el-icon>
-            <span>{{ displayNames[slug] ?? slug }}</span>
-            <el-tag v-if="slug === stage.judge" size="small" type="warning" effect="plain">裁决</el-tag>
-          </div>
-        </el-tooltip>
-      </div>
-
-      <!-- 单智能体：锁定态展示 -->
-      <div v-else class="locked-row">
-        <el-tooltip v-if="stage.node" content="该工作流必选，不可取消" placement="top">
-          <div class="locked-chip">
-            <el-icon class="lock-icon"><Lock /></el-icon>
-            <span>{{ displayNames[stage.node] ?? spec.nodes.find((n) => n.slug === stage.node)?.node_name ?? stage.node }}</span>
-          </div>
-        </el-tooltip>
-      </div>
     </div>
+    <el-empty
+      v-if="!selectableStages.length"
+      description="当前工作流没有可勾选的并行智能体阶段"
+      :image-size="48"
+    />
   </div>
 </template>
 
@@ -96,7 +88,6 @@
 import { computed } from 'vue'
 import {
   Check,
-  Lock,
   Document,
   TrendCharts,
   Histogram,
@@ -107,12 +98,13 @@ import {
 } from '@element-plus/icons-vue'
 import type { StageSpecDto, WorkflowSpecDto } from '@/api/workflows'
 import { stageDisplayLabel } from '@/utils/workflowStageLabels'
+import { summarizeWorkflowWarnings } from '@/utils/workflowWarnings'
 
 /**
- * 阶段分组节点选择网格（§5.2③）：
- * - parallel_batch 成员 → 勾选可选（承接默认勾选机制，selected 由父级持有）
- * - 辩论 sides/judge、single 节点 → 锁定态（🔒 + tooltip）
- * - optional 阶段开关与轮数由 StageSwitches 承载（父级渲染），本组件只管节点选择
+ * 可勾选的并行智能体网格：
+ * - 只渲染 parallel_batch 阶段（其成员可逐个勾选，selected 由父级持有）；
+ * - 辩论/单智能体阶段不重复展示，统一由 StageSwitches 显示开关与轮次；
+ * - 缺失输入契约以合并后的单条警告提示，非阻断。
  */
 
 interface BatchNode {
@@ -127,7 +119,7 @@ const props = defineProps<{
   selected: string[]
   /** phase1 分析师元数据（pool 批阶段的成员来源），由父级从智能体库拉取 */
   agents: BatchNode[]
-  /** slug → 显示名（锁定节点展示；缺省回退 node_name/slug） */
+  /** slug → 显示名（警告摘要与节点展示用） */
   displayNames?: Record<string, string>
   validationErrors?: string[]
   /** 输入契约提示（非阻断）：缺少的报告键由下游 missing_policy/占位降级 */
@@ -146,12 +138,20 @@ const MODE_LABEL: Record<string, string> = {
   single: '单智能体',
 }
 
+const selectableStages = computed(() => props.spec.stages.filter((stage) => stage.mode === 'parallel_batch'))
+const displayNames = computed(() => props.displayNames || {})
+const warningSummary = computed(() =>
+  summarizeWorkflowWarnings(props.validationWarnings, displayNames.value),
+)
+
+const stageNo = (stage: StageSpecDto): number => props.spec.stages.findIndex((s) => s.id === stage.id) + 1
+
 /** 批阶段成员：pool 模式取智能体库 phase1 全集；显式枚举按 NodeRef 顺序取元数据 */
 const batchMembers = (stage: StageSpecDto): BatchNode[] => {
   if (stage.pool) return props.agents
   return (stage.nodes || []).map((ref) => {
     const meta = props.agents.find((a) => a.slug === ref.ref)
-    const nodeDef = props.spec.nodes.find((n) => n.slug === ref.ref)
+    const nodeDef = props.spec.nodes?.find((n) => n.slug === ref.ref)
     return (
       meta || {
         slug: ref.ref,
@@ -163,6 +163,9 @@ const batchMembers = (stage: StageSpecDto): BatchNode[] => {
   })
 }
 
+const selectedCountIn = (stage: StageSpecDto): number =>
+  batchMembers(stage).filter((node) => props.selected.includes(node.slug)).length
+
 const isStageSkipped = (stage: StageSpecDto): boolean => (props.disabledStageIds || []).includes(stage.id)
 
 const toggleNode = (slug: string, stage: StageSpecDto) => {
@@ -172,6 +175,19 @@ const toggleNode = (slug: string, stage: StageSpecDto) => {
     ? props.selected.filter((s) => s !== slug)
     : [...props.selected, slug]
   emit('update:selected', next)
+}
+
+const selectAll = (stage: StageSpecDto) => {
+  if (isStageSkipped(stage)) return
+  const current = new Set(props.selected)
+  for (const node of batchMembers(stage)) current.add(node.slug)
+  emit('update:selected', [...current])
+}
+
+const clearStage = (stage: StageSpecDto) => {
+  if (isStageSkipped(stage)) return
+  const memberSlugs = new Set(batchMembers(stage).map((node) => node.slug))
+  emit('update:selected', props.selected.filter((slug) => !memberSlugs.has(slug)))
 }
 
 const getAnalystIcon = (slug: string) => {
@@ -195,8 +211,6 @@ const resolveIcon = (name: string) => {
   }
   return icons[name] || icons[getAnalystIcon(name)] || InfoFilled
 }
-
-const displayNames = computed(() => props.displayNames || {})
 </script>
 
 <style lang="scss" scoped>
@@ -214,15 +228,11 @@ const displayNames = computed(() => props.displayNames || {})
 }
 
 .stage-section {
-  margin-bottom: 16px;
+  margin-bottom: 4px;
 
   &.skipped {
-    .node-card,
-    .locked-chip {
-      opacity: 0.65;
-    }
-
     .node-card {
+      opacity: 0.65;
       cursor: not-allowed;
     }
   }
@@ -231,8 +241,30 @@ const displayNames = computed(() => props.displayNames || {})
 .stage-bar {
   display: flex;
   align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   margin-bottom: 10px;
+}
+
+.stage-heading {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.stage-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.stage-count {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+  margin-right: 4px;
 }
 
 .stage-no {
@@ -250,19 +282,14 @@ const displayNames = computed(() => props.displayNames || {})
 }
 
 .stage-name {
-  font-size: 13px;
+  font-size: 14px;
   font-weight: 600;
   color: var(--el-text-color-primary);
 }
 
-.stage-optional-hint {
-  font-size: 12px;
-  color: var(--el-text-color-secondary);
-}
-
 .node-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
   gap: 10px;
 }
 
@@ -270,7 +297,7 @@ const displayNames = computed(() => props.displayNames || {})
   display: flex;
   align-items: center;
   gap: 10px;
-  padding: 10px 12px;
+  padding: 11px 12px;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 10px;
   background-color: var(--el-bg-color);
@@ -280,6 +307,11 @@ const displayNames = computed(() => props.displayNames || {})
 
   &:hover {
     border-color: var(--el-color-primary-light-5);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--el-color-primary);
+    outline-offset: 1px;
   }
 
   &.active {
@@ -309,12 +341,13 @@ const displayNames = computed(() => props.displayNames || {})
 .node-name {
   font-size: 13px;
   font-weight: 600;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  line-height: 1.4;
+  color: var(--el-text-color-primary);
+  overflow-wrap: anywhere;
 }
 
 .node-desc {
+  margin-top: 2px;
   color: var(--el-text-color-secondary);
   font-size: 12px;
   overflow: hidden;
@@ -345,32 +378,13 @@ const displayNames = computed(() => props.displayNames || {})
   }
 }
 
-.locked-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-}
-
-.locked-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 12px;
-  border-radius: 8px;
-  border: 1px dashed var(--el-border-color);
-  background-color: var(--el-fill-color-light);
-  font-size: 13px;
-  color: var(--el-text-color-regular);
-
-  .lock-icon {
-    color: var(--el-text-color-secondary);
-    font-size: 12px;
-  }
-}
-
 @media (max-width: 768px) {
   .node-grid {
     grid-template-columns: 1fr;
+  }
+
+  .stage-bar {
+    align-items: flex-start;
   }
 }
 </style>
