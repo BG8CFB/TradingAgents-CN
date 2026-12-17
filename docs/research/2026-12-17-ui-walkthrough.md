@@ -132,4 +132,5 @@ docker exec tradingagents-dev-frontend sh -c 'cd /app/frontend && npm run build'
   - 单股分析交互（浅/深各跑一遍）：填 000001 → 第二步显示 6 个分析师卡片（默认 5 选中）与 5 个阶段卡片；点击未选中的「短线资金分析师」后 active 6；开启「研究辩论」开关后辩论轮次输入出现并可改为 2；下一步摘要显示「分析师数量 6 个」「预计耗时 16 分钟」，运行计划显示「将执行 4 组 · 15 个执行单元」且跳过风险管理辩论；阶段标题中文可读，无 pageerror/console error。浅色实测对比度：选中卡片名称 15.69、描述 5.2，阶段描述 5.45，提示 Alert 6.14，模型标签 9.38，主色选中单选 5.4；深色实测（独立脚本）：卡片名称 13.69、描述 7.68，阶段标题 14.89，Alert 6.75，单选 9.83。
   - 数据页 `/data`：23 张域卡片全部显示中文名称与业务描述（`missingDesc=0`，无英文键原始标签）；截图 `screenshots/27..34-*.png`（单股浅/深、批量浅/深、数据域浅/深、工作台浅/深）。
   - 静态：前端容器 `npm run type-check`、`npm run lint`、`npm run build` 均 exit 0（`✓ built in 17.36s`）。
-- 仍知晓的限制：概念题材（concepts）真实数据拉取受东方财富 push2 临时限流影响，修复验证期间该域仍为 `no_data`（详见 `docs/ai-progress.md` §9 最新状态）；火狐/Safari 未实测；ECharts 图表系列色未纳入文本扫描。
+- 最终数据状态：`get_domain_health("CN")` 与 `/data` 页面横幅均为 `all_healthy`（健康 23 · 降级 0 · 异常 0 · 未知 0，共 23 域），23 张卡片中文名与业务描述齐全（`missingDesc=0`）；concepts 经同花顺概念成分页真实抓取入库 10669 条（244/375 概念，其余 145 个遇同花顺 HTTP 403 未完成，详见 `docs/ai-progress.md` §9.3）。
+- 仍知晓的限制：东财 push2 在容器 IPv4 出口不可达、同花顺高频抓取后短暂反爬；HK/US 开发库数据稀疏（4/11、4/10 健康）属既有状态；火狐/Safari 未实测；ECharts 图表系列色未纳入文本扫描。
