@@ -38,7 +38,7 @@
 
 ## 4. 多因子打分
 
-- 复用 `app/data/factors/scoring.py`（行业内百分位 + 三风格权重，配置 `config/screening/strategies.yaml`）；自定义筛选可选 `score_style`（short_term/balanced/value）返回综合得分与分组分。
+- 复用 `app/data/factors/scoring.py`（行业内百分位 + 三风格权重，配置 `config/screening/strategies.yaml`）；自定义条件筛选传 `score_style`（short_term/balanced/value）时，`StrategyService.enrich_items_with_factor_scores` 从 `factor_scores` 读取同源预计算分并补齐 `score`/三风格分组分/`factors`（缺失因子行 `score=None` 且在 `missing_fields` 标注 `score_<style>`，不伪造），未显式排序时按分数降序全局分页，响应与 `screening_runs` 保留 `score_style`。前端仅在策略页提供风格选择，自定义条件页为 API-only（默认排序仍为 `total_mv`，避免误导）。
 - 自定义策略模板：`screening_strategy_templates` 集合（或 `strategies.yaml` 用户扩展），支持保存/克隆/编辑/删除自定义策略（字段：id,name,style,description,risks,applicable_scene,conditions,filters,score_style,top_n）；预设策略保持 YAML 内置只读。
 - 策略文档：`docs/design/07-screening-strategies.md` 写每个预设策略的含义、适用场景、风险提示、依赖数据域与更新时效，前端页面展示。
 
@@ -87,5 +87,6 @@
 | 自定义策略模板 | `app/services/screening/strategy_service.py`、`app/data/storage/mongo/repositories/screening_strategy_templates_repo.py`、`config/screening/strategies.yaml` | 已落地（DSL 后端提交） |
 | 前端条件构造器/排序/导出 | `frontend/src/components/Screening/*`（ConditionBuilder/ConditionLeafRow/ScreeningResultMeta/RunHistory）、`frontend/src/constants/screening.ts`、`frontend/src/api/screening.ts`、`views/Screening/{index,StrategyTab,DailyTab}.vue` | 已落地（type-check/lint/build 通过；浏览器走查 0 控制台错误） |
 | 策略说明文档 | `docs/design/07-screening-strategies.md`（6 策略含义/适用场景/风险/依赖 + 权重 + 自定义策略说明） | 已落地 |
+| 自定义条件多因子打分 | `app/services/screening/strategy_service.py::{validate_score_style,enrich_items_with_factor_scores,_attach_factor_scores}`、`app/routers/screening.py::run_screening`、`tests/routers/test_screening_api.py` | 已落地（API 支持；自定义条件前端风格选择未加） |
 | 筛选→预测验证入口 | `frontend/src/views/Screening/index.vue:goVerify`、`views/Verification/index.vue`（读取 route.query 预填）、`docs/design/07-screening.md` §6 | 已落地（abfd5874，浏览器实测预填 600519 控制台 0 错误） |
 | 筛选→知识库打通 | `app/routers/screening.py::get_screening_knowledge`（`GET /api/screening/knowledge`）、`frontend/src/views/Screening/StrategyTab.vue`（相关复盘经验与规则面板）、`frontend/src/api/screening.ts:getKnowledge`、`tests/routers/test_screening_knowledge_api.py` | 已落地（1 passed；前端 type-check/lint/build 通过） |

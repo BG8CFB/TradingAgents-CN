@@ -459,11 +459,13 @@ def validate_analyst_prompt(agent_spec: Dict[str, Any]) -> List[str]:
     return errors
 
 
-def validate_registry_anchor(spec: WorkflowSpec) -> List[str]:
+def validate_registry_anchor(spec: WorkflowSpec, *, require_complete: bool = True) -> List[str]:
     """锚点校验：内置非分析师节点标识 ↔ registry 静态段逐项一致。
 
     P2 防两处漂移的运行时防线（种子誊抄错误在启动/编译时暴露而非 golden 对比时）。
-    返回错误列表，空 = 通过。
+    require_complete=True（默认）要求种子覆盖 registry 全部静态节点（默认四阶段
+    工作流的库定义）；False 只校验种子自身声明的节点，用于仅选取部分内置节点的
+    内置分析工作流（如 quick-2stage）。返回错误列表，空 = 通过。
     """
     from app.engine.orchestrator import registry
 
@@ -475,7 +477,7 @@ def validate_registry_anchor(spec: WorkflowSpec) -> List[str]:
     seed_slugs = {n.slug for n in seed_builtins}
     reg_slugs = set(by_slug)
     only_seed = sorted(seed_slugs - reg_slugs)
-    only_reg = sorted(reg_slugs - seed_slugs)
+    only_reg = sorted(reg_slugs - seed_slugs) if require_complete else []
     if only_seed:
         errors.append(f"nodes: 种子节点 {only_seed} 不存在于 registry 静态段")
     if only_reg:
@@ -507,7 +509,14 @@ def validate_or_raise(spec: WorkflowSpec, *, check_anchor: bool = True) -> None:
     校验保证。
     """
     errors = validate(spec)
-    if check_anchor and spec.builtin:
-        errors.extend(validate_registry_anchor(spec))
+    # 锚点校验只针对含分析节点的内置工作流种子（与 registry 静态 9 节点对照）；
+    # 纯 service 内置流程不使用 registry 静态节点，跳过锚点但仍保持 builtin 只读语义。
+    service_only = bool(spec.nodes) and all(
+        node.type.value == "service" for node in spec.nodes
+    )
+    if check_anchor and spec.builtin and not service_only:
+        errors.extend(validate_registry_anchor(
+            spec, require_complete=(spec.slug == "default-4stage")
+        ))
     if errors:
         raise WorkflowValidationError(errors)

@@ -805,3 +805,39 @@ async def test_run_service_workflow_endpoint(workflow_env, authed_client):
 async def test_run_service_workflow_rejects_llm_flow(workflow_env, authed_client):
     resp = await authed_client.post("/api/workflows/default-4stage/run", json={"service_params": {}})
     assert resp.status_code == 422
+
+
+# ── 新增内置分析工作流种子 / service 内置只读一致性 ────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_quick_2stage_seed_dry_run_plan(authed_client, workflow_env):
+    """quick-2stage 种子经 seeder 入库后可加载/校验/编译，计划含固定分析师与 trader/summary。"""
+    resp = await authed_client.post(
+        "/api/workflows/quick-2stage/dry-run", json={}
+    )
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["valid"] is True, data["errors"]
+    stages = {s["stage_id"]: s for s in data["plan"]["stages"]}
+    assert list(stages) == ["analysts", "trader", "summary"]
+    assert stages["analysts"]["nodes"] == ["market-analyst", "short-term-capital-analyst"]
+    assert stages["analysts"]["concurrency"] == 2
+    assert stages["trader"]["nodes"] == ["trader"]
+    assert stages["summary"]["nodes"] == ["summary"]
+    assert data["plan"]["total_units"] == 4
+
+
+@pytest.mark.asyncio
+async def test_service_flows_builtin_readonly_after_unification(authed_client, workflow_env):
+    """flow-* 顶层 builtin=true 与 doc.builtin 一致，PUT/DELETE 仍 403。"""
+    for slug in ("flow-screening", "flow-verification", "flow-review-learning"):
+        spec = workflow_env.get_workflow_spec(slug)
+        assert spec["builtin"] is True
+        assert all(n["builtin"] is True for n in spec["nodes"])
+        doc = workflow_env.get_workflow_doc(slug)
+        assert doc is not None and doc["builtin"] is True
+        resp = await authed_client.put(f"/api/workflows/{slug}", json=spec)
+        assert resp.status_code == 403, slug
+        resp = await authed_client.delete(f"/api/workflows/{slug}")
+        assert resp.status_code == 403, slug

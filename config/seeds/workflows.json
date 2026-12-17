@@ -243,11 +243,93 @@
     },
     {
       "version": 1,
+      "slug": "quick-2stage",
+      "name": "快速两分析师分析",
+      "description": "市场技术 + 短线资金两名分析师并行 → 交易员计划 → 总结；跳过多空与风险辩论，适合快速研判",
+      "enabled": true,
+      "builtin": true,
+      "nodes": [
+        {
+          "slug": "trader",
+          "type": "trader",
+          "execution": "single_turn",
+          "memory": "trader",
+          "node_name": "Trader",
+          "event_key": "trader",
+          "report_keys": [
+            "trader_investment_plan",
+            "investment_plan",
+            "final_trade_decision"
+          ],
+          "terminal": false,
+          "builtin": true
+        },
+        {
+          "slug": "summary",
+          "type": "summarizer",
+          "execution": "single_turn",
+          "memory": null,
+          "node_name": "Summary Agent",
+          "event_key": "summary",
+          "report_keys": [],
+          "terminal": false,
+          "builtin": true
+        }
+      ],
+      "stages": [
+        {
+          "id": "analysts",
+          "optional": false,
+          "event_phase": "analysts",
+          "mode": "parallel_batch",
+          "nodes": [
+            {
+              "ref": "market-analyst"
+            },
+            {
+              "ref": "short-term-capital-analyst"
+            }
+          ],
+          "pool": null,
+          "concurrency": 2
+        },
+        {
+          "id": "trader",
+          "optional": false,
+          "event_phase": "trader",
+          "mode": "single",
+          "node": "trader",
+          "inputs": {
+            "analyst_reports": [
+              "market_report",
+              "short_term_capital_report"
+            ]
+          }
+        },
+        {
+          "id": "summary",
+          "optional": false,
+          "event_phase": "summary",
+          "mode": "single",
+          "node": "summary",
+          "inputs": {
+            "analyst_reports": [
+              "market_report",
+              "short_term_capital_report"
+            ],
+            "trader_plan": "trader_investment_plan",
+            "final_decision": "trader_investment_plan"
+          }
+        }
+      ]
+    },
+    {
+      "version": 1,
       "slug": "flow-screening",
       "name": "筛选策略执行",
       "description": "服务节点工作流：策略模板/条件 DSL 筛选并持久化运行记录",
       "enabled": true,
-      "builtin": false,
+      "builtin": true,
       "nodes": [
         {
           "slug": "screening-run",
@@ -260,7 +342,7 @@
             "screening_result"
           ],
           "terminal": false,
-          "builtin": false
+          "builtin": true
         }
       ],
       "stages": [
@@ -280,7 +362,7 @@
       "name": "预测验证评分与审核",
       "description": "服务节点工作流：验证任务结果对照评分 → 人工审核（分析阶段使用工作流 as_of 任务）",
       "enabled": true,
-      "builtin": false,
+      "builtin": true,
       "nodes": [
         {
           "slug": "verification-score",
@@ -293,7 +375,7 @@
             "verification_score_result"
           ],
           "terminal": false,
-          "builtin": false
+          "builtin": true
         },
         {
           "slug": "verification-review",
@@ -306,7 +388,7 @@
             "verification_review_result"
           ],
           "terminal": false,
-          "builtin": false
+          "builtin": true
         }
       ],
       "stages": [
@@ -334,7 +416,7 @@
       "name": "复盘与知识沉淀",
       "description": "服务节点工作流：从验证生成复盘记录 → 晋升为待审核知识条目",
       "enabled": true,
-      "builtin": false,
+      "builtin": true,
       "nodes": [
         {
           "slug": "review-create",
@@ -347,7 +429,7 @@
             "review_create_result"
           ],
           "terminal": false,
-          "builtin": false
+          "builtin": true
         },
         {
           "slug": "review-promote",
@@ -360,7 +442,7 @@
             "review_promote_result"
           ],
           "terminal": false,
-          "builtin": false
+          "builtin": true
         }
       ],
       "stages": [

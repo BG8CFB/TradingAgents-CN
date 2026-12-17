@@ -437,3 +437,136 @@ async def test_runs_list_detail_export_csv_json(api_env):
     assert daily_json.json()["data"]["trade_date"] == "2026-12-17"
     bad_daily_fmt = await client.get("/api/screening/daily/export?format=xml")
     assert bad_daily_fmt.status_code == 422
+
+
+# ── 自定义条件 + 多因子打分（score_style）─────────────────────────────────
+
+
+async def test_custom_conditions_score_style_matches_strategy_path(api_env):
+    client, db = api_env
+    slug = f"{_SLUG_PREFIX}score"
+    created = await client.post("/api/screening/strategies/custom", json={
+        "slug": slug,
+        "name": "打分对拍策略",
+        "style": "short_term",
+        "conditions": {"logic": "AND", "children": [
+            {"field": "ret_5d", "operator": ">=", "value": -5},
+        ]},
+        "top_n": 10,
+    })
+    assert created.status_code == 200, created.text
+
+    universe = {"symbols": ["TESTAPI01", "TESTAPI02", "TESTAPI03"]}
+    strategy_run = await client.post("/api/screening/run", json={
+        "strategy_id": slug, "score_style": "short_term", "universe": universe,
+    })
+    assert strategy_run.status_code == 200, strategy_run.text
+    strategy_items = strategy_run.json()["data"]["items"]
+
+    cond = {"logic": "AND", "children": [
+        {"field": "ret_5d", "operator": ">=", "value": -5},
+    ]}
+    resp = await client.post("/api/screening/run", json={
+        "conditions": cond, "score_style": "short_term", "universe": universe,
+    })
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["score_style"] == "short_term"
+    assert data["total"] == 3
+    assert [it["symbol"] for it in data["items"]] == ["TESTAPI01", "TESTAPI02", "TESTAPI03"]
+    by_sym = {it["symbol"]: it for it in data["items"]}
+    for s in strategy_items:
+        item = by_sym[s["symbol"]]
+        assert item["score"] == s["score"]
+        assert item["score_short_term"] == s["score_short_term"]
+        assert item["score_balanced"] == s["score_balanced"]
+        assert item["score_value"] == s["score_value"]
+        assert item["factors"] == s["factors"]
+    assert by_sym["TESTAPI01"]["score"] == 95.0
+    assert by_sym["TESTAPI02"]["score"] == 88.0
+    assert by_sym["TESTAPI03"]["score"] == 80.0
+    # 不同风格取对应分组分并按其排序
+    value_run = await client.post("/api/screening/run", json={
+        "conditions": cond, "score_style": "value", "universe": universe,
+    })
+    assert value_run.status_code == 200, value_run.text
+    value_items = value_run.json()["data"]["items"]
+    assert [it["symbol"] for it in value_items] == ["TESTAPI03", "TESTAPI01", "TESTAPI02"]
+    assert value_items[0]["score"] == 70.0
+    # 落库运行记录保留 score_style
+    run_doc = await db["screening_runs"].find_one({"run_id": data["run_id"]})
+    assert run_doc and run_doc["score_style"] == "short_term"
+
+    await client.delete(f"/api/screening/strategies/custom/{created.json()['data']['id']}")
+
+
+async def test_custom_conditions_score_style_sorts_globally_before_paging(api_env):
+    client, _ = api_env
+    body = {
+        "conditions": {"logic": "AND", "children": [
+            {"field": "pe_ttm", "operator": ">", "value": 0},
+        ]},
+        "score_style": "short_term",
+        "universe": {"symbols": ["TESTAPI01", "TESTAPI02", "TESTAPI03"]},
+        "limit": 1,
+    }
+    first = await client.post("/api/screening/run", json={**body, "offset": 0})
+    assert first.status_code == 200, first.text
+    assert first.json()["data"]["total"] == 3
+    assert [it["symbol"] for it in first.json()["data"]["items"]] == ["TESTAPI01"]
+    second = await client.post("/api/screening/run", json={**body, "offset": 1})
+    assert second.status_code == 200, second.text
+    assert [it["symbol"] for it in second.json()["data"]["items"]] == ["TESTAPI02"]
+    third = await client.post("/api/screening/run", json={**body, "offset": 2})
+    assert [it["symbol"] for it in third.json()["data"]["items"]] == ["TESTAPI03"]
+
+
+async def test_custom_conditions_score_style_missing_factor_row(api_env):
+    client, db = api_env
+    # 删除 TESTAPI03 的因子行：不得伪造得分，按缺失标注并排在末尾
+    await db["stock_factor_scores"].delete_many({"symbol": "TESTAPI03"})
+    resp = await client.post("/api/screening/run", json={
+        "conditions": {"logic": "AND", "children": [
+            {"field": "pe_ttm", "operator": ">", "value": 0},
+        ]},
+        "score_style": "short_term",
+        "universe": {"symbols": ["TESTAPI01", "TESTAPI02", "TESTAPI03"]},
+        "limit": 10,
+    })
+    assert resp.status_code == 200, resp.text
+    items = resp.json()["data"]["items"]
+    assert [it["symbol"] for it in items] == ["TESTAPI01", "TESTAPI02", "TESTAPI03"]
+    missing = items[-1]
+    assert missing["score"] is None
+    assert missing["score_short_term"] is None
+    assert "score_short_term" in missing["missing_fields"]
+    assert missing["factors"] == {}
+
+
+async def test_custom_conditions_without_score_style_unchanged(api_env):
+    client, db = api_env
+    resp = await client.post("/api/screening/run", json={
+        "conditions": {"logic": "AND", "children": [
+            {"field": "pe_ttm", "operator": ">", "value": 0},
+        ]},
+        "universe": {"symbols": ["TESTAPI01", "TESTAPI02", "TESTAPI03"]},
+    })
+    assert resp.status_code == 200, resp.text
+    data = resp.json()["data"]
+    assert data["total"] == 3
+    assert "score_style" not in data
+    assert all("score" not in it for it in data["items"])
+    run_doc = await db["screening_runs"].find_one({"run_id": data["run_id"]})
+    assert run_doc and run_doc["score_style"] is None
+
+
+async def test_custom_conditions_invalid_score_style_422(api_env):
+    client, _ = api_env
+    resp = await client.post("/api/screening/run", json={
+        "conditions": {"logic": "AND", "children": [
+            {"field": "pe_ttm", "operator": ">", "value": 0},
+        ]},
+        "score_style": "unknown",
+        "universe": {"symbols": ["TESTAPI01"]},
+    })
+    assert resp.status_code == 422, resp.text

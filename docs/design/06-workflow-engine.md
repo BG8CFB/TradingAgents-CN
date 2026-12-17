@@ -67,6 +67,7 @@
   - 种子工作流：`flow-screening`（相关规格：`screening-run`；服务节点执行策略模板/条件 DSL 筛选）、`flow-verification`（`verification-score` → `verification-review`；分析阶段本身已由任务 `workflow_slug` + as_of 走 `default-4stage`）、`flow-review-learning`（`review-create` → `review-promote`）。规格位于 `config/seeds/workflows.json`（`spec.builtin=false`，DB 中作为预置只读种子管理）。
   - 执行入口：`POST /api/workflows/{slug}/run`（`app/routers/workflows.py::run_service_workflow_endpoint` → `app/services/workflow_runner_service.py::run_service_workflow`），只允许纯 service 流程；分析类工作流仍走分析任务入口。既有筛选/验证/复盘业务 API 保留表单化 UX，底层共用同一服务层方法。
 - 扩展性验收测试：`tests/engine/workflow/test_new_workflow_by_spec_only.py` —— 仅以 JSON 规格 + 已注册节点类型（不改核心代码）创建一个新工作流并完整执行，断言事件/输出；`tests/engine/workflow/test_service_workflow_nodes.py` —— service 节点注册表、三个种子流程校验/编译、筛选流程实跑、复盘双节点串联实跑、runner 从 DB 加载执行。
+- 内置不同深度分析流：种子 `quick-2stage`（市场技术 + 短线资金双分析师 → trader → summary，无辩论；`tests/engine/workflow/test_quick_workflow_seed.py` 校验/锚点/编译/dry-run）。内置种子 `builtin=true`；锚点校验 `validate_registry_anchor(require_complete=...)` 对 `default-4stage` 严格要求 9 节点全集、其他内置分析流只校验自身声明节点子集、纯 service 内置流跳过锚点（`validator.py::validate_or_raise`）。
 
 ## 5. 兼容与红线
 
@@ -96,4 +97,5 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 版本历史 / 回滚 / 克隆 / 启停 | `workflow/spec.py:275`（revision 字段）、`store.py::create_revision/list_revisions/rollback_revision/clone_workflow/set_enabled`、`routers/workflows.py` 对应路由处理函数、`frontend/src/api/workflows.ts:215-236`、测试 `tests/routers/test_workflows_api.py`、`tests/engine/workflow/test_store.py` | 已落地（70e4847c + 前端界面提交） |
 | 试运行 / 运行记录 | `routers/workflows.py::dry_run_endpoint/list_runs_endpoint`、`app/services/workflow_run_service.py:102`、`frontend/src/api/workflows.ts` | 已落地（70e4847c + 前端界面提交） |
 | 新增工作流文档与示例测试 | `docs/how-to-add-workflow.md`、`tests/engine/workflow/test_new_workflow_by_spec_only.py`（16 用例） | 已落地（cae2f8d5） |
+| 内置快速分析流与 builtin 锚点一致性 | `config/seeds/workflows.json::quick-2stage`、`app/engine/orchestrator/workflow/validator.py::{validate_registry_anchor,validate_or_raise}`、`tests/engine/workflow/test_quick_workflow_seed.py`、`docs/how-to-add-workflow.md` 示例四 | 已落地 |
 | 服务节点类型与流程迁移 | `workflow/service_nodes.py`（`register_node_type("service")`、`_materialize_service`）、`services/workflow_service_nodes.py`（5 个内置 handler）、`services/workflow_runner_service.py::run_service_workflow`、`routers/workflows.py::run_service_workflow_endpoint`、`config/seeds/workflows.json`（`flow-screening`/`flow-verification`/`flow-review-learning`）、`tests/engine/workflow/test_service_workflow_nodes.py`（6 用例） | 已落地 |

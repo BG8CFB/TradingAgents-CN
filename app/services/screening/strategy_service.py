@@ -234,6 +234,67 @@ class StrategyService:
             out.setdefault("score_style", None)
         return out
 
+    # ── 自定义条件结果的多因子打分补齐 ──────────────────────
+
+    @staticmethod
+    def validate_score_style(score_style: str) -> str:
+        """校验评分风格覆盖值（与策略路径同口径；非法值抛 ValueError）。"""
+        if score_style not in _VALID_STYLES:
+            raise ValueError(f"score_style 必须为 {sorted(_VALID_STYLES)} 之一")
+        return score_style
+
+    async def enrich_items_with_factor_scores(
+        self, items: List[Dict[str, Any]], score_style: str
+    ) -> List[Dict[str, Any]]:
+        """为自定义条件筛选结果补齐因子得分（读最新 factor_scores，与策略路径同源）。
+
+        字段口径对齐策略结果项：score 取 ``score_<score_style>``，同时带三风格
+        分组分与关键因子子集。无因子行或该风格覆盖不足时 score 置 None 并在
+        missing_fields 标注 ``score_<style>``，不伪造得分；排序由调用方按
+        dsl.sort_records 处理（None 排最后）。
+        """
+        self.validate_score_style(score_style)
+        symbols = sorted({str(it.get("symbol")) for it in items if it.get("symbol")})
+        score_map: Dict[str, Dict[str, Any]] = {}
+        if symbols:
+            trade_date = await FactorScoresRepo().get_latest_trade_date("CN")
+            if trade_date:
+                res = await DataInterface.get_instance().screen(
+                    "CN", "factor_scores",
+                    filters={"trade_date": trade_date,
+                             "symbol": {"$in": symbols}},
+                    limit=0,
+                )
+                for row in res.get("items", []):
+                    sym = row.get("symbol")
+                    if sym:
+                        score_map[str(sym)] = row
+        return [
+            self._attach_factor_scores(item, score_map.get(str(item.get("symbol"))),
+                                       score_style)
+            for item in items
+        ]
+
+    @staticmethod
+    def _attach_factor_scores(
+        item: Dict[str, Any], factor_row: Optional[Dict[str, Any]], score_style: str
+    ) -> Dict[str, Any]:
+        out = dict(item)
+        out.setdefault("code", out.get("symbol"))
+        row = factor_row or {}
+        out["score"] = row.get(f"score_{score_style}")
+        out["score_short_term"] = row.get("score_short_term")
+        out["score_balanced"] = row.get("score_balanced")
+        out["score_value"] = row.get("score_value")
+        out["factors"] = {k: row.get(k) for k in _KEY_FACTORS if row.get(k) is not None}
+        if out["score"] is None:
+            missing = list(out.get("missing_fields") or [])
+            tag = f"score_{score_style}"
+            if tag not in missing:
+                missing.append(tag)
+            out["missing_fields"] = missing
+        return out
+
     # ── 策略解析与运行 ──────────────────────────────────────
 
     async def _resolve_strategy(self, strategy_id: str) -> Dict[str, Any]:

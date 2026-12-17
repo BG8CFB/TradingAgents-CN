@@ -268,7 +268,7 @@ handler 接收 `{params, ticker, trade_date, state, service_results}`，返回
 `service_results[slug]`（可供下游节点经 `payload["service_results"]` 读取）。
 `service_params` 从执行参数 `PipelineDeps.config["service_params"]` 传入。
 
-内置种子（`config/seeds/workflows.json`，`spec.builtin=false`，DB 由 seeder 作为预置管理）：
+内置种子（`config/seeds/workflows.json`，`builtin=true`，DB 由 seeder 作为预置只读管理；校验时纯 service 流程跳过 9 节点锚点，内置分析流仅对自身声明的节点做子集锚点）：
 
 | slug | 节点序列 | 处理函数 | 用途 |
 |---|---|---|---|
@@ -288,6 +288,10 @@ curl -X POST http://localhost:8000/api/workflows/flow-screening/run \
 自定义处理函数只需 `register_service_handler("my-node", handler)` 并在规格中写
 `"type": "service", "slug": "my-node"`，无需改核心编排代码；无法解析的 handler 名会在
 执行时抛 `RuntimeError`。验收见 `tests/engine/workflow/test_service_workflow_nodes.py`。
+
+### 示例四：内置快速分析流 `quick-2stage`
+
+`config/seeds/workflows.json` 的 `quick-2stage` 声明「市场技术 + 短线资金」双分析师并行 → `trader` → `summary`（无多空/风险辩论），展示同一套节点类型/阶段 DSL 可组合出不同深度的工作流。种子校验、锚点、编译计划与 dry-run 见 `tests/engine/workflow/test_quick_workflow_seed.py`；`default-4stage` 保持完整 9 节点锚点不变。
 
 ## 6. 测试与验证命令
 

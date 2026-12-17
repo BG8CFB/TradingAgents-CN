@@ -66,7 +66,11 @@ async def _run_flow(slug: str, params: dict) -> dict:
 def test_service_flow_seeds_validate_and_compile():
     seeds = {w["slug"]: w for w in load_workflow_seeds()}
     for slug in SERVICE_FLOWS:
-        spec = WorkflowSpec.model_validate(seeds[slug])
+        seed = seeds[slug]
+        assert seed["builtin"] is True
+        assert all(node["builtin"] is True for node in seed["nodes"])
+        spec = WorkflowSpec.model_validate(seed)
+        assert spec.builtin is True
         assert validate(spec) == []
         plan = compile_workflow(spec, CompileParams())
         assert plan.stages, slug

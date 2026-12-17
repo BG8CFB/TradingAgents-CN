@@ -325,15 +325,16 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
         node = _normalize_conditions(req.conditions)
         order = _normalize_order_by(order_items, ALL_DSL_FIELDS)
         limit = req.limit or 50
+        score_style = req.score_style or None
+        if score_style is not None:
+            StrategyService.validate_score_style(score_style)
 
         enhanced_svc = get_enhanced_service()
-        result = await enhanced_svc.screen_stocks(
+        query_kwargs = dict(
             conditions=node,
             market=req.market,
             date=req.date,
             adj=req.adj,
-            limit=limit,
-            offset=req.offset,
             order_by=order,
             use_database_optimization=True,
             exclude_st=req.exclude_st,
@@ -341,6 +342,33 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
             exclude_new_days=req.exclude_new_days,
             universe=universe,
         )
+        result = await enhanced_svc.screen_stocks(
+            limit=limit, offset=req.offset, **query_kwargs
+        )
+        if score_style is not None:
+            # 多因子打分：与策略路径同源读取 factor_scores 的预计算分；
+            # 未指定排序时按 score 降序分页，需先取全量命中再排序切片。
+            svc = StrategyService()
+            if order is None and (req.offset > 0 or result["total"] > len(result["items"])):
+                full = await enhanced_svc.screen_stocks(
+                    limit=result["total"], offset=0, **query_kwargs
+                )
+                scored = await svc.enrich_items_with_factor_scores(
+                    full["items"], score_style
+                )
+                scored = dsl.sort_records(
+                    scored, [{"field": "score", "direction": "desc"}]
+                )
+                result["items"] = scored[req.offset: req.offset + limit]
+            else:
+                scored = await svc.enrich_items_with_factor_scores(
+                    result["items"], score_style
+                )
+                if order is None:
+                    scored = dsl.sort_records(
+                        scored, [{"field": "score", "direction": "desc"}]
+                    )
+                result["items"] = scored
 
         logger.info(f"[screening] 筛选完成: total={result.get('total')}, "
                    f"took={result.get('took_ms')}ms, optimization={result.get('optimization_used')}")
@@ -356,9 +384,10 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
             took_ms=result.get("took_ms"),
             optimization_used=result.get("optimization_used"),
             source=result.get("source"),
+            score_style=score_style,
         )
 
-        return ok({
+        payload = {
             "total": result["total"],
             "items": result["items"],
             "took_ms": result.get("took_ms"),
@@ -369,7 +398,10 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
             "run_id": run_id,
             "limit": limit,
             "offset": req.offset,
-        })
+        }
+        if score_style is not None:
+            payload["score_style"] = score_style
+        return ok(payload)
 
     except HTTPException:
         raise
