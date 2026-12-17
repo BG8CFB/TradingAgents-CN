@@ -33,8 +33,11 @@ CN:
     rule_type: time_window
     threshold_minutes: 30
   intraday_quotes:
-    rule_type: time_window
+    # 分时行情为按需刷新域（不排定时），健康预算与交易日收盘域一致（72h 自然日预算），
+    # 避免仅在盘中按需使用过的数据在 30 分钟后长期被判 stale
+    rule_type: trading_day_after_close
     threshold_minutes: 30
+    reference_time: "15:00"
   money_flow:
     rule_type: trading_day_after_close
     threshold_minutes: 30

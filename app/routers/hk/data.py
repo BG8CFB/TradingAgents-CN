@@ -137,12 +137,14 @@ async def get_source_config(user: dict = Depends(get_current_user)):
     for d in matrix:
         priorities[d] = db_priorities.get(d) or default_priority.get(d, [])
 
+    from app.data.core.domain_meta import get_domain_meta_map
     from app.data.scheduler.jobs import registered_domains
 
     return ok(data={
         "capability_matrix": matrix,
         "priorities": priorities,
         "syncable_domains": registered_domains(_MARKET),
+        "domain_meta": get_domain_meta_map(matrix.keys()),
     })
 
 

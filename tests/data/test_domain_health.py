@@ -153,3 +153,10 @@ def test_summarize_market_levels(calc):
 
     s3 = calc.summarize([{"status": "unknown"}])
     assert s3["overall"] == "unknown"
+
+
+def test_intraday_quotes_on_demand_uses_trading_day_budget(calc):
+    """分时行情按需刷新：1 小时前更新不应被判 stale（预算 72h，与交易日域一致）。"""
+    r = calc.evaluate("CN", "intraday_quotes", 176, RECENT, True, sources=[], now=NOW)
+    assert r["status"] == "healthy"
+    assert r["freshness"]["budget_hours"] == 72.0

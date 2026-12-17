@@ -49,6 +49,9 @@ async def get_dashboard_payload(market: str) -> Dict:
         logger.warning(f"获取 {market} 源健康失败: {e}")
     source_health = [DomainHealthCalculator._serialize_source(h) for h in raw_health]
 
+    from app.data.core.domain_meta import attach_domain_meta
+
+    health_domains = attach_domain_meta(domain_health.get("domains", []))
     summary = domain_health.get("summary", {})
     return {
         "domain_stats": {
@@ -56,9 +59,9 @@ async def get_dashboard_payload(market: str) -> Dict:
                 "records": d.get("record_count", 0),
                 "last_updated": d.get("last_sync_time"),
             }
-            for d in domain_health.get("domains", [])
+            for d in health_domains
         },
-        "domain_health": domain_health.get("domains", []),
+        "domain_health": health_domains,
         "source_health": source_health,
         "summary": {
             "overall": summary.get("overall", "unknown"),

@@ -22,8 +22,11 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-# 健康快照超过该小时数且内存无热数据 → 视为无信号（修"stale Mongo 快照永远优先"）
-HEALTH_SNAPSHOT_MAX_AGE_HOURS = 2.0
+# 健康快照超过该小时数 → 视为无信号（修"stale Mongo 快照永远优先"）。
+# 与源健康 1 小时滑动窗口（source_health._WINDOW_SECONDS）对齐：超过 1 小时
+# 没有刷新的 Mongo 快照里的 success_rate_1h / avg_latency_1h 已过期，不能
+# 再用来判定当前域健康。
+HEALTH_SNAPSHOT_MAX_AGE_HOURS = 1.0
 
 
 def trading_day_budget_hours(health_cfg: Dict, market: str) -> float:
