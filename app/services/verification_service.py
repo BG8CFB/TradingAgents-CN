@@ -342,6 +342,32 @@ class VerificationService:
         params["prefetch_data"] = False
         return params
 
+    @staticmethod
+    async def _resolve_default_models() -> tuple[str, str]:
+        """解析验证分析使用的默认模型（与引擎同一套配置解析，避免落到未配置的默认模型）。
+
+        优先取分析引擎客户端实际解析出的 analyst/debate 模型；引擎解析失败或无配置时
+        回退 ModelCapabilityService 的启用模型推荐；都没有返回空串。
+        """
+        try:
+            from app.llm.providers import get_engine_clients
+
+            clients = await get_engine_clients()
+            analyst_model = getattr(getattr(clients.get("analyst"), "primary", None), "model", "") or ""
+            debate_model = getattr(getattr(clients.get("debate"), "primary", None), "model", "") or ""
+            if analyst_model and debate_model:
+                return analyst_model, debate_model
+        except Exception as e:  # noqa: BLE001 - 解析失败走推荐模型兜底
+            logger.warning(f"验证任务引擎默认模型解析失败: {e}")
+        try:
+            from app.services.model_capability_service import get_model_capability_service
+
+            rec_analyst, rec_debate = get_model_capability_service().recommend_models()
+            return rec_analyst or "", rec_debate or ""
+        except Exception as e:  # noqa: BLE001
+            logger.warning(f"验证任务默认模型推荐失败: {e}")
+            return "", ""
+
     def _build_analysis_request(self, doc: Dict[str, Any]) -> SingleAnalysisRequest:
         params = doc.get("parameters") or {}
         horizon = doc.get("horizon")
@@ -394,6 +420,12 @@ class VerificationService:
         as_of_date = parse_as_of_date(req.as_of_date)
         horizon_days = horizon_days_of(req.horizon) or DEFAULT_HORIZON_DAYS
         params_snapshot = self._build_parameters_snapshot(req)
+        if not params_snapshot.get("analyst_model") or not params_snapshot.get("debate_model"):
+            rec_analyst, rec_debate = await self._resolve_default_models()
+            if rec_analyst and not params_snapshot.get("analyst_model"):
+                params_snapshot["analyst_model"] = rec_analyst
+            if rec_debate and not params_snapshot.get("debate_model"):
+                params_snapshot["debate_model"] = rec_debate
         task_id = str(uuid.uuid4())
         now = now_tz()
         doc: Dict[str, Any] = {
