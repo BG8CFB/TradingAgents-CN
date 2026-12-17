@@ -16,12 +16,6 @@ router = APIRouter(prefix="/api/hk/data", tags=["HK Data Sync"])
 
 _MARKET = "HK"
 
-_VALID_SYNC_DOMAINS = [
-    "trade_calendar", "basic_info", "daily_quotes",
-    "daily_indicators", "adj_factors", "financial_data",
-    "corporate_actions", "connect_status", "southbound_holding",
-    "market_quotes", "news",
-]
 
 
 class RefreshRequest(BaseModel):
@@ -105,8 +99,10 @@ async def trigger_sync_by_domain(
     user: dict = Depends(require_admin),
 ):
     """手动触发指定域的同步（需管理员权限，后台执行立即返回）"""
-    if domain not in _VALID_SYNC_DOMAINS:
-        return fail(message=f"不支持的域: {domain}", code=400)
+    from app.data.scheduler.jobs import registered_domains
+
+    if domain not in registered_domains(_MARKET):
+        return fail(message=f"不支持同步的域: {domain}（该域未注册调度任务，仅支持按股按需刷新）", code=400)
     if request.mode not in ("incremental", "full"):
         return fail(message=f"不支持的同步模式: {request.mode}", code=400)
 

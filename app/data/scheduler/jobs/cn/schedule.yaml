@@ -1,16 +1,23 @@
 # A 股调度时间表 (CST = Asia/Shanghai)
 # cron 格式: "分 时 日 月 周"
+# phase: pre_market（盘前）| intraday（盘中）| post_market（盘后）| maintenance（维护/非交易日）
+# trading_day_only: 仅交易日执行的元数据标记（与 update_strategy.yaml 对齐；
+#   实际跳过逻辑由 Job 读取 update_strategy.yaml 的 trading_day_only 决定，本字段不改 cron 注册）
 
 trade_calendar:
   cron: "0 0 * * *"
   timezone: "Asia/Shanghai"
   mode: full
+  phase: maintenance
+  trading_day_only: false
   description: "每日 00:00 全量同步交易日历"
 
 basic_info:
   cron: "0 9 * * *"
   timezone: "Asia/Shanghai"
   mode: full
+  phase: maintenance
+  trading_day_only: false
   description: "每日 09:00 全量同步股票列表"
   depends_on:
     - trade_calendar
@@ -19,6 +26,8 @@ daily_quotes:
   cron: "15 16 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 16:15 增量同步日线行情"
   depends_on:
     - basic_info
@@ -27,6 +36,8 @@ index_quotes:
   cron: "25 16 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 16:25 增量同步指数日线（基准宇宙，4 只）"
   depends_on:
     - daily_quotes
@@ -35,6 +46,8 @@ daily_indicators:
   cron: "45 16 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 16:45 增量同步每日指标"
   depends_on:
     - daily_quotes
@@ -43,6 +56,8 @@ adj_factors:
   cron: "0 17 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 17:00 增量同步复权因子"
   depends_on:
     - daily_quotes
@@ -51,12 +66,16 @@ financial_data:
   cron: "0 20 * * *"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: false
   description: "每日 20:00 按报告期批量同步财务数据（最近 5 期全市场，重拉覆盖迟披露）"
 
 money_flow:
   cron: "30 16 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 16:30 按日批量同步资金流向（拉最近 6 个交易日，窗口自愈）"
   depends_on:
     - daily_quotes
@@ -66,6 +85,8 @@ money_flow:
 factor_scores:
   cron: "15 20 * * 1-5"
   timezone: "Asia/Shanghai"
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 20:15 全市场 L0 因子批算（读库计算；执行前按依赖补跑日线 / 每日指标 / 资金流 / 财务 / 复权因子的增量同步）"
   depends_on:
     - financial_data
@@ -78,12 +99,16 @@ market_quotes:
   cron: "5 15 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: full
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 15:05 全量市场快照"
 
 news:
   cron: "0 */2 * * *"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: intraday
+  trading_day_only: false
   description: "每 2 小时增量同步新闻"
 
 # ── 盘后事件类数据（按交易日全市场拉取，晚于收盘行情发布，不消费股票列表）──
@@ -91,18 +116,24 @@ dragon_tiger:
   cron: "50 20 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 20:50 按日全市场同步龙虎榜"
 
 block_trade:
   cron: "10 21 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 21:10 按日全市场同步大宗交易"
 
 margin_trading:
   cron: "10 9 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: incremental
+  phase: pre_market
+  trading_day_only: true
   description: "每交易日 09:10 按日全市场同步上一交易日融资融券明细（交易所约 8:30 更新上一日数据，深交所/北交所周五数据下周一上午更新；来源 Tushare 融资融券交易明细文档 doc_id=59）"
 
 # 板块行情为当日快照：盘后 16:35 全量同步（晚于收盘日线 16:15 与板块数据发布）
@@ -110,6 +141,8 @@ sector_quotes:
   cron: "35 16 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: full
+  phase: post_market
+  trading_day_only: true
   description: "每交易日 16:35 全量同步行业/概念板块行情快照"
   depends_on:
     - daily_quotes

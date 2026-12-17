@@ -37,6 +37,21 @@ logger = logging.getLogger(__name__)
 _RISK_LEVEL_LABELS = {"low": "低", "medium": "中等", "high": "高"}
 
 
+def _resolve_prefetch_as_of(request: Any) -> Optional[str]:
+    """本次分析的历史基准日（YYYY-MM-DD）；未指定 analysis_date 时返回 None。
+
+    analysis_date 为 None（按今天分析）时保持原预拉取行为；给定历史日期时作为
+    as_of 传给预拉取，避免首次预取向标准库写入晚于基准日的数据。
+    """
+    params = getattr(request, "parameters", None)
+    ad = getattr(params, "analysis_date", None) if params is not None else None
+    if isinstance(ad, datetime):
+        return ad.strftime("%Y-%m-%d")
+    if isinstance(ad, str) and ad.strip():
+        return ad.strip()[:10]
+    return None
+
+
 def _derive_confidence_and_risk(decision: Any, structured_summary: Any) -> tuple:
     """顶层 confidence_score / risk_level：优先旧决策字段，缺失时从结构化总结派生。
 
@@ -566,7 +581,10 @@ class ExecutorMixin:
                 try:
                     _prefetch_symbol = self._normalize_symbol_for_data(request.get_symbol(), _market)
                     prefetch_result, _refresh_result = self._prefetch_stock_data(
-                        _market, _prefetch_symbol, include_details=True
+                        _market,
+                        _prefetch_symbol,
+                        include_details=True,
+                        as_of=_resolve_prefetch_as_of(request),
                     )
                     logger.info(f"📊 [数据预拉取] 结果: {prefetch_result}")
                     from app.services.analysis.prefetch import summarize_prefetch_result

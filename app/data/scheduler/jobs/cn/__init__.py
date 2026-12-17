@@ -184,6 +184,52 @@ class CNSectorQuotesJob(BaseSyncJob):
         return _tz_from_schedule("sector_quotes")
 
 
+class _CNManualDomainJob(BaseSyncJob):
+    """投研扩展域的手动/按需同步任务：不排定时，仅经管理 API/界面手动触发。
+
+    这些域在 update_strategy.yaml 中标记为 manual / on_demand_before_analysis；
+    全市场拉取口径（symbol="__all__"）支持一次性拉取，逐股场景走
+    DataInterface.refresh(symbol=...) 按需刷新路径。
+    """
+    def get_cron(self) -> str:
+        # 不登记 schedule.yaml（登记即会被引擎排定时）
+        raise NotImplementedError(f"{self.domain} 不排定时，仅手动/按需触发")
+    def get_timezone(self) -> str:
+        return "Asia/Shanghai"
+    def _needs_symbol_list(self) -> bool:
+        return False
+
+
+class CNDividendJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "dividend")
+
+
+class CNAnnouncementsJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "announcements")
+
+
+class CNMacroJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "macro")
+
+
+class CNConceptsJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "concepts")
+
+
+class CNTradingSuspensionsJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "trading_suspensions")
+
+
+class CNEarningsForecastJob(_CNManualDomainJob):
+    def __init__(self):
+        super().__init__("CN", "earnings_forecast")
+
+
 def _backfill_alert(backfill) -> Optional[dict]:
     """因子补算结果 → 告警明细；无需告警返回 None。
 
@@ -253,6 +299,12 @@ _CN_JOBS = [
     CNDragonTigerJob,
     CNBlockTradeJob,
     CNSectorQuotesJob,
+    CNDividendJob,
+    CNAnnouncementsJob,
+    CNMacroJob,
+    CNConceptsJob,
+    CNTradingSuspensionsJob,
+    CNEarningsForecastJob,
     CNFactorScoreJob,
 ]
 

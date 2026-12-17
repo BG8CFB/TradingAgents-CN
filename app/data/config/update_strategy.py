@@ -79,3 +79,12 @@ def is_revision_audit_enabled(market: str, domain: str) -> bool:
     """该域是否开启字段级更正审计（data_revisions）。"""
     strategy = get_update_strategy(market, domain)
     return bool(strategy.get("revision_audit"))
+
+
+def is_trading_day_only(market: str, domain: str, default: bool = False) -> bool:
+    """该域是否只在交易日执行；配置缺失或非布尔时回退到 default。"""
+    strategy = get_update_strategy(market, domain)
+    value = strategy.get("trading_day_only") if isinstance(strategy, dict) else None
+    if isinstance(value, bool):
+        return value
+    return bool(default)

@@ -36,7 +36,7 @@ class SyncEventSchema:
     保留原名不改（改一半反而破坏成对语义）。
     """
     market: str
-    event_type: str          # SYNC_START / SYNC_SUCCESS / SYNC_FAILED / SOURCE_FALLBACK / CIRCUIT_OPEN / CIRCUIT_CLOSE
+    event_type: str          # SYNC_START / SYNC_SUCCESS / SYNC_FAILED / SYNC_SKIPPED / SYNC_PARTIAL / SYNC_RETRY / SOURCE_FALLBACK / CIRCUIT_OPEN / CIRCUIT_CLOSE
     domain: str
     data_source: Optional[str] = None
     source_from: Optional[str] = None   # 回退事件: 源（语义对，保留原名）

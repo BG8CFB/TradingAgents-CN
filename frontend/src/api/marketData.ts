@@ -209,7 +209,7 @@ export function resetCircuitBreaker(market: MarketCode, source: string, domain: 
 // ── Source Config ──
 
 export function getSourceConfig(market: MarketCode) {
-  return ApiClient.get<{ capability_matrix: CapabilityMatrix; priorities: Record<string, string[]> }>(`${base(market)}/source-config`)
+  return ApiClient.get<{ capability_matrix: CapabilityMatrix; priorities: Record<string, string[]>; syncable_domains?: string[] }>(`${base(market)}/source-config`)
 }
 
 export function updateSourcePriority(market: MarketCode, domain: string, priority: string[]) {

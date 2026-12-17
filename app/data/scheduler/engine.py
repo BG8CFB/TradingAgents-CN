@@ -199,6 +199,15 @@ class SchedulerEngine:
             job_instance.force_sync = force
             result = await job_instance.execute()
             logger.debug("调度完成 %s/%s: %s", market, domain, result)
+            job_failed = isinstance(result, dict) and result.get("status") == "failed"
+            if job_failed:
+                logger.error(
+                    "调度任务返回失败 %s/%s: %s",
+                    market,
+                    domain,
+                    result.get("error"),
+                    exc_info=True,
+                )
         except Exception as e:
             logger.error("调度执行失败 %s/%s: %s", market, domain, e, exc_info=True)
             # M14 修复：监控回调用独立 try-except 包裹，避免回调异常
@@ -215,7 +224,8 @@ class SchedulerEngine:
                     logger.warning("监控回调 on_task_complete(False) 异常: %s", monitor_err)
             return
 
-        # 任务成功：在 try/except 外部调用监控回调
+        # 任务结束：按任务返回值判定成败（status=failed 记失败；skipped 视为非失败），
+        # 在 try/except 外部调用监控回调。
         # M14 修复：此前回调在 try 块内调用，回调异常会跳到 except 块再次
         # 以 success=False 调用，导致成功任务被误标为失败。
         if monitor:
@@ -223,11 +233,11 @@ class SchedulerEngine:
                 monitor.on_task_complete(
                     market,
                     domain,
-                    success=True,
+                    success=not job_failed,
                     latency_ms=int((time.time() - start_ts) * 1000),
                 )
             except Exception as monitor_err:
-                logger.warning("监控回调 on_task_complete(True) 异常: %s", monitor_err)
+                logger.warning("监控回调 on_task_complete(%s) 异常: %s", not job_failed, monitor_err)
 
     @staticmethod
     def _get_monitor():

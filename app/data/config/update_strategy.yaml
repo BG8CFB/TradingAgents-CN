@@ -15,6 +15,7 @@ markets:
   CN:
     domains:
       trade_calendar:
+        revision_audit: true
         trading_day_only: false
         modes: [scheduled, manual]
         retry: {max_attempts: 3, backoff_seconds: [30, 120]}
@@ -28,6 +29,8 @@ markets:
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
         retry: {max_attempts: 3, backoff_seconds: [60, 300]}
+      # 审计范围：历史/基本面/事件域更正留痕（data_revisions）；实时快照、流式新闻与可重算派生分
+      # （market_quotes/news/factor_scores）不启用，避免高频观测更新淹没更正审计。
       news:
         trading_day_only: false
         modes: [scheduled, manual, on_demand_before_analysis]
@@ -39,29 +42,44 @@ markets:
         timeout_seconds: 300
         retry: {max_attempts: 2, backoff_seconds: [10]}
       daily_quotes:
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
       daily_indicators:
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
       adj_factors:
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
       index_quotes:
+        revision_audit: true
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
       money_flow:
+        revision_audit: true
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
       margin_trading:
+        revision_audit: true
+        trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
       factor_scores:
+        trading_day_only: true
         modes: [scheduled, manual]
         timeout_seconds: 3600
         retry: {max_attempts: 2, backoff_seconds: [120]}
       dragon_tiger:
+        revision_audit: true
+        trading_day_only: true
         modes: [scheduled, manual]
       block_trade:
+        revision_audit: true
+        trading_day_only: true
         modes: [scheduled, manual]
       sector_quotes:
+        revision_audit: true
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         timeout_seconds: 120
@@ -79,38 +97,80 @@ markets:
         timeout_seconds: 600
         retry: {max_attempts: 2, backoff_seconds: [30]}
       research_reports:
+        revision_audit: true
         trading_day_only: false
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 180
         retry: {max_attempts: 2, backoff_seconds: [15]}
       announcements:
+        revision_audit: true
         trading_day_only: false
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 300
         retry: {max_attempts: 2, backoff_seconds: [15]}
       macro:
+        revision_audit: true
         trading_day_only: false
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 300
         retry: {max_attempts: 2, backoff_seconds: [30]}
       concepts:
+        revision_audit: true
         trading_day_only: true
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 600
         retry: {max_attempts: 2, backoff_seconds: [30]}
       trading_suspensions:
+        revision_audit: true
         trading_day_only: false
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 180
         retry: {max_attempts: 2, backoff_seconds: [15]}
       earnings_forecast:
+        revision_audit: true
         trading_day_only: false
         modes: [manual, on_demand_before_analysis]
         timeout_seconds: 300
         retry: {max_attempts: 2, backoff_seconds: [30]}
+      # 以下非行情域在接入调度前保持与 MARKET_DATA_DOMAINS 一致的自然日语义
+      connect_status:
+        trading_day_only: false
+      tushare_universe:
+        trading_day_only: false
+      corporate_actions:
+        trading_day_only: false
+        revision_audit: true
   HK:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}
+    domains:
+      # 自然日域（与 MARKET_DATA_DOMAINS 口径对齐）
+      trade_calendar: {trading_day_only: false, revision_audit: true}
+      basic_info: {trading_day_only: false, revision_audit: true}
+      connect_status: {trading_day_only: false}
+      corporate_actions: {trading_day_only: false, revision_audit: true}
+      financial_data: {trading_day_only: false, revision_audit: true}
+      news: {trading_day_only: false}
+      # 行情类域：非交易日跳过
+      daily_quotes: {trading_day_only: true, revision_audit: true}
+      daily_indicators: {trading_day_only: true, revision_audit: true}
+      southbound_holding: {trading_day_only: true, revision_audit: true}
+      adj_factors: {trading_day_only: true, revision_audit: true}
+      market_quotes: {trading_day_only: true}
   US:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}
+    domains:
+      # 自然日域（与 MARKET_DATA_DOMAINS 口径对齐）
+      trade_calendar: {trading_day_only: false, revision_audit: true}
+      basic_info: {trading_day_only: false, revision_audit: true}
+      tushare_universe: {trading_day_only: false}
+      corporate_actions: {trading_day_only: false, revision_audit: true}
+      financial_data: {trading_day_only: false, revision_audit: true}
+      news: {trading_day_only: false}
+      # 行情类域：非交易日跳过
+      daily_quotes: {trading_day_only: true, revision_audit: true}
+      daily_indicators: {trading_day_only: true, revision_audit: true}
+      adj_factors: {trading_day_only: true, revision_audit: true}
+      market_quotes: {trading_day_only: true}
+      pre_post_market: {trading_day_only: true}

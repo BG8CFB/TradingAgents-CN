@@ -70,6 +70,7 @@ class PrefetchMixin:
         symbol: str,
         *,
         include_details: bool = False,
+        as_of: str | None = None,
     ):
         """预拉取该股票在该市场的所有支持数据域到 MongoDB。
 
@@ -79,6 +80,9 @@ class PrefetchMixin:
         Args:
             market: 市场标识 (CN/HK/US)
             symbol: 股票代码
+            include_details: 为 True 时返回 (domain_statuses, RefreshResult)
+            as_of: 历史基准日（YYYY-MM-DD）。给定时预拉取区间与写入均截断到该时点，
+                避免历史日期分析首次预取写入晚于基准日的数据；None 按当前行为拉取。
 
         Returns:
             各域的刷新状态 {domain: status}
@@ -94,6 +98,7 @@ class PrefetchMixin:
                 domains=None,  # None = 全部支持的域
                 force=False,  # 有缓存就跳过
                 timeout=60,
+                as_of=as_of,
             )
         )
         # 记录结果摘要

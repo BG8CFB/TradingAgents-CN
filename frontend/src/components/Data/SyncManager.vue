@@ -176,8 +176,13 @@ const availableDomains = ref<string[]>([])
 async function loadDomains() {
   try {
     const res = await getSourceConfig(props.market)
-    if (res.success && res.data?.capability_matrix) {
-      availableDomains.value = Object.keys(res.data.capability_matrix)
+    if (res.success && res.data) {
+      // 只展示已注册调度任务、可经 /sync/{domain} 触发的域；
+      // shareholder / research_reports 等逐股域只在个股页按需刷新，避免触发 400
+      const syncable = res.data.syncable_domains
+      availableDomains.value = Array.isArray(syncable) && syncable.length > 0
+        ? syncable
+        : Object.keys(res.data.capability_matrix || {})
     }
   } catch { /* 静默 */ }
 }
