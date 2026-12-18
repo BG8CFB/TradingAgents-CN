@@ -2,7 +2,11 @@
 
 from typing import Dict, List, Optional
 
+from pymongo import UpdateOne
+
+from app.data.storage.mongo.bulk_utils import batched_bulk_write
 from app.data.storage.mongo.repositories.base import MongoBaseRepo
+from app.data.storage.mongo.repositories.key_spec import build_filter
 
 
 class DailyQuotesRepo(MongoBaseRepo):
@@ -12,6 +16,28 @@ class DailyQuotesRepo(MongoBaseRepo):
     # 升序（时间自然序）：K线取尾部最新、周期聚合等消费方依赖此序，
     # 展示层的"最新优先"由查看器路由统一处理。
     range_sort_direction = 1
+
+    async def insert_missing(self, records: List[Dict], market: str) -> int:
+        """仅插入库中不存在的日线，返回批量写入影响的记录数。
+
+        按域唯一键经 ``build_filter`` 构造条件，使用 ``$setOnInsert`` 与
+        upsert，已有记录保持不变；缺少唯一键字段的记录跳过。
+        """
+        if not records:
+            return 0
+        coll = self._coll(market)
+        ops = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            try:
+                filter_doc = build_filter(self.domain, rec)
+            except KeyError:
+                continue
+            ops.append(UpdateOne(filter_doc, {"$setOnInsert": rec}, upsert=True))
+        if not ops:
+            return 0
+        return await batched_bulk_write(coll, ops)
 
     async def get_by_symbol_and_range(
         self, symbol: str, market: str, start_date: str, end_date: str,

@@ -3,7 +3,7 @@
 import logging
 from typing import Optional, List
 
-from fastapi import APIRouter, Query, Depends
+from fastapi import APIRouter, Query, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.response import ok, fail
@@ -31,6 +31,14 @@ class RefreshRequest(BaseModel):
     )
 
 
+class DailyGapsRequest(BaseModel):
+    """检查指定历史区间，只有显式请求补采时才允许调用上游。"""
+
+    start_date: str
+    end_date: str
+    repair: bool = Field(default=False, strict=True)
+
+
 class SyncTriggerRequest(BaseModel):
     domain: str
     mode: str = "incremental"
@@ -40,6 +48,18 @@ class SyncTriggerRequest(BaseModel):
 # ---------------------------------------------------------------------------
 # 按需刷新
 # ---------------------------------------------------------------------------
+
+
+@router.post("/daily-gaps/{symbol}")
+async def daily_gaps(symbol: str, req: DailyGapsRequest, user: dict = Depends(require_admin)):
+    """管理员检查 A 股日线缺失候选，补采后返回数据库内仍缺失的日期。"""
+    try:
+        result = await DataInterface.get_instance().daily_gaps(
+            symbol, req.start_date, req.end_date, repair=req.repair
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return ok(data=result)
 
 
 @router.post("/refresh/{symbol}")

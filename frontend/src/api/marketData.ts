@@ -259,3 +259,42 @@ export function getStockData(market: MarketCode, symbol: string, params?: { doma
 export function getQualityOverview(market: MarketCode) {
   return ApiClient.get(`${base(market)}/quality/overview`)
 }
+
+// ── 日线区间缺口 ──
+
+export type DailyGapsStatus =
+  | 'complete'
+  | 'gaps'
+  | 'calendar_incomplete'
+  | 'partial'
+  | 'no_data'
+  | 'failed'
+  | 'timeout'
+  | 'busy'
+
+export interface DailyGapsPayload {
+  start_date: string
+  end_date: string
+  repair: boolean
+}
+
+export interface DailyGapsResult {
+  symbol: string
+  start_date: string
+  end_date: string
+  status: DailyGapsStatus
+  open_days: number
+  missing_dates: string[]
+  unknown_dates: string[]
+  inserted: number
+  data_source: string | null
+}
+
+/** 检查或补采 A 股单股日线区间缺口（管理员） */
+export function checkDailyGaps(symbol: string, payload: DailyGapsPayload) {
+  return ApiClient.post<DailyGapsResult>(
+    `${base('cn')}/daily-gaps/${encodeURIComponent(symbol)}`,
+    payload,
+    { skipErrorHandler: true },
+  )
+}

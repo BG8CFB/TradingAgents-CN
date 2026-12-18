@@ -93,7 +93,10 @@
     <div class="tab-content">
       <transition name="fade-slide" mode="out-in">
         <DataOverview v-if="activeTab === 'overview'" :market="activeMarket" @stats-loaded="onStatsLoaded" />
-        <SyncManager v-else-if="activeTab === 'sync'" :market="activeMarket" />
+        <div v-else-if="activeTab === 'sync'" class="sync-tab-content">
+          <DailyGaps v-if="activeMarket === 'cn' && authStore.isAdmin" />
+          <SyncManager :market="activeMarket" />
+        </div>
         <SourceConfig v-else-if="activeTab === 'source'" :market="activeMarket" />
       </transition>
     </div>
@@ -104,9 +107,11 @@
 import { ref, markRaw } from 'vue'
 import { Coin, Monitor, Refresh, Connection, CircleCheck, Grid, DocumentCopy } from '@element-plus/icons-vue'
 import DataOverview from '@/components/Data/DataOverview.vue'
+import DailyGaps from '@/components/Data/DailyGaps.vue'
 import SyncManager from '@/components/Data/SyncManager.vue'
 import SourceConfig from '@/components/Data/SourceConfig.vue'
 import type { MarketCode } from '@/api/marketData'
+import { useAuthStore } from '@/stores/auth'
 
 interface SummaryStats {
   overall: 'all_healthy' | 'degraded' | 'partial_outage' | 'unknown'
@@ -130,6 +135,7 @@ const funcTabs = [
   { key: 'source', label: '路由与优先级', icon: markRaw(Connection) },
 ]
 
+const authStore = useAuthStore()
 const activeMarket = ref<MarketCode>('cn')
 const activeTab = ref('overview')
 const summaryStats = ref<SummaryStats | null>(null)
@@ -370,6 +376,12 @@ function formatNumber(n: number): string {
 .fade-slide-leave-to {
   opacity: 0;
   transform: translateY(-8px);
+}
+
+.sync-tab-content {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
 }
 
 /* ── 响应式 ── */

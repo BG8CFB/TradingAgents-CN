@@ -198,6 +198,109 @@ class DataRefreshService:
         result.compute_status()
         return result
 
+    async def fill_daily_gaps(
+        self, symbol: str, missing_dates: list[str]
+    ) -> DomainRefreshResult:
+        """补采 CN 日线缺口，返回单域刷新结果。
+
+        缺口日期由上层确认并排序；按缺口首尾跨度复用路由拉取一次（30 秒超时），
+        仅保留同 symbol、period=daily 且落在候选日期内的记录，经
+        ``DailyQuotesRepo.insert_missing`` 幂等插入，不覆盖已有数据、不写冷却与
+        checkpoint。状态为 refreshed / no_data / timeout / failed / busy。
+        """
+        start = time.time()
+        result = DomainRefreshResult(domain="daily_quotes", status="no_data")
+        if not missing_dates:
+            result.latency_ms = int((time.time() - start) * 1000)
+            return result
+
+        start_date, end_date = min(missing_dates), max(missing_dates)
+        # 除 30 秒的拉取预算外，为筛选和数据库写入留出时间。
+        lock = DistributedLock(f"lock:CN:daily_quotes:{symbol}", ttl=45)
+        try:
+            acquired = await lock.acquire_with_wait(max_wait=5)
+        except Exception as e:
+            result.status = "failed"
+            result.error = "获取补采锁失败"
+            result.latency_ms = int((time.time() - start) * 1000)
+            logger.warning(
+                "日线缺口补采获取锁失败 symbol=%s error_type=%s",
+                symbol, type(e).__name__,
+            )
+            return result
+
+        if not acquired:
+            result.status = "busy"
+            result.error = "另一刷新正在进行"
+            result.latency_ms = int((time.time() - start) * 1000)
+            return result
+
+        try:
+            router = self._get_router()
+            fetch_result = await asyncio.wait_for(
+                router.fetch(
+                    "CN",
+                    "daily_quotes",
+                    symbol,
+                    start_date=start_date,
+                    end_date=end_date,
+                ),
+                timeout=30,
+            )
+            result.source = fetch_result.source
+            if not fetch_result.success:
+                if fetch_result.no_data:
+                    result.status = "no_data"
+                else:
+                    result.status = "failed"
+                    result.error = "所有数据源失败"
+                result.latency_ms = int((time.time() - start) * 1000)
+                return result
+
+            candidates = set(missing_dates)
+            records = [
+                rec
+                for rec in (fetch_result.records or [])
+                if isinstance(rec, dict)
+                and rec.get("symbol") == symbol
+                and rec.get("period") == "daily"
+                and rec.get("trade_date") in candidates
+            ]
+            if not records:
+                result.status = "no_data"
+                result.latency_ms = int((time.time() - start) * 1000)
+                return result
+
+            from app.data.storage.mongo.repositories.daily_quotes_repo import (
+                DailyQuotesRepo,
+            )
+
+            count = await DailyQuotesRepo().insert_missing(records, "CN")
+            result.status = "refreshed"
+            result.record_count = count
+            result.latency_ms = int((time.time() - start) * 1000)
+            logger.info(
+                "日线缺口补采完成 symbol=%s start=%s end=%s inserted=%d source=%s",
+                symbol, start_date, end_date, count, result.source or "",
+            )
+            return result
+        except asyncio.TimeoutError:
+            result.status = "timeout"
+            result.error = "补采超时 (30s)"
+            result.latency_ms = int((time.time() - start) * 1000)
+            return result
+        except Exception as e:
+            result.status = "failed"
+            result.error = "补采失败"
+            result.latency_ms = int((time.time() - start) * 1000)
+            logger.warning(
+                "日线缺口补采失败 symbol=%s start=%s end=%s error_type=%s",
+                symbol, start_date, end_date, type(e).__name__,
+            )
+            return result
+        finally:
+            await lock.release()
+
     async def _get_incremental_date_range(
         self, market: str, symbol: str, domain: str,
         history_days: Optional[int] = None,

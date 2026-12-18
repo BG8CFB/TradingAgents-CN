@@ -3,7 +3,9 @@
 import asyncio
 import logging
 import threading
+from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from app.data.core.as_of import compute_data_cutoff, normalize_as_of
 from app.data.core.errors import DataUnavailableError
@@ -421,6 +423,67 @@ class DataInterface:
             market, symbol, domains, force, timeout, history_days,
             as_of=normalize_as_of(as_of),
         )
+
+    async def daily_gaps(
+        self, symbol: str, start_date: str, end_date: str, *, repair: bool = False
+    ) -> Dict[str, Any]:
+        """检查 A 股历史日线，按需只补缺失日。返回剩余候选日及日历覆盖情况。
+
+        自然日闭区间不含上海当天，最长 366 天。非法参数抛 ValueError。
+        停牌或上市前也可能无行情，因此仅作为候选，不填充合成价格。
+        """
+        if not (symbol.isascii() and symbol.isdigit() and len(symbol) == 6):
+            raise ValueError("请填写六位 A 股代码")
+        try:
+            start, end = date.fromisoformat(start_date), date.fromisoformat(end_date)
+            if start.isoformat() != start_date or end.isoformat() != end_date:
+                raise ValueError
+        except ValueError as exc:
+            raise ValueError("起止日期须为有效的 YYYY-MM-DD 日期") from exc
+        span = (end - start).days + 1
+        if not 1 <= span <= 366 or end >= datetime.now(ZoneInfo("Asia/Shanghai")).date():
+            raise ValueError("请选择截至昨天或更早的 1 至 366 个自然日")
+
+        bounds = {"start_date": start_date, "end_date": end_date}
+        calendar = await self.read("CN", "trade_calendar", **bounds)
+        days = {(start + timedelta(days=i)).isoformat() for i in range(span)}
+        known = {}
+        for row in calendar["data"]:
+            day = row.get("cal_date")
+            if day not in days:
+                continue
+            value = row.get("is_open")
+            if isinstance(value, bool):
+                known[day] = value
+            elif isinstance(value, int) and value in (0, 1):
+                known[day] = bool(value)
+        unknown = sorted(days - known.keys())
+        open_days = {day for day, is_open in known.items() if is_open}
+
+        async def remaining() -> List[str]:
+            if not open_days:
+                return []
+            quotes = await self.read("CN", "daily_quotes", symbol, filters={"period": "daily"}, **bounds)
+            return sorted(open_days - {row["trade_date"] for row in quotes["data"]})
+
+        missing = await remaining()
+        status = "calendar_incomplete" if unknown else "gaps" if missing else "complete"
+        result = None
+        if repair and status == "gaps":
+            result = await self.refresh_service.fill_daily_gaps(symbol, missing)
+            # 以上游返回数判断会高估效果，例如已存在的重复行或上游忽略了日期过滤。
+            missing = await remaining()
+            status = result.status
+            if not missing:
+                status = "complete"
+            elif status == "refreshed":
+                status = "partial"
+        return {
+            "symbol": symbol, **bounds, "status": status, "open_days": len(open_days),
+            "missing_dates": missing, "unknown_dates": unknown,
+            "inserted": result.record_count if result else 0,
+            "data_source": result.source if result else None,
+        }
 
     # ── 同步管理 ──
 
