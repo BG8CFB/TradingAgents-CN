@@ -584,7 +584,7 @@ class TestInjectionLogsAndEval:
         assert log["scores"] == [0.9, 0.6]
         assert log["injected_chars"] == 120
         assert log["symbol"] == "000001"
-        assert log["as_of"] == "2026-12-17"
+        assert log["as_of"] == TODAY
         assert log["agent_key"] == "market-analyst"
         assert log["created_at"]
 

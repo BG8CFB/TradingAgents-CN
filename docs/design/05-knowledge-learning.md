@@ -89,3 +89,14 @@
 | 复盘沉淀工作流定义 | `config/seeds/workflows.json`（`flow-review-learning`）、`app/services/workflow_service_nodes.py::{review_create_handler,review_promote_handler}`、`POST /api/workflows/flow-review-learning/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |
 | 结算反思→知识草稿 | `app/services/settlement_service.py::_create_reflection_knowledge_draft`、`tests/services/test_settlement_reflection_knowledge.py` | 已落地 |
 | 报告经验引用服务端回填 | `app/data/knowledge/entries.py::{list_injections,build_experience_refs}`、`app/services/analysis/reports.py::_backfill_experience_refs`、`tests/services/test_experience_refs_backfill.py` | 已落地 |
+
+### 评估可知日与样本分组（2026-12-18）
+
+原有查询只限制预测日或决策日，会计入当时还未知的结果。沿用 `app/services/settlement_service.py` 的 exit_date 可知日语义与 `app/data/knowledge/util.py` 的上海时区。无库表迁移，原 GET /api/knowledge/eval 响应结构不变。
+
+| 规则 | 代码位置 | 验收 |
+|---|---|---|
+| 日期截至上海日终，时间戳按精确时点。验证 outcome.exit_date、在线 exit_date 需为有效日，不早于起点，且日终已到。非法 as_of 拒绝查询 | `app/services/knowledge_entry_service.py::_eval_cutoff/_resolved_by/KnowledgeEntryService._load_outcomes` | 跨日、日内、偏移、缺失、倒序、无截止 |
+| 流式读取全部台账，历史引用数按当时记录统计。无法证明版本时隐藏正文与审核状态，不回填未来修订 | 同文件 `get_eval` | 1001 条注入，最早记录仍进注入组 |
+
+执行 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py -q`。日终为保守约定，不能还原盘中收益或已覆盖的历史版本。分组只描述样本差异，不作因果解释。

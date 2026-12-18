@@ -17,8 +17,9 @@ import asyncio
 import logging
 import time
 import uuid
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional
+from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
 
@@ -69,6 +70,27 @@ def _now_ts() -> float:
 def _public(doc: Dict[str, Any]) -> Dict[str, Any]:
     out = {k: v for k, v in doc.items() if k not in ("_id", "created_ts", "updated_ts")}
     return out
+
+
+def _eval_cutoff(as_of: Optional[str]) -> Optional[float]:
+    """日期含整个上海自然日，带时间的输入按精确时点截断。"""
+    if as_of is None:
+        return None
+    ts = end_of_day_ts(as_of) if len(as_of) <= 10 else parse_publish_ts(as_of)
+    if ts is None:
+        raise KnowledgeValidationError("评估截止日期无效")
+    return ts
+
+
+def _resolved_by(start: Any, end: Any, cutoff: float) -> bool:
+    """只有日期粒度的收益按出场日日终可知，无法证明时序的记录不进入历史评估。"""
+    try:
+        first, last = date.fromisoformat(start), date.fromisoformat(end)
+    except (TypeError, ValueError):
+        return False
+    if first.isoformat() != start or last.isoformat() != end or first > last:
+        return False
+    return end_of_day_ts(end) <= cutoff
 
 
 class KnowledgeEntryService:
@@ -676,18 +698,23 @@ class KnowledgeEntryService:
     async def _load_outcomes(self, as_of: Optional[str]) -> List[Dict[str, Any]]:
         """读取验证任务（带 task 别名）与在线结算的方向命中/收益结果。"""
         db = get_mongo_db()
-        cutoff_date = None
-        if as_of:
-            cutoff_date = str(as_of)[:10]
+        cutoff = _eval_cutoff(as_of)
+        cutoff_date = (
+            datetime.fromtimestamp(cutoff, ZoneInfo("Asia/Shanghai")).date().isoformat()
+            if cutoff is not None else None
+        )
         outcomes: List[Dict[str, Any]] = []
         seen = set()
 
         vquery: Dict[str, Any] = {"status": {"$in": ["scored", "reviewed"]}}
         if cutoff_date:
             vquery["as_of_date"] = {"$lte": cutoff_date}
+            vquery["outcome.exit_date"] = {"$lte": cutoff_date}
         async for doc in db["verification_tasks"].find(vquery, {"_id": 0}):
             prelim = doc.get("prelim_score") or {}
             outcome = doc.get("outcome") or {}
+            if cutoff is not None and not _resolved_by(doc.get("as_of_date"), outcome.get("exit_date"), cutoff):
+                continue
             direction_hit = prelim.get("direction_hit")
             return_pct = outcome.get("return_pct")
             if direction_hit is None and return_pct is None:
@@ -710,7 +737,10 @@ class KnowledgeEntryService:
         }
         if cutoff_date:
             squery["decision_date"] = {"$lte": cutoff_date}
+            squery["exit_date"] = {"$lte": cutoff_date}
         async for doc in db["decision_settlements"].find(squery, {"_id": 0}):
+            if cutoff is not None and not _resolved_by(doc.get("decision_date"), doc.get("exit_date"), cutoff):
+                continue
             task_id = str(doc.get("task_id") or "")
             if not task_id or task_id in seen:
                 continue
@@ -731,35 +761,26 @@ class KnowledgeEntryService:
     async def get_eval(self, as_of: Optional[str] = None) -> Dict[str, Any]:
         """效果评估：注入任务 vs 未注入任务的方向命中率/平均收益/样本数 + 条目统计。"""
         await self._ensure_indexes()
-        cutoff_ts = None
-        if as_of:
-            cutoff_ts = end_of_day_ts(as_of) if len(as_of) <= 10 else parse_publish_ts(as_of)
-        logs = await asyncio.to_thread(
-            kb_entries.query_injection_logs, None, None, 1000, None, cutoff_ts
-        )
+        cutoff_ts = _eval_cutoff(as_of)
+        # 列表接口最多返回 1000 条。评估须遍历全部台账，否则早期注入任务会被误归为对照组。
+        query = {"created_ts": {"$lte": cutoff_ts}} if cutoff_ts is not None else {}
+        logs = self._logs_coll().find(query, {"task_id": 1, "entry_ids": 1, "_id": 0})
         empty_stats = self._group_stats([])
         base = {
             "has_data": False,
             "note": "",
             "as_of": as_of,
-            "log_count": len(logs),
+            "log_count": 0,
             "injected": empty_stats,
             "not_injected": dict(empty_stats),
             "lift": {"hit_rate_diff": None, "avg_return_diff": None},
             "entries": [],
         }
-        if not logs:
-            base["note"] = (
-                f"截至 {as_of} 暂无知识注入记录，无法评估知识注入效果"
-                if as_of
-                else "暂无知识注入记录，无法评估知识注入效果（请先执行带经验注入的分析/验证任务）"
-            )
-            return base
-
         log_task_ids = set()
         entry_inj_count: Dict[str, int] = {}
         entry_tasks: Dict[str, set] = {}
-        for log in logs:
+        async for log in logs:
+            base["log_count"] += 1
             tid = str(log.get("task_id") or "")
             if tid:
                 log_task_ids.add(tid)
@@ -768,6 +789,13 @@ class KnowledgeEntryService:
                 entry_inj_count[eid] = entry_inj_count.get(eid, 0) + 1
                 entry_tasks.setdefault(eid, set()).add(tid)
 
+        if not base["log_count"]:
+            base["note"] = (
+                f"截至 {as_of} 暂无知识注入记录，无法评估知识注入效果"
+                if as_of
+                else "暂无知识注入记录，无法评估知识注入效果（请先执行带经验注入的分析/验证任务）"
+            )
+            return base
         outcomes = await self._load_outcomes(as_of)
         injected_group: List[Dict[str, Any]] = []
         not_injected_group: List[Dict[str, Any]] = []
@@ -790,8 +818,12 @@ class KnowledgeEntryService:
         # 条目统计：注入次数 / 被引用次数 / 命中率
         entries_map: Dict[str, Dict[str, Any]] = {}
         if entry_inj_count:
+            entry_filter: Dict[str, Any] = {"entry_id": {"$in": list(entry_inj_count)}}
+            if cutoff_ts is not None:
+                # 条目后续可能改写正文或审核状态，不将当前版本倒灌到旧评估中。
+                entry_filter["updated_ts"] = {"$lte": cutoff_ts}
             async for doc in self._coll().find(
-                {"entry_id": {"$in": list(entry_inj_count.keys())}}, {"_id": 0}
+                entry_filter, {"_id": 0, "entry_id": 1, "lesson": 1, "review_status": 1, "citation_count": 1}
             ):
                 entries_map[str(doc["entry_id"])] = doc
 
@@ -811,7 +843,7 @@ class KnowledgeEntryService:
                     "entry_id": eid,
                     "lesson_preview": lesson[:160],
                     "injection_count": count,
-                    "cited_count": int(doc.get("citation_count") or 0),
+                    "cited_count": count if cutoff_ts is not None else int(doc.get("citation_count") or 0),
                     "review_status": doc.get("review_status"),
                     "task_n": stats["n"],
                     "hit_n": stats["hit_n"],

@@ -303,8 +303,10 @@
 |---|---|---|---|---|---|---|---|
 | 二、六 | 历史执行计划 | 概览快照恢复 | Claude Code 查因、主控实现 | tasks.py、06-workflow-engine.md | 快照测试修前 1 failed，修后连同 overview API 共 4 passed | 通过 | 8c740028 |
 | 二、六 | 历史执行计划 | 侧栏按冻结参数计数 | Claude Code 前端 | TaskDetailSidebar | 8 项 Node 测试、type-check、ESLint、build、375/1366 组件检查 | 通过 | 见下 |
-| 四、五 | 历史评估 | 验证与在线结算可知日 | Claude Code 审查、主控复核 | knowledge_entry_service | 截止日前后样本与真实学习闭环 | 排查中 | — |
+| 四、五 | 历史评估 | 验证与在线结算可知日 | Claude Code 限额后主控接管 | knowledge_entry_service | 修前 4 failed，修后知识、复盘与学习闭环 32 passed | 通过 | — |
 
 本批确认旧任务计数错误跨越概览与界面。采用读取兼容，避免每个任务另存一份完整规格。回滚仅需还原对应提交，无数据库变更。
 概览恢复提交 `8c740028`。
 浏览器单组件检查用默认工作流与 5 位种子分析师，以 Vue 服务端渲染模式检查无池数据的归档状态，375/1366 均无横向溢出、交易员跳过。检查页报一条资源 404，未定位 URL。未据此认定已登录整页通过。
+侧栏修复提交 `4284ca52`。
+两路知识派单遇到 DeepSeek 429，提示 20:15 重置。未改模型，主控接管。历史评估改用出场日与全量注入台账，修正跨天即失败的日期断言。复跑 tests/services 下 test_knowledge_eval_cutoff、test_learning_loop、test_learning_loop_e2e、test_knowledge_entries 及 tests/routers 下 test_knowledge_api、test_review_api，共 32 passed。闭环用例的受控样本中，注入组命中 2/2，对照组 0/1，仅验证计算。未改数据库结构。下一步处理全量回归发现的 AKShare 兼容问题。
