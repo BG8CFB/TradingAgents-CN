@@ -59,7 +59,7 @@ def create_risk_manager(llm, memory, horizon: str | None = None):
 
             market_info = StockUtils.get_market_info(ticker)
 
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
 
             # 4. 构建 Prompt

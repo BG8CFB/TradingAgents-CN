@@ -263,6 +263,10 @@ class Reader:
             else:
                 limit = filters.get("limit", 0)
                 data = await repo.get_all(market, limit=limit)
+            if as_of_norm and data:
+                from app.data.core.as_of import project_basic_info_for_as_of
+
+                data = project_basic_info_for_as_of(data, as_of_norm)
 
         elif domain == "trade_calendar":
             exchange = filters.get("exchange",

@@ -7,7 +7,6 @@ Phase 1 分析师装配（新层：run_conversation + ToolDef 工具 + <tool_dat
   + skill 渐进式披露（清单注入 + skill 工具）
 - 工具调用循环：app/llm/runner（max_turns 防循环、分层压缩、重试、用户消息注入）
 """
-# data-access-exempt: US 公司名 yfinance 降级兜底（本地 basic_info miss 时才触发，无标准写回路径）
 
 import asyncio
 import inspect
@@ -287,7 +286,7 @@ async def run_analyst(
         ticker = state.get("company_of_interest", "")
         trade_date = state.get("trade_date", "")
 
-        company_name = await _resolve_company(ticker)
+        company_name = await _resolve_company(ticker, trade_date)
         context_prefix = _build_context_prefix(ticker, company_name, trade_date)
         system_prompt = context_prefix + "\n\n" + spec.system_prompt
 
@@ -487,64 +486,37 @@ async def _validate_kb_citations(
         return report
 
 
-def _read_basic_info_sync(market: str, ticker: str) -> dict:
-    """经主事件循环桥同步读取 basic_info（分析线程的 motor 跨循环会失败）。"""
-    from app.core.async_utils import run_async
-    from app.data.core.interface import DataInterface
+def _read_basic_info_sync(market: str, ticker: str, trade_date: str = "") -> dict:
+    """经主事件循环桥同步读取 basic_info（委托 agent_config 共享实现）。"""
+    from app.engine.agents.utils.agent_config import read_basic_info_sync
 
-    return run_async(DataInterface.get_instance().read(market, "basic_info", symbol=ticker))
+    return read_basic_info_sync(market, ticker, trade_date)
 
 
-async def _resolve_company(ticker: str) -> str:
-    """解析公司名称（CN/HK/US 主路径走 DataInterface，US miss 降级 yfinance）"""
+async def _resolve_company(ticker: str, trade_date: str = "") -> str:
+    """解析公司名称（CN/HK/US 统一走 DataInterface；库空或历史时点不可见时回退股票代码）"""
     from app.utils.stock_utils import StockUtils
 
     market_info = StockUtils.get_market_info(ticker)
     company_name = ticker
     try:
         if market_info["is_china"]:
-            # basic_info+symbol 契约保证：data 恒为单 dict 或 None，name 键非空兜底
-            data = (await asyncio.to_thread(_read_basic_info_sync, "CN", ticker)).get("data")
-            if data and data.get("name"):
-                company_name = data["name"]
+            market = "CN"
         elif market_info["is_hk"]:
-            data = (await asyncio.to_thread(_read_basic_info_sync, "HK", ticker)).get("data")
-            if data and data.get("name"):
-                company_name = data["name"]
-            else:
-                company_name = f"港股{ticker}"
+            market = "HK"
         elif market_info["is_us"]:
-            # 主路径：本地标准库 US basic_info（命中即返回）；
-            # 本地缓存 miss 才降级 yfinance（网络调用放线程池）
-            data = (await asyncio.to_thread(_read_basic_info_sync, "US", ticker)).get("data")
-            if data and data.get("name"):
-                company_name = data["name"]
-            else:
-                company_name = await asyncio.to_thread(_get_us_company_name, ticker)
+            market = "US"
+        else:
+            return company_name
+        # basic_info+symbol 契约保证：data 恒为单 dict 或 None，name 键非空兜底
+        data = (
+            await asyncio.to_thread(_read_basic_info_sync, market, ticker, trade_date)
+        ).get("data")
+        if data and data.get("name"):
+            company_name = data["name"]
     except Exception as e:  # noqa: BLE001
         logger.warning(f"⚠️ 获取公司名称失败: {e}")
     return company_name
-
-
-def _get_us_company_name(ticker: str) -> str:
-    """yfinance 降级路径：US basic_info 本地缓存未命中时兜底。
-
-    注意：查询结果不写回标准库（避免半截 basic_info 文档污染唯一键语义），
-    待 US basic_info 同步覆盖该股票后自然走主路径。
-    """
-    try:
-        import yfinance as yf
-
-        if yf is not None:
-            info = yf.Ticker(ticker.upper()).info
-            name = info.get("shortName") or info.get("longName")
-            if name:
-                return name
-    except Exception as e:
-        logger.debug(f"yfinance 获取公司名称失败: {e}")
-    from app.utils.stock_utils import StockUtils
-
-    return StockUtils.US_STOCK_NAMES.get(ticker.upper(), f"美股{ticker}")
 
 
 # ── 装配 ──────────────────────────────────────────────────────────────────

@@ -127,3 +127,15 @@
 | 个股和市场新闻 | `app/engine/tools/datasources/news.py::_format_news_list`、`get_stock_news` | 历史查询时间显示基准日，发布时间缺失时不伪造当前日期。数据层先按公开时间过滤，再限量 |
 
 复验 `python -m pytest tests/engine/test_historical_clock.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow -m "not ai" -q`，主控实测 298 项通过。时间文本隔离与外部工具的访问范围是两项独立约束。
+
+### 历史公司资料
+
+基础资料是覆盖式快照。若直接使用后来更新的名称、行业、估值或退市状态，会把后来的信息放到早期分析中。显式指定截止日后，按上海时间判断该快照是否已知。早于上市日的标的整行不可见，截止日后才更新或缺失更新时间的快照只保留代码、市场、交易所和已知上市日期，显示名称回退到代码。可见快照也要移除未来退市日。未指定日期的普通查询维持实时口径。
+
+| 契约 | 实现 | 验收依据 |
+|---|---|---|
+| 单条与列表读取执行相同的时点投影 | `app/data/core/as_of.py::project_basic_info_for_as_of`、`app/data/core/reader.py` | `tests/data/test_basic_info_point_in_time.py`，含跨时区、未上市与缺快照 |
+| 各阶段和工具共用分析日期 | `app/engine/agents/utils/agent_config.py::read_basic_info_sync`、`app/engine/orchestrator/agents.py::_resolve_company`、`app/engine/tools/datasources/fundamentals.py::get_stock_basic_info` | `tests/engine/test_basic_info_asof.py`，主循环与工作线程真实读库、日期无效拒绝读取 |
+| 交易员时钟只展示历史分析日 | `app/engine/agents/stage_2/trader.py::build_trader_system_context` | 同一测试模块覆盖当日与历史提示 |
+
+主控运行 `python -m pytest tests/data/test_basic_info_point_in_time.py tests/data/test_as_of_read.py tests/engine/test_basic_info_asof.py tests/engine/test_tool_asof_isolation.py tests/lint tests/engine/test_company_resolve_bridge.py tests/engine/test_engine_generic_agent.py tests/engine/workflow -m "not ai" -q`，341 项通过。此保护只裁剪可见字段，历史名称能否恢复取决于是否保存了当时的版本。消费层已移除查询公司名称时直连外部行情源的路径。

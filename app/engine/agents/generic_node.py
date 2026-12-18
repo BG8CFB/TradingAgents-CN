@@ -95,7 +95,7 @@ async def _build_context_prefix(ticker: str, trade_date: str) -> str:
         market_info = StockUtils.get_market_info(ticker)
         from app.engine.agents.utils.agent_config import resolve_company_name
 
-        company_name = await resolve_company_name(ticker, market_info)
+        company_name = await resolve_company_name(ticker, market_info, trade_date)
         from app.engine.prompts.builder import context_prefix
 
         prefix = context_prefix(ticker, company_name, market_info["currency_name"])

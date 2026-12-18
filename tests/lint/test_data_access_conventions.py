@@ -145,7 +145,6 @@ def test_exempt_files_snapshot():
     """
     exempt_snapshot = [
         "engine/agents/utils/embedding_resolver.py",
-        "engine/orchestrator/agents.py",
         "engine/orchestrator/workflow/store.py",
         "engine/tools/skill/state_store.py",
         "routers/cn/data_viewer.py",

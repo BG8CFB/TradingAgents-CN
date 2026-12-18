@@ -24,6 +24,20 @@ from app.engine.tools.common.date_window import normalize_day, resolve_window
 logger = logging.getLogger(__name__)
 
 
+def _read_basic_info(market: str, symbol: str, as_of: Optional[str] = None) -> Optional[dict]:
+    """读取 basic_info；显式 as_of 走数据层时点投影（静态域不做按需补数）。"""
+    if as_of:
+        from app.core.async_utils import run_async
+        from app.data.core.interface import DataInterface
+
+        result = run_async(
+            DataInterface.get_instance().read(market, "basic_info", symbol=symbol, as_of=as_of)
+        )
+    else:
+        result = read_with_refresh(market, "basic_info", symbol=symbol)
+    return result.get("data") if result else None
+
+
 def get_stock_fundamentals(
     symbol: str, current_date: str = None, start_date: str = None, end_date: str = None
 ) -> str:
@@ -44,6 +58,8 @@ def get_stock_fundamentals(
     logger.info(f"[基本面工具] 分析股票: {symbol}")
     start_time = now_utc()
 
+    provided_day = normalize_day(current_date)
+    historical_mode = bool(provided_day and provided_day < get_current_date())
     if not current_date:
         current_date = get_current_date()
     as_of = normalize_day(current_date) or current_date
@@ -127,17 +143,24 @@ def get_stock_fundamentals(
             logger.info("[基本面工具] 处理港股数据...")
 
             try:
-                _r_info = read_with_refresh("HK", "basic_info", symbol=symbol)
-                hk_info = (_r_info.get("data") if _r_info else None) or {}
+                hk_info = _read_basic_info(
+                    "HK", symbol, as_of if historical_mode else None
+                ) or {}
 
-                basic_info = f"""## 港股基础信息
-**名称**: {hk_info.get("name", "N/A")}
-**行业**: {hk_info.get("industry", "N/A")}
-**市值**: {hk_info.get("market_cap", "N/A")}
-**市盈率(PE)**: {hk_info.get("pe", "N/A")}
-**周息率**: {hk_info.get("dividend_yield", "N/A")}%
-"""
-                result_data.append(basic_info)
+                lines = [
+                    "## 港股基础信息",
+                    f"**名称**: {hk_info.get('name', 'N/A')}",
+                    f"**行业**: {hk_info.get('industry', 'N/A')}",
+                ]
+                if not historical_mode:
+                    lines.extend(
+                        [
+                            f"**市值**: {hk_info.get('market_cap', 'N/A')}",
+                            f"**市盈率(PE)**: {hk_info.get('pe', 'N/A')}",
+                            f"**周息率**: {hk_info.get('dividend_yield', 'N/A')}%",
+                        ]
+                    )
+                result_data.append("\n".join(lines) + "\n")
             except Exception as e:
                 logger.error(f"[基本面工具] 港股基础信息获取失败: {e}", exc_info=True)
                 result_data.append(f"## 港股基础信息\n获取失败: {e}")
@@ -289,6 +312,7 @@ def get_company_performance_unified(
 
 def get_stock_basic_info(
     symbol: str,
+    current_date: Optional[str] = None,
 ) -> str:
     """
     获取股票基本信息。
@@ -297,6 +321,7 @@ def get_stock_basic_info(
 
     Args:
         symbol: 股票代码，如 "000001.SZ"(A股)、"AAPL"(美股)、"00700.HK"(港股)
+        current_date: 分析基准日（YYYY-MM-DD / YYYYMMDD）；给定时按 as_of 做历史时点投影
 
     Returns:
         JSON 格式的 ToolResult
@@ -325,8 +350,10 @@ def get_stock_basic_info(
 
         logger.info(f"[基本信息] 获取 {market_name} {symbol} 基本信息数据")
 
-        result = read_with_refresh(market, "basic_info", symbol=symbol)
-        data = result.get("data") if result else None
+        as_of = normalize_day(current_date)
+        if current_date and not as_of:
+            return format_tool_result(error_result(ErrorCodes.INVALID_PARAM, "基本信息查询日期无效"))
+        data = _read_basic_info(market, symbol, as_of)
 
         if data:
             return format_tool_result(success_result(json.dumps(data, ensure_ascii=False, default=str)))

@@ -175,7 +175,7 @@ def create_researcher(llm, memory, side: Literal["bull", "bear"] = "bull", *, gr
 
             market_info = StockUtils.get_market_info(ticker)
 
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
             currency_symbol = market_info["currency_symbol"]
 

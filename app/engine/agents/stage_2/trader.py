@@ -9,6 +9,26 @@ from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 logger = logging.getLogger("default")
 
 
+def build_trader_system_context(company_name: str, market_info: dict, trade_date: str = "") -> str:
+    """交易员环境信息块：历史任务只给分析日期与信息约束，缺省才附当前时间。"""
+    from app.engine.tools.common.date_window import normalize_day
+
+    day = normalize_day(trade_date)
+    if day:
+        time_line = (
+            f"- 分析日期：{day}\n"
+            "- 信息约束：仅可使用截至该交易日期已公开的信息，可用信息不得超过该日。\n"
+        )
+    else:
+        time_line = f"- 当前时间：{time.strftime('%Y-%m-%d %H:%M:%S')}\n"
+    return f"""
+【环境信息】
+- 标的代码：{company_name}
+- 市场类型：{market_info["market_name"]}
+- 计价货币：{market_info["currency_name"]} ({market_info["currency_symbol"]})
+{time_line}"""
+
+
 def create_trader(llm, memory, horizon=None):
     async def trader_node(state):
         logger.debug("💰 [DEBUG] ===== 交易员节点开始 =====")
@@ -90,14 +110,10 @@ def create_trader(llm, memory, horizon=None):
                 logger.warning(error_msg)
                 raise ValueError(error_msg)
 
-            # 动态环境信息注入（仅事实陈述）
-            system_context = f"""
-【环境信息】
-- 标的代码：{company_name}
-- 市场类型：{market_info["market_name"]}
-- 计价货币：{currency} ({currency_symbol})
-- 当前时间：{time.strftime("%Y-%m-%d %H:%M:%S")}
-"""
+            # 动态环境信息注入（仅事实陈述；历史任务不附加当前时间）
+            system_context = build_trader_system_context(
+                company_name, market_info, state.get("trade_date", "")
+            )
 
             # 期限锚点（mid/long）：压着角色定义里的 3 天/7 天硬文案，环境信息垫底
             from app.engine.prompts.horizon import build_horizon_anchor

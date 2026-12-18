@@ -5,62 +5,66 @@ Agent 配置与工具函数
 """
 
 import asyncio
+import logging
 import os
 import re
 import tempfile
 from typing import Optional
 
-import logging
 from app.utils.stock_utils import StockUtils
 
-logger = logging.getLogger("agents.config")
+logger = logging.getLogger(__name__)
 
 
-def _read_basic_info_sync(market: str, ticker: str) -> dict:
-    """经主事件循环桥同步读取 basic_info（分析线程的 motor 跨循环会失败）。"""
+def read_basic_info_sync(market: str, ticker: str, trade_date: str = "") -> dict:
+    """经主事件循环桥同步读取 basic_info（分析线程的 motor 跨循环会失败）。
+
+    trade_date 给定时按该基准日做时点投影，历史分析看不到未来快照。
+    所有阶段节点与 Phase 1 装配共用此唯一入口。
+    """
     from app.core.async_utils import run_async
     from app.data.core.interface import DataInterface
+    from app.engine.tools.common.date_window import normalize_day
 
-    return run_async(DataInterface.get_instance().read(market, "basic_info", symbol=ticker))
+    kwargs = {"symbol": ticker}
+    as_of = normalize_day(trade_date)
+    if trade_date and not as_of:
+        raise ValueError("公司资料的分析日期无效")
+    if as_of:
+        kwargs["as_of"] = as_of
+    return run_async(DataInterface.get_instance().read(market, "basic_info", **kwargs))
 
 
-async def resolve_company_name(ticker: str, market_info: dict) -> str:
+async def resolve_company_name(ticker: str, market_info: dict, trade_date: str = "") -> str:
     """统一解析公司名称，避免各阶段智能体复制脆弱逻辑。
 
     async 函数：调用方（Stage 2/3 async 节点）应使用 ``await resolve_company_name(...)``。
+    trade_date 给定时按该日对 basic_info 做时点投影；缺省保持现状。
     """
     try:
         if market_info["is_china"]:
-            try:
-                data = (await asyncio.to_thread(_read_basic_info_sync, "CN", ticker)).get("data")
-                if data and data.get("name"):
-                    return data["name"]
-            except Exception as e:
-                logger.debug(f"获取A股公司名称失败: {e}")
-            return f"股票代码{ticker}"
+            market = "CN"
+        elif market_info["is_hk"]:
+            market = "HK"
+        elif market_info["is_us"]:
+            market = "US"
+        else:
+            return f"股票{ticker}"
 
-        if market_info["is_hk"]:
-            try:
-                result = await asyncio.to_thread(_read_basic_info_sync, "HK", ticker)
-                data = result.get("data")
-                if data and data.get("name"):
-                    return data["name"]
-            except Exception as e:
-                logger.debug(f"获取港股公司名称失败: {e}")
+        try:
+            result = await asyncio.to_thread(read_basic_info_sync, market, ticker, trade_date)
+            data = result.get("data")
+            if data and data.get("name"):
+                return data["name"]
+        except Exception as e:
+            logger.debug(f"获取{market}公司名称失败: {e}")
+
+        if market == "CN":
+            return f"股票代码{ticker}"
+        if market == "HK":
             clean_ticker = ticker.replace(".HK", "").replace(".hk", "")
             return f"港股{clean_ticker}"
-
-        if market_info["is_us"]:
-            try:
-                result = await asyncio.to_thread(_read_basic_info_sync, "US", ticker)
-                data = result.get("data")
-                if data and data.get("name"):
-                    return data["name"]
-            except Exception as e:
-                logger.debug(f"获取美股公司名称失败: {e}")
-            return StockUtils.US_STOCK_NAMES.get(ticker.upper(), f"美股{ticker}")
-
-        return f"股票{ticker}"
+        return StockUtils.US_STOCK_NAMES.get(ticker.upper(), f"美股{ticker}")
     except Exception as exc:
         logger.error(f"❌ 获取公司名称失败: {exc}", exc_info=True)
         return f"股票{ticker}"

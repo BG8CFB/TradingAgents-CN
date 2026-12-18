@@ -43,7 +43,7 @@ def create_research_manager(llm, memory, horizon=None):
             # 获取公司名称
             from app.engine.agents.utils.agent_config import resolve_company_name
 
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
 
             # 4. 构建 Prompt

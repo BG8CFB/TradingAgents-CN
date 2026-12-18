@@ -268,8 +268,8 @@ def _build_registry() -> List[DatasourceSpec]:
             domains=["basic_info"],
             markets=["CN", "HK", "US"],
             fn=_lazy_import(f"{_M}.fundamentals", "get_stock_basic_info"),
-            inject_args={"symbol": "ticker"},
-            description="股票基本信息（名称、行业、上市日期等）",
+            inject_args={"symbol": "ticker", "current_date": "trade_date"},
+            description="股票基本信息（名称、行业、上市日期等；按分析日时点投影，防前视）",
         ),
     ]
 

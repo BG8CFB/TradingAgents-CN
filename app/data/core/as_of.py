@@ -438,3 +438,95 @@ def compute_data_cutoff(domain: str, data: Any, as_of: Optional[str] = None) -> 
             if ts_cut and cutoff > ts_cut:
                 cutoff = ts_cut
     return cutoff
+
+
+# basic_info 在 as_of 历史读取中的安全身份字段（不含任何动态属性）
+_BASIC_INFO_SAFE_FIELDS = ("symbol", "market", "exchange")
+
+
+def _basic_info_updated_at_shanghai(value: Any) -> Optional[str]:
+    """把 basic_info.updated_at 归一为上海时间钟面字符串；无法解析返回 None。
+
+    支持 schema 写入的 ISO 字符串与早期路径留下的 datetime。Mongo 读回的
+    naive datetime 按 UTC 理解（存储口径为 UTC），再换算到 Asia/Shanghai。
+    """
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str) and value:
+        s = value.strip()
+        iso = s[:-1] + "+00:00" if s.endswith("Z") else s
+        try:
+            dt = datetime.fromisoformat(iso)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        from datetime import timezone
+
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_SHANGHAI).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _project_basic_info_record(
+    record: Dict[str, Any], cutoff_day: str, cutoff_ts: str,
+) -> Optional[Dict[str, Any]]:
+    """单条 basic_info 的时点投影；返回 None 表示该记录在截止时点尚不存在。"""
+    list_raw = record.get("list_date")
+    list_day = normalize_day(list_raw)
+    if list_day is not None and list_day > cutoff_day:
+        return None
+
+    updated_ts = _basic_info_updated_at_shanghai(record.get("updated_at"))
+    proven_current = updated_ts is not None and updated_ts <= cutoff_ts
+    if not proven_current:
+        safe: Dict[str, Any] = {}
+        for field in _BASIC_INFO_SAFE_FIELDS:
+            if field in record:
+                safe[field] = record[field]
+        if (
+            list_raw not in (None, "")
+            and list_day is not None
+            and list_day <= cutoff_day
+        ):
+            safe["list_date"] = list_raw
+        symbol = record.get("symbol")
+        if symbol not in (None, ""):
+            safe["name"] = symbol
+        return safe
+
+    projected = dict(record)
+    if "delist_date" in projected:
+        delist_day = normalize_day(projected.get("delist_date"))
+        if delist_day is None or delist_day > cutoff_day:
+            projected.pop("delist_date", None)
+    return projected
+
+
+def project_basic_info_for_as_of(data: Any, as_of: Optional[str]) -> Any:
+    """按 as_of 冻结 basic_info 快照，避免历史读取看到未来更新的可变字段。
+
+    仅显式 as_of 生效；单条 dict 返回投影后的 dict 或 None，列表返回保序的
+    投影列表。list_date 晚于截止日的记录直接剔除；仅 updated_at 可证明不晚于
+    截止时刻的记录保留可变字段（并移除晚于截止日的 delist_date），否则只保留
+    symbol/market/exchange、已证实的 list_date，name 回退为 symbol。
+    """
+    if not as_of:
+        return data
+    cutoff_day = as_of_day(as_of)
+    cutoff_ts = as_of_timestamp(as_of)
+    if not cutoff_day or not cutoff_ts:
+        return data
+
+    if isinstance(data, list):
+        out: List[Dict[str, Any]] = []
+        for record in data:
+            if not isinstance(record, dict):
+                continue
+            projected = _project_basic_info_record(record, cutoff_day, cutoff_ts)
+            if projected is not None:
+                out.append(projected)
+        return out
+    if isinstance(data, dict):
+        return _project_basic_info_record(data, cutoff_day, cutoff_ts)
+    return data

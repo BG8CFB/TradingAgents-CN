@@ -199,7 +199,7 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
 
             market_info = StockUtils.get_market_info(ticker)
 
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
 
             logger.info(f"{emoji} [{label}] 当前轮次: {current_round_index}/{max_rounds}, 股票: {company_name}")

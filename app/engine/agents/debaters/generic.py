@@ -122,7 +122,7 @@ def create_generic_debater(
             from app.utils.stock_utils import StockUtils
 
             market_info = StockUtils.get_market_info(ticker)
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
 
             logger.info(f"🗣️ [{display}] 当前轮次: {current_round_index}/{max_rounds}, 股票: {company_name}")
@@ -278,7 +278,7 @@ def create_generic_judge(
             from app.utils.stock_utils import StockUtils
 
             market_info = StockUtils.get_market_info(ticker)
-            company_name = await resolve_company_name(ticker, market_info)
+            company_name = await resolve_company_name(ticker, market_info, state.get("trade_date", ""))
             currency = market_info["currency_name"]
 
             # ── 3. Prompt（roleDefinition 来自 agent_specs 库）────────
