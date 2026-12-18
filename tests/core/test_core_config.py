@@ -37,9 +37,9 @@ class TestSettingsDefaults:
 
     def test_mongodb_database_default(self, settings):
         """MONGODB_DATABASE 默认为 'tradingagents'"""
-        # conftest 可能通过环境变量覆盖为 tradingagents_test
-        db_name = settings.MONGODB_DATABASE
-        assert db_name in ("tradingagents", "tradingagents_test")
+        # 声明默认值和测试进程选择的隔离库是两个独立契约。
+        assert type(settings).model_fields["MONGODB_DATABASE"].default == "tradingagents"
+        assert settings.MONGODB_DATABASE == os.environ["MONGODB_DATABASE"]
 
     def test_jwt_algorithm_default(self, settings):
         """JWT_ALGORITHM 默认为 HS256"""

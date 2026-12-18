@@ -336,3 +336,10 @@ AKShare 修复提交 `5227ccae`。
 | 四、五 | 时间隔离 | 排除迟到结算和补评分 | Claude Code 文本评审、主控复现实现 | 05-knowledge-learning.md、verification_service、knowledge_entry_service | 复现 1 failed 3 passed，修后截止日、学习闭环、评分服务、自动评分与隔离 43 passed | 通过 | 见下 |
 
 迟到结果修复提交 `1f44c4a5`。Claude Code 使用 deepseek-flash 完成真实 Read/Edit 派单，主控复核 `tests/services/test_learning_loop_e2e.py`。在评分、人工复核两处读取 verification_tasks，验证 scored_at 首次等于 updated_at 且审核后不变。复跑 `python -m pytest tests/services/test_learning_loop_e2e.py tests/services/test_knowledge_eval_cutoff.py -q`，5 passed。
+
+评分复核端到端断言提交 `82746d7a`。测试环境的两项修正均不改变生产配置。
+
+| 设计 | 代码 | 验收 |
+|---|---|---|
+| MCP SDK 2.3.0 实测旧 FastMCP 导入失败，测试 HTTP 服务改用项目已有 MCPServer | `tests/llm/mcp_http_test_server.py` | `tests/llm/test_mcp.py` 真进程、带请求头工具调用、缺头拒绝均通过 |
+| 区分声明默认值与测试库覆盖 | `tests/core/test_core_config.py::test_mongodb_database_default` | 校验声明默认值与实际环境变量，测试启动器 tests/conftest.py 始终设置隔离库名 |
