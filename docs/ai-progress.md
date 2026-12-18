@@ -301,8 +301,10 @@
 
 | 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
 |---|---|---|---|---|---|---|---|
-| 二、六 | 历史执行计划 | 概览快照恢复 | Claude Code 查因、主控实现 | tasks.py、06-workflow-engine.md | 快照测试修前 1 failed，修后连同 overview API 共 4 passed | 通过 | 见下 |
-| 二、六 | 历史执行计划 | 侧栏按冻结参数计数 | Claude Code 前端 | TaskDetailSidebar | 短 ID、动态池、显式批及页面 | 进行中 | — |
+| 二、六 | 历史执行计划 | 概览快照恢复 | Claude Code 查因、主控实现 | tasks.py、06-workflow-engine.md | 快照测试修前 1 failed，修后连同 overview API 共 4 passed | 通过 | 8c740028 |
+| 二、六 | 历史执行计划 | 侧栏按冻结参数计数 | Claude Code 前端 | TaskDetailSidebar | 8 项 Node 测试、type-check、ESLint、build、375/1366 组件检查 | 通过 | 见下 |
 | 四、五 | 历史评估 | 验证与在线结算可知日 | Claude Code 审查、主控复核 | knowledge_entry_service | 截止日前后样本与真实学习闭环 | 排查中 | — |
 
 本批确认旧任务计数错误跨越概览与界面。采用读取兼容，避免每个任务另存一份完整规格。回滚仅需还原对应提交，无数据库变更。
+概览恢复提交 `8c740028`。
+浏览器单组件检查用默认工作流与 5 位种子分析师，以 Vue 服务端渲染模式检查无池数据的归档状态，375/1366 均无横向溢出、交易员跳过。检查页报一条资源 404，未定位 URL。未据此认定已登录整页通过。

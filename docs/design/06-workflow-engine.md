@@ -106,3 +106,12 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 ### 历史计划恢复（2026-12-18）
 
 保存逻辑将冻结计划放入任务的 `result.workflow_snapshot`。此前概览只查顶层，前端会错误回退到编辑后的工作流。沿用既有响应字段 `task.workflow_snapshot`（对象或 null），读取时兼容两种位置，不重复写入大对象，无需迁移。按保存、读概览、仅留报告、再读概览的顺序核验，两个响应都须等于原始快照。运行 `python -m pytest tests/services/test_analysis_snapshot.py tests/integration/test_task_overview_api.py -q`。
+
+### 执行计划展示（2026-12-18）
+
+| 设计 | 代码位置 | 验收 |
+|---|---|---|
+| 冻结参数优先、旧节点短 ID 兼容 | `frontend/src/utils/taskPlan.ts` 的 resolveSelectedNodes、resolveStageOverrides、buildPlanRows，依据 `compiler.py::compile_workflow` | `node --test frontend/tests/taskPlan.test.ts` |
+| 归档计划、过期请求隔离 | `frontend/src/components/Analysis/TaskDetailSidebar.vue` 的 workflowSlugParam、planRequestSeq 与 planRows | [375 像素归档快照](../research/screenshots/44-plan-375.png) |
+
+优先读取快照的 spec 与 params，旧任务依次读取 selected_nodes、selected_analysts。冻结的是选择列表，动态池总数来自当前配置。历史已选成员退出池或无法加载池时仅显示去重后的已选人数。显式批排除 disabled，无选择时全选可用成员。兼容既有 API，无迁移。前端目录执行 npm run type-check 与 npm run build。

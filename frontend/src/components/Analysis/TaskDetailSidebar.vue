@@ -71,8 +71,7 @@
       </el-skeleton>
     </el-card>
 
-    <!-- 执行计划（按任务提交参数与当前工作流定义推导） -->
-    <el-card v-if="workflowSlugParam" shadow="never" class="sidebar-card">
+    <el-card v-if="workflowSlugParam || planSpec" shadow="never" class="sidebar-card">
       <template #header>
         <span class="card-title">执行计划</span>
       </template>
@@ -90,7 +89,10 @@
           <span class="plan-label">{{ row.label }}</span>
           <span v-if="row.batchInfo" class="plan-batch">{{ row.batchInfo }}</span>
         </div>
-        <div class="plan-note">按任务提交参数与当前工作流定义推导</div>
+        <div class="plan-note">
+          {{ overview?.task.workflow_snapshot?.spec ? '工作流来自任务快照' : '按提交参数与当前工作流推导' }}
+          <span v-if="planSpec?.stages.some(stage => stage.pool)">，分析师池总数以当前配置为准</span>
+        </div>
       </div>
       <div v-else class="plan-muted">
         {{ planSpecFailed ? '工作流已删除或不可访问，以上为提交参数' : '暂无执行计划' }}
@@ -141,6 +143,11 @@ import type { TaskOverview } from '@/api/analysis'
 import { workflowApi, type WorkflowSpecDto } from '@/api/workflows'
 import { agentConfigApi } from '@/api/agentConfigs'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
+import {
+  buildPlanRows,
+  resolveSelectedNodes,
+  resolveStageOverrides,
+} from '@/utils/taskPlan'
 
 const props = defineProps<{
   overview: TaskOverview | null
@@ -164,15 +171,24 @@ onMounted(async () => {
 
 const parameters = computed<Record<string, unknown>>(() => props.overview?.task.parameters ?? {})
 
-const analystChips = computed(() => {
-  const slugs = Array.isArray(parameters.value.selected_analysts)
-    ? (parameters.value.selected_analysts as unknown[]).filter((s): s is string => typeof s === 'string')
-    : []
-  return slugs.map((slug) => ({ slug, label: displayNames.value[slug] ?? slug }))
+const snapshotParams = computed<Record<string, unknown> | null>(() => {
+  const raw = props.overview?.task.workflow_snapshot?.params
+  return raw && typeof raw === 'object' && !Array.isArray(raw)
+    ? (raw as Record<string, unknown>)
+    : null
 })
 
+const selectedNodes = computed(() => resolveSelectedNodes(parameters.value, snapshotParams.value))
+const analystChips = computed(() =>
+  selectedNodes.value.map((slug) => ({ slug, label: displayNames.value[slug] ?? slug })),
+)
+
 // 工作流：任务参数携带 workflow_slug 时展示，旧任务缺省 = 默认工作流
-const workflowLabel = computed(() => strParam('workflow_slug') || '默认工作流')
+const workflowSlugParam = computed(() =>
+  props.overview?.task.workflow_snapshot?.workflow_slug ||
+  props.overview?.task.workflow_snapshot?.spec?.slug || strParam('workflow_slug'),
+)
+const workflowLabel = computed(() => workflowSlugParam.value || '默认工作流')
 
 /** stage_overrides（新契约）里的启用条目：{stage_id: {enabled, rounds}} */
 interface StageOverrideEntry {
@@ -180,7 +196,10 @@ interface StageOverrideEntry {
   rounds?: number
 }
 const stageOverrides = computed<Record<string, StageOverrideEntry> | null>(() => {
-  const raw = parameters.value.stage_overrides
+  const snap = snapshotParams.value?.stage_overrides
+  const raw = snap && typeof snap === 'object' && !Array.isArray(snap)
+    ? snap
+    : parameters.value.stage_overrides
   if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
     return raw as Record<string, StageOverrideEntry>
   }
@@ -196,8 +215,6 @@ const STAGE_LABELS: Record<string, string> = {
   summary: '总结报告',
 }
 
-// ── 执行计划：按任务提交参数（stage_overrides / selected_nodes）与当前工作流定义推导 ──
-const workflowSlugParam = computed(() => strParam('workflow_slug'))
 const planSpec = ref<WorkflowSpecDto | null>(null)
 const planSpecFailed = ref(false)
 const planLoading = ref(false)
@@ -217,34 +234,29 @@ interface PlanRow {
   batchInfo?: string
 }
 
+const planStageOverrides = computed(() =>
+  resolveStageOverrides(parameters.value, snapshotParams.value),
+)
+
 const planRows = computed<PlanRow[]>(() => {
   const spec = planSpec.value
   if (!spec) return []
-  const rawSelected = Array.isArray(parameters.value.selected_nodes)
-    ? parameters.value.selected_nodes
-    : parameters.value.selected_analysts
-  const selected = new Set(
-    (Array.isArray(rawSelected) ? rawSelected : []).filter((s): s is string => typeof s === 'string'),
-  )
-  return spec.stages.map((stage, idx) => {
-    const members = stage.pool ? poolSlugs.value : (stage.nodes || []).map((n) => n.ref)
-    const chosen = members.filter((s) => selected.has(s)).length
-    return {
-      id: stage.id,
-      label: `${idx + 1}. ${STAGE_LABELS[stage.id] ?? `${stage.id}（${PLAN_MODE_LABEL[stage.mode] || stage.mode}）`}`,
-      // 无 overrides 条目 / 旧任务 = 执行；仅显式 enabled:false 才是跳过
-      skipped: stageOverrides.value?.[stage.id]?.enabled === false,
-      batchInfo:
-        stage.mode === 'parallel_batch' && members.length ? `${chosen} / ${members.length} 个分析师` : undefined,
-    }
-  })
+  const rows = buildPlanRows(spec, selectedNodes.value, planStageOverrides.value, poolSlugs.value)
+  return rows.map((row, idx) => ({
+    id: row.id,
+    label: `${idx + 1}. ${STAGE_LABELS[row.id] ?? `${row.id}（${PLAN_MODE_LABEL[row.mode] || row.mode}）`}`,
+    skipped: row.skipped,
+    batchInfo: row.batchInfo,
+  }))
 })
 
 // 执行计划优先使用任务冻结的 workflow_snapshot.spec（历史任务不受后续 spec 编辑影响）；
 // 旧任务没有快照时回退按 workflow_slug 拉取当前定义。
+let planRequestSeq = 0
 watch(
   [workflowSlugParam, () => props.overview?.task.workflow_snapshot ?? null],
   async ([slug, snapshot]) => {
+    const seq = ++planRequestSeq
     const snapSpec = snapshot?.spec || null
     if (snapSpec) {
       planSpec.value = snapSpec
@@ -261,13 +273,15 @@ watch(
     planLoading.value = true
     try {
       const res = await workflowApi.get(slug)
+      if (seq !== planRequestSeq) return
       planSpec.value = res.data.workflow
       planSpecFailed.value = false
     } catch {
+      if (seq !== planRequestSeq) return
       planSpec.value = null
       planSpecFailed.value = true
     } finally {
-      planLoading.value = false
+      if (seq === planRequestSeq) planLoading.value = false
     }
   },
   { immediate: true },
@@ -346,6 +360,7 @@ const debateRounds = computed(() => {
 })
 
 const hasConfig = computed(() =>
+  Boolean(workflowSlugParam.value) ||
   analystChips.value.length > 0 ||
   phaseChips.value.length > 0 ||
   Boolean(analysisDate.value || marketType.value || analystModel.value || debateModel.value || debateRounds.value.length)
