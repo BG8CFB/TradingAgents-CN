@@ -87,7 +87,7 @@
 | 自定义策略模板 | `app/services/screening/strategy_service.py`、`app/data/storage/mongo/repositories/screening_strategy_templates_repo.py`、`config/screening/strategies.yaml` | 已落地（DSL 后端提交） |
 | 前端条件构造器/排序/导出 | `frontend/src/components/Screening/*`（ConditionBuilder/ConditionLeafRow/ScreeningResultMeta/RunHistory）、`frontend/src/constants/screening.ts`、`frontend/src/api/screening.ts`、`views/Screening/{index,StrategyTab,DailyTab}.vue` | 已落地（type-check/lint/build 通过；浏览器走查 0 控制台错误） |
 | 策略说明文档 | `docs/design/07-screening-strategies.md`（6 策略含义/适用场景/风险/依赖 + 权重 + 自定义策略说明） | 已落地 |
-| 自定义条件多因子打分 | `app/services/screening/strategy_service.py::{validate_score_style,enrich_items_with_factor_scores,_attach_factor_scores}`、`app/routers/screening.py::run_screening`、`tests/routers/test_screening_api.py` | 已落地（API 支持；自定义条件前端风格选择未加） |
+| 自定义条件多因子打分 | `app/services/screening/strategy_service.py::{validate_score_style,enrich_items_with_factor_scores,_attach_factor_scores}`、`app/routers/screening.py::run_screening`、`frontend/src/views/Screening/index.vue` 的 queryOptions.score_style、`tests/routers/test_screening_api.py` | 已落地，可选风格并按需展示多因子分 |
 | 筛选→预测验证入口 | `frontend/src/views/Screening/index.vue:goVerify`、`views/Verification/index.vue`（读取 route.query 预填）、`docs/design/07-screening.md` §6 | 已落地（abfd5874，浏览器实测预填 600519 控制台 0 错误） |
 | 筛选→知识库打通 | `app/routers/screening.py::get_screening_knowledge`（`GET /api/screening/knowledge`）、`frontend/src/views/Screening/StrategyTab.vue`（相关复盘经验与规则面板）、`frontend/src/api/screening.ts:getKnowledge`、`tests/routers/test_screening_knowledge_api.py` | 已落地（1 passed；前端 type-check/lint/build 通过） |
 
@@ -98,3 +98,11 @@
 | 聊天调用不存在的模板 | `app/services/chat/tools.py::run_strategy_screening` 捕获 `app/services/screening/strategy_service.py` 定义的 StrategyNotFoundError | `python -m pytest tests/services/chat/test_chat_tools.py -q` |
 
 策略查找异常继承 LookupError，原先仅处理 ValueError，导致未知模板中断对话。保留原文本返回契约，提示失败的模板标识和 strategy_id=list。合法策略的执行路径与数据结构不变，无需迁移。
+
+### 策略停牌判定的时点约束（2026-12-18）
+
+策略执行按最新可用因子日返回 as_of。若因子更新落后于行情快照，混用两个日期会把因子日之后的停复牌信息带入筛选。现在按因子日批量查询日线，仅在缺行时使用同一交易日的行情快照，沿用 `app/models/screening_dsl.py::is_suspended_quote` 的判断口径。前后日期和无日期的快照均不可作为证据。无有效记录时保留候选，与旧版未知处理一致。只有未提供 as_of 的内部调用仍用当前快照。此约束限于停牌过滤，不代表已重建历史股票名称或所有历史成分。
+
+| 步骤 | 文档对应代码 | 可复现验收 |
+|---|---|---|
+| 确定因子日、排除停牌、汇总计数 | `app/services/screening/strategy_service.py::StrategyService.run_strategy`、`_apply_exclusion_rules`、`_load_suspension_quotes` | `python -m pytest tests/services/test_strategy_service.py -q`，验证同日冲突、跨日、回退和无日期快照 |

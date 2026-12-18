@@ -340,11 +340,55 @@ class StrategyService:
             out = [r for r in out if r.get("industry") in inds]
         return out
 
+    @staticmethod
+    async def _load_suspension_quotes(syms: List[str], as_of: str) -> Dict[str, Dict]:
+        """按 as_of 取停牌判断依据：当日 daily_quotes 优先，缺日线才回退同日 market_quotes。"""
+        quote_map: Dict[str, Dict] = {}
+        missing = set(syms)
+        try:
+            res = await DataInterface.get_instance().screen(
+                "CN", "daily_quotes",
+                filters={"symbol": {"$in": syms}, "trade_date": as_of,
+                         "period": "daily"},
+                projection={"symbol": 1, "trade_date": 1, "volume": 1,
+                            "suspended": 1, "status": 1},
+                limit=0,
+            )
+            for q in res.get("items", []):
+                s = q.get("symbol")
+                if s in missing and q.get("trade_date") == as_of:
+                    quote_map[s] = q
+                    missing.discard(s)
+        except Exception as e:
+            logger.warning("策略筛选读取 %s 日线失败（跳过停牌判断）: %s", as_of, e)
+            return quote_map
+        if missing:
+            try:
+                res = await DataInterface.get_instance().screen(
+                    "CN", "market_quotes",
+                    filters={"symbol": {"$in": sorted(missing)}, "trade_date": as_of},
+                    projection={"symbol": 1, "trade_date": 1, "volume": 1,
+                                "last_volume": 1, "suspended": 1, "status": 1},
+                    limit=0,
+                )
+                for q in res.get("items", []):
+                    s = q.get("symbol")
+                    if s in missing and q.get("trade_date") == as_of:
+                        quote_map[s] = q
+            except Exception as e:
+                logger.warning("策略筛选读取 %s 行情快照失败（跳过停牌判断）: %s",
+                               as_of, e)
+        return quote_map
+
     async def _apply_exclusion_rules(
         self, rows: List[Dict], exclude_st: bool, exclude_suspended: bool,
         exclude_new_days: int, as_of: Optional[str] = None,
     ) -> tuple:
-        """按 st → suspended → new 顺序剔除并计数，返回 (eligible_rows, exclusions)。"""
+        """按 st → suspended → new 顺序剔除并计数，返回 (eligible_rows, exclusions)。
+
+        传 as_of 时停牌判断只用该日行情（daily_quotes 优先，缺行才看同日
+        market_quotes）；未传 as_of 沿用 market_quotes 现状。
+        """
         exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
         remaining = rows
         if exclude_st:
@@ -360,20 +404,23 @@ class StrategyService:
             syms = [str(r.get("symbol")) for r in remaining if r.get("symbol")]
             quote_map: Dict[str, Dict] = {}
             if syms:
-                try:
-                    res = await DataInterface.get_instance().screen(
-                        "CN", "market_quotes",
-                        filters={"symbol": {"$in": syms}},
-                        projection={"symbol": 1, "volume": 1, "last_volume": 1,
-                                    "suspended": 1, "status": 1},
-                        limit=0,
-                    )
-                    for q in res.get("items", []):
-                        s = q.get("symbol")
-                        if s:
-                            quote_map[str(s)] = q
-                except Exception as e:
-                    logger.warning("策略筛选读取行情失败（跳过停牌判断）: %s", e)
+                if as_of is not None:
+                    quote_map = await self._load_suspension_quotes(syms, as_of)
+                else:
+                    try:
+                        res = await DataInterface.get_instance().screen(
+                            "CN", "market_quotes",
+                            filters={"symbol": {"$in": syms}},
+                            projection={"symbol": 1, "volume": 1, "last_volume": 1,
+                                        "suspended": 1, "status": 1},
+                            limit=0,
+                        )
+                        for q in res.get("items", []):
+                            s = q.get("symbol")
+                            if s:
+                                quote_map[str(s)] = q
+                    except Exception as e:
+                        logger.warning("策略筛选读取行情失败（跳过停牌判断）: %s", e)
             kept = []
             for r in remaining:
                 q = quote_map.get(str(r.get("symbol")))

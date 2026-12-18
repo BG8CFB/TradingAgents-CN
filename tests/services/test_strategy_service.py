@@ -86,3 +86,91 @@ async def test_generate_daily_recommendations_persists(real_mongo_db):
     cnt = await coll.count_documents({"strategy_id": "volume_breakout"})
     assert cnt == 1
     await _cleanup()
+
+
+_TESTQ_AS_OF = "2026-09-11"
+_TESTQ_SYMBOLS = [f"TESTQ{i:03d}" for i in range(1, 7)]
+
+
+async def _cleanup_testq():
+    db = get_motor_db()
+    for domain in ("factor_scores", "daily_quotes", "market_quotes"):
+        await db[get_collection_name(domain, "CN")].delete_many(
+            {"symbol": {"$in": _TESTQ_SYMBOLS}})
+
+
+async def _seed_testq():
+    """停牌冲突场景：日线/快照互相矛盾、未来快照、无日期快照、缺失行情。"""
+    await _cleanup_testq()
+    rows = [{
+        "symbol": sym, "trade_date": _TESTQ_AS_OF, "name": f"样本{sym[-3:]}",
+        "industry": "银行", "bias_ma20": 3.0, "turnover_amp": 2.0,
+        "macd_golden_days": 3, "main_inflow_5d": 1e8,
+        "score_short_term": 90.0, "score_balanced": 80.0,
+        "score_value": 40.0, "ret_5d": 5.0,
+    } for sym in _TESTQ_SYMBOLS]
+    await FactorScoresRepo().upsert_many(rows, market="CN")
+    db = get_motor_db()
+    daily = db[get_collection_name("daily_quotes", "CN")]
+    quotes = db[get_collection_name("market_quotes", "CN")]
+    # TESTQ001 过去停牌今日复牌：前一日停牌，当日日线放量；未来快照仍标停牌
+    await daily.insert_one({"symbol": "TESTQ001", "trade_date": "2026-09-10",
+                            "period": "daily", "volume": 0.0,
+                            "suspended": True, "status": "suspended"})
+    await daily.insert_one({"symbol": "TESTQ001", "trade_date": _TESTQ_AS_OF,
+                            "period": "daily", "volume": 1000.0,
+                            "suspended": False, "status": "normal"})
+    await quotes.insert_one({"symbol": "TESTQ001", "trade_date": "2026-09-12",
+                             "volume": 0.0, "suspended": True,
+                             "status": "suspended"})
+    # TESTQ002 反向：前一日正常，当日停牌，同日快照却显示正常
+    await daily.insert_one({"symbol": "TESTQ002", "trade_date": "2026-09-10",
+                            "period": "daily", "volume": 1000.0,
+                            "suspended": False, "status": "normal"})
+    await daily.insert_one({"symbol": "TESTQ002", "trade_date": _TESTQ_AS_OF,
+                            "period": "daily", "volume": 0.0,
+                            "suspended": True, "status": "suspended"})
+    await quotes.insert_one({"symbol": "TESTQ002", "trade_date": _TESTQ_AS_OF,
+                             "volume": 1000.0, "suspended": False,
+                             "status": "normal"})
+    # TESTQ003 只有未来日停牌快照，不得当作当日停牌
+    await quotes.insert_one({"symbol": "TESTQ003", "trade_date": "2026-09-12",
+                             "volume": 0.0, "suspended": True,
+                             "status": "suspended"})
+    # TESTQ004 无日线，回退到完全同日的停牌快照
+    await quotes.insert_one({"symbol": "TESTQ004", "trade_date": _TESTQ_AS_OF,
+                             "volume": 0.0, "suspended": True,
+                             "status": "suspended"})
+    # TESTQ005 只有无日期快照，不得使用；TESTQ006 无任何行情，按未知保留
+    await quotes.insert_one({"symbol": "TESTQ005",
+                             "volume": 0.0, "suspended": True,
+                             "status": "suspended"})
+
+
+async def test_run_strategy_suspension_uses_as_of_day_quotes(real_mongo_db):
+    await _seed_testq()
+    try:
+        result = await StrategyService().run_strategy(
+            "volume_breakout", exclude_new_days=0)
+        got = {i["symbol"] for i in result["items"] if i["symbol"].startswith("TESTQ")}
+        assert got == {"TESTQ001", "TESTQ003", "TESTQ005", "TESTQ006"}
+        assert result["as_of"] == _TESTQ_AS_OF
+        assert result["exclusions"]["st"] == 0
+        assert result["exclusions"]["suspended"] == 2
+    finally:
+        await _cleanup_testq()
+
+
+async def test_apply_exclusion_rules_without_as_of_keeps_legacy(real_mongo_db):
+    await _seed_testq()
+    try:
+        rows = [{"symbol": s, "name": s}
+                for s in ("TESTQ001", "TESTQ003", "TESTQ005")]
+        kept, exclusions = await StrategyService()._apply_exclusion_rules(
+            rows, exclude_st=False, exclude_suspended=True,
+            exclude_new_days=0, as_of=None)
+        # as_of 未传：保持原行为，只看 market_quotes 是否有停牌记录
+        assert kept == []
+        assert exclusions["suspended"] == 3
+    finally:
+        await _cleanup_testq()
