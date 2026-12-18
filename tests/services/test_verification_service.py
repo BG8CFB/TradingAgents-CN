@@ -8,6 +8,7 @@ analysis_tasks/analysis_reports/verification_tasks）、已知可核算样本的
 行情种在假标的（9997xx 未上市代码）上，测试后按假标的清理。
 """
 
+import asyncio
 import csv
 import io
 import json
@@ -880,6 +881,213 @@ class TestReview:
             await svc.review_task(
                 task_id, {"verdict": "accurate", "reason": "ok"}, reviewer="x", owner_id="owner-b"
             )
+
+
+class TestScoreReviewEvidence:
+    async def test_score_skips_pending_human_review_and_preserves_snapshot(self, real_mongo_db):
+        db = real_mongo_db
+        outcome = {
+            "settlement_status": "settled",
+            "return_pct": 12.34,
+            "window_quotes": [
+                {
+                    "trade_date": "2026-06-02",
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.9,
+                    "close": 10.4,
+                }
+            ],
+        }
+        review = {
+            "verdict": "partial",
+            "reason": "人工已填待复核",
+            "controllable_factors": ["data_missing"],
+            "uncontrollable_factors": ["大盘波动"],
+            "review_status": "pending",
+            "reviewer": "alice",
+            "reviewed_at": None,
+        }
+        task_id = await _insert_task(
+            db,
+            symbol=FAKE_REVIEW,
+            status="scored",
+            user_id="owner-score",
+            outcome=outcome,
+            prelim_score={"direction_hit": True, "confidence": 80.0},
+            review=review,
+            scored_at=datetime(2026, 6, 10, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        await db["decision_settlements"].insert_one(
+            {
+                "task_id": task_id,
+                "channel": "backtest",
+                "status": "settled",
+                "return_pct": 12.34,
+                "marker": "keep",
+            }
+        )
+        before = await db["verification_tasks"].find_one({"task_id": task_id})
+        settle_before = await db["decision_settlements"].find_one(
+            {"task_id": task_id, "channel": "backtest"}
+        )
+
+        res = await VerificationService().score_task(task_id, owner_id="owner-score")
+        assert res["scored"] is False
+        assert res["reason"] == "already_reviewed"
+        assert res["task_status"] == "scored"
+        assert res["task"]["outcome"]["window_quotes"] == outcome["window_quotes"]
+        after = await db["verification_tasks"].find_one({"task_id": task_id})
+        assert after["status"] == before["status"] == "scored"
+        assert after["outcome"] == before["outcome"]
+        assert after["prelim_score"] == before["prelim_score"]
+        assert after["scored_at"] == before["scored_at"]
+        assert after["review"] == before["review"]
+        settle_after = await db["decision_settlements"].find_one(
+            {"task_id": task_id, "channel": "backtest"}
+        )
+        assert settle_after == settle_before
+
+    async def test_score_skips_confirmed_review_and_preserves_snapshot(self, real_mongo_db):
+        db = real_mongo_db
+        outcome = {
+            "settlement_status": "settled",
+            "return_pct": 12.34,
+            "window_quotes": [
+                {
+                    "trade_date": "2026-06-02",
+                    "open": 10.0,
+                    "high": 10.5,
+                    "low": 9.9,
+                    "close": 10.4,
+                }
+            ],
+        }
+        review = {
+            "verdict": "accurate",
+            "reason": "已确认",
+            "controllable_factors": ["data_missing"],
+            "uncontrollable_factors": ["大盘波动"],
+            "review_status": "reviewed",
+            "reviewer": "alice",
+            "reviewed_at": "2026-06-11T10:00:00+08:00",
+        }
+        task_id = await _insert_task(
+            db,
+            symbol=FAKE_REVIEW,
+            status="reviewed",
+            user_id="owner-score",
+            outcome=outcome,
+            prelim_score={"direction_hit": True, "confidence": 80.0},
+            review=review,
+            scored_at=datetime(2026, 6, 10, 9, 0, tzinfo=ZoneInfo("Asia/Shanghai")),
+        )
+        await db["decision_settlements"].insert_one(
+            {
+                "task_id": task_id,
+                "channel": "backtest",
+                "status": "settled",
+                "return_pct": 12.34,
+                "marker": "keep",
+            }
+        )
+        before = await db["verification_tasks"].find_one({"task_id": task_id})
+        settle_before = await db["decision_settlements"].find_one(
+            {"task_id": task_id, "channel": "backtest"}
+        )
+
+        res = await VerificationService().score_task(task_id, owner_id="owner-score")
+        assert res["scored"] is False
+        assert res["task_status"] == "reviewed"
+        assert res["task"]["review"]["reviewed_at"] == review["reviewed_at"]
+        assert res["task"]["outcome"]["window_quotes"] == outcome["window_quotes"]
+        after = await db["verification_tasks"].find_one({"task_id": task_id})
+        assert after["status"] == before["status"] == "reviewed"
+        assert after["outcome"] == before["outcome"]
+        assert after["scored_at"] == before["scored_at"]
+        assert after["review"] == before["review"]
+        settle_after = await db["decision_settlements"].find_one(
+            {"task_id": task_id, "channel": "backtest"}
+        )
+        assert settle_after == settle_before
+
+    async def test_score_allows_retry_when_scored_without_human_judgment(
+        self, real_mongo_db, trade_days
+    ):
+        db = real_mongo_db
+        as_of = trade_days[-15]
+        await _seed_known_window(db, FAKE_SCORE, trade_days[-14:])
+        task_id = await _insert_task(
+            db,
+            symbol=FAKE_SCORE,
+            status="scored",
+            user_id="owner-score",
+            as_of_date=as_of,
+            decision={"signal": "Buy", "confidence": 80.0},
+            outcome={"settlement_status": "settled", "return_pct": 1.0},
+        )
+
+        res = await VerificationService().score_task(task_id, owner_id="owner-score")
+        assert res["scored"] is True
+        assert res["task_status"] == "scored"
+        assert res["task"]["outcome"]["return_pct"] == pytest.approx(8.0)
+        doc = await db["verification_tasks"].find_one({"task_id": task_id})
+        assert doc["status"] == "scored"
+        assert doc["outcome"]["return_pct"] == pytest.approx(8.0)
+        assert doc.get("scored_at") is not None
+        settle = await db["decision_settlements"].find_one(
+            {"task_id": task_id, "channel": "backtest"}
+        )
+        assert settle["status"] == "settled"
+        assert settle["return_pct"] == pytest.approx(8.0)
+
+    async def test_confirm_review_idempotent_preserves_time_and_reviewer(self, real_mongo_db):
+        db = real_mongo_db
+        svc = VerificationService()
+        task_id = await _insert_task(db, symbol=FAKE_REVIEW)
+        await svc.review_task(
+            task_id,
+            {
+                "verdict": "partial",
+                "reason": "待复核",
+                "controllable_factors": ["信息滞后"],
+                "review_status": "pending",
+            },
+            reviewer="alice",
+        )
+        first, parallel = await asyncio.gather(
+            svc.confirm_review(task_id, reviewer="bob"),
+            svc.confirm_review(task_id, reviewer="dave"),
+        )
+        assert parallel["review"] == first["review"]
+        assert first["status"] == "reviewed"
+        assert first["review"]["reviewer"] == "alice"
+        assert first["review"]["reviewed_at"]
+        before = await db["verification_tasks"].find_one({"task_id": task_id})
+        assert before["review"]["reviewed_at"] == first["review"]["reviewed_at"]
+
+        again = await svc.confirm_review(task_id, reviewer="carol")
+        after = await db["verification_tasks"].find_one({"task_id": task_id})
+        assert again["status"] == "reviewed"
+        assert again["review"]["review_status"] == "reviewed"
+        assert again["review"]["reviewer"] == "alice"
+        assert again["review"]["reviewed_at"] == before["review"]["reviewed_at"]
+        assert after["review"] == before["review"]
+        assert after["updated_at"] == before["updated_at"]
+
+        explicit_id = await _insert_task(db, symbol=FAKE_REVIEW)
+        await svc.review_task(
+            explicit_id,
+            {"verdict": "accurate", "reason": "旧版显式审核"},
+            reviewer="legacy",
+        )
+        explicit_before = await db["verification_tasks"].find_one({"task_id": explicit_id})
+        explicit_again = await svc.confirm_review(explicit_id, reviewer="new-reviewer")
+        explicit_after = await db["verification_tasks"].find_one({"task_id": explicit_id})
+        assert explicit_again["status"] == "reviewed"
+        assert explicit_after["review"] == explicit_before["review"]
+        assert explicit_after["review"]["reviewer"] == "legacy"
+        assert explicit_after["updated_at"] == explicit_before["updated_at"]
 
 
 # ── 统计聚合 ────────────────────────────────────────────────────────────

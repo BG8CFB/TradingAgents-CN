@@ -175,7 +175,7 @@
                 <el-button
                   link
                   size="small"
-                  :disabled="!['analyzed', 'scored', 'reviewed'].includes(row.status)"
+                  :disabled="!canScoreRow(row) || scoringId !== ''"
                   :loading="scoringId === row.task_id"
                   @click="scoreTask(row)"
                 >对照评分</el-button>
@@ -389,60 +389,82 @@
         <div v-else class="muted mt-12">暂无评分。</div>
 
         <h4 class="sub-title">人工审核</h4>
-        <el-form :model="reviewForm" label-width="96px" class="review-form" :disabled="submittingReview || confirmingReview">
-          <el-form-item label="判定" required>
-            <el-radio-group v-model="reviewForm.verdict">
-              <el-radio-button value="accurate">准确</el-radio-button>
-              <el-radio-button value="partial">部分准确</el-radio-button>
-              <el-radio-button value="inaccurate">不准确</el-radio-button>
-            </el-radio-group>
-          </el-form-item>
-          <el-form-item label="理由" required>
-            <el-input
-              v-model="reviewForm.reason"
-              type="textarea"
-              :rows="3"
-              placeholder="简述准确/不准确的原因与证据"
-            />
-          </el-form-item>
-          <el-form-item label="可控因素">
-            <el-select v-model="reviewForm.controllable_factors" multiple placeholder="可多选" style="width: 100%">
-              <el-option
-                v-for="opt in CONTROLLABLE_FACTOR_OPTIONS"
-                :key="opt.value"
-                :label="opt.label"
-                :value="opt.value"
+        <template v-if="canReviewDetail">
+          <div class="review-toolbar">
+            <el-button
+              v-if="isConfirmedReview && !reEditingReview"
+              size="small"
+              :disabled="loadingDetail || submittingReview || confirmingReview"
+              @click="startReviewEdit"
+            >重新编辑</el-button>
+            <span v-if="reEditingReview" class="muted">重新编辑并保存后，任务将回到待复核状态，需再次确认复核</span>
+            <span v-else-if="isConfirmedReview" class="muted">审核已确认，内容已锁定，点击「重新编辑」可修改</span>
+          </div>
+          <el-form :model="reviewForm" label-width="96px" class="review-form" :disabled="reviewFormDisabled">
+            <el-form-item label="判定" required>
+              <el-radio-group v-model="reviewForm.verdict">
+                <el-radio-button value="accurate">准确</el-radio-button>
+                <el-radio-button value="partial">部分准确</el-radio-button>
+                <el-radio-button value="inaccurate">不准确</el-radio-button>
+              </el-radio-group>
+            </el-form-item>
+            <el-form-item label="理由" required>
+              <el-input
+                v-model="reviewForm.reason"
+                type="textarea"
+                :rows="3"
+                placeholder="简述准确/不准确的原因与证据"
               />
-            </el-select>
-          </el-form-item>
-          <el-form-item label="不可控因素">
-            <el-select
-              v-model="reviewForm.uncontrollable_factors"
-              multiple
-              filterable
-              allow-create
-              default-first-option
-              placeholder="输入后回车添加，如：突发政策、行业黑天鹅"
-              style="width: 100%"
-            />
-          </el-form-item>
-          <el-form-item>
-            <el-button
-              type="primary"
-              :loading="submittingReview"
-              :disabled="loadingDetail || !detail || confirmingReview"
-              @click="submitReview"
-            >保存审核</el-button>
-            <el-button
-              :disabled="loadingDetail || !detail.review?.verdict || submittingReview"
-              :loading="confirmingReview"
-              @click="confirmReview"
-            >确认复核</el-button>
-            <span v-if="detail.review?.reviewer" class="muted ml-8">
-              审核人：{{ detail.review.reviewer }} {{ detail.review.reviewed_at || '' }}
-            </span>
-          </el-form-item>
-        </el-form>
+            </el-form-item>
+            <el-form-item label="可控因素">
+              <el-select v-model="reviewForm.controllable_factors" multiple placeholder="可多选" style="width: 100%">
+                <el-option
+                  v-for="opt in CONTROLLABLE_FACTOR_OPTIONS"
+                  :key="opt.value"
+                  :label="opt.label"
+                  :value="opt.value"
+                />
+              </el-select>
+            </el-form-item>
+            <el-form-item label="不可控因素">
+              <el-select
+                v-model="reviewForm.uncontrollable_factors"
+                multiple
+                filterable
+                allow-create
+                default-first-option
+                placeholder="输入后回车添加，如：突发政策、行业黑天鹅"
+                style="width: 100%"
+              />
+            </el-form-item>
+            <el-form-item>
+              <el-button
+                type="primary"
+                :loading="submittingReview"
+                :disabled="saveReviewDisabled"
+                @click="submitReview"
+              >保存待复核</el-button>
+              <el-button
+                :disabled="confirmReviewDisabled"
+                :loading="confirmingReview"
+                @click="confirmReview"
+              >确认复核</el-button>
+              <span v-if="isReviewDirty" class="muted ml-8">有未保存修改，请先保存</span>
+              <span v-else-if="hasPendingReview" class="muted ml-8">待确认复核</span>
+              <span v-if="detail.review?.reviewer" class="muted ml-8">
+                审核人：{{ detail.review.reviewer }} {{ detail.review.reviewed_at || '' }}
+              </span>
+            </el-form-item>
+          </el-form>
+        </template>
+        <el-alert
+          v-else
+          :title="reviewUnavailableHint"
+          type="info"
+          show-icon
+          :closable="false"
+          class="mt-12"
+        />
         </template>
       </div>
     </el-drawer>
@@ -451,7 +473,7 @@
 
 <script setup lang="ts">
 import { marketLabel } from '@/constants/market'
-import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
@@ -565,13 +587,26 @@ const createTask = async () => {
   }
 }
 
+const canScoreRow = (row: VerificationTask) =>
+  (row.status === 'analyzed' || row.status === 'scored') && !row.review?.verdict
+
 const scoreTask = async (row: VerificationTask) => {
+  if (scoringId.value || !canScoreRow(row)) return
   scoringId.value = row.task_id
   try {
     const res = await scoreVerificationTask(row.task_id)
     const data = res.data || {}
     if (data.scored === false) {
-      ElMessage.info(data.reason === 'not_due' ? '尚未到期，暂不能评分' : String(data.reason || '暂不能评分'))
+      const reason = String(data.reason || '')
+      if (reason === 'not_due') {
+        ElMessage.info('尚未到期，暂不能评分')
+      } else if (reason === 'already_reviewed') {
+        ElMessage.info('该任务已有人工审核，未重新评分，已返回已存结果')
+      } else if (reason === 'concurrent_update') {
+        ElMessage.info('任务状态已被其他操作更新，未重新评分，请刷新列表后重试')
+      } else {
+        ElMessage.info(reason ? `暂不能评分：${reason}` : '暂不能评分')
+      }
     } else {
       ElMessage.success('对照评分完成')
     }
@@ -608,12 +643,86 @@ const lastDetailRow = ref<VerificationTask | null>(null)
 let detailRequestSeq = 0
 const submittingReview = ref(false)
 const confirmingReview = ref(false)
+const reEditingReview = ref(false)
 const reviewForm = reactive({
   verdict: 'accurate' as 'accurate' | 'partial' | 'inaccurate',
   reason: '',
   controllable_factors: [] as string[],
   uncontrollable_factors: [] as string[]
 })
+
+const applyReviewToForm = (rv: VerificationTask['review']) => {
+  reviewForm.verdict = (rv?.verdict as 'accurate' | 'partial' | 'inaccurate') || 'accurate'
+  reviewForm.reason = rv?.reason || ''
+  reviewForm.controllable_factors = [...(rv?.controllable_factors || [])]
+  reviewForm.uncontrollable_factors = [...(rv?.uncontrollable_factors || [])]
+}
+
+const sameFactorSet = (a: string[], b: string[]) => {
+  if (a.length !== b.length) return false
+  const sortedA = [...a].sort()
+  const sortedB = [...b].sort()
+  return sortedA.every((v, i) => v === sortedB[i])
+}
+
+const isConfirmedReview = computed(() => {
+  const d = detail.value
+  return !!d && (d.status === 'reviewed' || d.review?.review_status === 'reviewed')
+})
+
+const reviewLocked = computed(() => isConfirmedReview.value && !reEditingReview.value)
+
+const canReviewDetail = computed(() => {
+  const d = detail.value
+  return !!d && !!d.prelim_score && (d.status === 'scored' || d.status === 'reviewed')
+})
+
+const reviewUnavailableHint = computed(() => {
+  const d = detail.value
+  if (!d) return ''
+  if (!d.prelim_score) return '暂无自动初步评分，完成对照评分后才可人工审核'
+  return '当前状态暂不可人工审核，需先完成对照评分'
+})
+
+const hasPendingReview = computed(
+  () => !!detail.value?.review?.verdict && detail.value?.review?.review_status === 'pending'
+)
+
+const isReviewDirty = computed(() => {
+  const rv = detail.value?.review
+  return (
+    reviewForm.verdict !== (rv?.verdict || 'accurate') ||
+    reviewForm.reason.trim() !== (rv?.reason || '').trim() ||
+    !sameFactorSet(reviewForm.controllable_factors, rv?.controllable_factors || []) ||
+    !sameFactorSet(reviewForm.uncontrollable_factors, rv?.uncontrollable_factors || [])
+  )
+})
+
+const reviewFormDisabled = computed(
+  () => loadingDetail.value || submittingReview.value || confirmingReview.value || reviewLocked.value
+)
+
+const saveReviewDisabled = computed(
+  () =>
+    loadingDetail.value ||
+    !detail.value ||
+    !canReviewDetail.value ||
+    submittingReview.value ||
+    confirmingReview.value ||
+    reviewLocked.value
+)
+
+const confirmReviewDisabled = computed(
+  () =>
+    loadingDetail.value ||
+    !detail.value ||
+    !canReviewDetail.value ||
+    submittingReview.value ||
+    confirmingReview.value ||
+    reviewLocked.value ||
+    !hasPendingReview.value ||
+    isReviewDirty.value
+)
 
 const narrowMedia = window.matchMedia('(max-width: 600px)')
 const detailColumns = ref(narrowMedia.matches ? 1 : 2)
@@ -628,6 +737,12 @@ const resetReviewForm = () => {
   reviewForm.reason = ''
   reviewForm.controllable_factors = []
   reviewForm.uncontrollable_factors = []
+  reEditingReview.value = false
+}
+
+const startReviewEdit = () => {
+  if (!isConfirmedReview.value || loadingDetail.value || submittingReview.value || confirmingReview.value) return
+  reEditingReview.value = true
 }
 
 const openDetail = async (row: VerificationTask) => {
@@ -643,11 +758,7 @@ const openDetail = async (row: VerificationTask) => {
     if (seq !== detailRequestSeq) return
     if (!res.data) throw new Error('未获取到验证详情')
     detail.value = res.data
-    const rv = res.data.review || {}
-    reviewForm.verdict = (rv.verdict as 'accurate' | 'partial' | 'inaccurate') || 'accurate'
-    reviewForm.reason = rv.reason || ''
-    reviewForm.controllable_factors = [...(rv.controllable_factors || [])]
-    reviewForm.uncontrollable_factors = [...(rv.uncontrollable_factors || [])]
+    applyReviewToForm(res.data.review)
   } catch (e: unknown) {
     if (seq !== detailRequestSeq) return
     detail.value = null
@@ -674,9 +785,18 @@ const handleDetailClosed = () => {
 }
 
 const submitReview = async () => {
-  if (!detail.value || loadingDetail.value || detailLoadError.value || submittingReview.value) return
+  if (
+    !detail.value ||
+    loadingDetail.value ||
+    detailLoadError.value ||
+    !canReviewDetail.value ||
+    submittingReview.value ||
+    confirmingReview.value ||
+    reviewLocked.value
+  ) return
   const taskId = detail.value.task_id
   const seq = detailRequestSeq
+  const wasReEditing = reEditingReview.value
   const reason = reviewForm.reason.trim()
   if (!reason) {
     ElMessage.warning('请填写审核理由')
@@ -689,12 +809,14 @@ const submitReview = async () => {
       reason,
       controllable_factors: [...reviewForm.controllable_factors],
       uncontrollable_factors: [...reviewForm.uncontrollable_factors],
-      review_status: 'reviewed'
+      review_status: 'pending'
     })
     if (seq === detailRequestSeq && detail.value?.task_id === taskId && res.data) {
       detail.value = res.data
+      applyReviewToForm(res.data.review)
+      reEditingReview.value = false
     }
-    ElMessage.success('审核已保存')
+    ElMessage.success(wasReEditing ? '已重新保存为待复核，请重新确认复核' : '审核已保存，待确认复核')
     await loadTasks()
   } catch (e: unknown) {
     ElMessage.error((e as Error)?.message || '保存审核失败')
@@ -704,16 +826,41 @@ const submitReview = async () => {
 }
 
 const confirmReview = async () => {
-  if (!detail.value || loadingDetail.value || detailLoadError.value || confirmingReview.value || submittingReview.value) return
+  if (
+    !detail.value ||
+    loadingDetail.value ||
+    detailLoadError.value ||
+    !canReviewDetail.value ||
+    confirmingReview.value ||
+    submittingReview.value ||
+    reviewLocked.value
+  ) return
+  if (!detail.value.review?.verdict) {
+    ElMessage.warning('请先保存审核')
+    return
+  }
+  if (isReviewDirty.value) {
+    ElMessage.warning('有未保存修改，请先保存审核')
+    return
+  }
+  if (!hasPendingReview.value) {
+    ElMessage.warning('当前没有待确认复核的审核记录，请先保存为待复核')
+    return
+  }
   const taskId = detail.value.task_id
   const seq = detailRequestSeq
   confirmingReview.value = true
   try {
     const res = await confirmVerificationReview(taskId)
-    if (seq === detailRequestSeq && detail.value?.task_id === taskId && res.data) {
-      detail.value = res.data
+    if (seq === detailRequestSeq && detail.value?.task_id === taskId) {
+      if (res.data) {
+        detail.value = res.data
+        applyReviewToForm(res.data.review)
+      }
+      reEditingReview.value = false
     }
     ElMessage.success('复核已确认')
+    await loadTasks()
   } catch (e: unknown) {
     ElMessage.error((e as Error)?.message || '复核失败')
   } finally {
@@ -881,6 +1028,12 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+}
+.review-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 24px;
 }
 .review-form {
   margin-top: 8px;

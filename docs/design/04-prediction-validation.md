@@ -120,3 +120,15 @@
 | 列表省略快照，切换任务后丢弃过期的详情与审核响应 | `VerificationService.list_tasks`、`index.vue` 的 openDetail、submitReview、confirmReview | 详情加载失败清空表单并可重试，不能提交上一条记录 |
 
 主控运行评分、API、自动对照、时点隔离、学习闭环共 41 项通过。组件验收使用隔离库 600519 的 9 条实网日线，[手机截图](../research/screenshots/45-window-375.png)和[桌面截图](../research/screenshots/46-window-1366.png)均无横向溢出。无快照时不渲染画布。此处验证的是实际组件，未重新登录完成整条人工审核流程。
+
+### 保存判定与确认复核
+
+审核人依据当时展示的 K 线和评分作出判定。只要任务已有人工判定，后续评分请求就返回已存证据，避免人工结论和对照行情错位。未提交判定时允许重新评分。页面先保存待复核判定，确认使用最后一次保存的内容。变更表单后需先保存，确认后仍可显式重新编辑。API 保留原有直接提交 reviewed 的能力。
+
+| 场景 | 代码位置 | 结果 |
+|---|---|---|
+| 保存或重评 | `app/services/verification_service.py` 的 `review_task`、`score_task` | 按原状态、评分时间和判定条件写入。已有判定返回 `scored=false`、`reason=already_reviewed`，不改结算与评分时间。其他并发评分冲突返回 `concurrent_update` |
+| 重复或并发确认 | 同文件 `confirm_review` | 保留首次确认时间与审核人。并发修改内容则要求重新读取 |
+| 编辑、保存、确认 | `frontend/src/views/Verification/index.vue` 的 `submitReview`、`isReviewDirty`、`confirmReview` | 表单变更时禁用确认，保存后从服务端取回标准化结果，已有判定时停用重评 |
+
+回归命令为 `python -m pytest tests/services/test_verification_service.py tests/routers/test_verification_api.py tests/services/test_verification_auto_score.py tests/services/test_verification_isolation.py -q`，44 项通过。前端目录运行 `npm run type-check`、ESLint 和 `npm run build` 均通过。

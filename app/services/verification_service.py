@@ -816,14 +816,38 @@ class VerificationService:
         events.sort(key=lambda e: (str(e.get("date") or ""), str(e.get("publish_time") or "")))
         return events[:_EVENT_LIMIT]
 
+    @staticmethod
+    def _has_human_judgment(doc: Dict[str, Any]) -> bool:
+        """审核记录中是否已有人工判定（verdict 非空，含待复核 pending）。"""
+        review = doc.get("review") if isinstance(doc.get("review"), dict) else {}
+        return bool(review.get("verdict"))
+
+    def _score_stored_result(self, doc: Dict[str, Any], *, reason: str) -> Dict[str, Any]:
+        """不重新评分的响应：保持既有 API 结构，返回当前已存任务。"""
+        out = self._to_out(doc)
+        return {
+            "task_id": doc.get("task_id"),
+            "task_status": out.status,
+            "scored": False,
+            "reason": reason,
+            "days_remaining": None,
+            "task": out.model_dump(),
+        }
+
     async def score_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
-        """到期后对照真实结果与区间事件并做初步评分；未到期不结算。"""
+        """到期后对照真实结果与区间事件并做初步评分；未到期不结算。
+
+        已有人工判定（含 pending）或已审核（reviewed）的任务只返回已存结果，
+        不改 outcome/scored_at，也不重写结算记录；已评分但无人审核时允许重试。
+        """
         doc = await self._load_task(task_id, owner_id)
         status = doc.get("status")
         if status not in ("analyzed", "scored", "reviewed"):
             raise VerificationStateError(
                 f"验证任务 {task_id} 当前状态为 {status}，需先完成隔离分析（analyzed）后才能评分"
             )
+        if status == "reviewed" or self._has_human_judgment(doc):
+            return self._score_stored_result(doc, reason="already_reviewed")
 
         market = doc["market"]
         symbol = doc["symbol"]
@@ -919,7 +943,7 @@ class VerificationService:
                 "range_band_pct": band_pct,
             }
 
-        new_status = "reviewed" if status == "reviewed" else "scored"
+        new_status = "scored"
         # 人工复核会改写 updated_at，评分结果的可见时间需随本次结果单独保存。
         scored_at = now_tz()
         update = {
@@ -930,7 +954,24 @@ class VerificationService:
             "scored_at": scored_at,
             "updated_at": scored_at,
         }
-        await self._coll().update_one({"task_id": task_id}, {"$set": update})
+        score_filter: Dict[str, Any] = {
+            "task_id": task_id,
+            "status": status,
+            "scored_at": doc.get("scored_at"),
+            "$or": [
+                {"review.verdict": {"$exists": False}},
+                {"review.verdict": {"$in": [None, ""]}},
+            ],
+        }
+        written = await self._coll().update_one(score_filter, {"$set": update})
+        if written.matched_count == 0:
+            latest = await self._load_task(task_id, owner_id)
+            reason = (
+                "already_reviewed"
+                if latest.get("status") == "reviewed" or self._has_human_judgment(latest)
+                else "concurrent_update"
+            )
+            return self._score_stored_result(latest, reason=reason)
         doc.update(update)
 
         if decision.get("signal"):
@@ -1035,7 +1076,7 @@ class VerificationService:
                 f"验证任务 {task_id} 当前状态为 {status}，需先完成初步评分（scored）后才能审核"
             )
 
-        now_iso = now_tz().isoformat()
+        now = now_tz()
         review_doc: Dict[str, Any] = {
             "verdict": req.verdict,
             "reason": req.reason,
@@ -1043,21 +1084,29 @@ class VerificationService:
             "uncontrollable_factors": list(req.uncontrollable_factors),
             "review_status": req.review_status,
             "reviewer": reviewer or None,
-            "reviewed_at": now_iso if req.review_status == "reviewed" else None,
+            "reviewed_at": now.isoformat() if req.review_status == "reviewed" else None,
         }
         new_status = "reviewed" if req.review_status == "reviewed" else "scored"
-        await self._coll().update_one(
-            {"task_id": task_id},
-            {"$set": {"review": review_doc, "status": new_status, "updated_at": now_tz()}},
+        written = await self._coll().update_one(
+            {
+                "task_id": task_id,
+                "status": status,
+                "review": doc.get("review"),
+                "scored_at": doc.get("scored_at"),
+            },
+            {"$set": {"review": review_doc, "status": new_status, "updated_at": now}},
         )
+        if written.matched_count == 0:
+            raise VerificationStateError(f"验证任务 {task_id} 评分或审核已更新，请刷新后再审核")
         doc["review"] = review_doc
         doc["status"] = new_status
+        doc["updated_at"] = now
         return self._to_out(doc).model_dump()
 
     async def confirm_review(
         self, task_id: str, reviewer: str = "", owner_id: Optional[str] = None
     ) -> Dict[str, Any]:
-        """二次确认复核：把已提交审核置为 reviewed。"""
+        """二次确认复核：把已提交审核置为 reviewed；已确认时幂等返回原记录。"""
         doc = await self._load_task(task_id, owner_id)
         review = doc.get("review") if isinstance(doc.get("review"), dict) else {}
         if not review.get("verdict"):
@@ -1067,18 +1116,34 @@ class VerificationService:
             raise VerificationStateError(
                 f"验证任务 {task_id} 当前状态为 {status}，无法复核确认"
             )
+        if status == "reviewed" or review.get("review_status") == "reviewed":
+            return self._to_out(doc).model_dump()
+        now = now_tz()
         review_doc = {
             **review,
             "review_status": "reviewed",
             "reviewer": review.get("reviewer") or reviewer or None,
-            "reviewed_at": now_tz().isoformat(),
+            "reviewed_at": now.isoformat(),
         }
-        await self._coll().update_one(
-            {"task_id": task_id},
-            {"$set": {"review": review_doc, "status": "reviewed", "updated_at": now_tz()}},
+        written = await self._coll().update_one(
+            {"task_id": task_id, "status": status, "review": review},
+            {"$set": {"review": review_doc, "status": "reviewed", "updated_at": now}},
         )
+        if written.matched_count == 0:
+            latest = await self._load_task(task_id, owner_id)
+            latest_review = latest.get("review") or {}
+            # 同一内容已由并发请求确认，保留首次确认的时间和审核人。
+            if latest.get("status") == "reviewed" and all(
+                latest_review.get(key) == review.get(key)
+                for key in ("verdict", "reason", "controllable_factors", "uncontrollable_factors")
+            ):
+                return self._to_out(latest).model_dump()
+            raise VerificationStateError(
+                f"验证任务 {task_id} 审核记录已被并发修改，无法复核确认"
+            )
         doc["review"] = review_doc
         doc["status"] = "reviewed"
+        doc["updated_at"] = now
         return self._to_out(doc).model_dump()
 
     # ── 统计聚合 ──────────────────────────────────────────────────────
