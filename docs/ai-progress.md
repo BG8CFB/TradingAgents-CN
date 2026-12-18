@@ -334,3 +334,5 @@ AKShare 修复提交 `5227ccae`。
 | 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
 |---|---|---|---|---|---|---|---|
 | 四、五 | 时间隔离 | 排除迟到结算和补评分 | Claude Code 文本评审、主控复现实现 | 05-knowledge-learning.md、verification_service、knowledge_entry_service | 复现 1 failed 3 passed，修后截止日、学习闭环、评分服务、自动评分与隔离 43 passed | 通过 | 见下 |
+
+迟到结果修复提交 `1f44c4a5`。Claude Code 使用 deepseek-flash 完成真实 Read/Edit 派单，主控复核 `tests/services/test_learning_loop_e2e.py`。在评分、人工复核两处读取 verification_tasks，验证 scored_at 首次等于 updated_at 且审核后不变。复跑 `python -m pytest tests/services/test_learning_loop_e2e.py tests/services/test_knowledge_eval_cutoff.py -q`，5 passed。

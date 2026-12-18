@@ -387,6 +387,10 @@ class TestLearningLoopE2E:
         assert settle1["status"] == "settled"
         assert settle1["return_pct"] == pytest.approx(-7.0)
         assert settle1["direction_hit"] is False
+        scored_task_doc = await db["verification_tasks"].find_one({"task_id": vt1})
+        assert scored_task_doc is not None
+        assert scored_task_doc.get("scored_at") is not None
+        assert scored_task_doc["scored_at"] == scored_task_doc["updated_at"]
 
         # ── 3. 人工审核：提交（pending）→ 复核确认（reviewed）──
         reviewed_pending = await vsvc1.review_task(
@@ -411,6 +415,9 @@ class TestLearningLoopE2E:
         assert confirmed1["review"]["uncontrollable_factors"] == ["大盘系统性下跌"]
         assert confirmed1["review"]["reviewer"] == "analyst-a"
         assert confirmed1["review"]["reviewed_at"]
+        confirmed_task_doc = await db["verification_tasks"].find_one({"task_id": vt1})
+        assert confirmed_task_doc is not None
+        assert confirmed_task_doc.get("scored_at") == scored_task_doc["scored_at"]
 
         # ── 4. 由验证记录生成复盘草稿（幂等）+ 编辑 + 改进动作到 done ──
         record = await review_svc.create_from_verification(vt1, actor="analyst-a")
