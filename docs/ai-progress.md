@@ -343,3 +343,11 @@ AKShare 修复提交 `5227ccae`。
 |---|---|---|
 | MCP SDK 2.3.0 实测旧 FastMCP 导入失败，测试 HTTP 服务改用项目已有 MCPServer | `tests/llm/mcp_http_test_server.py` | `tests/llm/test_mcp.py` 真进程、带请求头工具调用、缺头拒绝均通过 |
 | 区分声明默认值与测试库覆盖 | `tests/core/test_core_config.py::test_mongodb_database_default` | 校验声明默认值与实际环境变量，测试启动器 tests/conftest.py 始终设置隔离库名 |
+
+基础设施提交 `39ab43a9`。模型测试由 Claude Code 复核 diff 并实现 MissingModelKeyError，主控补工厂和远端错误断言，修正测试前置数据。原本通过 Tushare 配置猜测模型可用性的做法已撤销。未修改任何模型凭据。
+
+| 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
+|---|---|---|---|---|---|---|---|
+| 三、七 | 测试完整性 | 模型缺配、远端鉴权、因子准备 | Claude Code 与主控 | 03-analysis-workflow.md、LLM 工厂及测试 | 重试、协议、MCP、聊天工具、配置、编排、因子补采和 lint 非 AI 组合 102 passed 2 deselected；空库聊天按预期跳过；ruff 通过，lint-imports 3 kept | 本地契约通过，远端未通过 | 见下 |
+
+真实模型组合曾返回 2 failed、63 passed、2 skipped。编排和手动研判请求均遇到远端 401，未通过端到端验收。错误分类细化后未反复请求无效凭据。上轮中断后未取得全库完整输出，针对失败缓存复跑，不据此认定全库通过。

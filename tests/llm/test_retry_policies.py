@@ -6,17 +6,33 @@
 
 import pytest
 
+from app.llm.config import LLMConfig
 from app.llm.core.errors import (
     AuthError,
     ContextWindowExceededError,
     LLMError,
+    MissingModelKeyError,
     RateLimitError,
     TimeoutError_,
 )
+from app.llm.core.factory import create_client
 from app.llm.retry import _should_retry, with_retry
 
 
 class TestShouldRetry:
+    @pytest.mark.parametrize("protocol", ["anthropic", "openai"])
+    def test_missing_local_key_is_distinct_and_not_retried(self, protocol):
+        with pytest.raises(MissingModelKeyError) as caught:
+            create_client(protocol, config=LLMConfig(api_key=""))
+        assert isinstance(caught.value, AuthError)
+        assert caught.value.protocol == protocol
+        assert _should_retry(caught.value) is False
+
+    def test_remote_auth_failure_is_not_skipped(self, require_model_config):
+        with pytest.raises(AuthError) as caught, require_model_config():
+            raise AuthError("unauthorized", status_code=401)
+        assert caught.value.status_code == 401
+
     def test_auth_error_not_retried(self):
         assert _should_retry(AuthError("bad key", status_code=401)) is False
 

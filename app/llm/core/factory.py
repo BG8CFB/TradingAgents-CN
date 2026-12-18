@@ -12,7 +12,7 @@ from typing import Optional
 
 from ..config import LLMConfig, load_config
 from .base import BaseLLMClient
-from .errors import AuthError
+from .errors import MissingModelKeyError
 
 VALID_PROTOCOLS = ("anthropic", "openai")
 
@@ -52,7 +52,7 @@ def create_client(
     cfg = config or load_config()
     key = api_key or cfg.api_key
     if not key:
-        raise AuthError("缺少 API key：请设置 ARK_API_KEY 或传入 api_key 参数", protocol=protocol)
+        raise MissingModelKeyError("缺少 API key：请设置 ARK_API_KEY 或传入 api_key 参数", protocol=protocol)
 
     model = model or cfg.default_model
 

@@ -104,3 +104,15 @@
 - **输入契约降级**（`inputs.py::render_template`、`pipeline.py`、`routers/workflows.py::validate_run`）：`check_required_inputs` 不再阻断任务；缺失报告键由 `missing_policy` / 占位文本降级（空 dict 报告集合也走缺失占位），`validate-run` 返回 `warnings` 而非 `errors`，任务照常执行。
 - **前端**（`StageSwitches.vue`、`NodeSelectGrid.vue`、`SingleAnalysis.vue`、`BatchAnalysis.vue`、`stageToggleMemory.ts`）：全部阶段默认启用并均有开关（分析师阶段随上方分析师勾选控制并禁用单独开关）；开关记忆升级为 v2 键；确认页展示已启用/已跳过阶段；输入契约提示以非阻断警告呈现，提交仅被结构性编译错误拦截。
 - **测试**：`tests/engine/workflow/test_stage_selection.py`（任意分析师子集、关闭 trader/summary、关闭 risk_debate、全部关闭拒绝、编译不含 trader）；`tests/routers/test_workflows_api.py`（validate-run 警告语义与阶段关闭）；`tests/engine/workflow/test_golden_equivalence.py::TestRequiredInputsGracefulDegradation`；`tests/engine/workflow/test_compiler_plan.py::test_any_stage_can_disable_except_all`。
+
+### 区分模型缺配与真实认证错误（2026-12-18）
+
+之前使用行情源令牌判断是否能运行模型测试，部分测试还会把真实鉴权错误跳过。改为调用实际客户端工厂，并按异常类型区分。本次沿用 AuthError 继承关系，现有捕获方不需迁移，远端 401/403 继续失败。
+
+| 契约 | 代码位置 | 验收 |
+|---|---|---|
+| 客户端创建时本地缺少密钥，未发起网络调用 | `app/llm/core/errors.py::MissingModelKeyError`、`app/llm/core/factory.py::create_client` | 两种协议的空配置均抛专用子类，禁止重试 |
+| 只对专用子类跳过 | `tests/conftest.py::require_model_config`、`tests/llm/test_retry_policies.py` | 远端 401 抛出 AuthError，保持失败 |
+| 模型实测依赖 | `tests/engine/test_orchestrator_pipeline.py`、`tests/services/chat/test_conversation_runner_ai.py`、`tests/services/test_insight_service_ai.py`、`tests/services/conftest.py` | 实际选模，研判前按样本日期计算因子，失败后清理测试审计行 |
+
+执行 `python -m pytest tests/llm/test_retry_policies.py tests/llm/test_provider_protocol.py -q`。配置好应用测试模型后按上表对模型实测文件执行 `python -m pytest -m ai -q` 并指定对应路径。Claude Code 的派单模型独立于应用配置。

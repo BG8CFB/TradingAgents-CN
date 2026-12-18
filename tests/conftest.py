@@ -11,6 +11,7 @@ import asyncio
 import os
 import sys
 import warnings
+from contextlib import contextmanager
 from typing import Generator
 
 import pytest
@@ -108,6 +109,21 @@ def _restore_settings_debug():
 # ============================================================
 # 核心模块 Fixtures
 # ============================================================
+
+
+@pytest.fixture
+def require_model_config():
+    """只跳过客户端工厂明确报告的本地缺配，真实服务的鉴权和调用失败继续抛出。"""
+    from app.llm.core.errors import MissingModelKeyError
+
+    @contextmanager
+    def check():
+        try:
+            yield
+        except MissingModelKeyError:
+            pytest.skip("测试库及环境均未配置可用模型")
+
+    return check
 
 
 @pytest.fixture

@@ -16,7 +16,11 @@ class LLMError(Exception):
 
 
 class AuthError(LLMError):
-    """认证失败（401/403 或 key 缺失）"""
+    """模型认证错误基类，涵盖本地缺配和远端拒绝。"""
+
+
+class MissingModelKeyError(AuthError):
+    """本地缺少模型 API key，尚未发起请求"""
 
 
 class RateLimitError(LLMError):
