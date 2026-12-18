@@ -198,8 +198,18 @@ class PrelimScoreOut(BaseModel):
     model_config = {"extra": "allow"}
 
 
+class WindowQuoteOut(BaseModel):
+    """持有期日线 K 线快照（不复权原价，按 trade_date 升序）。"""
+
+    trade_date: str
+    open: float
+    high: float
+    low: float
+    close: float
+
+
 class OutcomeOut(BaseModel):
-    """真实结果对照（含区间事件摘要）。"""
+    """真实结果对照（含区间事件摘要与持有期 K 线快照）。"""
 
     settlement_status: Optional[Literal["pending", "settled", "unfillable"]] = None
     entry_date: Optional[str] = None
@@ -218,6 +228,9 @@ class OutcomeOut(BaseModel):
     actual_direction: Optional[str] = None
     failure_reason: Optional[str] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
+    window_quotes: Optional[List[WindowQuoteOut]] = Field(
+        default=None, description="持有期 K 线快照（不复权原价，按 trade_date 升序）"
+    )
 
     model_config = {"extra": "allow"}
 

@@ -322,9 +322,20 @@
     </el-tabs>
 
     <!-- 详情与审核抽屉 -->
-    <el-drawer v-model="detailVisible" title="验证详情与人工审核" size="640px" destroy-on-close>
-      <div v-if="detail" v-loading="loadingDetail" class="detail-body">
-        <el-descriptions :column="2" border size="small">
+    <el-drawer
+      v-model="detailVisible"
+      title="验证详情与人工审核"
+      size="min(640px, 100%)"
+      destroy-on-close
+      @closed="handleDetailClosed"
+    >
+      <div v-loading="loadingDetail" class="detail-body">
+        <template v-if="detailLoadError">
+          <el-alert :title="detailLoadError" type="error" show-icon :closable="false" />
+          <el-button class="mt-12" :loading="loadingDetail" @click="retryDetail">重试</el-button>
+        </template>
+        <template v-else-if="detail">
+        <el-descriptions :column="detailColumns" border size="small">
           <el-descriptions-item label="股票">{{ detail.symbol }}（{{ marketLabel(detail.market) }}）</el-descriptions-item>
           <el-descriptions-item label="历史截止日">{{ detail.as_of_date }}</el-descriptions-item>
           <el-descriptions-item label="投资期限">{{ HORIZON_LABELS[detail.horizon] || detail.horizon }}（{{ detail.horizon_days ?? '—' }} 交易日）</el-descriptions-item>
@@ -336,28 +347,36 @@
         <el-alert v-if="detail.error" :title="detail.error" type="error" show-icon :closable="false" class="mt-12" />
 
         <h4 class="sub-title">当时视角结论</h4>
-        <el-descriptions v-if="detail.decision" :column="2" border size="small">
+        <el-descriptions v-if="detail.decision" :column="detailColumns" border size="small">
           <el-descriptions-item label="信号">
             <el-tag :type="signalTagType(detail.decision.signal)" size="small">{{ detail.decision.signal || '—' }}</el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="置信度">{{ detail.decision.confidence ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="目标价">{{ detail.decision.target_price ?? '—' }}</el-descriptions-item>
           <el-descriptions-item label="止损价">{{ detail.decision.stop_loss ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="摘要" :span="2">{{ detail.decision.summary || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="摘要" :span="detailColumns">{{ detail.decision.summary || '—' }}</el-descriptions-item>
         </el-descriptions>
         <el-empty v-else description="分析尚未完成" :image-size="48" />
 
         <h4 class="sub-title">真实结果对照</h4>
-        <el-descriptions v-if="detail.outcome" :column="2" border size="small">
-          <el-descriptions-item label="结算状态">{{ detail.outcome.settlement_status || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="实际方向">{{ detail.outcome.actual_direction || '—' }}</el-descriptions-item>
-          <el-descriptions-item label="入场">{{ detail.outcome.entry_date || '—' }} @ {{ detail.outcome.entry_price ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="出场">{{ detail.outcome.exit_date || '—' }} @ {{ detail.outcome.exit_price ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="区间收益">{{ formatPct(detail.outcome.return_pct) }}</el-descriptions-item>
-          <el-descriptions-item label="基准/超额">{{ formatPct(detail.outcome.benchmark_return_pct) }} / {{ formatPct(detail.outcome.alpha_pct) }}</el-descriptions-item>
-          <el-descriptions-item label="最大回撤">{{ formatPct(detail.outcome.max_drawdown_pct) }}</el-descriptions-item>
-          <el-descriptions-item label="区间事件">{{ (detail.outcome.events || []).length }} 条</el-descriptions-item>
-        </el-descriptions>
+        <template v-if="detail.outcome">
+          <el-descriptions :column="detailColumns" border size="small">
+            <el-descriptions-item label="结算状态">{{ detail.outcome.settlement_status || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="实际方向">{{ detail.outcome.actual_direction || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="入场">{{ detail.outcome.entry_date || '—' }} @ {{ detail.outcome.entry_price ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="出场">{{ detail.outcome.exit_date || '—' }} @ {{ detail.outcome.exit_price ?? '—' }}</el-descriptions-item>
+            <el-descriptions-item label="区间收益">{{ formatPct(detail.outcome.return_pct) }}</el-descriptions-item>
+            <el-descriptions-item label="基准/超额">{{ formatPct(detail.outcome.benchmark_return_pct) }} / {{ formatPct(detail.outcome.alpha_pct) }}</el-descriptions-item>
+            <el-descriptions-item label="最大回撤">{{ formatPct(detail.outcome.max_drawdown_pct) }}</el-descriptions-item>
+            <el-descriptions-item label="区间事件">{{ (detail.outcome.events || []).length }} 条</el-descriptions-item>
+          </el-descriptions>
+          <WindowQuotesChart
+            v-if="detail.outcome.settlement_status === 'settled'"
+            :quotes="detail.outcome.window_quotes ?? []"
+            :entry-date="detail.outcome.entry_date"
+            :exit-date="detail.outcome.exit_date"
+          />
+        </template>
         <div v-else class="muted mt-12">尚未到期结算或未执行对照评分。</div>
 
         <h4 class="sub-title">自动初步评分</h4>
@@ -370,7 +389,7 @@
         <div v-else class="muted mt-12">暂无评分。</div>
 
         <h4 class="sub-title">人工审核</h4>
-        <el-form :model="reviewForm" label-width="96px" class="review-form">
+        <el-form :model="reviewForm" label-width="96px" class="review-form" :disabled="submittingReview || confirmingReview">
           <el-form-item label="判定" required>
             <el-radio-group v-model="reviewForm.verdict">
               <el-radio-button value="accurate">准确</el-radio-button>
@@ -408,9 +427,14 @@
             />
           </el-form-item>
           <el-form-item>
-            <el-button type="primary" :loading="submittingReview" @click="submitReview">保存审核</el-button>
             <el-button
-              :disabled="!detail.review?.verdict"
+              type="primary"
+              :loading="submittingReview"
+              :disabled="loadingDetail || !detail || confirmingReview"
+              @click="submitReview"
+            >保存审核</el-button>
+            <el-button
+              :disabled="loadingDetail || !detail.review?.verdict || submittingReview"
               :loading="confirmingReview"
               @click="confirmReview"
             >确认复核</el-button>
@@ -419,6 +443,7 @@
             </span>
           </el-form-item>
         </el-form>
+        </template>
       </div>
     </el-drawer>
   </div>
@@ -426,7 +451,7 @@
 
 <script setup lang="ts">
 import { marketLabel } from '@/constants/market'
-import { onMounted, reactive, ref } from 'vue'
+import { onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
@@ -444,6 +469,7 @@ import {
   type VerificationStatistics,
   type VerificationTask
 } from '@/api/verification'
+import WindowQuotesChart from './WindowQuotesChart.vue'
 
 const STATUS_LABELS: Record<string, string> = {
   pending: '排队中',
@@ -577,6 +603,9 @@ const exportTask = async (row: VerificationTask, fmt: string) => {
 const detailVisible = ref(false)
 const detail = ref<VerificationTask | null>(null)
 const loadingDetail = ref(false)
+const detailLoadError = ref('')
+const lastDetailRow = ref<VerificationTask | null>(null)
+let detailRequestSeq = 0
 const submittingReview = ref(false)
 const confirmingReview = ref(false)
 const reviewForm = reactive({
@@ -586,41 +615,85 @@ const reviewForm = reactive({
   uncontrollable_factors: [] as string[]
 })
 
+const narrowMedia = window.matchMedia('(max-width: 600px)')
+const detailColumns = ref(narrowMedia.matches ? 1 : 2)
+const syncDetailColumns = () => {
+  detailColumns.value = narrowMedia.matches ? 1 : 2
+}
+narrowMedia.addEventListener('change', syncDetailColumns)
+onBeforeUnmount(() => narrowMedia.removeEventListener('change', syncDetailColumns))
+
+const resetReviewForm = () => {
+  reviewForm.verdict = 'accurate'
+  reviewForm.reason = ''
+  reviewForm.controllable_factors = []
+  reviewForm.uncontrollable_factors = []
+}
+
 const openDetail = async (row: VerificationTask) => {
+  const seq = ++detailRequestSeq
+  lastDetailRow.value = row
   detailVisible.value = true
-  detail.value = row
+  detail.value = null
+  detailLoadError.value = ''
+  resetReviewForm()
   loadingDetail.value = true
   try {
     const res = await getVerificationTask(row.task_id)
-    if (res.data) detail.value = res.data
-    const rv = detail.value?.review || {}
+    if (seq !== detailRequestSeq) return
+    if (!res.data) throw new Error('未获取到验证详情')
+    detail.value = res.data
+    const rv = res.data.review || {}
     reviewForm.verdict = (rv.verdict as 'accurate' | 'partial' | 'inaccurate') || 'accurate'
     reviewForm.reason = rv.reason || ''
     reviewForm.controllable_factors = [...(rv.controllable_factors || [])]
     reviewForm.uncontrollable_factors = [...(rv.uncontrollable_factors || [])]
   } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '加载验证详情失败')
+    if (seq !== detailRequestSeq) return
+    detail.value = null
+    resetReviewForm()
+    detailLoadError.value = (e as Error)?.message || '加载验证详情失败'
+    ElMessage.error(detailLoadError.value)
   } finally {
-    loadingDetail.value = false
+    if (seq === detailRequestSeq) loadingDetail.value = false
   }
 }
 
+const retryDetail = () => {
+  if (!lastDetailRow.value || loadingDetail.value) return
+  void openDetail(lastDetailRow.value)
+}
+
+const handleDetailClosed = () => {
+  detailRequestSeq += 1
+  detail.value = null
+  detailLoadError.value = ''
+  loadingDetail.value = false
+  lastDetailRow.value = null
+  resetReviewForm()
+}
+
 const submitReview = async () => {
-  if (!detail.value) return
-  if (!reviewForm.reason.trim()) {
+  if (!detail.value || loadingDetail.value || detailLoadError.value || submittingReview.value) return
+  const taskId = detail.value.task_id
+  const seq = detailRequestSeq
+  const reason = reviewForm.reason.trim()
+  if (!reason) {
     ElMessage.warning('请填写审核理由')
     return
   }
   submittingReview.value = true
   try {
-    const res = await reviewVerificationTask(detail.value.task_id, {
+    const res = await reviewVerificationTask(taskId, {
       verdict: reviewForm.verdict,
-      reason: reviewForm.reason.trim(),
-      controllable_factors: reviewForm.controllable_factors,
-      uncontrollable_factors: reviewForm.uncontrollable_factors,
+      reason,
+      controllable_factors: [...reviewForm.controllable_factors],
+      uncontrollable_factors: [...reviewForm.uncontrollable_factors],
       review_status: 'reviewed'
     })
-    if (res.data) detail.value = res.data
+    if (seq === detailRequestSeq && detail.value?.task_id === taskId && res.data) {
+      detail.value = res.data
+    }
     ElMessage.success('审核已保存')
     await loadTasks()
   } catch (e: unknown) {
@@ -631,11 +704,15 @@ const submitReview = async () => {
 }
 
 const confirmReview = async () => {
-  if (!detail.value) return
+  if (!detail.value || loadingDetail.value || detailLoadError.value || confirmingReview.value || submittingReview.value) return
+  const taskId = detail.value.task_id
+  const seq = detailRequestSeq
   confirmingReview.value = true
   try {
-    const res = await confirmVerificationReview(detail.value.task_id)
-    if (res.data) detail.value = res.data
+    const res = await confirmVerificationReview(taskId)
+    if (seq === detailRequestSeq && detail.value?.task_id === taskId && res.data) {
+      detail.value = res.data
+    }
     ElMessage.success('复核已确认')
   } catch (e: unknown) {
     ElMessage.error((e as Error)?.message || '复核失败')
@@ -794,6 +871,10 @@ onMounted(() => {
   font-size: 14px;
 }
 .detail-body {
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  overflow-wrap: anywhere;
   padding-bottom: 24px;
 }
 .score-tags {

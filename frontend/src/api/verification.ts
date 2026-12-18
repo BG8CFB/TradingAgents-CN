@@ -40,6 +40,15 @@ export interface VerificationDecision {
   key_indicators?: Record<string, unknown>
 }
 
+export interface VerificationWindowQuote {
+  /** 交易日（YYYY-MM-DD） */
+  trade_date: string
+  open: number
+  high: number
+  low: number
+  close: number
+}
+
 export interface VerificationOutcome {
   settlement_status?: string | null
   entry_date?: string | null
@@ -53,6 +62,8 @@ export interface VerificationOutcome {
   max_drawdown_pct?: number | null
   actual_direction?: string | null
   failure_reason?: string | null
+  /** 持有期不复权日线（旧任务缺失或为空） */
+  window_quotes?: VerificationWindowQuote[] | null
   events?: Record<string, unknown>[]
 }
 

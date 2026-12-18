@@ -108,3 +108,15 @@
 | 验证任务默认模型解析 | `app/services/verification_service.py::_resolve_default_models`（优先引擎 `get_engine_clients().primary.model`，回退推荐模型；避免落到未配置默认模型报 401）、`tests/services/test_verification_default_models.py` | 已落地 |
 | 真实界面端到端闭环 | `docs/research/2026-12-17-ui-walkthrough.md` §8、`docs/research/screenshots/22-*.png`–`26-*.png`、任务 `36cd69ba-01a3-4129-aace-431f6e28dbc8`（300750，2026-12-04，quick-2stage） | 已落地（创建→真实 LLM 分析→对照评分→人工复核→统计，控制台 0 错误） |
 | 验证评分/审核工作流定义 | `config/seeds/workflows.json`（`flow-verification`）、`app/services/workflow_service_nodes.py::{verification_score_handler,verification_review_handler}`、`POST /api/workflows/flow-verification/run`、`tests/engine/workflow/test_service_workflow_nodes.py` | 已落地（方向六 service 节点迁移） |
+
+### 评分窗口契约 v1（2026-12-18）
+
+`app/services/verification_service.py::_load_window_quotes` 已经为回撤与区间命中读取持有期行情。评分时保存同一批日线，防止复盘时重查修订后的数据。根据 `app/data/core/adjusted.py` 的展示约定，`outcome.window_quotes` 为按日期升序的原始价格数组，每项含 trade_date、open、high、low、close。仅展示入场至出场闭区间内的有效记录。旧任务没有该字段时不补造历史快照，收益计算口径不变，无需数据库迁移。
+
+| 设计 | 对应位置 | 验收 |
+|---|---|---|
+| 评分时冻结，人工审核保留 | `app/models/verification.py::OutcomeOut`、`app/services/verification_service.py::score_task` | `python -m pytest tests/services/test_verification_service.py -q` |
+| 详情负责加载，图表只接收日线数据 | `frontend/src/views/Verification/index.vue`、同目录 `WindowQuotesChart.vue`、`frontend/src/api/verification.ts` | 前端目录 `npm run build`，移动和桌面端检查实际 K 线与空状态 |
+| 列表省略快照，切换任务后丢弃过期的详情与审核响应 | `VerificationService.list_tasks`、`index.vue` 的 openDetail、submitReview、confirmReview | 详情加载失败清空表单并可重试，不能提交上一条记录 |
+
+主控运行评分、API、自动对照、时点隔离、学习闭环共 41 项通过。组件验收使用隔离库 600519 的 9 条实网日线，[手机截图](../research/screenshots/45-window-375.png)和[桌面截图](../research/screenshots/46-window-1366.png)均无横向溢出。无快照时不渲染画布。此处验证的是实际组件，未重新登录完成整条人工审核流程。

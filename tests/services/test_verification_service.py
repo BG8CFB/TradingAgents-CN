@@ -27,6 +27,7 @@ from app.services.verification_service import (
     VerificationService,
     VerificationStateError,
     VerificationValidationError,
+    _build_window_quotes,
     extract_decision,
 )
 
@@ -562,6 +563,87 @@ class TestScore:
         assert settle["direction_hit"] is True
         assert settle["benchmark_symbol"] == INDEX_HS300
 
+    def test_build_window_quotes_filters_invalid_rows_and_sorts(self):
+        rows = [
+            {"trade_date": "2026-06-05", "open": 12.0, "high": 12.5, "low": 11.5, "close": 12.2},
+            {"trade_date": "2026-06-02", "open": 10.0, "high": 10.5, "low": 9.5, "close": 10.2},
+            {"trade_date": "2026-06-03", "open": 10.1, "high": 10.4, "low": 9.9, "close": 10.3},
+            {"trade_date": "2026-06-03", "open": 1.0, "high": 1.5, "low": 0.5, "close": 1.2},  # 重复日
+            {"trade_date": "2026-06-01", "open": 9.0, "high": 9.5, "low": 8.5, "close": 9.2},  # 区间外
+            {"trade_date": "2026-06-08", "open": 9.0, "high": 9.5, "low": 8.5, "close": 9.2},  # 区间外
+            {"trade_date": "2026-02-30", "open": 9.0, "high": 9.5, "low": 8.5, "close": 9.2},  # 非法日
+            {"trade_date": "2026-6-4", "open": 9.0, "high": 9.5, "low": 8.5, "close": 9.2},  # 非法格式
+            {"trade_date": "2026-06-04", "open": None, "high": 9.5, "low": 8.5, "close": 9.2},
+            {"trade_date": "2026-06-04", "open": 9.0, "high": float("inf"), "low": 8.5, "close": 9.2},
+            {"trade_date": "2026-06-04", "open": 9.0, "high": 9.5, "low": float("nan"), "close": 9.2},
+            {"trade_date": "2026-06-04", "open": 0.0, "high": 9.5, "low": -1.0, "close": 9.2},
+            {"trade_date": "2026-06-04", "open": 9.0, "high": 8.5, "low": 9.5, "close": 9.2},
+            {"trade_date": "2026-06-04", "open": 9.0, "high": 9.5, "low": 8.5, "close": 9.8},
+            "not-a-dict",
+        ]
+        out = _build_window_quotes(rows, "2026-06-02", "2026-06-05")
+        assert [q["trade_date"] for q in out] == ["2026-06-02", "2026-06-03", "2026-06-05"]
+        assert out[0] == {
+            "trade_date": "2026-06-02",
+            "open": 10.0,
+            "high": 10.5,
+            "low": 9.5,
+            "close": 10.2,
+        }
+
+    async def test_score_writes_filtered_window_quotes_and_list_omits_them(
+        self, real_mongo_db, trade_days
+    ):
+        db = real_mongo_db
+        as_of = trade_days[-15]
+        after = trade_days[-14:]
+        seeded = await _seed_known_window(db, FAKE_SCORE, after)
+        entry_day, exit_day = seeded["entry_day"], seeded["exit_day"]
+        held = after[:7]
+        gap_days = []
+        cur = date.fromisoformat(entry_day) + timedelta(days=1)
+        end = date.fromisoformat(exit_day)
+        while cur < end:
+            iso = cur.isoformat()
+            if iso not in held:
+                gap_days.append(iso)
+            cur += timedelta(days=1)
+        assert gap_days, "持有期内应存在非交易日用于种入坏行"
+        # 区间内坏行（非正/NaN/高低界错误）应被过滤，且不得阻塞评分
+        await _seed_quote(db, FAKE_SCORE, gap_days[0], 0.0, -1.0, -1.0, float("nan"), 10.0)
+        # 区间外行情不进入快照
+        await _seed_quote(db, FAKE_SCORE, after[7], 5.0, 5.1, 4.9, 5.0, 4.9)
+
+        runner, _ = _make_runner(
+            {"signal": "Buy", "confidence": 80.0, "key_indicators": {"target_price": "10.7"}}
+        )
+        svc = VerificationService(analysis_runner=runner)
+        task, _ = await _create_and_analyze(
+            svc,
+            symbol=FAKE_SCORE,
+            as_of_date=as_of,
+            horizon="short",
+            params={"range_mode": "target_based"},
+        )
+        res = await svc.score_task(task["task_id"])
+        assert res["scored"] is True
+        outcome = res["task"]["outcome"]
+        assert outcome["settlement_status"] == "settled"
+        quotes = outcome["window_quotes"]
+        assert [q["trade_date"] for q in quotes] == held
+        assert all(
+            set(q.keys()) == {"trade_date", "open", "high", "low", "close"} for q in quotes
+        )
+        assert quotes[0]["open"] == pytest.approx(10.0)
+        assert quotes[0]["close"] == pytest.approx(10.10)
+        assert quotes[-1]["close"] == pytest.approx(10.80)
+
+        detail = await svc.get_task(task["task_id"])
+        assert detail["outcome"]["window_quotes"] == quotes
+        listing = await svc.list_tasks(symbol=FAKE_SCORE, user_id="user-v1")
+        assert listing.total == 1
+        assert not listing.items[0].outcome.window_quotes
+
     async def test_range_mode_return_band_and_target_missing_excluded(self, real_mongo_db, trade_days):
         db = real_mongo_db
         as_of = trade_days[-15]
@@ -646,6 +728,7 @@ class TestScore:
         outcome = res["task"]["outcome"]
         assert outcome["settlement_status"] == "unfillable"
         assert outcome["failure_reason"] == "一字涨停无法买入"
+        assert outcome.get("window_quotes") is None
         assert outcome["entry_date"] == after[0]
         assert res["task"]["prelim_score"]["direction_hit"] is None
         settle = await db["decision_settlements"].find_one(

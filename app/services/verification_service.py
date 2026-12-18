@@ -21,6 +21,7 @@ import inspect
 import io
 import json
 import logging
+import math
 import re
 import statistics
 import uuid
@@ -179,6 +180,65 @@ def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
         "key_indicators": key_indicators,
         "signal_source": source,
     }
+
+
+def _valid_quote_price(value: Any) -> Optional[float]:
+    """提取有效行情价：非 bool 数值、有限且为正；否则返回 None。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    num = float(value)
+    if not math.isfinite(num) or num <= 0:
+        return None
+    return num
+
+
+def _build_window_quotes(
+    rows: List[Dict[str, Any]], entry_date: str, exit_date: str
+) -> List[Dict[str, Any]]:
+    """把持有期日线裁剪为 K 线快照（不复权原价，按 trade_date 升序）。
+
+    仅保留 trade_date 为严格 YYYY-MM-DD（合法日期）且在 [entry_date, exit_date]
+    内、OHLC 齐全有限为正且满足 low <= open/close <= high 的行；重复日期保留
+    首行。非法行逐条跳过，不抛异常阻塞评分。
+    """
+    out: List[Dict[str, Any]] = []
+    seen: set[str] = set()
+    for row in rows or []:
+        try:
+            if not isinstance(row, dict):
+                continue
+            raw_date = row.get("trade_date")
+            if not isinstance(raw_date, str):
+                continue
+            day = raw_date.strip()
+            if not re.match(r"^\d{4}-\d{2}-\d{2}$", day):
+                continue
+            if datetime.strptime(day, "%Y-%m-%d").strftime("%Y-%m-%d") != day:
+                continue
+            if day < entry_date or day > exit_date or day in seen:
+                continue
+            open_p = _valid_quote_price(row.get("open"))
+            high_p = _valid_quote_price(row.get("high"))
+            low_p = _valid_quote_price(row.get("low"))
+            close_p = _valid_quote_price(row.get("close"))
+            if None in (open_p, high_p, low_p, close_p):
+                continue
+            if low_p > high_p or open_p < low_p or open_p > high_p or close_p < low_p or close_p > high_p:
+                continue
+            seen.add(day)
+            out.append(
+                {
+                    "trade_date": day,
+                    "open": open_p,
+                    "high": high_p,
+                    "low": low_p,
+                    "close": close_p,
+                }
+            )
+        except (ValueError, OverflowError):
+            continue
+    out.sort(key=lambda item: item["trade_date"])
+    return out
 
 
 def _compute_max_drawdown_pct(rows: List[Dict[str, Any]], entry_date: str) -> Optional[float]:
@@ -660,7 +720,7 @@ class VerificationService:
         coll = self._coll()
         total = await coll.count_documents(query)
         cursor = (
-            coll.find(query, {"_id": 0})
+            coll.find(query, {"_id": 0, "outcome.window_quotes": 0})
             .sort([("created_at", -1), ("task_id", 1)])
             .skip((page - 1) * page_size)
             .limit(page_size)
@@ -821,6 +881,7 @@ class VerificationService:
             entry_date = evaluation["entry_date"]
             exit_date = evaluation["exit_date"]
             rows = await self._load_window_quotes(market, symbol, entry_date, exit_date, task_id)
+            window_quotes = _build_window_quotes(rows, entry_date, exit_date)
             max_dd = _compute_max_drawdown_pct(rows, entry_date)
             range_hit = _compute_range_hit(
                 signal, decision, range_mode, band_pct, evaluation.get("return_pct"), rows
@@ -843,6 +904,7 @@ class VerificationService:
                 "max_drawdown_pct": max_dd,
                 "actual_direction": evaluation.get("actual_direction"),
                 "events": events,
+                "window_quotes": window_quotes,
             }
             calibrated = None
             if confidence is not None and direction_hit is not None:
