@@ -310,3 +310,10 @@
 浏览器单组件检查用默认工作流与 5 位种子分析师，以 Vue 服务端渲染模式检查无池数据的归档状态，375/1366 均无横向溢出、交易员跳过。检查页报一条资源 404，未定位 URL。未据此认定已登录整页通过。
 侧栏修复提交 `4284ca52`。
 两路知识派单遇到 DeepSeek 429，提示 20:15 重置。未改模型，主控接管。历史评估改用出场日与全量注入台账，修正跨天即失败的日期断言。复跑 tests/services 下 test_knowledge_eval_cutoff、test_learning_loop、test_learning_loop_e2e、test_knowledge_entries 及 tests/routers 下 test_knowledge_api、test_review_api，共 32 passed。闭环用例的受控样本中，注入组命中 2/2，对照组 0/1，仅验证计算。未改数据库结构。下一步处理全量回归发现的 AKShare 兼容问题。
+历史评估修复提交 `a3050fff`。
+
+| 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
+|---|---|---|---|---|---|---|---|
+| 一、三 | 数据质量 | 接口兼容、财务错期 | 主控接管 | compat.py、financial.py、01-data-source-selection.md | 修前 4 failed，修后含真实网络 57 passed，另调度与 lint 19 passed，ruff 通过，架构 3 kept | 已验证 | 见下 |
+
+Windows 网络测试恢复后发现 THS 的 1998 年摘要排在首行。按报告期对齐后 600519 首期为 2025 年末；不改历史库。自主裁定：缺项留空，避免跨期填充。组件检查 404 同时段 Vite 日志显示依赖重新优化后旧 chunk 缺失，关联为推断。下一步复核全量基线的其他失败。

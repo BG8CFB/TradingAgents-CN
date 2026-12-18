@@ -50,3 +50,15 @@
 | AKShare 接口兼容层 | `app/data/sources/cn/akshare/api/compat.py` | 已落地（bc6a7f52，`tests/data/test_akshare_compat.py`） |
 | 接口健康检查 | `app/data/monitoring/source_health.py` + `tests/data/test_akshare_compat.py` | 已落地（运行期健康统计 + 接口名存在性契约测试） |
 | 交叉一致性测试（东财/新浪/腾讯/baostock 同行对拍） | `tests/data/test_akshare_adapter_units.py`（东财/新浪单位换算、新浪回退补昨收/换手率÷100） + `scripts/compare_cross_source_quotes.py` | 已落地：2026-12-17 实盘对拍 000001（2026-12-10~16）AKShare（东财限流回退新浪）vs BaoStock 5/5 日一致（close/pre_close/volume/amount/turnover_rate/pct_chg）；同源国内东财/新浪/腾讯快照单位由单测覆盖 |
+
+### AKShare 兼容与财务报告期间（2026-12-18）
+
+本机 Miniconda 中 AKShare 1.18.60 的 `stock_financial_abstract_ths` 实测 600519 返回 28 条年度摘要，首行为 1998，末行为 2025。旧合并逻辑取各表首行，可能把不同期间的数值写在一起。修复后实测首两期为 2025-12-31、2024-12-31。旧版本货币供应量字段依据已安装包 `economic/macro_china.py::macro_china_money_supply` 核对，M2 金额及同比列与 adapter 匹配。
+
+| 设计 | 代码位置 | 验收 |
+|---|---|---|
+| 同花顺概念名登记、旧版东财日线和货币量候选 | `app/data/sources/cn/akshare/api/compat.py::INTERFACE_CANDIDATES` | 解析器、调用点、实网日线 |
+| 年度转年末、营业总收入对齐摘要列、最新同一期合并、已知公告日期取最晚 | 同目录 `financial.py::_fetch_financial_abstract/_build_financial_row` | 不用陈旧值补齐最新记录，无有效报告期时报错 |
+| 统一报告期闭区间，公告日不能充当报告期 | 同文件 `_filter_df_by_report_period/_report_periods` | 含时分秒的截止日纳入，非法日期排除 |
+
+复验命令为 `python -m pytest tests/data/test_akshare_compat.py tests/data/test_akshare_adapter_units.py tests/data/test_financial_moneyflow_batch.py -q -rs`。网络用例在独立子进程限时 20 秒，兼容 Windows。只改变后续采集，历史库不自动回写。上游缺公告日期时无法据此证明公开时点。

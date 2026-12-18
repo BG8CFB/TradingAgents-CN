@@ -8,9 +8,8 @@
 - 新浪日线 / 新浪财务摘要真实网络冒烟（网络不可用或被限流时 skip 并说明原因）。
 """
 import ast
-import contextlib
 import json
-import signal
+import multiprocessing
 import types
 from pathlib import Path
 
@@ -35,20 +34,13 @@ def _akshare():
     return ak
 
 
-@contextlib.contextmanager
-def _time_limit(seconds: int):
-    """主线程内用 SIGALRM 给真实网络调用加超时。"""
-
-    def _handler(signum, frame):
-        raise TimeoutError(f"网络调用超过 {seconds}s 未返回")
-
-    previous = signal.signal(signal.SIGALRM, _handler)
-    signal.setitimer(signal.ITIMER_REAL, seconds)
-    try:
-        yield
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, previous)
+def _fetch_with_timeout(fetch, *args, **kwargs):
+    """隔离同步网络请求，Windows 也能在超时后终止阻塞的调用。"""
+    with multiprocessing.get_context("spawn").Pool(1) as pool:
+        try:
+            return pool.apply_async(fetch, args, kwargs).get(timeout=20)
+        except multiprocessing.TimeoutError as exc:
+            raise TimeoutError("网络调用超过 20s 未返回") from exc
 
 
 def _is_network_error(exc: BaseException) -> bool:
@@ -198,6 +190,32 @@ class TestResolver:
 
 
 class TestFinancialAbstractNormalization:
+    def test_aligns_only_latest_period_and_uses_last_disclosure(self):
+        tables = {
+            "abstract": pd.DataFrame([{"报告期": 1998, "净利润": 1}, {"报告期": 2025, "净利润": 2}]),
+            "income": pd.DataFrame([
+                {"REPORT_DATE": "2025-12-31", "NETPROFIT": 2},
+                {"REPORT_DATE": "2026-03-31", "NETPROFIT": 3, "NOTICE_DATE": "2026-04-10"},
+            ]),
+            "balance": pd.DataFrame([
+                {"REPORT_DATE": "2026-03-31 00:00:00", "TOTAL_ASSETS": 20, "NOTICE_DATE": "2026-04-15"}
+            ]),
+            "cashflow": pd.DataFrame([{"REPORT_DATE": "2025-12-31", "NETCASH_OPERATE": 8}]),
+        }
+        row = financial_api._build_financial_row("600519", tables)
+        assert row["report_period"] == "2026-03-31"
+        assert row["announce_date"] == "2026-04-15"
+        assert row["net_profit"] == 3
+        assert row["total_assets"] == 20
+        assert row["operating_cashflow"] is None
+
+    def test_filter_includes_end_day_and_rejects_invalid_periods(self):
+        df = pd.DataFrame({"REPORT_DATE": [2025, "2025-12-31 00:00:00", "20250230", None]})
+        out = financial_api._filter_df_by_report_period(df, "20251231", "2025-12-31")
+        assert out.index.tolist() == [0, 1]
+        with pytest.raises(financial_api.DataFormatError):
+            financial_api._build_financial_row("600519", {"income": pd.DataFrame([{"ANN_DATE": "20250101"}])})
+
     def test_normalizes_sina_wide_table_to_row_series(self):
         df = pd.DataFrame(
             {
@@ -302,13 +320,13 @@ class TestFinancialAbstractNormalization:
 class TestRealNetworkSmoke:
     def test_sina_daily_via_compat(self):
         try:
-            with _time_limit(20):
-                df = call_akshare(
-                    "stock_zh_a_daily",
-                    symbol="sh600519",
-                    start_date="20261101",
-                    end_date="20261217",
-                )
+            df = _fetch_with_timeout(
+                call_akshare,
+                "stock_zh_a_daily",
+                symbol="sh600519",
+                start_date="20261101",
+                end_date="20261217",
+            )
         except AkshareInterfaceError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -323,8 +341,7 @@ class TestRealNetworkSmoke:
 
     def test_sina_financial_abstract_fetch(self):
         try:
-            with _time_limit(20):
-                df = financial_api._fetch_financial_abstract("600519")
+            df = _fetch_with_timeout(financial_api._fetch_financial_abstract, "600519")
         except AkshareInterfaceError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -334,6 +351,7 @@ class TestRealNetworkSmoke:
         assert isinstance(df, pd.DataFrame)
         assert not df.empty
         assert "报告期" in df.columns
+        assert df["报告期"].is_monotonic_decreasing
         first = df.iloc[0]
         assert str(first["报告期"]) >= "2020-01-01"
         assert first.get("营业收入") is not None

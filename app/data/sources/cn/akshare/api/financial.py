@@ -3,6 +3,7 @@ AKShare 财务数据 API
 """
 import asyncio
 import logging
+from datetime import date
 from typing import Any, Dict, Optional
 
 import pandas as pd
@@ -83,13 +84,7 @@ def _first_number(*values) -> Optional[float]:
     return None
 
 
-def _extract_report_period(raw_row: Dict) -> Optional[str]:
-    """从多种可能的字段中提取报告期。"""
-    for key in ("报告期", "end_date", "ANN_DATE", "report_date"):
-        v = raw_row.get(key)
-        if v:
-            return str(v)
-    return None
+_PERIOD_COLUMNS = ("REPORT_DATE", "报告期", "报表日期", "报告日", "end_date", "report_date")
 
 
 def _normalize_report_period(raw) -> Optional[str]:
@@ -99,44 +94,54 @@ def _normalize_report_period(raw) -> Optional[str]:
     "2025-06-30 00:00:00" / "20250630"——前者归一为年报期 YYYY-12-31
     （否则入库后引擎 YoY 同期匹配断裂），后者截断时间部分。
     """
-    if not raw:
+    if raw is None or pd.isna(raw):
         return None
-    s = str(raw).strip().split()[0].replace("-", "").replace("/", "")
+    s = str(raw).strip().split("T")[0].split(" ")[0].replace("-", "").replace("/", "")
+    if s.endswith(".0"):
+        s = s[:-2]
     if len(s) == 4 and s.isdigit():
         s += "1231"
-    if len(s) == 8 and s.isdigit():
-        return f"{s[:4]}-{s[4:6]}-{s[6:]}"
-    return str(raw)
+    if len(s) != 8 or not s.isdigit():
+        return None
+    try:
+        return date(int(s[:4]), int(s[4:6]), int(s[6:])).isoformat()
+    except ValueError:
+        return None
+
+
+def _report_periods(df: pd.DataFrame) -> pd.Series:
+    """统一各子表的报告期，公告日不能替代报告期。"""
+    for col in _PERIOD_COLUMNS:
+        if col in df.columns:
+            return df[col].map(_normalize_report_period)
+    return pd.Series(None, index=df.index, dtype=object)
 
 
 def _build_financial_row(code: str, tables: Dict[str, pd.DataFrame]) -> Dict[str, Any]:
-    """从多张财务报表合并出一行标准化记录。"""
-    # 各表取最新一期（第一行）
-    abstract_row = tables.get("abstract")
-    balance_row = tables.get("balance")
-    income_row = tables.get("income")
-    cashflow_row = tables.get("cashflow")
+    """按最新有效报告期合并同一期子表，缺失项留空，全部无有效报告期时报错。"""
+    # 年度摘要与季度三表更新节奏不同，不能仅凭各表的行序拼接。
+    latest = {}
+    for name, table in tables.items():
+        if table is None or table.empty:
+            continue
+        periods = _report_periods(table).reset_index(drop=True).dropna()
+        if not periods.empty:
+            period = periods.max()
+            row = table.iloc[periods[periods == period].index[0]]
+            latest[name] = (period, row.to_dict())
+    if not latest:
+        raise DataFormatError("akshare", _DOMAIN, f"code={code} 财务子表缺少有效报告期")
+    report_period = max(period for period, _ in latest.values())
+    aligned = {key: row for key, (period, row) in latest.items() if period == report_period}
+    a, b, i, c = (aligned.get(key, {}) for key in ("abstract", "balance", "income", "cashflow"))
 
-    a = abstract_row.iloc[0].to_dict() if abstract_row is not None and not abstract_row.empty else {}
-    b = balance_row.iloc[0].to_dict() if balance_row is not None and not balance_row.empty else {}
-    i = income_row.iloc[0].to_dict() if income_row is not None and not income_row.empty else {}
-    c = cashflow_row.iloc[0].to_dict() if cashflow_row is not None and not cashflow_row.empty else {}
-
-    report_period = _normalize_report_period(
-        _extract_report_period(a) or _extract_report_period(b) or _extract_report_period(i)
+    # 多表披露日不同，合并记录最早只能在最后一张表披露后使用。
+    dates = (
+        _normalize_report_period(row.get(key))
+        for row in aligned.values()
+        for key in ("最新公告日期", "公告日期", "NOTICE_DATE", "ANN_DATE", "ann_date", "announce_date")
     )
-
-    announce_raw = None
-    for source_row in (a, b, i, c):
-        for key in ("最新公告日期", "公告日期", "NOTICE_DATE", "ann_date", "announce_date"):
-            candidate = source_row.get(key)
-            if candidate is None or str(candidate).strip() in ("", "nan", "None", "NaT"):
-                continue
-            announce_raw = candidate
-            break
-        if announce_raw is not None:
-            break
-    announce_date = _normalize_report_period(announce_raw) if announce_raw is not None else None
+    announce_date = max((day for day in dates if day), default=None)
 
     # 收入 / 利润 — 优先从 abstract（摘要）提取，再从 income（利润表）提取；
     # 东财 *_by_report_em 报表使用英文列名（TOTAL_OPERATE_INCOME / NETPROFIT 等）
@@ -290,7 +295,16 @@ def _fetch_financial_abstract(code: str) -> pd.DataFrame:
     """
     name, fn = resolve_interface("stock_financial_abstract_ths")
     if name == "stock_financial_abstract_ths":
-        return fn(symbol=code, indicator="按年度")
+        df = fn(symbol=code, indicator="按年度")
+        if df.empty:
+            return df
+        if "营业收入" not in df:
+            df = df.rename(columns={"营业总收入": "营业收入"})
+        return (
+            df.assign(报告期=_report_periods(df))
+            .dropna(subset=["报告期"])
+            .sort_values("报告期", ascending=False, ignore_index=True)
+        )
     return _normalize_sina_financial_abstract(fn(symbol=code))
 
 
@@ -376,42 +390,15 @@ async def fetch_financial_data(
 def _filter_df_by_report_period(
     df: "pd.DataFrame", start_date: str, end_date: str
 ) -> "pd.DataFrame":
-    """按报告期列过滤 AKShare 财务 DataFrame。
-
-    AKShare 各财务报表的报告期列名不统一（REPORT_DATE / 报告期 / 报表日期等），
-    这里尝试常见列名。日期统一去掉分隔符后做字符串比较。
-    返回过滤后的 DataFrame；若无匹配列则原样返回（不阻塞业务）。
-    """
-    period_cols = ["REPORT_DATE", "报告期", "报表日期", "报告日", "ANN_DATE"]
-    col = None
-    for c in period_cols:
-        if c in df.columns:
-            col = c
-            break
-    if col is None:
-        return df
-
-    start = str(start_date).replace("-", "") if start_date else None
-    end = str(end_date).replace("-", "") if end_date else None
-
-    def _norm(v):
-        if v is None:
-            return ""
-        s = str(v).replace("-", "")
-        # 旧版 THS 摘要（stock_financial_abstract_ths 按年度）的报告期列是年份 int
-        # （1989、1990…），直接字符串比较会被任何日期范围过滤光；按年报期
-        # Y1231 归一
-        if len(s) == 4 and s.isdigit():
-            s += "1231"
-        return s
-
-    # 初始必须为全 True 的 bool Series：此前误用 str Series 起步，
-    # 与后续 bool 条件做 & 时抛 "operation 'and_' not supported for dtype 'str'"
-    mask = pd.Series(True, index=df.index)
-    if start:
-        mask = mask & df[col].apply(lambda v: _norm(v) >= start)
-    if end:
-        mask = mask & df[col].apply(lambda v: _norm(v) <= end)
+    """按报告期闭区间过滤，时间戳的时分秒不影响截止日匹配。"""
+    periods = _report_periods(df)
+    mask = periods.notna()
+    for value, is_start in ((start_date, True), (end_date, False)):
+        if value:
+            day = _normalize_report_period(value)
+            if day is None:
+                raise ValueError(f"非法报告期边界: {value}")
+            mask &= periods.ge(day) if is_start else periods.le(day)
     return df[mask]
 
 
