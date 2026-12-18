@@ -89,9 +89,11 @@ async def test_run_strategy_screening_list(chat_tool_env):
 
 
 async def test_run_strategy_screening_unknown_id(chat_tool_env):
-    """未知策略 id → ValueError 转友好提示（不抛出）。"""
+    """未知策略返回具体模板名及可执行的恢复提示。"""
     text = await chat_tools.run_strategy_screening("no_such_strategy")
-    assert "策略执行失败" in text or "无数据" in text
+    assert "策略执行失败" in text
+    assert "no_such_strategy" in text
+    assert "strategy_id=list" in text
 
 
 async def test_query_daily_recommendations_always_text(chat_tool_env):

@@ -17,7 +17,7 @@ from app.data.core.interface import DataInterface
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS, SCORE_FIELDS
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
 from app.llm.tools.wrappers import func_to_tooldef
-from app.services.screening.strategy_service import StrategyService
+from app.services.screening.strategy_service import StrategyNotFoundError, StrategyService
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -97,7 +97,7 @@ async def run_strategy_screening(
         extra = [{"field": "industry", "op": "==", "value": industry}]
     try:
         result = await StrategyService().run_strategy(strategy_id, extra_conditions=extra, limit=max(1, min(top_n, 50)))
-    except ValueError as e:
+    except (StrategyNotFoundError, ValueError) as e:
         return f"策略执行失败: {e}（可传 strategy_id=list 查看可用策略）"
     if not result.get("as_of"):
         return "factor_scores 无数据（因子尚未批算），数据未同步"

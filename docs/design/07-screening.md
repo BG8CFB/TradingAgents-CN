@@ -90,3 +90,11 @@
 | 自定义条件多因子打分 | `app/services/screening/strategy_service.py::{validate_score_style,enrich_items_with_factor_scores,_attach_factor_scores}`、`app/routers/screening.py::run_screening`、`tests/routers/test_screening_api.py` | 已落地（API 支持；自定义条件前端风格选择未加） |
 | 筛选→预测验证入口 | `frontend/src/views/Screening/index.vue:goVerify`、`views/Verification/index.vue`（读取 route.query 预填）、`docs/design/07-screening.md` §6 | 已落地（abfd5874，浏览器实测预填 600519 控制台 0 错误） |
 | 筛选→知识库打通 | `app/routers/screening.py::get_screening_knowledge`（`GET /api/screening/knowledge`）、`frontend/src/views/Screening/StrategyTab.vue`（相关复盘经验与规则面板）、`frontend/src/api/screening.ts:getKnowledge`、`tests/routers/test_screening_knowledge_api.py` | 已落地（1 passed；前端 type-check/lint/build 通过） |
+
+### 聊天筛选失败提示（2026-12-18）
+
+| 场景 | 代码 | 验收 |
+|---|---|---|
+| 聊天调用不存在的模板 | `app/services/chat/tools.py::run_strategy_screening` 捕获 `app/services/screening/strategy_service.py` 定义的 StrategyNotFoundError | `python -m pytest tests/services/chat/test_chat_tools.py -q` |
+
+策略查找异常继承 LookupError，原先仅处理 ValueError，导致未知模板中断对话。保留原文本返回契约，提示失败的模板标识和 strategy_id=list。合法策略的执行路径与数据结构不变，无需迁移。
