@@ -101,3 +101,8 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 新增工作流文档与示例测试 | `docs/how-to-add-workflow.md`、`tests/engine/workflow/test_new_workflow_by_spec_only.py`（16 用例） | 已落地（cae2f8d5） |
 | 内置快速分析流与 builtin 锚点一致性 | `config/seeds/workflows.json::quick-2stage`、`app/engine/orchestrator/workflow/validator.py::{validate_registry_anchor,validate_or_raise}`、`tests/engine/workflow/test_quick_workflow_seed.py`、`docs/how-to-add-workflow.md` 示例四 | 已落地 |
 | 服务节点类型与流程迁移 | `workflow/service_nodes.py`（`register_node_type("service")`、`_materialize_service`）、`services/workflow_service_nodes.py`（5 个内置 handler）、`services/workflow_runner_service.py::run_service_workflow`、`routers/workflows.py::run_service_workflow_endpoint`、`config/seeds/workflows.json`（`flow-screening`/`flow-verification`/`flow-review-learning`）、`tests/engine/workflow/test_service_workflow_nodes.py`（6 用例） | 已落地 |
+| 历史任务概览快照 | `app/services/analysis/tasks.py::_get_status_with_record/get_task_overview` 与 `reports.py::_save_analysis_result_web_style` | 优先任务顶层，其次 result 内快照。仅存报告时从已校验归属的报告恢复。 |
+
+### 历史计划恢复（2026-12-18）
+
+保存逻辑将冻结计划放入任务的 `result.workflow_snapshot`。此前概览只查顶层，前端会错误回退到编辑后的工作流。沿用既有响应字段 `task.workflow_snapshot`（对象或 null），读取时兼容两种位置，不重复写入大对象，无需迁移。按保存、读概览、仅留报告、再读概览的顺序核验，两个响应都须等于原始快照。运行 `python -m pytest tests/services/test_analysis_snapshot.py tests/integration/test_task_overview_api.py -q`。

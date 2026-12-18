@@ -505,7 +505,7 @@ class TasksMixin:
 
         额外返回 analysis_tasks 命中时的原始记录（第二返回值），供
         get_task_overview 复用，避免对同一 filter 重复 find_one。
-        内存 / reports 兜底命中时原始记录为空 dict。
+        内存命中返回空 dict，报告兜底仅携带执行计划快照。
         """
         # 1) 先走现有的 get_task_status（内存 + Redis 进度）
         result = await self.get_task_status(task_id)
@@ -587,7 +587,8 @@ class TasksMixin:
                 "stock_symbol": report.get("stock_symbol"),
                 "source": "mongodb_reports",
             }
-            return report_dict, {}
+            # 归档任务仅保留概览所需字段，避免把整份报告带入状态响应。
+            return report_dict, {"workflow_snapshot": report.get("workflow_snapshot")}
 
         return None, {}
 
@@ -629,6 +630,11 @@ class TasksMixin:
         if not isinstance(parameters, dict):
             parameters = {}
         market_type = parameters.get("market_type") or record.get("market_type") or "A股"
+        # 报告保存流程把快照放在任务的 result 内，兼容旧版顶层字段。
+        snapshot = record.get("workflow_snapshot")
+        result = record.get("result")
+        if not isinstance(snapshot, dict) and isinstance(result, dict):
+            snapshot = result.get("workflow_snapshot")
 
         return {
             "task_id": task_id,
@@ -642,7 +648,7 @@ class TasksMixin:
             "created_at": record.get("created_at"),
             "started_at": record.get("started_at") or status_info.get("start_time"),
             "completed_at": record.get("completed_at") or status_info.get("end_time"),
-            "workflow_snapshot": record.get("workflow_snapshot"),
+            "workflow_snapshot": snapshot if isinstance(snapshot, dict) else None,
         }
 
     async def get_task_result_data(

@@ -294,3 +294,15 @@
 - 现象：经 `nas.aonas.cn:3000` 访问被 Vite 6 拒绝：`Blocked request. This host ("nas.aonas.cn") is not allowed.`。
 - 修复：`frontend/vite.config.ts` 的 `server.allowedHosts` 增加 `nas.aonas.cn`、`.bg8cfb.cn`，并支持 `VITE_ALLOWED_HOSTS` 逗号分隔追加；保留默认 Host 校验，未放开任意 Host。
 - 验证：重启前端容器后，`Host: nas.aonas.cn:3000` / `nas.bg8cfb.cn:3000` / `192.168.5.110:3000` 均 200，未知 Host `evil.example` 仍 403；`/api` 代理可达后端（未登录返回 401）。
+
+## 13. Windows 工作区续作（2026-12-18）
+
+起点 main 3d9fc039。沿用本地开发栈与既有七方向设计，不操作 NAS。保留开工前 9 处同步时序、界面、测试及文档修改。Claude Code 使用本机 DeepSeek 配置，最多两路。前端基线 type-check 和只读 ESLint 无报错，lint-imports 3 kept，MongoDB 与 Redis healthy。全量 pytest 使用独立测试库。
+
+| 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
+|---|---|---|---|---|---|---|---|
+| 二、六 | 历史执行计划 | 概览快照恢复 | Claude Code 查因、主控实现 | tasks.py、06-workflow-engine.md | 快照测试修前 1 failed，修后连同 overview API 共 4 passed | 通过 | 见下 |
+| 二、六 | 历史执行计划 | 侧栏按冻结参数计数 | Claude Code 前端 | TaskDetailSidebar | 短 ID、动态池、显式批及页面 | 进行中 | — |
+| 四、五 | 历史评估 | 验证与在线结算可知日 | Claude Code 审查、主控复核 | knowledge_entry_service | 截止日前后样本与真实学习闭环 | 排查中 | — |
+
+本批确认旧任务计数错误跨越概览与界面。采用读取兼容，避免每个任务另存一份完整规格。回滚仅需还原对应提交，无数据库变更。
