@@ -858,12 +858,15 @@ class VerificationService:
             }
 
         new_status = "reviewed" if status == "reviewed" else "scored"
+        # 人工复核会改写 updated_at，评分结果的可见时间需随本次结果单独保存。
+        scored_at = now_tz()
         update = {
             "status": new_status,
             "outcome": outcome,
             "prelim_score": prelim,
             "error": None,
-            "updated_at": now_tz(),
+            "scored_at": scored_at,
+            "updated_at": scored_at,
         }
         await self._coll().update_one({"task_id": task_id}, {"$set": update})
         doc.update(update)

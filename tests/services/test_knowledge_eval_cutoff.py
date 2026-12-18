@@ -1,5 +1,6 @@
 """用真实 MongoDB 验证历史评估的结果可知日与台账分组。"""
 
+from datetime import datetime, timezone
 from uuid import uuid4
 
 import pytest
@@ -18,12 +19,14 @@ async def test_evaluation_uses_resolution_date_and_complete_log(real_mongo_db):
     entry = f"{prefix}-entry"
     ids = [f"{prefix}-{i}" for i in range(12)]
     ts = parse_publish_ts("2024-01-02 09:00:00")
+    settled = datetime(2024, 1, 3, 15, tzinfo=timezone.utc)
     try:
         for i, exit_day in enumerate(("2024-01-03", "2024-01-04", None, "2023-02-29", "", "2023-12-01")):
             await db.verification_tasks.insert_one(
                 {
                     "task_id": ids[i],
                     "status": "reviewed",
+                    "scored_at": settled,
                     "as_of_date": "2024-01-02",
                     "outcome": {"exit_date": exit_day, "return_pct": 2.0},
                 }
@@ -32,6 +35,7 @@ async def test_evaluation_uses_resolution_date_and_complete_log(real_mongo_db):
                 {
                     "task_id": ids[i + 6],
                     "status": "settled",
+                    "settled_at": settled,
                     "decision_date": "2024-01-02",
                     "exit_date": exit_day,
                     "return_pct": -1.0,
@@ -62,6 +66,17 @@ async def test_evaluation_uses_resolution_date_and_complete_log(real_mongo_db):
         assert stats["injection_count"] == stats["cited_count"] == 1001
         assert not stats["lesson_preview"]
         assert stats["avg_return_pct"] == 2.0
+
+        # 迟到的评分不能在出场日回看时出现。后续人工审核不应改变首次可见时间。
+        late = datetime(2024, 1, 3, 16, 1, tzinfo=timezone.utc)
+        await db.verification_tasks.update_one({"task_id": ids[0]}, {"$set": {"updated_at": late}})
+        assert ids[0] in matched(await svc._load_outcomes("2024-01-03"))
+        await db.verification_tasks.update_one({"task_id": ids[0]}, {"$unset": {"scored_at": ""}})
+        await db.decision_settlements.update_one({"task_id": ids[6]}, {"$set": {"settled_at": late}})
+        assert not matched(await svc._load_outcomes("2024-01-03"))
+        assert {ids[0], ids[6]} <= matched(await svc._load_outcomes("2024-01-04"))
+        await db.decision_settlements.update_one({"task_id": ids[6]}, {"$unset": {"settled_at": ""}})
+        assert ids[6] not in matched(await svc._load_outcomes("2024-01-04"))
     finally:
         for coll in (db.verification_tasks, db.decision_settlements, db.knowledge_injection_logs):
             await coll.delete_many({"task_id": {"$in": ids}})

@@ -710,6 +710,12 @@ class KnowledgeEntryService:
         if cutoff_date:
             vquery["as_of_date"] = {"$lte": cutoff_date}
             vquery["outcome.exit_date"] = {"$lte": cutoff_date}
+            # 出场日不代表系统已经知道结果。旧记录以最后更新时点作保守上界。
+            available = {"$lte": datetime.fromtimestamp(cutoff, timezone.utc)}
+            vquery["$or"] = [
+                {"scored_at": available},
+                {"scored_at": {"$exists": False}, "updated_at": available},
+            ]
         async for doc in db["verification_tasks"].find(vquery, {"_id": 0}):
             prelim = doc.get("prelim_score") or {}
             outcome = doc.get("outcome") or {}
@@ -738,6 +744,7 @@ class KnowledgeEntryService:
         if cutoff_date:
             squery["decision_date"] = {"$lte": cutoff_date}
             squery["exit_date"] = {"$lte": cutoff_date}
+            squery["settled_at"] = {"$lte": datetime.fromtimestamp(cutoff, timezone.utc)}
         async for doc in db["decision_settlements"].find(squery, {"_id": 0}):
             if cutoff is not None and not _resolved_by(doc.get("decision_date"), doc.get("exit_date"), cutoff):
                 continue

@@ -100,3 +100,14 @@
 | 流式读取全部台账，历史引用数按当时记录统计。无法证明版本时隐藏正文与审核状态，不回填未来修订 | 同文件 `get_eval` | 1001 条注入，最早记录仍进注入组 |
 
 执行 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py -q`。日终为保守约定，不能还原盘中收益或已覆盖的历史版本。分组只描述样本差异，不作因果解释。
+
+### 迟到结算（2026-12-18）
+
+仅判断出场日会将后来补算的结果提前计入历史评估。保留原出场日日终限制，同时增加实际落库时间限制。
+
+| 场景 | 代码位置 | 验收 |
+|---|---|---|
+| 评分与人工复核分开计时 | `app/services/verification_service.py::score_task` 把本次结果的 scored_at 与 updated_at 一起写入，复核不改 scored_at | 复核晚于截止时点时仍可见当时的评分 |
+| 历史评估 | `app/services/knowledge_entry_service.py::_load_outcomes` 以 UTC 比较 BSON 日期 | 仅纳入已评分或已结算样本，缺少 settled_at 的在线记录排除 |
+
+验证任务旧记录没有 scored_at 时用 updated_at 保守估计，可能低估后续复核的旧样本。重新评分会覆盖旧结果，无法重建被覆盖的评分。无截止日期的统计不变，无需迁移。复验 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py tests/services/test_verification_service.py -q`。

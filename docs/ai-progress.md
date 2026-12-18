@@ -328,3 +328,9 @@ AKShare 修复提交 `5227ccae`。
 | 七 | 聊天选股 | 未知模板异常恢复 | 主控 | chat/tools.py、07-screening.md | 真实数据库测试校验失败模板名及恢复指引 | 通过 | 见下 |
 | 一、六 | 测试环境 | MCP HTTP 测试进程与独立库名 | 主控 | mcp_http_test_server.py、test_core_config.py | 与聊天工具合跑修前 2 failed、2 errors，修后 56 passed、1 skipped（需 ARK 模型） | 通过 | 见下 |
 聊天策略提交 `056eadaa`。开发前端挂载空依赖卷后，原脚本误跳过安装并反复重启。修复见 deployment.md。冷启动安装 356 包，热启动 384 ms，healthz 正常；浏览器登录页 375/1366 像素均无横向溢出。此项只验收开发启动，不代表业务页面全部通过。
+
+开发启动提交 `c51ddf2b`。Claude Code 文件读取派单多次 502，改为精简文本评审，实际返回模型 ID 为 deepseek-flash。主控复核源码和运行测试。
+
+| 方向 | 任务 | 子任务 | 负责人 | 产物 | 验收 | 状态 | 提交 |
+|---|---|---|---|---|---|---|---|
+| 四、五 | 时间隔离 | 排除迟到结算和补评分 | Claude Code 文本评审、主控复现实现 | 05-knowledge-learning.md、verification_service、knowledge_entry_service | 复现 1 failed 3 passed，修后截止日、学习闭环、评分服务、自动评分与隔离 43 passed | 通过 | 见下 |
