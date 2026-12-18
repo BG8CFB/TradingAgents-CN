@@ -27,6 +27,7 @@ async def _run(config: dict, selected: list) -> dict:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("workflow_replay_db")
 async def test_any_analyst_subset_runs_without_required_rejection():
     """只选新闻分析师（未选市场技术/短线资金）也能完成流水线，缺失由下游占位降级。"""
     state = await _run(
@@ -47,6 +48,7 @@ async def test_any_analyst_subset_runs_without_required_rejection():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("workflow_replay_db")
 async def test_disable_trader_and_summary_stages():
     """关闭交易员与总结阶段后仍可执行（仅分析师+辩论），不抛 CompileError。"""
     state = await _run(
@@ -66,6 +68,7 @@ async def test_disable_trader_and_summary_stages():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("workflow_replay_db")
 async def test_disable_risk_debate_keeps_trader_decision():
     """关闭风险管理辩论：交易员仍产出计划，总结阶段正常运行。"""
     state = await _run(

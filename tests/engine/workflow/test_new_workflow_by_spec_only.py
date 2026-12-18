@@ -473,6 +473,7 @@ class TestSpecOnlyWorkflow:
         assert snap["terminal"]["decision_field"] == "flow_final_decision"
         assert snap["terminal_mode"] == "declared"
 
+    @pytest.mark.usefixtures("workflow_replay_db")
     async def test_run_pipeline_accepts_custom_workflow_slug(self, flowtest_agents):
         """经 run_pipeline 入口（config.workflow_slug）执行同一新工作流。"""
         raw = _spec_only_raw()

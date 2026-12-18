@@ -115,3 +115,14 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 归档计划、过期请求隔离 | `frontend/src/components/Analysis/TaskDetailSidebar.vue` 的 workflowSlugParam、planRequestSeq 与 planRows | [375 像素归档快照](../research/screenshots/44-plan-375.png) |
 
 优先读取快照的 spec 与 params，旧任务依次读取 selected_nodes、selected_analysts。冻结的是选择列表，动态池总数来自当前配置。历史已选成员退出池或无法加载池时仅显示去重后的已选人数。显式批排除 disabled，无选择时全选可用成员。兼容既有 API，无迁移。前端目录执行 npm run type-check 与 npm run build。
+
+### 用已入库数据复验编排结构（2026-12-19）
+
+运行栈显示行情预加载进入 `read_with_refresh` 后，在新事件循环中读库并等待外部行情，导致同一编排基线受上游服务影响。结构回归需要可重复的数据库输入。为此引入显式作用域，进入时抑制 `DataInterface.read` 的空读自动补数，退出时复原。仅读取这一项行为受作用域约束。手动同步、外部工具、显式刷新都不受影响。线上分析默认保持自动补数，旧接口与种子无需迁移。
+
+| 设计 | 代码位置 | 验收 |
+|---|---|---|
+| 限于当前执行上下文，支持嵌套及异常还原 | `app/data/core/interface.py::database_reads_only`、`DataInterface.read` | `tests/data/test_database_reads_only.py` 真实空读、线程桥接、记录命中和异常恢复 |
+| 结构用例使用真实 MongoDB 与当前事件循环 | `tests/engine/workflow/conftest.py::workflow_replay_db` | golden、horizon、按规格新增、阶段开关、结构化提交的显式 usefixtures 标记 |
+
+执行 `python -m pytest tests/data/test_database_reads_only.py tests/engine/workflow -m "not ai" -q`，281 项通过。运行完整非 AI 组时，补数功能仍由 `tests/data/contract/test_auto_refresh.py` 独立验证。结构测试沿用既有的确定性模型回复，不作为真实模型运行的证明。

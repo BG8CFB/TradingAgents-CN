@@ -15,6 +15,8 @@
   工具结果块」驱动状态机（首轮提交 / 收到结果后收尾），不感知节点身份
 """
 
+import pytest
+
 from app.engine.orchestrator.invoker import run_node_turn
 from app.engine.orchestrator.pipeline import PipelineDeps, run_pipeline
 from app.llm.core.base import BaseLLMClient, StreamEvent
@@ -244,6 +246,7 @@ async def _run_with(client_analyst, client_debate):
     return state, sink.events
 
 
+@pytest.mark.usefixtures("workflow_replay_db")
 class TestStructuredSubmissionPipeline:
     """全节点结构化提交的端到端行为（_SubmitClient 驱动真实流水线）"""
 
@@ -397,6 +400,7 @@ class TestFallbackPipeline:
         assert submission.content == "文本计划。"
         assert submission.fields == {"action": "持有"}
 
+    @pytest.mark.usefixtures("workflow_replay_db")
     async def test_no_signal_keys_when_fallback(self):
         """fallback 提交不写信号槽键 → 下游回退 SignalProcessor 文本解析"""
         state, events = await _run_with(
@@ -412,6 +416,7 @@ class TestFallbackPipeline:
 class TestDebaterWhitelist:
     """debater 工具白名单 = 仅 submit_report（§4.2/§4.6b）"""
 
+    @pytest.mark.usefixtures("workflow_replay_db")
     async def test_debate_sessions_only_submit_tool(self):
         """辩手类会话（Stage 2-4 全部节点）的工具列表恰为 [submit_report]"""
         analyst_client = _SubmitClient()

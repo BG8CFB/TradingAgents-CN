@@ -101,6 +101,7 @@ class TestAnchorBuilder:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("workflow_replay_db")
 class TestPipelineInjection:
     async def test_mid_injects_all_roles(self):
         _, analyst, debate = await _run_with_horizon("mid")

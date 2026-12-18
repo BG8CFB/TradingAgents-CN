@@ -230,6 +230,7 @@ def _load_baseline() -> Dict[str, Any]:
     return json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
 
 
+@pytest.mark.usefixtures("workflow_replay_db")
 class TestGoldenEquivalence:
     @pytest.fixture(autouse=True)
     async def _regenerate_once(self):
@@ -302,6 +303,7 @@ class TestGoldenEquivalence:
         assert "params" in snap and "compiled_at" in snap, f"[{scenario_name}] 快照字段不全: {sorted(snap)}"
 
 
+@pytest.mark.usefixtures("workflow_replay_db")
 class TestRequiredInputsGracefulDegradation:
     """裁掉 required 槽来源（市场技术/短线资金）不再编译期拒绝，改为缺失占位降级执行。"""
 

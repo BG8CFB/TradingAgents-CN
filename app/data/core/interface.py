@@ -3,8 +3,10 @@
 import asyncio
 import logging
 import threading
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from zoneinfo import ZoneInfo
 
 from app.data.core.as_of import compute_data_cutoff, normalize_as_of
@@ -18,9 +20,29 @@ from app.data.core.symbols import normalize_symbol
 from app.data.storage.cache.memory_cache import TTLCache
 
 # 消费方可从本门面直接取用的数据层常量：history_days 的上限（路由层入参校验用）
-__all__ = ["DataInterface", "HISTORY_DAYS_MAX_DAYS"]
+__all__ = ["DataInterface", "HISTORY_DAYS_MAX_DAYS", "database_reads_only"]
 
 logger = logging.getLogger(__name__)
+
+_DATABASE_READS_ONLY: ContextVar[bool] = ContextVar(
+    "database_reads_only", default=False
+)
+
+
+@contextmanager
+def database_reads_only() -> Iterator[None]:
+    """只读库上下文：作用域内 ``DataInterface.read`` 忽略 auto_refresh 补数。
+
+    用于历史回放与编排测试，避免读库为空或异常时触发外部数据源写入。
+    只约束 ``read`` 的按需补采，不禁止手动 ``refresh``、写接口或其他外部访问。
+    支持嵌套，退出（含异常）时恢复外层值。
+    """
+    token = _DATABASE_READS_ONLY.set(True)
+    try:
+        yield
+    finally:
+        _DATABASE_READS_ONLY.reset(token)
+
 
 _instance: Optional["DataInterface"] = None
 _instance_lock = threading.Lock()
@@ -138,6 +160,7 @@ class DataInterface:
             filters: 额外过滤条件（可选，如 list_status/statement_type 等）
             auto_refresh: 库空时自动触发该域按需刷新后重读一次（需 symbol，
                 无 symbol 时该选项无效）。刷新自身失败不抛异常，落 refresh 摘要。
+                处于 database_reads_only() 上下文时被忽略（不触发补数，读异常照常抛出）。
             refresh_timeout: auto_refresh 的刷新超时秒数
             as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时只返回该时点
                 已公开/已产生的数据：业务日期 <= as_of（end_date 超界被截断）；
@@ -157,6 +180,8 @@ class DataInterface:
             DataUnavailableError: 存储故障（auto_refresh 补数后仍失败同样抛出）
         """
         market = _normalize_market(market)
+        if _DATABASE_READS_ONLY.get():
+            auto_refresh = False
         if not self.reader.supports_domain(domain):
             raise ValueError(f"未注册的数据域: {domain!r}")
         if symbol is not None:
