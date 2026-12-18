@@ -327,3 +327,4 @@ AKShare 修复提交 `5227ccae`。
 |---|---|---|---|---|---|---|---|
 | 七 | 聊天选股 | 未知模板异常恢复 | 主控 | chat/tools.py、07-screening.md | 真实数据库测试校验失败模板名及恢复指引 | 通过 | 见下 |
 | 一、六 | 测试环境 | MCP HTTP 测试进程与独立库名 | 主控 | mcp_http_test_server.py、test_core_config.py | 与聊天工具合跑修前 2 failed、2 errors，修后 56 passed、1 skipped（需 ARK 模型） | 通过 | 见下 |
+聊天策略提交 `056eadaa`。开发前端挂载空依赖卷后，原脚本误跳过安装并反复重启。修复见 deployment.md。冷启动安装 356 包，热启动 384 ms，healthz 正常；浏览器登录页 375/1366 像素均无横向溢出。此项只验收开发启动，不代表业务页面全部通过。

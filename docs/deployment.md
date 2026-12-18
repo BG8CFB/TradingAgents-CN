@@ -131,3 +131,12 @@ docker compose --env-file data/.env down
 - **端口占用**：修改 `data/.env` 中 `WEB_PORT`。
 - **权限问题**：后端 entrypoint 会修正 `/app/runtime`、`/app/config` 属主；NAS/NFS 目录需保证 Docker 进程有写权限。
 - **开发环境**：见根目录 `README.md` 与 `docker-compose.dev.yml`。
+
+### 开发环境首次启动与重启（2026-12-18）
+
+| 场景 | 代码位置 | 验收 |
+|---|---|---|
+| 首次挂载空卷时目录已存在，旧逻辑误跳过安装 | `docker-compose.dev.yml` 的 frontend.command | Vite 不存在或清单校验失败时执行 npm ci，成功后记录两个文件的 SHA-256 |
+| 日常重启 | 同上，dev_node_modules 卷中的 .dev-deps.sha256 | 清单未变且 Vite 可执行时直接启动 |
+
+执行 `docker compose -f docker-compose.dev.yml up -d --no-deps frontend`，查看 `docker compose -f docker-compose.dev.yml logs frontend`，重启 frontend 后验证 `http://localhost:3000/api/healthz`。首次升级会重装开发依赖卷内的包，宿主机依赖、生产配置及数据库不变。回滚只需恢复原 Compose 配置并重新创建前端容器。

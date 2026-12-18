@@ -144,9 +144,16 @@ services:
       TZ: "Asia/Shanghai"
       API_PROXY_TARGET: "http://backend:8000"
       CHOKIDAR_USEPOLLING: "true"
-    # Vite dev server + HMR；node_modules 缺失时自动安装。
-    # 修改 package.json 后执行：docker compose -f docker-compose.dev.yml exec frontend npm install
-    command: ["sh", "-c", "npm config set registry https://registry.npmmirror.com && ([ -d node_modules ] && echo 'node_modules exists, skip install' || npm install) && npx vite --host 0.0.0.0 --port 3000"]
+    # 空卷挂载后目录已存在。仅在依赖缺失或清单变化时按锁文件重装。
+    command:
+      - sh
+      - -ec
+      - |
+        if ! test -x node_modules/.bin/vite || ! sha256sum -cs node_modules/.dev-deps.sha256 2>/dev/null; then
+          npm ci --registry=https://registry.npmmirror.com --no-audit --no-fund
+          sha256sum package.json package-lock.json > node_modules/.dev-deps.sha256
+        fi
+        exec node_modules/.bin/vite --host 0.0.0.0 --port 3000
     depends_on:
       - backend
     networks:
