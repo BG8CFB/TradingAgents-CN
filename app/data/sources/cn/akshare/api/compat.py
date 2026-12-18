@@ -8,6 +8,7 @@ akshare 各版本间函数名会调整（例如 1.20.78 移除了 ``stock_zh_a_h
 """
 from __future__ import annotations
 
+import inspect
 from typing import Any, Callable, Dict, Sequence, Tuple, Union
 
 # 逻辑接口名 → 按优先级排列的候选函数名（原名为旧版 akshare 导出名）
@@ -115,8 +116,38 @@ def resolve_callable(names: NameSpec, ak_module: Any = None) -> Callable[..., An
     return resolve_interface(names, ak_module=ak_module)[1]
 
 
+_HIST_TIMEOUT_SECONDS = 8.0
+# 仅东财历史日线接口补默认请求超时；其余逻辑名保持原样传参
+_TIMEOUT_LOGICAL_NAMES = frozenset({"stock_zh_a_hist", "stock_zh_a_hist_em"})
+
+
+def _request_kwargs(
+    logical: str, fn: Callable[..., Any], args: tuple, kwargs: Dict[str, Any]
+) -> Dict[str, Any]:
+    """只为声明了 timeout 且调用方未指定的日线接口提供默认网络超时。"""
+    if logical not in _TIMEOUT_LOGICAL_NAMES or "timeout" in kwargs:
+        return kwargs
+    try:
+        signature = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return kwargs
+    param = signature.parameters.get("timeout")
+    if param is None or param.kind not in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+    ):
+        return kwargs
+    if args and "timeout" in signature.bind_partial(*args).arguments:
+        return kwargs
+    return {**kwargs, "timeout": _HIST_TIMEOUT_SECONDS}
+
+
 def call_akshare(
     names: NameSpec, *args: Any, ak_module: Any = None, **kwargs: Any
 ) -> Any:
-    """解析并调用 akshare 接口；候选都不存在时抛 ``AkshareInterfaceError``。"""
-    return resolve_callable(names, ak_module=ak_module)(*args, **kwargs)
+    """解析并调用 akshare 接口；候选都不存在时抛 ``AkshareInterfaceError``。
+
+    东财历史日线逻辑名且实际解析到的接口支持 ``timeout`` 时，调用方未显式
+    传入则补 8 秒超时。显式参数与其他接口原样透传。
+    """
+    name, fn = resolve_interface(names, ak_module=ak_module)
+    return fn(*args, **_request_kwargs(name, fn, args, kwargs))

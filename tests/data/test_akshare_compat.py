@@ -356,3 +356,43 @@ class TestRealNetworkSmoke:
         assert str(first["报告期"]) >= "2020-01-01"
         assert first.get("营业收入") is not None
         assert first.get("净利润") is not None
+
+
+# ============================================================
+# 东财历史日线默认请求超时
+# ============================================================
+
+
+@pytest.mark.parametrize("logical", ["stock_zh_a_hist", "stock_zh_a_hist_em"])
+def test_hist_timeout_respects_installed_signature(logical):
+    """在实际安装的 SDK 签名上验证超时参数绑定，不代替真实请求冒烟测试。"""
+    import inspect
+
+    from app.data.sources.cn.akshare.api.compat import _request_kwargs
+
+    name, fn = resolve_interface(logical)
+    sig = inspect.signature(fn)
+    original = {"symbol": "000001"}
+    defaults = _request_kwargs(name, fn, (), original)
+    assert original == {"symbol": "000001"}
+    timeout = sig.parameters.get("timeout")
+    if timeout is None or timeout.kind == inspect.Parameter.POSITIONAL_ONLY:
+        assert defaults == original
+        return
+    assert sig.bind_partial(**defaults).arguments["timeout"] == 8
+    for value in (None, 3):
+        explicit = dict(original, timeout=value)
+        assert _request_kwargs(name, fn, (), explicit) == explicit
+    if timeout.kind == inspect.Parameter.POSITIONAL_OR_KEYWORD:
+        bound = sig.bind_partial(timeout=3)
+        bound.apply_defaults()
+        assert "timeout" not in _request_kwargs(name, fn, bound.args, {})
+
+
+def test_sina_quote_request_keeps_original_options():
+    """新浪日线与东财日线参数不一致，必须保持原样。"""
+    from app.data.sources.cn.akshare.api.compat import _request_kwargs
+
+    name, fn = resolve_interface("stock_zh_a_daily")
+    opts = {"symbol": "sh600519", "adjust": ""}
+    assert _request_kwargs(name, fn, (), opts) == opts

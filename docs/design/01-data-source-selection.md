@@ -60,5 +60,8 @@
 | 同花顺概念名登记、旧版东财日线和货币量候选 | `app/data/sources/cn/akshare/api/compat.py::INTERFACE_CANDIDATES` | 解析器、调用点、实网日线 |
 | 年度转年末、营业总收入对齐摘要列、最新同一期合并、已知公告日期取最晚 | 同目录 `financial.py::_fetch_financial_abstract/_build_financial_row` | 不用陈旧值补齐最新记录，无有效报告期时报错 |
 | 统一报告期闭区间，公告日不能充当报告期 | 同文件 `_filter_df_by_report_period/_report_periods` | 含时分秒的截止日纳入，非法日期排除 |
+| 东财历史行情默认网络超时 | `app/data/sources/cn/akshare/api/compat.py::_request_kwargs`、`call_akshare`，覆盖 `daily_quotes.py` 与 `daily_indicators.py` 两处调用 | `tests/data/test_akshare_compat.py` 校验安装版本形参、位置参数与新浪接口隔离 |
 
 复验命令为 `python -m pytest tests/data/test_akshare_compat.py tests/data/test_akshare_adapter_units.py tests/data/test_financial_moneyflow_batch.py -q -rs`。网络用例在独立子进程限时 20 秒，兼容 Windows。只改变后续采集，历史库不自动回写。上游缺公告日期时无法据此证明公开时点。
+
+本机 AKShare 1.18.60 的 `stock_feature/stock_hist_em.py::stock_zh_a_hist` 默认 timeout 为 None，直接传给 requests.get。实测编排超时后工作线程仍阻塞在该调用上。仅当解析出的 stock_zh_a_hist 或 stock_zh_a_hist_em 显式支持 timeout 且调用者未传入时，采用 8 秒网络超时，给工具层的 30 秒预算留出回退时间。这个值约束单次网络操作，不保证整条链路在 8 秒内结束。对 000001 的 2024-12-02 至 12-31 区间实测，东财单独请求 1.69 秒后出现 ConnectionError，随后调用 `fetch_daily_quotes` 4.36 秒取得 22 条英文列日线。该次实测覆盖连接失败的回退路径，没有人为制造超时。
