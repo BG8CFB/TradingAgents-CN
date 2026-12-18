@@ -116,3 +116,14 @@
 | 模型实测依赖 | `tests/engine/test_orchestrator_pipeline.py`、`tests/services/chat/test_conversation_runner_ai.py`、`tests/services/test_insight_service_ai.py`、`tests/services/conftest.py` | 实际选模，研判前按样本日期计算因子，失败后清理测试审计行 |
 
 执行 `python -m pytest tests/llm/test_retry_policies.py tests/llm/test_provider_protocol.py -q`。配置好应用测试模型后按上表对模型实测文件执行 `python -m pytest -m ai -q` 并指定对应路径。Claude Code 的派单模型独立于应用配置。
+
+### 分析基准日（2026-12-19）
+
+旧提示在交易日后附加运行时的 UTC 时钟，新闻摘要也显示今天的查询时刻。历史分析只能以输入的交易日为时间依据。沿用现有工具日期规范，不新增请求字段，不改变数据库中的抓取时间或任务计时。
+
+| 对象 | 代码位置 | 核查方式 |
+|---|---|---|
+| 分析日期约束及回看天数 | `app/engine/orchestrator/agents.py::_build_context_prefix`、`_resolve_inject_args` | 给定交易日时仅使用该日回推，未提供日期时才读系统时钟 |
+| 个股和市场新闻 | `app/engine/tools/datasources/news.py::_format_news_list`、`get_stock_news` | 历史查询时间显示基准日，发布时间缺失时不伪造当前日期。数据层先按公开时间过滤，再限量 |
+
+复验 `python -m pytest tests/engine/test_historical_clock.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow -m "not ai" -q`，主控实测 298 项通过。时间文本隔离与外部工具的访问范围是两项独立约束。

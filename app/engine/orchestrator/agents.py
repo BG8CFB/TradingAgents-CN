@@ -14,7 +14,7 @@ import inspect
 import json
 import re
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.llm.core.types import Message, Role, ToolDef
@@ -92,7 +92,12 @@ def _classify_preload_payload(text: str) -> str:
 
 
 def _resolve_inject_args(spec, context: Dict[str, str]) -> Dict[str, Any]:
-    """BuiltinToolSpec.inject_args → 实际调用参数（字面量/上下文查找/自动日期）"""
+    """BuiltinToolSpec.inject_args → 实际调用参数（字面量/上下文查找/自动日期）。
+
+    start_date_Nd 优先从 context 的 trade_date 回推（历史分析不引入当前时间）；
+    未传入交易日期时保持以当前时间为基准。
+    """
+    from app.engine.tools.common.date_window import normalize_day
     from app.utils.time_utils import now_utc
 
     args: Dict[str, Any] = {}
@@ -104,7 +109,12 @@ def _resolve_inject_args(spec, context: Dict[str, str]) -> Dict[str, Any]:
         elif isinstance(source, str):
             if source.startswith("start_date_"):
                 days = int(source.replace("start_date_", "").replace("d", ""))
-                args[arg_name] = (now_utc() - timedelta(days=days)).strftime("%Y-%m-%d")
+                trade_day = normalize_day(context.get("trade_date"))
+                if trade_day:
+                    anchor = datetime.strptime(trade_day, "%Y-%m-%d")
+                    args[arg_name] = (anchor - timedelta(days=days)).strftime("%Y-%m-%d")
+                else:
+                    args[arg_name] = (now_utc() - timedelta(days=days)).strftime("%Y-%m-%d")
             elif source == "trade_date_compact":
                 val = context.get("trade_date", "").replace("-", "")
                 if val:
@@ -235,6 +245,22 @@ def _format_upstream_inputs(stage_inputs: Optional[Dict[str, Any]]) -> str:
     return "\n\n".join(parts)
 
 
+def _build_context_prefix(ticker: str, company_name: str, trade_date: str) -> str:
+    """构造系统提示的股票/日期上下文。
+
+    显式交易日期时只提供交易日期并约束信息不得晚于该日；缺失交易日期时
+    保留原先的当前时间提示。
+    """
+    from app.engine.tools.common.date_window import normalize_day
+    from app.utils.time_utils import now_utc
+
+    prefix = f"股票代码：{ticker}\n公司名称：{company_name}\n分析日期：{trade_date}\n"
+    if normalize_day(trade_date):
+        return prefix + "信息约束：仅可使用截至该交易日期已公开的信息，可用信息不得超过该日。\n"
+    current_time = now_utc().strftime("%Y-%m-%d %H:%M:%S UTC")
+    return prefix + f"当前时间：{current_time}\n"
+
+
 async def run_analyst(
     spec: AnalystSpec,
     client,
@@ -262,13 +288,7 @@ async def run_analyst(
         trade_date = state.get("trade_date", "")
 
         company_name = await _resolve_company(ticker)
-
-        from app.utils.time_utils import now_utc
-
-        current_time = now_utc().strftime("%Y-%m-%d %H:%M:%S UTC")
-        context_prefix = (
-            f"股票代码：{ticker}\n公司名称：{company_name}\n分析日期：{trade_date}\n当前时间：{current_time}\n"
-        )
+        context_prefix = _build_context_prefix(ticker, company_name, trade_date)
         system_prompt = context_prefix + "\n\n" + spec.system_prompt
 
         # 预注入数据作为首条 user 消息（先于任务指令，与旧注入顺序一致）

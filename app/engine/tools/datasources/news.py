@@ -57,7 +57,11 @@ def _fetch_news_data(symbol: str, max_results: int = 10, current_date: str = Non
                 "title": item.get("title", "无标题"),
                 "content": item.get("content", ""),
                 "source": f"{item.get('data_source', item.get('source', '未知'))} ({source_tag})",
-                "publish_time": item.get("publish_time", now_utc()),
+                "publish_time": (
+                    item.get("publish_time")
+                    if as_of
+                    else item.get("publish_time", now_utc())
+                ),
                 "sentiment": item.get("sentiment", "neutral"),
                 "url": item.get("url", ""),
             }
@@ -68,21 +72,31 @@ def _fetch_news_data(symbol: str, max_results: int = 10, current_date: str = Non
     return news_list
 
 
-def _format_news_list(news_list: list, source_label: str = None) -> str:
-    """格式化新闻列表为 Markdown"""
+def _format_news_list(
+    news_list: list, source_label: str = None, current_date: str = None
+) -> str:
+    """格式化新闻列表为 Markdown。
+
+    显式基准日时查询时间写基准日，缺失发布时间显示「未知」而不拿当前时间
+    填充；未传基准日时保持当前查询时间与既有缺失值展示。
+    """
     if not news_list:
         return "暂无新闻数据"
 
+    as_of = normalize_day(current_date) if current_date else None
+    query_time = as_of or now_utc().strftime("%Y-%m-%d %H:%M:%S")
     report = f"# 最新新闻 {'(' + source_label + ')' if source_label else ''}\n\n"
-    report += f"查询时间: {now_utc().strftime('%Y-%m-%d %H:%M:%S')}\n"
+    report += f"查询时间: {query_time}\n"
     report += f"新闻数量: {len(news_list)} 条\n\n"
 
     for i, news in enumerate(news_list, 1):
         title = news.get("title", "无标题")
         content = news.get("content", "")
         source = news.get("source", "未知来源")
-        pub_time = news.get("publish_time", now_utc())
-        if isinstance(pub_time, datetime):
+        pub_time = news.get("publish_time")
+        if pub_time is None:
+            pub_time_str = "未知" if as_of else now_utc().strftime("%Y-%m-%d %H:%M")
+        elif isinstance(pub_time, datetime):
             pub_time_str = pub_time.strftime("%Y-%m-%d %H:%M")
         else:
             pub_time_str = str(pub_time)
@@ -125,7 +139,11 @@ def _fetch_market_news(max_results: int, current_date: str = None) -> list:
                     "title": item.get("title", "无标题"),
                     "content": item.get("content", ""),
                     "source": f"{item.get('data_source', item.get('source', '未知'))} (市场新闻,非个股)",
-                    "publish_time": item.get("publish_time", now_utc()),
+                    "publish_time": (
+                        item.get("publish_time")
+                        if as_of
+                        else item.get("publish_time", now_utc())
+                    ),
                     "sentiment": item.get("sentiment", "neutral"),
                     "url": item.get("url", ""),
                 }
@@ -192,14 +210,20 @@ def get_stock_news(symbol: str, max_results: int = 10, current_date: str = None)
             else:
                 source_label = "聚合数据"
 
-            return format_tool_result(success_result(_format_news_list(news_list, source_label)))
+            return format_tool_result(
+                success_result(_format_news_list(news_list, source_label, current_date))
+            )
 
         # 兜底：个股新闻无数据时，回退到市场快讯（库里大量新闻挂在空 symbol 下），
         # 让分析师至少有市场面信息可用，而不是直接 no_data 结束。
         market_news = _filter_news_asof(_fetch_market_news(max_results, current_date), current_date)
         if market_news:
             return format_tool_result(success_result(
-                _format_news_list(market_news, f"市场新闻兜底（未找到 {symbol} 个股新闻）")
+                _format_news_list(
+                    market_news,
+                    f"市场新闻兜底（未找到 {symbol} 个股新闻）",
+                    current_date,
+                )
             ))
 
         return format_tool_result(
