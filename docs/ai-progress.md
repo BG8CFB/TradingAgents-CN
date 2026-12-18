@@ -351,3 +351,5 @@ AKShare 修复提交 `5227ccae`。
 | 三、七 | 测试完整性 | 模型缺配、远端鉴权、因子准备 | Claude Code 与主控 | 03-analysis-workflow.md、LLM 工厂及测试 | 重试、协议、MCP、聊天工具、配置、编排、因子补采和 lint 非 AI 组合 102 passed 2 deselected；空库聊天按预期跳过；ruff 通过，lint-imports 3 kept | 本地契约通过，远端未通过 | 见下 |
 
 真实模型组合曾返回 2 failed、63 passed、2 skipped。编排和手动研判请求均遇到远端 401，未通过端到端验收。错误分类细化后未反复请求无效凭据。上轮中断后未取得全库完整输出，针对失败缓存复跑，不据此认定全库通过。
+
+模型缺配分类提交 `932bfb34`。续作经验：本机 Claude Code 用 `--model deepseek-flash` 成功完成两次 Read/Edit 派单。遇到流式 502 时，先精简任务和工具范围，检查实际回执、文件 diff 和测试；单次 OK 不代表可稳定读写，502 也不能推断额度耗尽。开发容器四项运行中，前端代理 /api/healthz 返回 ok。原有九处数据时序相关改动未纳入本轮提交。
