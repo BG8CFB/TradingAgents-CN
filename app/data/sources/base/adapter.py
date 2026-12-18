@@ -13,6 +13,7 @@ from typing import Any, List
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
 from app.data.schema.domains.daily_quotes import DailyQuotesSchema
+from app.data.schema.domains.index_quotes import IndexQuotesSchema
 from app.data.schema.domains.daily_indicators import DailyIndicatorsSchema
 from app.data.schema.domains.adj_factors import AdjFactorsSchema
 from app.data.schema.domains.corporate_actions import CorporateActionsSchema
@@ -55,6 +56,10 @@ class BaseAdapter(ABC):
     def adapt_daily_quotes(self, raw: Any) -> List[DailyQuotesSchema]:
         """将原始数据转换为 DailyQuotesSchema 列表。"""
         raise NotImplementedError(f"{self.source_name} 不支持 daily_quotes")
+
+    def adapt_index_quotes(self, raw: Any) -> List[IndexQuotesSchema]:
+        """将带交易所后缀的指数日线转换为标准记录，未接入时明确报错。"""
+        raise NotImplementedError(f"{self.source_name} 不支持 index_quotes")
 
     def adapt_daily_indicators(self, raw: Any) -> List[DailyIndicatorsSchema]:
         """将原始数据转换为 DailyIndicatorsSchema 列表。"""

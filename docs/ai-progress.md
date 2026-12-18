@@ -380,4 +380,5 @@ AKShare 修复提交 `5227ccae`。
 | 二、四、五 | 真实交互 | 登录、评分、确认、知识晋升 | Claude Code 分模块实现，主控验收 | 前后端与记录 | 隔离库、桌面与手机 | 待集成 | — |
 | 三、四 | 隔离时间 | 系统提示、相对日期、新闻查询时间 | Claude Code、主控复核 | agents、news、test_historical_clock | 298 passed，ruff 通过 | 通过 | ac50cd75 |
 | 二、四 | 人工审核 | 保存、确认、并发重评与冻结评分证据 | Claude Code、主控集成 | VerificationService、Verification 页面、设计 04 | API 与服务 44 passed，类型检查、ESLint、构建通过 | 已回归，待整页联调 | 73d89f3a |
-| 一、三、四 | 公司资料 | 数据层时点裁剪、全阶段日期和工具透传 | Claude Code、主控集成 | as_of、reader、agents、工具、设计 03 | 341 passed，ruff 通过 | 通过 | 待登记 |
+| 一、三、四 | 公司资料 | 数据层时点裁剪、全阶段日期和工具透传 | Claude Code、主控集成 | as_of、reader、agents、工具、设计 03 | 341 passed，ruff 通过 | 通过 | ee2c9c77 |
+| 一、四、七 | 免费数据回退 | SSE 日历和带后缀的指数行情 | Claude Code、主控集成 | AKShare、路由、设计 01 | 87 passed，真实库回读日历 231 行与指数 155 行 | 通过 | 待登记 |

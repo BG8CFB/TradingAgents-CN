@@ -7,14 +7,15 @@ CN:
     baostock: full
   trade_calendar:
     tushare: full
-    akshare: full
-    baostock: full
+    akshare: partial
+    baostock: none
   daily_quotes:
     tushare: full
     akshare: full
     baostock: full
   index_quotes:
     tushare: full
+    akshare: partial
   daily_indicators:
     tushare: full
     akshare: partial

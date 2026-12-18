@@ -2,9 +2,9 @@
 
 CN:
   basic_info: [tushare, akshare, baostock]
-  trade_calendar: [tushare, akshare, baostock]
+  trade_calendar: [tushare, akshare]
   daily_quotes: [tushare, akshare, baostock]
-  index_quotes: [tushare]
+  index_quotes: [tushare, akshare]
   daily_indicators: [tushare, akshare]
   adj_factors: [tushare, akshare, baostock]
   financial_data: [tushare, akshare]

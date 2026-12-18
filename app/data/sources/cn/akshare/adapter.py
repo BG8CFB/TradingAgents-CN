@@ -15,11 +15,14 @@ import re
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
 
+import numpy as np
 import pandas as pd
 
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
+from app.data.schema.domains.trade_calendar import TradeCalendarSchema
+from app.data.schema.domains.index_quotes import IndexQuotesSchema
 from app.data.schema.domains.daily_quotes import DailyQuotesSchema
 from app.data.schema.domains.daily_indicators import DailyIndicatorsSchema
 from app.data.schema.domains.adj_factors import AdjFactorsSchema
@@ -45,6 +48,67 @@ logger = logging.getLogger(__name__)
 
 
 from app.data.sources.cn.stock_name_utils import infer_exchange as _infer_exchange  # noqa: E402 (intentional late import)
+
+
+def _parse_valid_date(value: Any) -> Optional[str]:
+    """归一为 YYYY-MM-DD，并拒绝不存在的日历日期（如 2 月 30 日）。"""
+    if _is_missing(value):
+        return None
+    if hasattr(value, "strftime") and not isinstance(value, str):
+        try:
+            value = value.strftime("%Y-%m-%d")
+        except (AttributeError, ValueError):
+            return None
+    parsed = _parse_date(value)
+    if not parsed:
+        return None
+    try:
+        datetime.strptime(parsed, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return parsed
+
+
+def _parse_calendar_is_open(value: Any) -> Optional[bool]:
+    """解析交易日标记：仅接受布尔或 0/1（含字符串），其余返回 None，不推断。"""
+    if _is_missing(value):
+        return None
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return None
+    if isinstance(value, str):
+        text = value.strip()
+        if text == "0":
+            return False
+        if text == "1":
+            return True
+    return None
+
+
+def _normalize_index_symbol(value: Any) -> str:
+    """规范 A 股指数代码为 6 位数字加大写 .SH/.SZ 后缀；无法唯一确定交易所返回空串。"""
+    if _is_missing(value):
+        return ""
+    text = str(value).strip().upper()
+    match = re.fullmatch(r"(?:(SH|SZ)\.?)?(\d{6})(?:\.(SH|SS|SZ))?", text)
+    if not match:
+        return ""
+    prefix, digits, suffix = match.groups()
+    prefix_exchange = "SH" if prefix == "SH" else "SZ" if prefix else None
+    suffix_exchange = (
+        "SH" if suffix in ("SH", "SS") else "SZ" if suffix == "SZ" else None
+    )
+    if prefix_exchange and suffix_exchange and prefix_exchange != suffix_exchange:
+        return ""
+    exchange = suffix_exchange or prefix_exchange
+    if not exchange:
+        return ""
+    return f"{digits}.{exchange}"
 
 
 _VOLUME_UNIT_FACTORS: Dict[str, float] = {"股": 1.0, "手": 100.0}
@@ -401,6 +465,95 @@ class AKShareCNAdapter(BaseAdapter):
                 currency="CNY",
             ))
         _log_dropped("basic_info", len(df), missing)
+        return results
+
+    def adapt_trade_calendar(self, raw: Any) -> List[TradeCalendarSchema]:
+        """AKShare A 股交易日历 → TradeCalendarSchema；日历标记或日期非法的行跳过。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[TradeCalendarSchema] = []
+        missing: Dict[str, int] = {"exchange": 0, "cal_date": 0, "is_open": 0}
+        for _, row in df.iterrows():
+            exchange = _clean_text(_first_not_none(row, "exchange"))
+            if not exchange:
+                missing["exchange"] += 1
+                continue
+            cal_date = _parse_valid_date(_first_not_none(row, "cal_date"))
+            if not cal_date:
+                missing["cal_date"] += 1
+                continue
+            is_open = _parse_calendar_is_open(_first_not_none(row, "is_open"))
+            if is_open is None:
+                missing["is_open"] += 1
+                continue
+            results.append(TradeCalendarSchema(
+                symbol="__calendar__",
+                market="CN",
+                data_source="akshare",
+                exchange=exchange.upper(),
+                cal_date=cal_date,
+                is_open=is_open,
+                pretrade_date=_parse_valid_date(
+                    _first_not_none(row, "pretrade_date")
+                ),
+            ))
+        _log_dropped("trade_calendar", len(df), missing)
+        return results
+
+    def adapt_index_quotes(self, raw: Any) -> List[IndexQuotesSchema]:
+        """AKShare A 股指数日线 → IndexQuotesSchema；量额单位不可验证，恒为 None。"""
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        results: List[IndexQuotesSchema] = []
+        missing: Dict[str, int] = {"symbol": 0, "trade_date": 0}
+        for _, row in df.iterrows():
+            symbol = _normalize_index_symbol(
+                _first_not_none(row, "symbol", "ts_code", "指数代码")
+            )
+            if not symbol:
+                missing["symbol"] += 1
+                continue
+            trade_date = _parse_valid_date(
+                _first_not_none(row, "trade_date", "日期", "date")
+            )
+            if not trade_date:
+                missing["trade_date"] += 1
+                continue
+            close = _safe_float(_first_not_none(row, "close", "收盘"))
+            pre_close = _safe_float(
+                _first_not_none(row, "pre_close", "preclose", "昨收")
+            )
+            change = _safe_float(_first_not_none(row, "change", "涨跌额"))
+            pct_chg = _safe_float(
+                _first_not_none(row, "pct_chg", "change_percent", "涨跌幅")
+            )
+            if change is None and close is not None and pre_close is not None:
+                change = round(close - pre_close, 4)
+            if (
+                pct_chg is None
+                and close is not None
+                and pre_close is not None
+                and pre_close != 0
+            ):
+                pct_chg = round((close - pre_close) / pre_close * 100, 4)
+            results.append(IndexQuotesSchema(
+                symbol=symbol,
+                market="CN",
+                data_source="akshare",
+                trade_date=trade_date,
+                open=_safe_float(_first_not_none(row, "open", "开盘")),
+                high=_safe_float(_first_not_none(row, "high", "最高")),
+                low=_safe_float(_first_not_none(row, "low", "最低")),
+                close=close,
+                pre_close=pre_close,
+                change=change,
+                pct_chg=pct_chg,
+                volume=None,
+                amount=None,
+            ))
+        _log_dropped("index_quotes", len(df), missing)
         return results
 
     def adapt_daily_quotes(self, raw: Any) -> List[DailyQuotesSchema]:

@@ -65,3 +65,18 @@
 复验命令为 `python -m pytest tests/data/test_akshare_compat.py tests/data/test_akshare_adapter_units.py tests/data/test_financial_moneyflow_batch.py -q -rs`。网络用例在独立子进程限时 20 秒，兼容 Windows。只改变后续采集，历史库不自动回写。上游缺公告日期时无法据此证明公开时点。
 
 本机 AKShare 1.18.60 的 `stock_feature/stock_hist_em.py::stock_zh_a_hist` 默认 timeout 为 None，直接传给 requests.get。实测编排超时后工作线程仍阻塞在该调用上。仅当解析出的 stock_zh_a_hist 或 stock_zh_a_hist_em 显式支持 timeout 且调用者未传入时，采用 8 秒网络超时，给工具层的 30 秒预算留出回退时间。这个值约束单次网络操作，不保证整条链路在 8 秒内结束。对 000001 的 2024-12-02 至 12-31 区间实测，东财单独请求 1.69 秒后出现 ConnectionError，随后调用 `fetch_daily_quotes` 4.36 秒取得 22 条英文列日线。该次实测覆盖连接失败的回退路径，没有人为制造超时。
+
+### A 股交易日历与指数日线的公开备选源
+
+验证日期为本机 2026-12-19，安装版本为 AKShare 1.18.60。参考[新浪交易日历接口说明](https://github.com/akfamily/akshare/blob/main/docs/data/tool/tool.md)和[指数接口实现](https://github.com/akfamily/akshare/blob/main/akshare/index/index_stock_zh.py)，覆盖范围以运行时返回为准。日历接口返回 8,797 个开市日，首尾为 1990-12-19 和 2026-12-31。沪深 300 接口返回 6,055 行，首尾为 2002-01-04 和 2026-12-18。这些观测不保证未来覆盖。
+
+使用顺序仍为用户配置优先。默认先尝试 Tushare，再尝试 AKShare。未实现日历读取的 BaoStock 不参与该域默认路由。两类返回都通过标准化、校验、写库、统一读取，业务侧无需识别新浪代码格式。
+
+| 目标 | 对应实现 | 可核验边界 |
+|---|---|---|
+| 只声明真实能力 | `app/data/config/capability_matrix.yaml`、`default_priorities.yaml` | AKShare 两域均为部分支持，日历只接受 SSE |
+| 补齐日历与前一开市日 | `app/data/sources/cn/akshare/api/market_reference.py::fetch_trade_calendar`、`_build_calendar` | 只在上游覆盖的首尾交易日之间推导休市日，无交集明确报空 |
+| 指数代码、前收和单位 | 同模块 `fetch_index_quotes`、`_prepare_index_frame`，`adapter.py::adapt_index_quotes` | 只接收六位数字加 .SH 或 .SZ，排序去重和计算前收后再裁剪。量额单位未确认时留空 |
+| 路由到标准库 | 同目录 `provider.py`、`api/compat.py`、`app/data/processor/normalizer.py::DOMAIN_METHOD_MAP` | 日历与指数均经过 Normalizer，重复写入不产生重复主键 |
+
+本机隔离库从路由拉取 2026-05-01 至 2026-12-17 数据，SSE 日历写入和读回均为 231 行，000300.SH 指数日线均为 155 行。首次实测暴露了标准化映射缺项，已修复并将两组真实读写回归改为经过 Normalizer。复验命令为 `python -m pytest tests/data/test_akshare_market_reference.py tests/data/test_akshare_compat.py tests/data/test_akshare_adapter_units.py tests/data/test_capability_registry.py tests/data/test_daily_gaps.py tests/routers/test_cn_daily_gaps.py -q`，87 项通过。

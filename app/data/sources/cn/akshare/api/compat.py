@@ -18,6 +18,7 @@ INTERFACE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "stock_zh_a_daily": ("stock_zh_a_daily", "stock_zh_a_hist_sina"),
     "stock_zh_a_spot": ("stock_zh_a_spot", "stock_zh_a_spot_sina"),
     "stock_zh_a_minute": ("stock_zh_a_minute", "stock_zh_a_hist_min_sina"),
+    "stock_zh_index_daily": ("stock_zh_index_daily", "index_zh_daily_sina"),
     "stock_individual_fund_flow": (
         "stock_individual_fund_flow",
         "stock_fund_flow_individual_hist_em",
@@ -42,6 +43,7 @@ INTERFACE_CANDIDATES: Dict[str, Tuple[str, ...]] = {
     "stock_yjbb_em": ("stock_yjbb_em",),
     "stock_zcfz_em": ("stock_zcfz_em",),
     "stock_info_a_code_name": ("stock_info_a_code_name",),
+    "tool_trade_date_hist_sina": ("tool_trade_date_hist_sina",),
     "stock_individual_info_em": ("stock_individual_info_em",),
     "stock_margin_detail_sse": ("stock_margin_detail_sse",),
     "stock_margin_detail_szse": ("stock_margin_detail_szse",),

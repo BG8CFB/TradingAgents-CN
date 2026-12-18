@@ -90,6 +90,24 @@ class AKShareCNProvider(BaseProvider):
 
         return await fetch_stock_list()
 
+    async def get_trade_calendar(
+        self,
+        exchange: str = "SSE",
+        start_date: str = "1970-01-01",
+        end_date: str = "2099-12-31",
+        **kwargs,
+    ) -> pd.DataFrame:
+        from .api.market_reference import fetch_trade_calendar
+
+        return await fetch_trade_calendar(exchange, start_date, end_date)
+
+    async def get_index_quotes(
+        self, symbol: str, start_date: str, end_date: str, **kwargs
+    ) -> pd.DataFrame:
+        from .api.market_reference import fetch_index_quotes
+
+        return await fetch_index_quotes(symbol, start_date, end_date)
+
     async def get_daily_quotes(
         self, symbol: str, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
