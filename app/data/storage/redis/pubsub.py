@@ -2,16 +2,24 @@
 
 import json
 import logging
-from typing import Dict, Optional
+
+from app.data.storage.redis.client import get_redis
 
 logger = logging.getLogger(__name__)
 
-# 内存降级队列
-_memory_queues: Dict[str, list] = {}
+# Reader 与消费器分别创建实例，降级时仍须共享同一进程、同一键的消息。
+_memory_queues: dict[str, list[str]] = {}
 
 
 class RefreshQueue:
-    """异步刷新消息队列。"""
+    """按市场分流的 FIFO 队列。连接缺失或操作失败时降级到进程内存。"""
+
+    def __init__(self, *, key_prefix: str = "queue:refresh"):
+        self.key_prefix = key_prefix
+
+    def key_for(self, market: str) -> str:
+        """返回生产与消费共用的市场队列键，默认兼容存量 Redis 列表。"""
+        return f"{self.key_prefix}:{market}"
 
     async def publish_refresh(self, market: str, symbol: str, domain: str) -> None:
         """发布刷新任务到队列。"""
@@ -20,51 +28,33 @@ class RefreshQueue:
             "symbol": symbol,
             "domain": domain,
         })
-        queue_key = f"queue:refresh:{market}"
+        key = self.key_for(market)
 
         try:
-            redis = None
-            try:
-                # 函数内延迟导入：仅在需要时解析 Redis 客户端，避免模块加载期耦合。
-                from app.data.storage.redis.client import get_redis
-                redis = get_redis()
-            except Exception as e:
-                logger.debug(f"获取 Redis 连接失败: {e}")
-
-            if redis:
-                await redis.rpush(queue_key, message)
+            redis = get_redis()
+            if redis is not None:
+                await redis.rpush(key, message)
                 return
-        except Exception as e:
-            logger.debug(f"Redis 队列写入失败，降级内存: {e}")
+        except Exception as exc:
+            logger.warning("Redis 刷新队列写入失败，降级内存 key=%s: %s", key, exc)
+        _memory_queues.setdefault(key, []).append(message)
 
-        # 内存降级
-        if queue_key not in _memory_queues:
-            _memory_queues[queue_key] = []
-        _memory_queues[queue_key].append(message)
-
-    async def pop_refresh(self, market: str) -> Optional[Dict]:
+    async def pop_refresh(self, market: str) -> dict | None:
         """从队列弹出一个刷新任务。"""
-        queue_key = f"queue:refresh:{market}"
-
+        key = self.key_for(market)
         try:
-            redis = None
-            try:
-                # 函数内延迟导入：仅在需要时解析 Redis 客户端，避免模块加载期耦合。
-                from app.data.storage.redis.client import get_redis
-                redis = get_redis()
-            except Exception as e:
-                logger.debug(f"获取 Redis 连接失败: {e}")
-
-            if redis:
-                msg = await redis.lpop(queue_key)
-                if msg:
-                    return json.loads(msg)
-                return None
-        except Exception as e:
-            logger.debug(f"Redis 队列读取失败: {e}")
-
-        # 内存降级
-        if queue_key in _memory_queues and _memory_queues[queue_key]:
-            msg = _memory_queues[queue_key].pop(0)
-            return json.loads(msg)
-        return None
+            redis = get_redis()
+            if redis is not None:
+                message = await redis.lpop(key)
+                if message:
+                    return json.loads(message)
+        except Exception as exc:
+            logger.warning("Redis 刷新队列读取失败，降级内存 key=%s: %s", key, exc)
+        # Redis 恢复后列表可能为空，仍需消费中断期间本进程接收的请求。
+        pending = _memory_queues.get(key)
+        if not pending:
+            return None
+        message = pending.pop(0)
+        if not pending:
+            _memory_queues.pop(key, None)
+        return json.loads(message)

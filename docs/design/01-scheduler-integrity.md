@@ -34,3 +34,15 @@ python -m pytest tests/data/test_scheduler_failure_semantics.py tests/data/test_
 ```
 
 运行真实 `CNIndexQuotesJob`（独立空测试库，`force_sync=True`，`preferred_source="akshare"`）两次。第一次写入 11763 行，第二次变更 3 行，集合总数仍为 11763。两次 `latest_stored_day` 与 `scheduled` 检查点均是 2026-12-18，沪深 300、创业板、科创 50 有当天数据。两次都发出 `SYNC_PARTIAL` 并明确记录失败代码 `899050.BJ`。这验证了部分成功的可观测性，也暴露出北证 50 适配缺口。用户原有调度时间文件保持不动，指数来源修复另行验收。
+
+### 刷新队列的跨实例与恢复
+
+回放 `tests/data/test_basic_info_point_in_time.py` 后的关闭市场用例，1 失败、5 通过。读取较旧基础资料会合法排入 CN 刷新请求，后续用例假定默认队列为空。清空进程队列会丢失真实的待办。另一个独立反例证实，入队时 Redis 故障、消费时已恢复，Redis 空列表直接返回 None，导致进程内通知取不到。
+
+| 契约 | 代码与结果 |
+| --- | --- |
+| 生产者与消费者 | `app/data/storage/redis/pubsub.py` 保留原键 `queue:refresh:<market>`，正常读 Redis 空列表时继续检查进程内积压。降级只保存在当前进程，不承诺跨进程或重启持久化。 |
+| 单轮上限和暂停 | `app/data/scheduler/refresh_consumer.py` 按市场每轮至多 10 条，出队前检查开关。11 条 CN 分两轮消费，HK、US 原消息仍可读取。未访问港美外部源。 |
+| 隔离验收 | `tests/data/test_disabled_market_jobs.py` 使用独立前缀，在真实 Redis 上用本例临时键验证正常列表、WRONGTYPE 降级和恢复。未操作默认队列。主控初次扩大回归 75 项通过，补恢复用例后先红再绿，`python -m pytest tests/data/test_basic_info_point_in_time.py tests/data/test_disabled_market_jobs.py tests/data/test_database_reads_only.py tests/data/test_redis_bridge_lifecycle.py tests/routers/test_sync_market_routes.py` 90 项通过，Ruff 和导入检查通过。 |
+
+回退本批代码保持 Redis 键格式不变，但会重新出现恢复后取不到进程积压的问题。

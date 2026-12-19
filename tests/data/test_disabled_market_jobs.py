@@ -1,6 +1,7 @@
 """关闭市场时，旧队列与管理操作都不能重新启动采集。"""
 
 import asyncio
+import json
 from datetime import datetime, timedelta
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -10,7 +11,8 @@ from apscheduler.schedulers.base import STATE_PAUSED
 
 from app.core.config import settings
 from app.data.scheduler.cron import cron_trigger
-from app.data.scheduler.refresh_consumer import refresh_queue_consumer_loop
+from app.data.scheduler.refresh_consumer import consume_refresh_batch
+from app.data.storage.redis.pubsub import RefreshQueue
 from app.services.scheduler_service import SchedulerService, is_scheduler_job_enabled
 from app.worker.scheduler_setup import _register_market_status_checks, _run_market_status_check
 
@@ -215,29 +217,52 @@ async def test_cn_and_maintenance_jobs_still_resumable(paused_scheduler, schedul
     assert paused_scheduler.state == STATE_PAUSED
 
 
-async def test_consumer_preserves_disabled_markets_before_pop():
-    """使用未连接 Redis 时的进程内真实队列；空域消息即使被误取也不会触发采集。"""
-    from app.core.redis_client import get_optional_redis
-    from app.data.storage.redis.pubsub import RefreshQueue, _memory_queues
-
-    assert get_optional_redis() is None
-    markets = ("CN", "HK", "US")
-    assert not any(_memory_queues.get(f"queue:refresh:{market}") for market in markets)
-    queue = RefreshQueue()
-    symbol = uuid4().hex
-    for market in markets:
-        await queue.publish_refresh(market, symbol, "")
-    consumer = asyncio.create_task(refresh_queue_consumer_loop())
+@pytest.mark.parametrize("fallback", [False, True], ids=["redis", "memory"])
+async def test_consumer_preserves_disabled_markets_before_pop(real_app_redis, caplog, fallback):
+    """真实 Redis 及写读失败后的进程内队列均跨实例共享；空域消息不会发起采集。"""
+    redis = real_app_redis
+    prefix = f"test:refresh:{uuid4().hex}"
+    keys = {market: f"{prefix}:{market}" for market in ("CN", "HK", "US")}
+    producer = RefreshQueue(key_prefix=prefix)
+    consumer = RefreshQueue(key_prefix=prefix)
+    owned = []
     try:
-        await asyncio.sleep(0)
+        for market, key in keys.items():
+            assert RefreshQueue().key_for(market) == f"queue:refresh:{market}"
+            if fallback:
+                # 用非列表临时键触发真实 WRONGTYPE，不切换应用连接或清理共享队列。
+                assert await redis.set(key, prefix, nx=True, ex=120)
+            else:
+                assert not await redis.exists(key)
+            owned.append(key)
+            count = 11 if market == "CN" else 1
+            for index in range(count):
+                await producer.publish_refresh(market, f"{market}-{index}", "")
+            if not fallback:
+                assert await redis.llen(key) == count
+                assert await redis.expire(key, 120)
+
+        assert await consume_refresh_batch(consumer) == 10
+        if not fallback:
+            assert json.loads(await redis.lindex(keys["CN"], 0))["symbol"] == "CN-10"
+        assert await consume_refresh_batch(consumer) == 1
+        assert await consume_refresh_batch(consumer) == 0
+        assert await consumer.pop_refresh("CN") is None
+        if fallback:
+            # 读操作会留下 WRONGTYPE 记录，可区分出队前拦截与取出再放回。
+            reads = [line for line in caplog.messages if "读取" in line and "WRONGTYPE" in line]
+            assert reads and all(keys["CN"] in line for line in reads)
+        for market in ("HK", "US"):
+            if not fallback:
+                assert await redis.llen(keys[market]) == 1
+            assert await consumer.pop_refresh(market) == {"market": market, "symbol": f"{market}-0", "domain": ""}
+            assert await consumer.pop_refresh(market) is None
+        if fallback:
+            assert await redis.mget(owned) == [prefix] * 3
+            assert any("写入" in line and "WRONGTYPE" in line for line in caplog.messages)
     finally:
-        consumer.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await consumer
-        remaining = {market: await queue.pop_refresh(market) for market in markets}
-    assert remaining["CN"] is None
-    for market in ("HK", "US"):
-        assert remaining[market] == {"market": market, "symbol": symbol, "domain": ""}
+        if owned:
+            await redis.delete(*owned)
 
 
 @pytest.mark.parametrize(("market", "symbol"), [("HK", "00700"), ("US", "AAPL")])
@@ -277,3 +302,22 @@ async def test_scheduler_endpoint_explains_disabled_market(action, paused_schedu
         assert "未启用" in response.text
     finally:
         scheduler_service._scheduler_instance, scheduler_service._scheduler_service = previous
+
+
+async def test_memory_refresh_waiting_for_redis_recovery(real_app_redis):
+    """入队时 Redis 失败、消费时已恢复，遗留进程消息仍可被同一市场的消费器读取。"""
+    from app.data.storage.redis.pubsub import RefreshQueue
+
+    prefix = f"queue:test:{uuid4().hex}"
+    writer = RefreshQueue(key_prefix=prefix)
+    reader = RefreshQueue(key_prefix=prefix)
+    key = writer.key_for("CN")
+    assert await real_app_redis.set(key, prefix, nx=True, ex=30)
+    try:
+        await writer.publish_refresh("CN", "000001", "basic_info")
+        assert await real_app_redis.get(key) == prefix
+        await real_app_redis.delete(key)
+        assert await reader.pop_refresh("CN") == {"market": "CN", "symbol": "000001", "domain": "basic_info"}
+        assert await reader.pop_refresh("CN") is None
+    finally:
+        await real_app_redis.delete(key)
