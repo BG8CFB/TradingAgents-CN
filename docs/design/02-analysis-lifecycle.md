@@ -1,0 +1,75 @@
+# 分析排队、取消与报告发布 v1.0
+
+## 本机实证与目标
+
+单线程隔离服务上，移动端创建批次 `23f92c32-48fb-4cf7-bbf7-744b7b9a4a15`，两个任务均显示“分析中”。`5655168a…` 长时间处于 5%，没有事件，直到 `5e88e91a…` 完成后才开始预取。实际线程池前先标记运行，界面无法区分排队。队列取消更新 MongoDB，读接口优先用进程内存，完成写回又可能覆盖取消。旧 Worker 会用另一个队列号创建同一笔业务，完成时还试图读取没有返回的 `execution_time`。需要一次只能由一个执行者领取，取消后不可重新启动，不再发布报告，完成后不可重写成取消。
+
+## 冻结契约与分工
+
+1. `app/services/analysis/lifecycle.py` 负责单文档条件更新。异步函数使用现有 `get_mongo_db().analysis_tasks`，时间沿用 `now_utc`。不新增对外状态。仅 pending/queued 可由 `claim(task_id: str, run_id: str) -> bool` 认领为 processing，写 run_id、started_at、updated_at、current_step=initialization、progress=5、message。重试使用另一个任务编号；重复领取、旧执行者均不成功。`begin_save(task_id, run_id) -> bool` 只允许该运行中的执行者一次进入保存，标记 current_step=saving、progress=95、updated_at 和说明。该阶段仍为 processing。
+2. `finish(task_id, run_id, *, success: bool, error: str | None = None) -> bool` 仅该运行者可落完成或失败终态，完成仅限已获保存权，失败允许保存前后，写 status、progress、message、current_step、completed_at、updated_at 及失败说明。不能直接展示底层异常。`cancel(task_id) -> bool` 仅限 pending/queued/processing/running，排除已进入 saving 者，写 cancelled、cancel_requested_at（Unix 秒，兼容旧字段）、completed_at、updated_at、message、current_step。重复取消返回 False。不存在、终态和条件冲突返回 False，存储异常抛出。权限由调用者先校验。单库互斥适用于多进程，不能承诺跨集合事务。
+3. 主控集成线程池准入、保存前后的互斥、状态读取与取消通知。直接提交必须先持久化任务记录。运行中允许协作式停止，已发出的外部请求可能仍有成本。阻断后续计算、报告、结算和通知，不能把取消写成成功。先获保存权时拒绝取消，不删除已发布结果。执行者不得因丢失状态重新取得保存权。旧记录兼容，无数据迁移，回退时先等待在途任务结束。
+4. 旧队列按同一个真实任务 ID 入队。只在旧记录缺失时补建等待记录，禁止覆写已存在记录。取消、确认及过期重排均需识别终态。队列只作调度和投影，MongoDB 为权威，显示层不使用过期的内存或 Redis 进度覆盖终态。前端提示等待和终态冲突，用户只能操作自己的任务，管理员沿用既有权限。
+5. 通过真实开发容器、独立 MongoDB 与 Redis 测试同号竞争、取消先到、保存先到、失败收尾与不允许覆盖。浏览器用受控的真实任务复核等待取消、运行取消、结束后重开与报告下载。不得用模型或存储替身。
+
+### 执行边界 v1.1
+
+一个服务实例的异步准入上限与分析线程池一致。进入准入区之前保持 pending，获得名额后才竞争领取，失败者不创建 tracker、不预取、不触发模型。后台入口返回 bool 供旧 Worker 确认，直接提交由状态接口呈现实际结果。执行者将 run_id 传入工作线程，进度写入同时匹配 task_id、run_id、processing 且非 saving。取消或超时后，普通线程内已发出的外部请求不承诺远端撤销。图运行期间在正常事件循环检查持有权，丢失时取消异步图并等待收尾，阻止下一轮请求。保存前争取独占权，已取消不落报告。数据库异常不得被标为成功，成功落库后才提交完成状态，然后补充进度、结算与通知。临时结果文件写入独立于主报告的成功判断。测试包括真实任务等待、运行取消、超时和无数据失败。
+
+### 状态显示与交互 v1.2
+
+- GET /api/analysis/tasks/{task_id}/status 以任务持久记录为准。保留 status（processing 与 running 均表示已领取）、progress、message、current_step、stock_name、elapsed_time 秒，兼容 progress_percentage。pending 和 queued 不计算执行时长。已取得保存权时 current_step 为 saving，按钮不可取消。任务列表与单任务接口均不得让内存中旧进度覆盖保存中或终态。历史无任务记录时兼容原有归档报告。
+- POST /api/analysis/tasks/{task_id}/cancel 保留所有权校验，未找到或他人 404，竞态冲突或状态不可撤销 409，服务异常 503，成功返回 success=true。单任务与批次任务卡片都能在等待或运行时确认取消。冲突后刷新，不在本地假设成功。取消只中止后续步骤，已经发出的请求可能仍计费。手动标失败同样不能覆盖已保存和终态。
+- 工作线程中断或超时必须按 run_id 条件结束。已经取得保存权时完成本次保存及状态收尾再退出。持久报告写入或任务引用写入失败禁止标为完成。存量队列使用原 Mongo 任务编号，旧 Redis 独立任务补录后必须使用同一领取规则。
+
+### 关联验证任务 v1.3
+
+历史验证会创建专属 analysis_tasks。VerificationService.run_analysis_task 不得继续调用原无条件更新方法。验证任务以条件更新从 pending 进入 running，重复执行读取当前状态，原任务已失败后如需重跑应新建关联编号。关联分析和普通分析共用 AnalysisService.execution_slot() 返回的异步信号量，先获名额、再 lifecycle.claim(task_id, run_id)，仅默认执行器向 _execute_analysis_sync 传 run_id，外部已有调用约定维持三参。保存前必须取得 begin_save，再向 _save_analysis_result_web_style 传 run_id 关键字参数，最后 lifecycle.finish。失败使用 lifecycle.safe_failure_reason 过滤，固定的 LLM 连接超时可保留。任何取消或保存失败均不发布预测、不登记回测结算、不覆盖已取消关联任务。验证集合现有失败状态对取消显示明确原因。
+
+### 队列执行 v1.4
+
+独立审查指出 `qa:visibility:` 若在到期时自动删除，清理扫描根本看不到超时任务；续租和晚到确认也未绑定领取次数。将队列可见性和工作进程心跳分开管理。每次成功领取产生随机 `lease_id`，作为 Mongo 的 run_id。可见性条目只在确认、取消或成功重排时清理。重排时对比生成的领取号、到期时间和 Mongo 终态，不能复活已取消的任务。Redis 的 ready 入队、去重、占用名额、续租与确认分别原子完成，满额用户不能阻塞其它用户。旧任务只在没有 Mongo 文档时按所属用户和股票补录。处理器须校验归属并沿用 workflow_slug。
+
+工作进程按实际布尔结果确认任务，失败与取消不广播完成，超时必须等正在保存的任务落定。处理期间按不超过可见性三分之一的间隔续租。队列端提供 `prepare_execution(task_data: dict) -> bool`、`renew_lease(task_id: str, lease_id: str) -> bool`、`ack_task(task_id, success, *, lease_id: str)`，兼容没有领取号的旧记录。执行器接口为 `execute_analysis_background(task_id, user_id, request, *, run_id=lease_id) -> bool`。失败时以真实 Mongo 状态收尾，重复提交不能覆盖已运行或终态任务。
+
+### 中断与补偿 v1.5
+
+- 任务的唯一编号和归属取自队列信封，参数只保存模型、工作流等分析输入。日期用模型自己的 JSON 序列化规则，出队时再做参数校验。老队列补录与取消并发时，已取消任务不得重新执行。处理器已看到终态或参数校验失败时立即归还名额，旧领取号不得归还新名额。
+- 领取后只有关联验证的实际执行者可以写失败。等待名额期间中断不影响另一名执行者。在已取得保存权后应用收到停止信号，要等结果、关联、终态和结算尝试完成。进度通知异常不得阻断结算或完成通知。
+- 队列丢失心跳时，有结果引用的保存任务只补终态。没有引用时再保留至少一个配置的任务超时周期和一个可见性周期（取较大值），避免把正常写入判为中断。超过宽限期，仅对同任务、同用户且已完成的持久报告补瘦身引用，无法确认报告则用原时间戳、阶段、领取号和缺失引用条件标记失败。不能再次执行原分析或凭空生成报告或结算。
+- 手动终止以 MongoDB 中的归属和状态为准，保存期间禁止删除。仅补偿任务状态和索引，不回填旧决策、清理旧数据或更改用户配置。
+
+等待和执行中若直接删除任务，Redis 中仍在排队的副本会被老任务补录流程再次创建。删除接口对本人活跃任务统一返回 409，先取消或等待结束再删除。终态删除仍按原始归属过滤。手动标记失败在 MongoDB 确认后同步归还 Redis 名额。原有按秒生成的分析号不改变，若同一股票同秒并行落库发生唯一键碰撞，仅自动生成的编号追加随机后缀后重试一次，外部明确给出的编号不得被替换。
+
+任务中心沿用 `GET /api/analysis/user/history?status=processing`，进行中包含 pending、queued、running、processing。只对等待中、执行中显示取消和原有手动终止入口，保存中隐藏这些入口。桌面表格和手机卡片只对终态提供删除，成功或冲突后重新加载列表。
+
+### 实机复查 v1.6
+
+连续批次中，e2a4dd45… 在数据预取阶段取消，9f5b6195… 创建后两个任务仍在等待。证据为第二批页面 API 返回、数据库 started_at 及旧 Worker 的实际结束时刻。原预取只在 55 秒整体超时或者全部域返回后再查任务状态。工作线程调用 `run_async` 时改为把实际 refresh 工厂交给同一 `_while_owned`，每两秒检查归属，丢失则取消子协程并等待数据层解锁，不再发起后续模型调用。已提交到第三方的调用可能继续返回，不再写本次分析。无执行上下文的独立预取保留原契约。
+
+375 像素任务中心原筛选和四张纵向统计卡把第一条记录挤到页面 1000 像素以下。移动布局收起辅助筛选，显示已选条件数量，统计在一屏内紧凑排列。每个操作仍须可触达，桌面保留筛选。当前页的数量和全局总数分别标明。
+
+## 执行与持久化对应表
+
+| 契约 | 生产调用点 | 真实回归 |
+|---|---|---|
+| 单次领取、执行与发布 | `app/services/analysis/lifecycle.py` 的 claim、begin_save、finish、cancel，`executor.py` 的 _while_owned，`prefetch.py` 预取守卫 | test_analysis_lifecycle、test_analysis_execution_ownership，含持有 Redis 锁时失去所有权、延迟完成及同秒报告冲突 |
+| 用户操作与持久状态 | `app/routers/analysis.py`，`app/services/analysis/tasks.py`、`service.py`、`reports.py` | test_analysis_batch_manifest、test_report_ownership、test_analysis_status_messages |
+| 关联预测验证 | `app/services/verification_service.py`，与普通任务共用执行名额与领取条件 | test_verification_lifecycle、test_verification_isolation、test_verification_auto_score |
+| 队列、租约和保存中断 | `app/services/queue_service.py`、`queue/transitions.py`、`queue/helpers.py`，`app/worker/analysis_worker.py`，lifecycle.recover_interrupted_save | test_analysis_queue_transitions、test_queue_service、test_worker_task_ownership、test_queue_save_recovery |
+
+2026-12-19 主控验收使用 Miniconda tradingagents、开发 MongoDB、Redis。初次集成发现唯一键碰撞用例未通过，核对真实索引并用新进程重跑，128 项通过。加上预取取消后在独立测试库执行如下命令。
+
+```powershell
+$env:MONGODB_DATABASE = 'tradingagents_test_1219_life08'
+$env:REDIS_DB = '11'
+python -m pytest tests/services/test_analysis_queue_transitions.py tests/services/test_analysis_lifecycle.py tests/services/test_queue_service.py tests/services/test_analysis_batch_manifest.py tests/services/test_verification_lifecycle.py tests/services/test_verification_service.py tests/services/test_verification_isolation.py tests/services/test_verification_default_models.py tests/services/test_verification_auto_score.py tests/routers/test_verification_api.py tests/analysis/test_analysis_service.py tests/analysis/test_analysis_status_messages.py tests/services/test_report_ownership.py tests/services/test_report_injection_snapshots.py tests/services/test_worker_task_ownership.py tests/services/test_queue_save_recovery.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_prefetch_status.py -q --disable-warnings --tb=short
+# 135 passed, 37 warnings in 260.99s
+python -m pytest tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_prefetch_status.py tests/services/test_report_prefetch_visibility.py tests/services/test_reports_service.py -q --disable-warnings --tb=short
+# 19 passed, 11 warnings in 142.10s
+ruff check app tests scripts
+lint-imports
+# All checks passed! / Contracts: 4 kept, 0 broken.
+```
+
+两组用例有交集，不能相加计数。回退前先暂停接单并等待执行和保存中的任务完成，成套回退 Web、Worker 和前端。既有终态及报告保留，不重排取消任务，不删除库或重写旧编号。执行中的第三方请求可能继续计费。

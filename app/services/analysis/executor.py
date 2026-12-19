@@ -8,6 +8,8 @@ propagate_sync 调用）。
 
 import asyncio
 import logging
+import threading
+import uuid
 from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -15,8 +17,9 @@ from typing import Any, Dict, List, Optional
 from app.data.core.interface import database_reads_only
 from app.engine.runtime import AnalysisRuntime
 from app.llm.mcp import service as mcp_service
-from app.models.analysis import AnalysisStatus, SingleAnalysisRequest
+from app.models.analysis import SingleAnalysisRequest
 from app.models.notification import NotificationCreate
+from app.services.analysis import lifecycle
 from app.services.analysis.providers import (
     _DEPRECATED_MODELS,
     _get_default_provider_by_model,
@@ -37,6 +40,12 @@ from app.utils.timezone import format_date_short, now_config_tz, now_utc
 logger = logging.getLogger(__name__)
 
 _RISK_LEVEL_LABELS = {"low": "低", "medium": "中等", "high": "高"}
+_OWNERSHIP_POLL_SECONDS = 2.0
+_SAFE_FAILURE_MESSAGE = "分析任务执行失败，请稍后重试"
+
+
+class _OwnershipLostError(Exception):
+    """执行者已失去任务的运行或保存资格，不得继续计算或发布结果。"""
 
 
 def _resolve_prefetch_as_of(request: Any) -> Optional[str]:
@@ -106,10 +115,110 @@ class ExecutorMixin:
         except Exception as exc:
             logger.warning(f"自动注入MCP工具失败: {exc}")
 
-    async def execute_analysis_background(self, task_id: str, user_id: str, request: SingleAnalysisRequest):
-        """在后台执行分析任务 (Core Logic)"""
+    def _active_filter(self, task_id: str, run_id: str) -> Dict[str, Any]:
+        """实时进度和执行权检查必须使用同一个领取条件。"""
+        if not run_id:
+            raise ValueError("分析执行缺少运行编号")
+        return {"task_id": task_id, "run_id": run_id, "status": "processing", "current_step": {"$ne": "saving"}}
+
+    def _run_is_active_sync(self, task_id: str, run_id: str) -> bool:
+        """同步查询任务是否仍由当前 run_id 持有且未进入保存阶段。"""
+        query = self._active_filter(task_id, run_id)
+        return self._get_sync_mongo_db().analysis_tasks.find_one(query, {"_id": 1}) is not None
+
+    def _update_progress_owned_sync(
+        self,
+        task_id: str,
+        run_id: str,
+        progress: int,
+        message: str,
+        step: str,
+        progress_tracker: Optional[RedisProgressTracker],
+        halt_event: threading.Event,
+    ) -> bool:
+        """仅在仍持有任务时写入进度并发布到 tracker/内存状态。"""
+        if halt_event.is_set():
+            return False
+        collection = self._get_sync_mongo_db().analysis_tasks
+        result = collection.update_one(
+            self._active_filter(task_id, run_id),
+            {
+                "$max": {"progress": progress},
+                "$set": {"current_step": step, "message": message, "updated_at": now_utc()},
+            },
+        )
+        if result.matched_count == 0:
+            halt_event.set()
+            return False
+        if progress_tracker:
+            progress_tracker.update_progress({"progress_percentage": progress, "last_message": message})
+        self.memory_manager.update_task_status_sync(
+            task_id=task_id,
+            status=TaskStatus.RUNNING,
+            progress=progress,
+            message=message,
+            current_step=step,
+        )
+        return True
+
+    async def _while_owned(self, task_id: str, run_id: str, halt_event: threading.Event, start):
+        """运行当前阶段并定时校验执行资格。退出前等待子协程收尾，不继续派发后续请求。"""
+        async def still_active() -> bool:
+            return not halt_event.is_set() and await asyncio.to_thread(self._run_is_active_sync, task_id, run_id)
+
+        if not await still_active():
+            raise _OwnershipLostError(task_id)
+        work = asyncio.create_task(start())
+        try:
+            while True:
+                done, _ = await asyncio.wait({work}, timeout=_OWNERSHIP_POLL_SECONDS)
+                if done:
+                    return await work
+                if not await still_active():
+                    raise _OwnershipLostError(task_id)
+        finally:
+            if not work.done():
+                work.cancel()
+                await asyncio.gather(work, return_exceptions=True)
+
+    async def _close_failed_run(self, task_id: str, run_id: str, reason: str, tracker) -> None:
+        """仅当前执行者可发布失败，已有终态和已取消任务不再广播进度。"""
+        if not await lifecycle.finish(task_id, run_id, success=False, error=reason):
+            return
+        if tracker:
+            await asyncio.to_thread(tracker.mark_failed, reason)
+        await self.memory_manager.update_task_status(
+            task_id=task_id,
+            status=TaskStatus.FAILED,
+            progress=0,
+            current_step="failed",
+            message="分析失败",
+            error_message=reason,
+        )
+
+    async def execute_analysis_background(
+        self, task_id: str, user_id: str, request: SingleAnalysisRequest, *, run_id: Optional[str] = None
+    ) -> bool:
+        """等待共享线程池名额后才开始计时。仅已持久化且完成的任务返回 True。"""
+        run_id = run_id or str(uuid.uuid4())
+        async with self.execution_slot():
+            if not await lifecycle.claim(task_id, run_id):
+                logger.info("任务未取得执行权，跳过后台执行: %s", task_id)
+                return False
+            return await self._execute_claimed_analysis(task_id, user_id, request, run_id)
+
+    async def _execute_claimed_analysis(
+        self,
+        task_id: str,
+        user_id: str,
+        request: SingleAnalysisRequest,
+        run_id: str,
+    ) -> bool:
+        """执行已由当前 run_id 认领的任务，负责状态流转、取消传播与 Tracker 清理。"""
         stock_code = request.get_symbol()
         progress_tracker = None
+        tracker_registered = False
+        halt_event = threading.Event()
         try:
             logger.info(f"🚀 开始后台执行分析任务: {task_id}")
 
@@ -119,24 +228,24 @@ class ExecutorMixin:
             market_type = request.parameters.market_type if request.parameters else "A股"
             analysis_date = _resolve_prefetch_as_of(request)
 
-            validation_result = await prepare_stock_data_async(
-                stock_code=stock_code,
-                market_type=market_type,
-                period_days=30,
-                analysis_date=analysis_date,
-                auto_refresh=getattr(request.parameters, "prefetch_data", True),
+            validation_result = await self._while_owned(
+                task_id,
+                run_id,
+                halt_event,
+                lambda: prepare_stock_data_async(
+                    stock_code=stock_code,
+                    market_type=market_type,
+                    period_days=30,
+                    analysis_date=analysis_date,
+                    auto_refresh=getattr(request.parameters, "prefetch_data", True),
+                ),
             )
-
             if not validation_result.is_valid:
-                error_msg = f"股票数据准备失败：{validation_result.error_message}"
-                await self.memory_manager.update_task_status(
-                    task_id=task_id,
-                    status=AnalysisStatus.FAILED,
-                    progress=0,
-                    error_message=error_msg,
-                )
-                await self._update_task_status(task_id, AnalysisStatus.FAILED, 0, error_message=error_msg)
-                return
+                await self._close_failed_run(task_id, run_id, "股票数据准备失败", None)
+                return False
+
+            if not await asyncio.to_thread(self._run_is_active_sync, task_id, run_id):
+                return False
 
             # 创建Redis进度跟踪器
             # 获取当前的 event loop (用于在子线程中调度 WebSocket 发送)
@@ -202,21 +311,23 @@ class ExecutorMixin:
 
             progress_tracker = await asyncio.to_thread(create_progress_tracker)
             self._progress_trackers[task_id] = progress_tracker
+            tracker_registered = True
             register_analysis_tracker(task_id, progress_tracker)
 
-            # 更新初始状态
-            await asyncio.to_thread(
-                progress_tracker.update_progress,
-                {"progress_percentage": 5, "last_message": "🚀 开始股票分析"},
+            # 更新初始状态：仅当前执行者仍持有 processing 任务时写入并发布
+            updated = await asyncio.to_thread(
+                self._update_progress_owned_sync,
+                task_id,
+                run_id,
+                5,
+                "🚀 开始股票分析",
+                "initialization",
+                progress_tracker,
+                halt_event,
             )
-            await self.memory_manager.update_task_status(
-                task_id=task_id,
-                status=TaskStatus.RUNNING,
-                progress=5,
-                message="分析开始...",
-                current_step="initialization",
-            )
-            await self._update_task_status(task_id, AnalysisStatus.PROCESSING, 5)
+            if not updated:
+                logger.info(f"ℹ️ 任务已失去执行权，停止后续计算: {task_id}")
+                return False
 
             # 记录 MCP 工具选择（实际加载在同步执行阶段完成）
             selected_mcp_tools = []
@@ -236,14 +347,68 @@ class ExecutorMixin:
                 request,
                 progress_tracker,
                 mcp_tool_ids=selected_mcp_tools,
+                run_id=run_id,
+                halt_event=halt_event,
             )
 
-            # 完成
-            await asyncio.to_thread(progress_tracker.mark_completed)
+            if not await lifecycle.begin_save(task_id, run_id):
+                return False
 
-            # 保存结果（user_id 为任务发起者，直接作为报告归属落库）
-            await self._save_analysis_results_complete(task_id, user_id, result)
+            # 一旦已取得保存权，超时或服务关闭也必须等待数据库写入和状态确认完成。
+            saving = asyncio.create_task(
+                self._persist_and_publish(task_id, user_id, run_id, stock_code, result, progress_tracker)
+            )
+            try:
+                return await asyncio.shield(saving)
+            except asyncio.CancelledError:
+                await saving
+                raise
+        except asyncio.CancelledError:
+            halt_event.set()
+            await asyncio.shield(self._close_failed_run(task_id, run_id, "分析任务超时或中断", progress_tracker))
+            raise
+        except _OwnershipLostError:
+            halt_event.set()
+            # 主动取消/换代时条件更新不会命中。若停止信号来自进度写入异常，
+            # 当前执行者仍可能持有 processing，必须尝试收尾，避免任务永久占用。
+            await self._close_failed_run(task_id, run_id, _SAFE_FAILURE_MESSAGE, progress_tracker)
+            logger.info("分析任务 %s 已停止执行，不再发布结果", task_id)
+            return False
+        except Exception:
+            halt_event.set()
+            logger.error("后台分析任务 %s 失败", task_id, exc_info=True)
+            await self._close_failed_run(task_id, run_id, _SAFE_FAILURE_MESSAGE, progress_tracker)
+            return False
+        finally:
+            if tracker_registered:
+                if self._progress_trackers.get(task_id) is progress_tracker:
+                    del self._progress_trackers[task_id]
+                unregister_analysis_tracker(task_id)
 
+    async def _persist_and_publish(
+        self,
+        task_id: str,
+        user_id: str,
+        run_id: str,
+        stock_code: str,
+        result: Dict[str, Any],
+        progress_tracker: RedisProgressTracker,
+    ) -> bool:
+        """保存结果并提交终态。内存、结算和通知属于后续动作，异常不撤销持久化成功。"""
+        try:
+            await self._save_analysis_results_complete(task_id, user_id, result, run_id=run_id)
+        except Exception:
+            logger.error("任务 %s 保存分析结果失败", task_id, exc_info=True)
+            await self._close_failed_run(task_id, run_id, "分析报告保存失败", progress_tracker)
+            return False
+        if not await lifecycle.finish(task_id, run_id, success=True):
+            return False
+        try:
+            if progress_tracker is not None:
+                await asyncio.to_thread(progress_tracker.mark_completed)
+        except Exception:
+            logger.warning("任务 %s 已完成，进度记录更新失败", task_id, exc_info=True)
+        try:
             # 更新完成状态：内存只留摘要——全量 result（含 state/messages 大对象）
             # 已由 _save_analysis_results_complete 落入 analysis_reports 与
             # analysis_tasks.result，内存 LRU 驻留全量会放大数百 KB/任务的占用；
@@ -262,51 +427,37 @@ class ExecutorMixin:
                 current_step="completed",
                 result_data=result_summary,
             )
-            await self._update_task_status(task_id, AnalysisStatus.COMPLETED, 100)
 
-            # 结算登记：把本次合格决策写入 decision_settlements（兜底包自动过滤，失败不影响分析）
-            try:
-                from app.services.settlement_service import get_settlement_service
+        except Exception:
+            logger.warning("任务 %s 已完成，内存状态更新失败", task_id, exc_info=True)
 
-                await get_settlement_service().register_from_result(task_id, user_id, result)
-            except Exception as e:
-                logger.warning(f"结算登记失败(忽略) task={task_id}: {e}", exc_info=True)
+        # 结算登记：把本次合格决策写入 decision_settlements（兜底包自动过滤，失败不影响分析）
+        try:
+            from app.services.settlement_service import get_settlement_service
 
-            # 发送通知
-            try:
-                from app.services.notifications_service import get_notifications_service
-
-                svc = get_notifications_service()
-                summary = str(result.get("summary", ""))[:120]
-                await svc.create_and_publish(
-                    payload=NotificationCreate(
-                        user_id=str(user_id),
-                        type="analysis",
-                        title=f"{stock_code} 分析完成",
-                        content=summary,
-                        link=f"/stocks/{stock_code}",
-                        source="analysis",
-                    )
-                )
-            except Exception as e:
-                logger.debug(f"发送分析完成通知失败: {e}")
-
+            await get_settlement_service().register_from_result(task_id, user_id, result)
         except Exception as e:
-            logger.error(f"❌ 后台分析任务失败: {task_id} - {e}", exc_info=True)
-            if progress_tracker:
-                progress_tracker.mark_failed(str(e))
-            await self.memory_manager.update_task_status(
-                task_id=task_id,
-                status=TaskStatus.FAILED,
-                progress=0,
-                message="分析失败",
-                error_message=str(e),
+            logger.warning(f"结算登记失败(忽略) task={task_id}: {e}", exc_info=True)
+
+        # 发送通知
+        try:
+            from app.services.notifications_service import get_notifications_service
+
+            svc = get_notifications_service()
+            summary = str(result.get("summary", ""))[:120]
+            await svc.create_and_publish(
+                payload=NotificationCreate(
+                    user_id=str(user_id),
+                    type="analysis",
+                    title=f"{stock_code} 分析完成",
+                    content=summary,
+                    link=f"/stocks/{stock_code}",
+                    source="analysis",
+                )
             )
-            await self._update_task_status(task_id, AnalysisStatus.FAILED, 0, str(e))
-        finally:
-            if task_id in self._progress_trackers:
-                del self._progress_trackers[task_id]
-            unregister_analysis_tracker(task_id)
+        except Exception as e:
+            logger.debug(f"发送分析完成通知失败: {e}")
+        return True
 
     # -------------------------------------------------------------------------
     # Internal Execution Logic (from simple_analysis_service.py)
@@ -318,20 +469,29 @@ class ExecutorMixin:
         request: SingleAnalysisRequest,
         progress_tracker: Optional[RedisProgressTracker] = None,
         mcp_tool_ids: Optional[List[str]] = None,
+        run_id: str = "",
+        halt_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """同步执行分析（在共享线程池中运行）"""
         loop = asyncio.get_running_loop()
-        result = await loop.run_in_executor(
-            self._thread_pool,
-            self._run_analysis_sync,
-            task_id,
-            user_id,
-            request,
-            progress_tracker,
-            mcp_tool_ids or [],
-            loop,
-        )
-        return result
+        halt_event = halt_event or threading.Event()
+        try:
+            return await loop.run_in_executor(
+                self._thread_pool,
+                self._run_analysis_sync,
+                task_id,
+                user_id,
+                request,
+                progress_tracker,
+                mcp_tool_ids or [],
+                loop,
+                run_id,
+                halt_event,
+            )
+        except asyncio.CancelledError:
+            # run_in_executor 已经运行的线程不会因 Future 取消而自动停止。
+            halt_event.set()
+            raise
 
     def _run_analysis_sync(
         self,
@@ -341,10 +501,13 @@ class ExecutorMixin:
         progress_tracker: Optional[RedisProgressTracker] = None,
         mcp_tool_ids: Optional[List[str]] = None,
         server_loop: Optional[asyncio.AbstractEventLoop] = None,
+        run_id: str = "",
+        halt_event: Optional[threading.Event] = None,
     ) -> Dict[str, Any]:
         """同步执行分析的具体实现"""
         # 任务级 MCP 管理器（用于隔离和管理 MCP 工具状态）
         task_mcp_manager = None
+        halt_event = halt_event or threading.Event()
 
         try:
             from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
@@ -365,34 +528,22 @@ class ExecutorMixin:
             # 进度更新回调
             def update_progress_sync(progress: int, message: str, step: str):
                 try:
-                    if progress_tracker:
-                        progress_tracker.update_progress({"progress_percentage": progress, "last_message": message})
-
-                    # 1. 更新内存状态（同步）
-                    self.memory_manager.update_task_status_sync(
-                        task_id=task_id,
-                        status=TaskStatus.RUNNING,
-                        progress=progress,
-                        message=message,
-                        current_step=step,
+                    updated = self._update_progress_owned_sync(
+                        task_id,
+                        run_id,
+                        progress,
+                        message,
+                        step,
+                        progress_tracker,
+                        halt_event,
                     )
-
-                    # 2. 更新MongoDB（同步复用连接，避免频繁创建）
-                    sync_db = self._get_sync_mongo_db()
-                    if sync_db is not None:
-                        sync_db.analysis_tasks.update_one(
-                            {"task_id": task_id},
-                            {
-                                "$set": {
-                                    "progress": progress,
-                                    "current_step": step,
-                                    "message": message,
-                                    "updated_at": now_utc(),
-                                }
-                            },
-                        )
                 except Exception as e:
-                    logger.warning(f"⚠️ [Sync] 更新进度失败: {e}")
+                    logger.warning("无法更新任务 %s 进度，停止本次执行", task_id, exc_info=True)
+                    halt_event.set()
+                    raise RuntimeError("无法确认当前执行状态") from e
+                if not updated:
+                    raise _OwnershipLostError(task_id)
+                return True
 
             update_progress_sync(6, "⚙️ 配置分析参数", "configuration")
 
@@ -571,8 +722,11 @@ class ExecutorMixin:
                         self._normalize_symbol_for_data(request.get_symbol(), _market),
                         include_details=True,
                         as_of=_resolve_prefetch_as_of(request),
+                        guard=lambda start: self._while_owned(task_id, run_id, halt_event, start),
                     )
                     prefetch_status = summarize_prefetch_result(refresh)
+                except _OwnershipLostError:
+                    raise
                 except Exception as exc:
                     logger.warning("分析预取失败，沿用库内数据", exc_info=True)
                     failure = "分析前刷新等待超时" if isinstance(exc, TimeoutError) else "分析前数据刷新失败"
@@ -627,7 +781,7 @@ class ExecutorMixin:
             # 前端实时进度直接消费 WS agent_event 流中的 progress 事件。
             def graph_progress_callback(payload: dict):
                 try:
-                    if not progress_tracker:
+                    if not progress_tracker or halt_event.is_set():
                         return
                     percent = int(payload.get("percent") or 0)
                     step_text = str(payload.get("step_text") or "")
@@ -638,8 +792,11 @@ class ExecutorMixin:
                     if percent >= current_progress:
                         update_progress_sync(percent, message, step_text)
                     else:
-                        # 单调保护：乱序回退仅更新文案
-                        progress_tracker.update_progress({"last_message": message})
+                        # 单调保护：乱序回退仅更新文案，且仍须持有任务
+                        if self._run_is_active_sync(task_id, run_id):
+                            progress_tracker.update_progress({"last_message": message})
+                        else:
+                            halt_event.set()
                 except Exception as e:
                     logger.debug(f"进度回调更新失败: {e}")
 
@@ -647,17 +804,21 @@ class ExecutorMixin:
             from app.services.analysis_events import create_event_sink, release_event_sink
 
             event_sink = create_event_sink(task_id, server_loop=server_loop, on_progress=graph_progress_callback)
+
+            def start_graph():
+                return trading_graph.propagate(
+                    request.get_symbol(),
+                    analysis_date,
+                    task_id=task_id,
+                    event_sink=event_sink,
+                    user_id=user_id,
+                    progress_range=(15, 92),
+                )
+
             try:
                 # run_in_executor 不继承调用者的上下文，在实际工作线程中限制按需补数。
                 with nullcontext() if _prefetch_enabled else database_reads_only():
-                    state, decision = trading_graph.propagate_sync(
-                        request.get_symbol(),
-                        analysis_date,
-                        task_id=task_id,
-                        event_sink=event_sink,
-                        user_id=user_id,
-                        progress_range=(15, 92),
-                    )
+                    state, decision = asyncio.run(self._while_owned(task_id, run_id, halt_event, start_graph))
             finally:
                 release_event_sink(task_id, server_loop=server_loop)
 
@@ -712,6 +873,9 @@ class ExecutorMixin:
             }
             return result
 
+        except _OwnershipLostError:
+            logger.info(f"ℹ️ 分析任务失去执行权，停止后续计算: {task_id}")
+            raise
         except Exception as e:
             logger.error(f"❌ 分析执行失败: {task_id} - {e}", exc_info=True)
             raise

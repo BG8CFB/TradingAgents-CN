@@ -41,7 +41,7 @@ async def unmark_task_processing(r: Redis, task_id: str, user_id: str) -> None:
 
 
 async def set_visibility_timeout(r: Redis, task_id: str, worker_id: str, visibility_timeout: int) -> None:
-    """设置可见性超时"""
+    """旧队列写入可见期限，键由确认或过期收尾清理。新领取走带租约的原子脚本。"""
     timeout_key = VISIBILITY_TIMEOUT_PREFIX + task_id
     timeout_data: Dict[str, str] = {
         "task_id": task_id,
@@ -49,7 +49,7 @@ async def set_visibility_timeout(r: Redis, task_id: str, worker_id: str, visibil
         "timeout_at": str(int(time.time()) + visibility_timeout),
     }
     await r.hset(timeout_key, mapping=timeout_data)
-    await r.expire(timeout_key, visibility_timeout)
+    await r.persist(timeout_key)
 
 
 async def clear_visibility_timeout(r: Redis, task_id: str) -> None:

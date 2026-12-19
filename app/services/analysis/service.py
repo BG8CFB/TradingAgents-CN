@@ -9,6 +9,7 @@
 """
 # data-access-exempt: 应用层集合（analysis_tasks/users）直查属架构豁免（与原 analysis_service 同口径）
 
+import asyncio
 import atexit
 import concurrent.futures
 import logging
@@ -70,6 +71,7 @@ class AnalysisService(TasksMixin, ReportsMixin, PrefetchMixin, ExecutorMixin):
         # 线程池上限可配置（settings.ANALYSIS_THREAD_POOL_SIZE）
         pool_workers = getattr(settings, "ANALYSIS_THREAD_POOL_SIZE", 3)
         self._thread_pool = concurrent.futures.ThreadPoolExecutor(max_workers=pool_workers)
+        self._analysis_semaphore = asyncio.Semaphore(pool_workers)
         atexit.register(self._shutdown_pool)
         logger.info(f"🔧 [服务初始化] 线程池最大并发数: {pool_workers}")
 
@@ -88,6 +90,10 @@ class AnalysisService(TasksMixin, ReportsMixin, PrefetchMixin, ExecutorMixin):
             logger.warning("⚠️ WebSocket 管理器不可用")
 
         logger.info(f"🔧 [服务初始化] AnalysisService 实例ID: {id(self)}")
+
+    def execution_slot(self) -> asyncio.Semaphore:
+        """单股、批量和历史验证共用线程池名额，调用方在 async with 内领取并执行任务。"""
+        return self._analysis_semaphore
 
     def _shutdown_pool(self, wait: bool = False):
         """关闭线程池。可在 lifespan 关闭时显式调用（wait=True）或由 atexit 触发。"""

@@ -36,7 +36,7 @@ from app.core.horizons import HORIZON_DEFAULT_POOL, horizon_days_of
 from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
 from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
-from app.models.analysis import AnalysisParameters, AnalysisStatus, SingleAnalysisRequest
+from app.models.analysis import AnalysisParameters, SingleAnalysisRequest
 from app.models.verification import (
     CONTROLLABLE_FACTOR_LABELS,
     CalibrationBucketOut,
@@ -56,7 +56,7 @@ from app.models.verification import (
     normalize_strict_bool,
     parse_as_of_date,
 )
-from app.services.memory_state_manager import TaskStatus
+from app.services.analysis import lifecycle
 from app.services.settlement_service import (
     DEFAULT_HORIZON_DAYS,
     get_settlement_service,
@@ -387,13 +387,16 @@ class VerificationService:
 
         return get_analysis_service()
 
-    def _resolve_runner(self):
+    def _resolve_runner(self, run_id: str = ""):
+        """解析分析执行器；外部注入保持三参约定，默认执行器绑定当前 run_id。"""
         if self._analysis_runner is not None:
             return self._analysis_runner
         service = self._get_analysis_service()
 
         async def _default(req: SingleAnalysisRequest, analysis_task_id: str, user_id: str) -> Dict[str, Any]:
-            return await service._execute_analysis_sync(analysis_task_id, user_id, req, None, [])
+            return await service._execute_analysis_sync(
+                analysis_task_id, user_id, req, None, [], run_id=run_id
+            )
 
         return _default
 
@@ -577,139 +580,195 @@ class VerificationService:
             raise VerificationStateError(f"验证任务 {task_id} 创建分析任务失败: {e}") from e
         return self._to_out(doc).model_dump()
 
-    async def _sync_analysis_task(self, analysis_svc: Any, analysis_task_id: str, phase: str, error: str = "") -> None:
-        """让关联的分析任务状态跟随验证执行阶段流转（失败只记录，不影响主流程）。"""
+    async def _linked_analysis_status(self, analysis_task_id: Optional[str]) -> Optional[str]:
+        """读取关联分析任务的当前状态，只用于判定失败说明，不写任务文档。"""
+        if not analysis_task_id:
+            return None
         try:
-            manager = getattr(analysis_svc, "memory_manager", None)
-            if phase == "running":
-                if manager is not None:
-                    await manager.update_task_status(
-                        task_id=analysis_task_id,
-                        status=TaskStatus.RUNNING,
-                        progress=5,
-                        message="验证任务隔离分析开始...",
-                    )
-                await analysis_svc._update_task_status(analysis_task_id, AnalysisStatus.PROCESSING, 5)
-            elif phase == "completed":
-                if manager is not None:
-                    await manager.update_task_status(
-                        task_id=analysis_task_id,
-                        status=TaskStatus.COMPLETED,
-                        progress=100,
-                        message="分析完成",
-                        current_step="completed",
-                    )
-                await analysis_svc._update_task_status(analysis_task_id, AnalysisStatus.COMPLETED, 100)
-            elif phase == "failed":
-                if manager is not None:
-                    await manager.update_task_status(
-                        task_id=analysis_task_id,
-                        status=TaskStatus.FAILED,
-                        progress=0,
-                        message="分析失败",
-                        error_message=error,
-                    )
-                await analysis_svc._update_task_status(
-                    analysis_task_id, AnalysisStatus.FAILED, 0, error_message=error
-                )
+            doc = await get_mongo_db().analysis_tasks.find_one(
+                {"task_id": analysis_task_id}, {"status": 1}
+            )
         except Exception as e:
-            logger.warning(f"同步分析任务状态失败 analysis_task_id={analysis_task_id} phase={phase}: {e}")
+            logger.warning(f"读取关联分析任务状态失败 task_id={analysis_task_id}: {e}")
+            return None
+        return (doc or {}).get("status")
+
+    async def _mark_verification_failed(self, task_id: str, reason: str, run_id: str) -> Dict[str, Any]:
+        """仅将仍处于 running 的验证任务落为 failed，失败说明经安全过滤。"""
+        await self._coll().update_one(
+            {"task_id": task_id, "status": "running", "analysis_run_id": run_id},
+            {
+                "$set": {
+                    "status": "failed",
+                    "error": lifecycle.safe_failure_reason(reason),
+                    "updated_at": now_tz(),
+                }
+            },
+        )
+        return self._to_out(await self._load_task(task_id)).model_dump()
+
+    async def _linked_loss_reason(self, analysis_task_id: str, default_reason: str) -> str:
+        """关联任务已被取消时给出明确原因，其余情况沿用默认失败说明。"""
+        if await self._linked_analysis_status(analysis_task_id) == "cancelled":
+            return "分析任务已取消"
+        return default_reason
 
     async def run_analysis_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
-        """执行验证任务的隔离分析（pending → running → analyzed / failed）。"""
+        """执行验证任务的隔离分析（pending → running → analyzed / failed）。
+
+        验证任务仅允许从 pending 条件更新进入 running，重复调用返回当前记录；
+        关联分析任务与普通分析共用执行名额并通过 lifecycle 条件更新认领、保存与收尾。
+        任何取消或保存失败都不发布预测、不登记回测结算、不覆盖关联任务终态。
+        """
         doc = await self._load_task(task_id, owner_id)
-        if doc.get("status") in ("analyzed", "scored", "reviewed"):
+        if doc.get("status") != "pending":
             return self._to_out(doc).model_dump()
 
         coll = self._coll()
-        update = {"status": "running", "error": None, "updated_at": now_tz()}
-        await coll.update_one({"task_id": task_id}, {"$set": update})
-        doc.update(update)
-
         analysis_svc = self._get_analysis_service()
         analysis_task_id = doc.get("analysis_task_id")
+        run_id = str(uuid.uuid4())
+        owns_validation = False
         try:
-            request = self._build_analysis_request(doc)
-            if not analysis_task_id:
-                created = await analysis_svc.create_analysis_task(str(doc["user_id"]), request)
-                analysis_task_id = created["task_id"]
-                await coll.update_one(
-                    {"task_id": task_id},
-                    {"$set": {"analysis_task_id": analysis_task_id, "updated_at": now_tz()}},
+            async with analysis_svc.execution_slot():
+                now = now_tz()
+                transitioned = await coll.update_one(
+                    {"task_id": task_id, "status": "pending"},
+                    {"$set": {"status": "running", "error": None, "updated_at": now, "analysis_run_id": run_id}},
                 )
-                doc["analysis_task_id"] = analysis_task_id
-            await self._sync_analysis_task(analysis_svc, analysis_task_id, "running")
+                if transitioned.modified_count == 0:
+                    return self._to_out(await self._load_task(task_id, owner_id)).model_dump()
+                owns_validation = True
+                doc.update({"status": "running", "error": None, "updated_at": now})
 
-            runner = self._resolve_runner()
-            result = runner(request, analysis_task_id, str(doc["user_id"]))
-            if inspect.isawaitable(result):
-                result = await result
-            if not isinstance(result, dict):
-                raise VerificationStateError(
-                    f"验证任务 {task_id} 分析执行器返回非法结果类型 {type(result).__name__}"
-                )
-
-            await analysis_svc._save_analysis_result_web_style(analysis_task_id, str(doc["user_id"]), result)
-            await self._sync_analysis_task(analysis_svc, analysis_task_id, "completed")
-
-            report_id = None
-            try:
-                report = await analysis_svc._find_report_by_task_id(analysis_task_id, str(doc["user_id"]))
-                if isinstance(report, dict):
-                    report_id = report.get("analysis_id") or (
-                        str(report["_id"]) if report.get("_id") is not None else None
+                request = self._build_analysis_request(doc)
+                if not analysis_task_id:
+                    created = await analysis_svc.create_analysis_task(str(doc["user_id"]), request)
+                    analysis_task_id = created["task_id"]
+                    await coll.update_one(
+                        {"task_id": task_id, "status": "running", "analysis_run_id": run_id},
+                        {"$set": {"analysis_task_id": analysis_task_id, "updated_at": now_tz()}},
                     )
-            except Exception as e:
-                logger.warning(f"读取验证任务报告引用失败 task_id={task_id} analysis_task_id={analysis_task_id}: {e}")
-            if not report_id:
-                report_id = result.get("analysis_id")
+                    doc["analysis_task_id"] = analysis_task_id
 
-            decision = extract_decision(result)
-            data_cutoff = result.get("data_cutoff") or doc["as_of_date"]
-            update = {
-                "status": "analyzed",
-                "report_id": report_id,
-                "decision": decision,
-                "data_cutoff": data_cutoff,
-                "error": None,
-                "updated_at": now_tz(),
-            }
-            await coll.update_one({"task_id": task_id}, {"$set": update})
-            doc.update(update)
+                claimed = await lifecycle.claim(analysis_task_id, run_id)
+                if not claimed:
+                    reason = await self._linked_loss_reason(analysis_task_id, "分析任务无法领取")
+                    return await self._mark_verification_failed(task_id, reason, run_id)
 
-            # 同步写一条 decision_settlements(channel=backtest) 记录供记分卡复用
-            if decision.get("signal"):
+                runner = self._resolve_runner(run_id)
+                result = runner(request, analysis_task_id, str(doc["user_id"]))
+                if inspect.isawaitable(result):
+                    result = await result
+                if not isinstance(result, dict):
+                    raise VerificationStateError(
+                        f"验证任务 {task_id} 分析执行器返回非法结果类型 {type(result).__name__}"
+                    )
+
+                if not await lifecycle.begin_save(analysis_task_id, run_id):
+                    reason = await self._linked_loss_reason(analysis_task_id, "分析任务未取得保存权")
+                    return await self._mark_verification_failed(task_id, reason, run_id)
+
+                # 已获得保存权。即使宿主收到退出信号，也要等引用和终态写入后再释放名额。
+                saving = asyncio.create_task(
+                    self._publish_analysis(doc, result, run_id, owner_id, analysis_svc)
+                )
                 try:
-                    await self.settlement.register_backtest(
-                        task_id=task_id,
-                        user_id=doc["user_id"],
-                        symbol=doc["symbol"],
-                        stock_name=None,
-                        market=doc["market"],
-                        decision_date=doc["as_of_date"],
-                        signal=decision["signal"],
-                        stated_confidence=decision.get("confidence"),
-                        key_prices=decision.get("key_indicators") or {},
-                        horizon_days=doc.get("horizon_days") or DEFAULT_HORIZON_DAYS,
-                        board=infer_board(doc["symbol"]) if doc["market"] == "CN" else None,
-                        decision_summary=decision.get("summary") or "",
-                        signal_source=decision.get("signal_source") or "verification",
-                        outcome=None,
-                    )
-                except Exception as e:
-                    logger.warning(f"验证任务回测结算登记失败(忽略) task_id={task_id}: {e}")
-            return self._to_out(doc).model_dump()
-        except Exception as e:
-            logger.error(
-                f"验证任务隔离分析失败 task_id={task_id} analysis_task_id={analysis_task_id}: {e}",
-                exc_info=True,
+                    return await asyncio.shield(saving)
+                except asyncio.CancelledError:
+                    await saving
+                    raise
+        except (Exception, asyncio.CancelledError) as exc:
+            cancelled = isinstance(exc, asyncio.CancelledError)
+            if not cancelled:
+                logger.error("验证任务 %s 的关联分析 %s 执行失败", task_id, analysis_task_id, exc_info=True)
+            reason = "分析任务超时或中断" if cancelled else str(exc)
+            if analysis_task_id and owns_validation:
+                reason = await self._linked_loss_reason(analysis_task_id, reason)
+                try:
+                    # claim 的返回值也可能在传输中丢失，直接用 run_id 匹配，不影响其他执行者。
+                    await lifecycle.finish(analysis_task_id, run_id, success=False, error=reason)
+                except Exception:
+                    logger.warning("关联分析任务 %s 失败收尾异常", analysis_task_id, exc_info=True)
+            if not owns_validation and not cancelled:
+                raise
+            failed = await self._mark_verification_failed(task_id, reason, run_id)
+            if cancelled:
+                raise
+            return failed
+
+    async def _publish_analysis(
+        self, doc: Dict[str, Any], result: Dict[str, Any], run_id: str, owner_id: Optional[str], analysis_svc: Any
+    ) -> Dict[str, Any]:
+        """保存同一执行者的分析报告与预测，登记有有效信号的回测样本。"""
+        task_id, analysis_task_id = doc["task_id"], doc["analysis_task_id"]
+        coll = self._coll()
+        try:
+            await analysis_svc._save_analysis_result_web_style(
+                analysis_task_id, str(doc["user_id"]), result, run_id=run_id
             )
-            if analysis_task_id:
-                await self._sync_analysis_task(analysis_svc, analysis_task_id, "failed", str(e))
-            update = {"status": "failed", "error": str(e)[:500], "updated_at": now_tz()}
-            await coll.update_one({"task_id": task_id}, {"$set": update})
-            doc.update(update)
-            return self._to_out(doc).model_dump()
+        except Exception as save_err:
+            raise VerificationError("分析报告保存失败") from save_err
+
+        if not await lifecycle.finish(analysis_task_id, run_id, success=True):
+            reason = await self._linked_loss_reason(analysis_task_id, "分析任务未完成收尾")
+            return await self._mark_verification_failed(task_id, reason, run_id)
+
+        report_id = None
+        try:
+            report = await analysis_svc._find_report_by_task_id(
+                analysis_task_id, str(doc["user_id"])
+            )
+            if isinstance(report, dict):
+                report_id = report.get("analysis_id") or (
+                    str(report["_id"]) if report.get("_id") is not None else None
+                )
+        except Exception as e:
+            logger.warning(
+                f"读取验证任务报告引用失败 task_id={task_id} analysis_task_id={analysis_task_id}: {e}"
+            )
+        if not report_id:
+            report_id = result.get("analysis_id")
+
+        decision = extract_decision(result)
+        data_cutoff = result.get("data_cutoff") or doc["as_of_date"]
+        update = {
+            "status": "analyzed",
+            "report_id": report_id,
+            "decision": decision,
+            "data_cutoff": data_cutoff,
+            "error": None,
+            "updated_at": now_tz(),
+        }
+        written = await coll.update_one(
+            {"task_id": task_id, "status": "running", "analysis_run_id": run_id}, {"$set": update}
+        )
+        if written.matched_count == 0:
+            return self._to_out(await self._load_task(task_id, owner_id)).model_dump()
+        doc.update(update)
+
+        # 仅在分析结果已成功发布后登记回测结算，取消或失败路径不落结算
+        if decision.get("signal"):
+            try:
+                await self.settlement.register_backtest(
+                    task_id=task_id,
+                    user_id=doc["user_id"],
+                    symbol=doc["symbol"],
+                    stock_name=None,
+                    market=doc["market"],
+                    decision_date=doc["as_of_date"],
+                    signal=decision["signal"],
+                    stated_confidence=decision.get("confidence"),
+                    key_prices=decision.get("key_indicators") or {},
+                    horizon_days=doc.get("horizon_days") or DEFAULT_HORIZON_DAYS,
+                    board=infer_board(doc["symbol"]) if doc["market"] == "CN" else None,
+                    decision_summary=decision.get("summary") or "",
+                    signal_source=decision.get("signal_source") or "verification",
+                    outcome=None,
+                )
+            except Exception as e:
+                logger.warning(f"验证任务回测结算登记失败(忽略) task_id={task_id}: {e}")
+        return self._to_out(doc).model_dump()
 
     # ── 查询 ──────────────────────────────────────────────────────────
 

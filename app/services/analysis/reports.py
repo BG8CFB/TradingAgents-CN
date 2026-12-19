@@ -9,8 +9,11 @@ token 用量回填、analysis_reports 集合按 task_id 读取。
 import asyncio
 import json
 import logging
+import uuid
 from datetime import datetime
 from typing import Any, Dict, Optional
+
+from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.database import get_mongo_db
@@ -129,16 +132,13 @@ class ReportsMixin:
         task_id: str,
         user_id: Optional[str],
         result: Dict[str, Any],
-    ):
-        """完整的分析结果保存。user_id 为任务发起者，直接透传给报告归属。"""
-        try:
-            stock_symbol = result.get("stock_symbol") or result.get("stock_code", "UNKNOWN")
-            # 1. 保存到本地
-            await self._save_modular_reports_to_data_dir(result, stock_symbol)
-            # 2. 保存到数据库 (Web Style)
-            await self._save_analysis_result_web_style(task_id, user_id, result)
-        except Exception as e:
-            logger.error(f"❌ 保存结果失败: {e}", exc_info=True)
+        *,
+        run_id: str,
+    ) -> None:
+        """保存已取得保存权的报告，数据库失败向执行器传播，附加的本地导出可降级。"""
+        await self._save_analysis_result_web_style(task_id, user_id, result, run_id=run_id)
+        stock_symbol = result.get("stock_symbol") or result.get("stock_code", "UNKNOWN")
+        await self._save_modular_reports_to_data_dir(result, stock_symbol)
 
     async def _save_modular_reports_to_data_dir(self, result: Dict[str, Any], stock_symbol: str) -> Dict[str, str]:
         """保存分模块报告到data目录 - 完全采用web目录的文件结构"""
@@ -331,8 +331,10 @@ class ReportsMixin:
         task_id: str,
         user_id: Optional[str],
         result: Dict[str, Any],
-    ):
-        """保存分析结果 (Web Style)。user_id 为报告归属（任务发起者，管理员发起时为 None）"""
+        *,
+        run_id: Optional[str] = None,
+    ) -> None:
+        """写入报告和任务引用。后台执行时以 run_id 约束保存者，任一写入失败均抛出。"""
         try:
             db = get_mongo_db()
             stock_symbol = result.get("stock_symbol") or result.get("stock_code", "UNKNOWN")
@@ -459,8 +461,21 @@ class ReportsMixin:
             if isinstance(result.get("prefetch_status"), dict):
                 document["prefetch_status"] = result.get("prefetch_status")
 
-            # 写入报告集合
-            insert_result = await db.analysis_reports.insert_one(document)
+            task_query = {"task_id": task_id}
+            if run_id:
+                task_query.update(run_id=run_id, status="processing", current_step="saving")
+                if not await db.analysis_tasks.find_one(task_query, {"_id": 1}):
+                    raise RuntimeError("当前执行者不持有报告保存权")
+
+            # 同一股票的并发任务可能在同一秒完成。保留旧编号格式，仅在自动生成的
+            # analysis_id 碰撞时补后缀。外部显式编号冲突须传回，不能静默改写关联。
+            try:
+                insert_result = await db.analysis_reports.insert_one(document)
+            except DuplicateKeyError as exc:
+                if result.get("analysis_id") or (exc.details or {}).get("keyPattern") != {"analysis_id": 1}:
+                    raise
+                document["analysis_id"] = f"{analysis_id}_{uuid.uuid4().hex[:12]}"
+                insert_result = await db.analysis_reports.insert_one(document)
 
             # 任务集合只存瘦身引用拷贝（排除 reports 等大对象，全量以
             # analysis_reports 为准）：result 保留 analysis_id 等索引键，供
@@ -470,9 +485,13 @@ class ReportsMixin:
                 k: v for k, v in document.items() if k not in ("reports", "state")
             }
             document_for_task["_id"] = insert_result.inserted_id
-            await db.analysis_tasks.update_one({"task_id": task_id}, {"$set": {"result": document_for_task}})
-        except Exception as e:
-            logger.error(f"❌ 保存DB结果失败: {e}", exc_info=True)
+            linked = await db.analysis_tasks.update_one(task_query, {"$set": {"result": document_for_task}})
+            if run_id and not linked.matched_count:
+                raise RuntimeError("分析报告未能关联当前任务")
+            result["analysis_id"] = document["analysis_id"]
+        except Exception:
+            logger.error("任务 %s 保存分析报告失败", task_id, exc_info=True)
+            raise
 
     async def _find_report_by_task_id(
         self,

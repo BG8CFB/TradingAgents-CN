@@ -5,7 +5,9 @@
 """
 
 import logging
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any, Dict, List
 
 from app.data.core.interface import DataInterface
@@ -75,6 +77,7 @@ class PrefetchMixin:
         *,
         include_details: bool = False,
         as_of: str | None = None,
+        guard: Callable[[Callable[[], Awaitable[Any]]], Awaitable[Any]] | None = None,
     ):
         """预拉取该股票在该市场的所有支持数据域到 MongoDB。
 
@@ -87,6 +90,7 @@ class PrefetchMixin:
             include_details: 为 True 时返回 (domain_statuses, RefreshResult)
             as_of: 历史基准日（YYYY-MM-DD）。给定时预拉取区间与写入均截断到该时点，
                 避免历史日期分析首次预取写入晚于基准日的数据；None 按当前行为拉取。
+            guard: 有任务时在主循环中检查执行权，只在可用时启动刷新，并负责取消收尾。
 
         Returns:
             各域的刷新状态 {domain: status}
@@ -95,18 +99,12 @@ class PrefetchMixin:
 
         # 传入 domains=None，由 DataRefreshService 拉取全部支持的域
         di = DataInterface.get_instance()
-        result = run_async(
-            di.refresh(
-                market,
-                symbol,
-                domains=None,  # None = 全部支持的域
-                force=False,  # 有缓存就跳过
-                timeout=60,
-                as_of=as_of,
-                overall_timeout=55,  # 线程桥最多等 60 秒，预留取消、解锁与汇总时间
-            ),
-            cancel_on_timeout=True,
+        refresh = partial(
+            di.refresh, market, symbol,
+            domains=None, force=False, timeout=60, as_of=as_of,
+            overall_timeout=55,  # 线程桥最多等 60 秒，预留取消、解锁与汇总时间
         )
+        result = run_async(guard(refresh) if guard else refresh(), cancel_on_timeout=True)
         # 记录结果摘要
         domain_statuses = {}
         for domain, dr in result.domains.items():

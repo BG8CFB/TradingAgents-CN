@@ -21,7 +21,7 @@ from app.services.analysis import get_analysis_service  # noqa: E402 (intentiona
 from app.core.database import init_database, close_database  # noqa: E402 (intentional late import)
 # Redis 连接由 init_database() 统一管理，不再单独初始化
 from app.core.config import settings  # noqa: E402 (intentional late import)
-from app.models.analysis import AnalysisTask, AnalysisParameters  # noqa: E402 (intentional late import)
+from app.models.analysis import AnalysisParameters, SingleAnalysisRequest  # noqa: E402 (intentional late import)
 from app.services.config_provider import provider as config_provider  # noqa: E402 (intentional late import)
 from app.utils.timezone import now_utc, format_iso  # noqa: E402 (intentional late import)
 
@@ -46,18 +46,16 @@ class AnalysisWorker:
         self.poll_interval = float(getattr(settings, 'QUEUE_POLL_INTERVAL_SECONDS', 1))  # 队列轮询间隔（秒）
         self.cleanup_interval = float(getattr(settings, 'QUEUE_CLEANUP_INTERVAL_SECONDS', 60))
 
-        # 注册信号处理器（Windows 仅支持 SIGINT）
-        signal.signal(signal.SIGINT, self._signal_handler)
-        if hasattr(signal, 'SIGTERM'):
-            signal.signal(signal.SIGTERM, self._signal_handler)
-
     def _signal_handler(self, signum, frame):
         """信号处理器，优雅关闭"""
         logger.info(f"收到信号 {signum}，准备关闭Worker...")
         self.running = False
 
     async def start(self):
-        """启动Worker"""
+        """启动 Worker，只有真正运行的进程才接管关闭信号。"""
+        signal.signal(signal.SIGINT, self._signal_handler)
+        if hasattr(signal, "SIGTERM"):
+            signal.signal(signal.SIGTERM, self._signal_handler)
         try:
             logger.info(f"🚀 启动分析Worker: {self.worker_id}")
 
@@ -160,79 +158,147 @@ class AnalysisWorker:
         logger.info(f"🔄 Worker {self.worker_id} 工作循环结束")
 
     async def _process_task(self, task_data: Dict[str, Any]):
-        """处理单个任务（带超时控制）"""
+        """处理单个任务：取得执行资格后按租约运行执行器，并按实际布尔结果确认。"""
         task_id = task_data.get("id")
         stock_code = task_data.get("symbol")
         user_id = task_data.get("user")
+        lease_id = str(task_data.get("lease_id") or "")
 
         # 单任务超时时间（秒），默认 600 秒（10 分钟）
-        task_timeout = int(getattr(settings, 'TASK_TIMEOUT_SECONDS', 600))
+        task_timeout = self.queue_service.task_timeout
 
         logger.info(f"📊 开始处理任务: {task_id} - {stock_code} (超时: {task_timeout}s)")
 
         self.current_task = task_id
         success = False
+        prepared = False
 
         try:
-            # 构建分析任务对象
-            parameters_dict = task_data.get("parameters", {})
+            # 补录记录并校验 Mongo 归属与 Redis 持权；未取得资格不调用执行器
+            prepared = await self.queue_service.prepare_execution(task_data)
+            if not prepared:
+                # 任务可能在 Redis 领取后、Mongo 认领前已取消；同步现有终态不影响后续领取。
+                await self.queue_service.sync_terminal(task_id, lease_id)
+                logger.info(f"任务未取得执行资格，跳过执行: {task_id}")
+                return
+
+            parameters_dict = task_data.get("parameters") or {}
             if isinstance(parameters_dict, str):
                 import json
                 parameters_dict = json.loads(parameters_dict)
+            parameters_dict = dict(parameters_dict)
+            # workflow_slug 随参数快照入队，需还原到请求顶层字段再交给执行器
+            workflow_slug = parameters_dict.pop("workflow_slug", None)
+            if workflow_slug is None:
+                workflow_slug = task_data.get("workflow_slug")
 
-            parameters = AnalysisParameters(**parameters_dict)
-
-            # symbol 是任务模型的必填字段（stock_code 是已废弃的别名，不会被自动映射）
-            AnalysisTask(
-                task_id=task_id,
-                user_id=user_id,
-                symbol=stock_code,
-                stock_code=stock_code,
-                batch_id=task_data.get("batch_id"),
-                parameters=parameters
-            )
-
-            # 执行分析（带超时控制）
-            from app.models.analysis import SingleAnalysisRequest
             single_request = SingleAnalysisRequest(
                 symbol=stock_code,
-                parameters=parameters
+                workflow_slug=workflow_slug,
+                parameters=AnalysisParameters(**parameters_dict)
             )
 
-            try:
-                result = await asyncio.wait_for(
-                    get_analysis_service().execute_analysis_background(
-                        task_id=task_id,
-                        user_id=user_id,
-                        request=single_request
-                    ),
-                    timeout=task_timeout,
-                )
-            except asyncio.TimeoutError:
-                logger.error(
-                    f"❌ 任务超时: {task_id} - {stock_code} "
-                    f"(超过 {task_timeout} 秒)",
-                    exc_info=True,
-                )
-                raise
+            success = await self._execute_with_lease(
+                task_id=task_id,
+                user_id=user_id,
+                request=single_request,
+                lease_id=lease_id,
+                task_timeout=task_timeout,
+            )
+            if success:
+                logger.info(f"✅ 任务完成: {task_id} - {stock_code}")
+            else:
+                logger.warning(f"⚠️ 任务未成功完成: {task_id} - {stock_code}")
 
-            success = True
-            logger.info(f"✅ 任务完成: {task_id} - 耗时: {result.execution_time:.2f}秒")
-
-        except asyncio.TimeoutError:
-            # 超时已在上层记录日志，此处标记为失败即可
-            success = False
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"❌ 任务执行失败: {task_id} - {e}", exc_info=True)
+            success = False
 
         finally:
-            # 确认任务完成
-            try:
-                await self.queue_service.ack_task(task_id, success)
-            except Exception as e:
-                logger.error(f"确认任务失败: {task_id} - {e}", exc_info=True)
+            # 仅在已取得资格后确认；结果按执行器实际返回值上报
+            if prepared:
+                try:
+                    await self.queue_service.ack_task(task_id, success, lease_id=lease_id)
+                except Exception as e:
+                    logger.error(f"确认任务失败: {task_id} - {e}", exc_info=True)
 
             self.current_task = None
+
+    async def _execute_with_lease(
+        self,
+        task_id: str,
+        user_id: str,
+        request: SingleAnalysisRequest,
+        lease_id: str,
+        task_timeout: int,
+    ) -> bool:
+        """以领取号运行执行器，处理期间独立续租；租约丢失时中止本次执行。"""
+        execution = asyncio.create_task(
+            get_analysis_service().execute_analysis_background(
+                task_id,
+                user_id,
+                request,
+                run_id=lease_id,
+            )
+        )
+        visibility_timeout = int(
+            getattr(self.queue_service, "visibility_timeout", 0)
+            or getattr(settings, "QUEUE_VISIBILITY_TIMEOUT", 300)
+        )
+        renew_interval = visibility_timeout / 3
+        renewer = asyncio.create_task(
+            self._renew_lease_loop(task_id, lease_id, execution, renew_interval)
+        )
+        try:
+            try:
+                result = await asyncio.wait_for(execution, timeout=task_timeout)
+                return bool(result)
+            except asyncio.TimeoutError:
+                logger.error(
+                    f"❌ 任务超时: {task_id} (超过 {task_timeout} 秒)",
+                    exc_info=True,
+                )
+                return False
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    raise
+                logger.info(f"⏹️ 任务执行已中止: {task_id}")
+                return False
+        finally:
+            renewer.cancel()
+            await asyncio.gather(renewer, return_exceptions=True)
+            if not execution.done():
+                execution.cancel()
+            await asyncio.gather(execution, return_exceptions=True)
+
+    async def _renew_lease_loop(
+        self,
+        task_id: str,
+        lease_id: str,
+        execution: asyncio.Task,
+        interval: float,
+    ) -> None:
+        """处理期间按不超过可见性三分之一的间隔续租，丢失租约即取消执行。"""
+        while not execution.done():
+            await asyncio.sleep(interval)
+            if execution.done():
+                return
+            try:
+                held = await self.queue_service.renew_lease(task_id, lease_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning(f"任务续租异常，按丢失租约处理: {task_id} - {e}", exc_info=True)
+                held = False
+            if execution.done():
+                return
+            if not held:
+                logger.warning(f"任务租约丢失，中止本次执行: {task_id}")
+                execution.cancel()
+                return
 
     def _progress_callback(self, progress: int, message: str):
         """进度回调函数"""

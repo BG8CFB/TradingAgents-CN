@@ -1,7 +1,7 @@
 """任务 CRUD、查询、统计与搜索（自 analysis_service.py 拆分）。
 
 职责：分析任务创建/提交（单股、批量）/取消、状态与列表分页查询（DB+内存合并）、
-内存 → analysis_tasks → analysis_reports 的状态与结果回退、所有权校验与删除、
+analysis_tasks → 内存 → analysis_reports 的状态与结果回退、所有权校验与删除、
 统计聚合、股票基础信息搜索。
 """
 # data-access-exempt: 应用层集合（analysis_tasks/analysis_batches）直查属架构豁免（与原 analysis_service 同口径）
@@ -11,6 +11,8 @@ import logging
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
+
+from bson import ObjectId
 
 from app.core.database import get_mongo_db
 from app.data.core.interface import DataInterface
@@ -24,7 +26,7 @@ from app.models.analysis import (
     SingleAnalysisRequest,
 )
 from app.services.config_provider import provider as config_provider
-from app.services.memory_state_manager import TaskStatus, get_memory_state_manager
+from app.services.memory_state_manager import TaskStatus
 from app.services.progress.tracker import get_progress_by_id
 from app.utils.timezone import now_utc
 
@@ -44,6 +46,69 @@ _TASK_STATUS_MESSAGES: Dict[str, str] = {
 }
 
 
+def _database_time(value: Any) -> Optional[datetime]:
+    """MongoDB 旧记录的无时区时间按 UTC 存储，不能直接与有时区时间相减。"""
+    if not isinstance(value, datetime):
+        return None
+    return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def _status_from_record(task: Dict[str, Any]) -> Dict[str, Any]:
+    """按领取和完成时刻生成公开进度，不把等待时间计入执行时间。"""
+    status = task.get("status", "pending")
+    progress = task.get("progress", 0)
+    start = _database_time(task.get("started_at"))
+    end = _database_time(task.get("completed_at"))
+    active = status in {"running", "processing"}
+    if not start and (active or status == "completed"):
+        # 没有领取时间的历史记录只能按创建时间估计。
+        start = _database_time(task.get("created_at"))
+    elapsed = 0.0
+    if start and (end or active):
+        elapsed = max(0.0, ((end or now_utc()) - start).total_seconds())
+    symbol = task.get("symbol") or task.get("stock_code") or task.get("stock_symbol")
+    message = _TASK_STATUS_MESSAGES.get(status, "任务进行中…")
+    if active and task.get("run_id"):
+        message = task.get("message") or message
+    return {
+        "task_id": task["task_id"],
+        "status": status,
+        "progress": progress,
+        "progress_percentage": progress,
+        "message": message,
+        "current_step": task.get("current_step") or status,
+        "start_time": start,
+        "end_time": end,
+        "elapsed_time": elapsed,
+        "remaining_time": 0,
+        "estimated_total_time": 0,
+        "symbol": symbol,
+        "stock_code": symbol,
+        "stock_symbol": symbol,
+        "stock_name": task.get("stock_name"),
+        "error_message": "本次分析未能完成，请查看任务详情" if status == "failed" else None,
+        "source": "mongodb_tasks",
+    }
+
+
+def _public_task_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """只展示数据库同一次读取的状态和进度，避免过期进度把终态回退。"""
+    for row in records:
+        timing = _status_from_record(row)
+        for key in ("start_time", "end_time", "elapsed_time"):
+            row[key] = timing[key]
+        row.pop("run_id", None)
+        row.pop("queue_lease_id", None)
+        if "_id" in row:
+            row["_id"] = str(row["_id"])
+    return records
+
+
+def _stored_owner(user_id: str) -> Any:
+    """Web 创建记录存字符串，旧队列存同一账号的 Mongo ObjectId。"""
+    return {"$in": [user_id, ObjectId(user_id)]} if ObjectId.is_valid(user_id) else user_id
+
+
 def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
     """analysis_tasks 的单任务查询条件：user_id 为 None（管理员）不过滤，否则严格等值。
 
@@ -52,8 +117,12 @@ def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
     """
     filter_doc: Dict[str, Any] = {"task_id": task_id}
     if user_id is not None:
-        filter_doc["user_id"] = user_id
+        filter_doc["user_id"] = _stored_owner(user_id)
     return filter_doc
+
+
+class ActiveTaskError(RuntimeError):
+    """尚未进入终态的任务须先取消或等待执行结束。"""
 
 
 class TasksMixin:
@@ -120,9 +189,8 @@ class TasksMixin:
                 )
             except Exception as e:
                 logger.error(f"❌ 创建任务时写入MongoDB失败: {e}", exc_info=True)
-                if batch_id:
-                    await self.memory_manager.remove_task(task_id)
-                    raise
+                await self.memory_manager.remove_task(task_id)
+                raise
 
             return {
                 "task_id": task_id,
@@ -198,21 +266,14 @@ class TasksMixin:
             await db.analysis_tasks.insert_many([task.dict(by_alias=True) for task in tasks])
 
             for task in tasks:
-                queue_params = task.parameters.dict() if task.parameters else {}
-                queue_params.update(
-                    {
-                        "task_id": task.task_id,
-                        "symbol": task.symbol,
-                        "stock_code": task.symbol,
-                        "user_id": str(task.user_id),
-                        "batch_id": task.batch_id,
-                        "created_at": task.created_at.isoformat() if task.created_at else None,
-                    }
-                )
+                queue_params = task.parameters.model_dump(mode="json", exclude_none=True) if task.parameters else {}
+                if request.workflow_slug:
+                    queue_params["workflow_slug"] = request.workflow_slug
                 await self.queue_service.enqueue_task(
                     user_id=str(converted_user_id),
                     symbol=task.symbol,
                     params=queue_params,
+                    task_id=task.task_id,
                     batch_id=task.batch_id,
                 )
 
@@ -348,34 +409,36 @@ class TasksMixin:
             "description": doc.get("description"),
         }
 
-    async def cancel_task(self, task_id: str) -> bool:
-        """取消任务"""
-        try:
-            await self._update_task_status(task_id, AnalysisStatus.CANCELLED, 0)
-            await self.queue_service.cancel_task(task_id)
-            return True
-        except Exception as e:
-            logger.error(f"取消任务失败: {task_id} - {e}", exc_info=True)
+    async def can_cancel_task(self, task_id: str, user_id: Optional[str], *, queue) -> bool:
+        """先核实持久化归属，仅无任务文档时才采用旧队列记录。None 表示管理员。"""
+        task = await get_mongo_db().analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
+        if task is None:
+            task = await queue.get_task(task_id)
+        if not task:
             return False
+        owner = task.get("user_id") or task.get("user")
+        return user_id is None or (owner is not None and str(owner) == user_id)
+
+    async def cancel_task(self, task_id: str, *, queue=None) -> bool:
+        """由队列服务将可取消任务置为终态，成功后再更新本进程的展示和推送。"""
+        queue = queue if queue is not None else self.queue_service
+        if not await queue.cancel_task(task_id):
+            return False
+        try:
+            if await self.memory_manager.get_task(task_id):
+                await self.memory_manager.update_task_status(
+                    task_id=task_id,
+                    status=TaskStatus.CANCELLED,
+                    current_step="cancelled",
+                    message=_TASK_STATUS_MESSAGES["cancelled"],
+                )
+        except Exception:
+            logger.warning("任务 %s 已取消，本地进度通知失败", task_id, exc_info=True)
+        return True
 
     async def get_task_status(self, task_id: str) -> Optional[Dict[str, Any]]:
-        """获取任务状态 (包含详细进度)"""
-        global_memory_manager = get_memory_state_manager()
-        result = await global_memory_manager.get_task_dict(task_id)
-        if result:
-            # 状态响应（/status 轮询、WS 鉴权、cancel/events 校验）只消费状态字段，
-            # 全量结果由 /result 端点按需读取，这里剥离避免大对象随轮询外带
-            result.pop("result_data", None)
-            redis_progress = get_progress_by_id(task_id)
-            if redis_progress:
-                result.update(
-                    {
-                        "progress": redis_progress.get("progress_percentage", result.get("progress", 0)),
-                        "message": redis_progress.get("last_message", result.get("message", "")),
-                        "steps": redis_progress.get("steps", []),
-                    }
-                )
-        return result
+        """内部按任务号查进度，路由应调用带归属条件的 get_task_with_status_fallback。"""
+        return await self.get_task_with_status_fallback(task_id)
 
     async def list_user_tasks(
         self,
@@ -390,9 +453,9 @@ class TasksMixin:
             status = "running"
 
         # 构建查询条件
-        query = {"user_id": user_id}
+        query = {"user_id": _stored_owner(user_id)}
         if status == "running":
-            query["status"] = {"$in": ["running", "pending", "processing"]}
+            query["status"] = {"$in": ["running", "pending", "queued", "processing"]}
         elif status:
             query["status"] = status
 
@@ -408,30 +471,7 @@ class TasksMixin:
             )
             db_tasks = await cursor.to_list(length=limit)
 
-            # 批量获取内存中的实时状态（一次加锁，替代逐条查询）
-            task_ids = [t.get("task_id") for t in db_tasks if t.get("task_id")]
-            memory_map = self.memory_manager.batch_get_task_dicts(task_ids)
-
-            results = []
-            for task in db_tasks:
-                if "_id" in task:
-                    task["_id"] = str(task["_id"])
-
-                task_id = task.get("task_id")
-                if task_id and task_id in memory_map:
-                    memory_task = memory_map[task_id]
-                    task["status"] = memory_task.get("status", task.get("status"))
-                    task["progress"] = memory_task.get("progress", task.get("progress"))
-                    task["message"] = memory_task.get("message", task.get("message"))
-                    task["current_step"] = memory_task.get("current_step", task.get("current_step"))
-
-                results.append(task)
-
-            # 如果数据库返回为空，可能是因为所有数据都在内存中（极少见情况，例如DB写入失败但内存成功）
-            # 或者如果是刚启动，DB 为空也是正常的。
-            # 这里我们只返回 DB 的结果，因为 create_analysis_task 保证了先写 DB。
-
-            enriched = self._enrich_stock_names(results)
+            enriched = self._enrich_stock_names(_public_task_rows(db_tasks))
             return self._serialize_for_response(enriched)
 
         except Exception as e:
@@ -467,12 +507,12 @@ class TasksMixin:
             status = "running"
 
         # 构建查询条件
-        query = {"user_id": user_id}
+        query = {"user_id": _stored_owner(user_id)}
 
         if status:
             if status == "running":
-                # 前端"进行中"包括 processing, running, pending
-                query["status"] = {"$in": ["running", "pending", "processing"]}
+                # 前端"进行中"包括 processing, running, pending, queued
+                query["status"] = {"$in": ["running", "pending", "queued", "processing"]}
             else:
                 query["status"] = status
 
@@ -525,27 +565,7 @@ class TasksMixin:
                 .limit(page_size)
             )
             db_tasks = await cursor.to_list(length=page_size)
-
-            # 批量获取内存中的实时状态（一次加锁，替代逐条查询）
-            task_ids = [t.get("task_id") for t in db_tasks if t.get("task_id")]
-            memory_map = self.memory_manager.batch_get_task_dicts(task_ids)
-
-            results = []
-            for task in db_tasks:
-                if "_id" in task:
-                    task["_id"] = str(task["_id"])
-
-                task_id = task.get("task_id")
-                if task_id and task_id in memory_map:
-                    memory_task = memory_map[task_id]
-                    task["status"] = memory_task.get("status", task.get("status"))
-                    task["progress"] = memory_task.get("progress", task.get("progress"))
-                    task["message"] = memory_task.get("message", task.get("message"))
-                    task["current_step"] = memory_task.get("current_step", task.get("current_step"))
-
-                results.append(task)
-
-            enriched_tasks = self._enrich_stock_names(results)
+            enriched_tasks = self._enrich_stock_names(_public_task_rows(db_tasks))
 
             return self._serialize_for_response(
                 {
@@ -585,32 +605,6 @@ class TasksMixin:
                 }
             )
 
-    async def _update_task_status(
-        self,
-        task_id: str,
-        status: AnalysisStatus,
-        progress: int,
-        error_message: str = None,
-    ):
-        """更新任务状态到MongoDB"""
-        try:
-            db = get_mongo_db()
-            update_data = {
-                "status": status,
-                "progress": progress,
-                "updated_at": now_utc(),
-            }
-            if status == AnalysisStatus.PROCESSING and progress == 10:
-                update_data["started_at"] = now_utc()
-            elif status == AnalysisStatus.COMPLETED:
-                update_data["completed_at"] = now_utc()
-            elif status == AnalysisStatus.FAILED:
-                update_data["last_error"] = error_message
-                update_data["completed_at"] = now_utc()
-            await db.analysis_tasks.update_one({"task_id": task_id}, {"$set": update_data})
-        except Exception as e:
-            logger.error(f"❌ 更新任务状态失败: {task_id} - {e}", exc_info=True)
-
     # -------------------------------------------------------------------------
     # Router-facing Methods (added for analysis.py DB abstraction)
     # -------------------------------------------------------------------------
@@ -620,7 +614,7 @@ class TasksMixin:
         user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
-        获取任务状态，依次尝试：内存 → analysis_tasks 集合 → analysis_reports 集合。
+        按归属从任务集合、旧内存记录、归档报告依次查找状态。
 
         Args:
             task_id: 任务 ID
@@ -637,71 +631,45 @@ class TasksMixin:
         self,
         task_id: str,
         user_id: Optional[str] = None,
+        *,
+        include_overview: bool = False,
     ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
-        """get_task_with_status_fallback 的核心实现。
+        """读取状态并按需附带档案字段，不在轮询时传输整份报告。"""
+        # 先读取一份持久化状态。旧执行者的内存或 Redis 进度可能落后于另一进程的取消。
+        projection = {
+            "task_id": 1, "user_id": 1, "status": 1, "progress": 1, "run_id": 1,
+            "message": 1, "current_step": 1, "started_at": 1, "completed_at": 1,
+            "created_at": 1, "symbol": 1, "stock_code": 1, "stock_symbol": 1, "stock_name": 1,
+        }
+        if include_overview:
+            projection.update({
+                "parameters": 1, "market_type": 1, "workflow_snapshot": 1,
+                "result.workflow_snapshot": 1,
+            })
+        record = await get_mongo_db().analysis_tasks.find_one({"task_id": task_id}, projection)
+        if record:
+            if user_id is not None and str(record.get("user_id") or "") != user_id:
+                return None, {}
+            status = _status_from_record(record)
+            if status["status"] in {"processing", "running"} and status["current_step"] != "saving":
+                # 步骤明细是可选增强，进度和状态以同一份持久化记录为准。
+                try:
+                    details = await asyncio.to_thread(get_progress_by_id, task_id)
+                    if details:
+                        status["steps"] = details.get("steps", [])
+                except Exception:
+                    logger.warning("未能读取任务 %s 的步骤详情", task_id, exc_info=True)
+            return status, record
 
-        额外返回 analysis_tasks 命中时的原始记录（第二返回值），供
-        get_task_overview 复用，避免对同一 filter 重复 find_one。
-        内存命中返回空 dict，报告兜底仅携带执行计划快照。
-        """
-        # 1) 先走现有的 get_task_status（内存 + Redis 进度）
-        result = await self.get_task_status(task_id)
+        # 兼容尚无持久化记录的旧内存任务，归属缺失时仅管理员可见。
+        result = await self.memory_manager.get_task_dict(task_id)
         if result:
-            # 内存命中后仍要校验所有权：admin (user_id=None) 直通；普通用户严格匹配，
-            # 归属缺失的任务默认拒绝（与库内查询同口径）
-            if user_id is None:
-                return result, {}
-            owner = result.get("user_id")
-            if owner is not None and owner == user_id:
-                return result, {}
-            logger.warning(f"⚠️ 用户 {user_id} 越权访问任务状态 task_id={task_id} (owner={owner})")
-            return None, {}
+            if user_id is not None and result.get("user_id") != user_id:
+                return None, {}
+            result.pop("result_data", None)
+            return result, {}
 
-        # 2) 从 analysis_tasks 集合查找（带 user_id 过滤）
-        try:
-            db = get_mongo_db()
-            task_result = await db.analysis_tasks.find_one(
-                _task_owner_filter(task_id, user_id)
-            )
-        except Exception as e:
-            logger.warning(f"⚠️ get_task_with_status_fallback 查询 analysis_tasks 失败: {e}")
-            task_result = None
-
-        if task_result:
-            status = task_result.get("status", "pending")
-            progress = task_result.get("progress", 0)
-            start_time = task_result.get("started_at") or task_result.get("created_at")
-            end_time = task_result.get("completed_at")
-            elapsed_time = 0.0
-            # 仅对进行中的任务计算已耗时长；已完成/失败/取消任务用 start/end 区间
-            if start_time and status in {"pending", "running", "processing", "queued"}:
-                end_ref = end_time or now_utc()
-                elapsed_time = (end_ref - start_time).total_seconds()
-            elif start_time and end_time:
-                elapsed_time = (end_time - start_time).total_seconds()
-
-            message = _TASK_STATUS_MESSAGES.get(status, "任务进行中…")
-
-            status_dict = {
-                "task_id": task_id,
-                "status": status,
-                "progress": progress,
-                "message": message,
-                "current_step": status,
-                "start_time": start_time,
-                "end_time": end_time,
-                "elapsed_time": elapsed_time,
-                "remaining_time": 0,
-                "estimated_total_time": 0,
-                "symbol": task_result.get("symbol") or task_result.get("stock_code"),
-                "stock_code": task_result.get("symbol") or task_result.get("stock_code"),
-                "stock_symbol": task_result.get("symbol") or task_result.get("stock_code"),
-                "error_message": "本次分析未能完成，请查看任务详情" if status == "failed" else None,
-                "source": "mongodb_tasks",
-            }
-            return status_dict, task_result
-
-        # 3) 尝试通过 analysis_id 兜底查找 analysis_reports（同样带 user_id 过滤）
+        # 尝试通过 analysis_id 兜底查找 analysis_reports（同样带 user_id 过滤）
         report = await self._find_report_by_task_id(task_id, user_id)
         if report:
             start_time = report.get("created_at")
@@ -745,21 +713,9 @@ class TasksMixin:
         Returns:
             任务概览 dict；不存在或无权访问时返回 None。
         """
-        status_info, record = await self._get_status_with_record(task_id, user_id)
+        status_info, record = await self._get_status_with_record(task_id, user_id, include_overview=True)
         if not status_info:
             return None
-
-        # mongodb_tasks 命中时直接复用 fallback 查得的原始记录，不重复查询；
-        # 仅内存命中时补查一次档案字段（reports 兜底命中时 analysis_tasks 必无记录，跳过空查）
-        if not record and status_info.get("source") != "mongodb_reports":
-            try:
-                db = get_mongo_db()
-                record = await db.analysis_tasks.find_one(
-                    _task_owner_filter(task_id, user_id)
-                ) or {}
-            except Exception as e:
-                logger.warning(f"⚠️ get_task_overview 查询 analysis_tasks 失败: {e}")
-                record = {}
 
         parameters = record.get("parameters")
         if not isinstance(parameters, dict):
@@ -886,89 +842,49 @@ class TasksMixin:
         return None
 
     async def mark_task_failed(self, task_id: str, error_message: str = "用户手动标记为失败") -> bool:
-        """
-        将任务标记为失败（内存 + MongoDB 同步更新）。
-        """
-        try:
-            # 更新内存状态
-            await self.memory_manager.update_task_status(
-                task_id=task_id,
-                status=TaskStatus.FAILED,
-                message="手动标记为失败",
-                error_message=error_message,
-            )
+        """仅允许将尚未进入保存阶段的活跃任务标记为失败，不能覆盖终态。"""
+        from app.services.analysis import lifecycle
 
-            # 更新 MongoDB
-            db = get_mongo_db()
-            result = await db.analysis_tasks.update_one(
-                {"task_id": task_id},
-                {
-                    "$set": {
-                        "status": "failed",
-                        "last_error": error_message,
-                        "completed_at": now_utc(),
-                        "updated_at": now_utc(),
-                    }
-                },
-            )
-            return result.modified_count > 0
-        except Exception as e:
-            logger.error(f"❌ mark_task_failed 失败: {e}", exc_info=True)
+        if not await lifecycle.fail_active(task_id):
             return False
+        try:
+            await self.queue_service.sync_manual_failure(task_id)
+        except Exception:
+            logger.warning("任务 %s 已标为失败，队列同步暂不可用", task_id, exc_info=True)
+        try:
+            if await self.memory_manager.get_task(task_id):
+                await self.memory_manager.update_task_status(
+                    task_id=task_id,
+                    status=TaskStatus.FAILED,
+                    current_step="failed",
+                    message="手动标记为失败",
+                    error_message=error_message,
+                )
+        except Exception:
+            logger.warning("任务 %s 已标为失败，本地状态暂未同步", task_id, exc_info=True)
+        return True
 
     async def validate_task_ownership(self, task_id: str, user_id: str) -> bool:
-        """
-        验证任务是否属于指定用户。
-
-        查询顺序：内存 → MongoDB（兼容 Redis 已过期的完成/失败任务）。
-        """
-        # 1) 内存中查找
-        task = await self.memory_manager.get_task_dict(task_id)
-        if task and task.get("user_id") == user_id:
-            return True
-
-        # 2) MongoDB 中查找
-        try:
-            db = get_mongo_db()
-            task_doc = await db.analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
-            return task_doc is not None and task_doc.get("user_id") == user_id
-        except Exception as e:
-            logger.error(f"❌ validate_task_ownership 查询失败: {e}", exc_info=True)
-            return False
+        """手动修改任务仅以 MongoDB 持久归属为准，兼容旧 ObjectId 记录。"""
+        record = await get_mongo_db().analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
+        return bool(record and user_id and str(record.get("user_id") or "") == user_id)
 
     async def delete_task_by_id(self, task_id: str, user_id: Optional[str] = None) -> bool:
-        """
-        从内存和数据库中删除任务记录。
-
-        支持通过 user_id 进行所有权验证。当 Redis 中找不到任务时，
-        会回退到 MongoDB 进行验证（适用于已完成/失败等过期任务）。
-        """
-        try:
-            # 构造过滤条件：将所有权校验合并到删除操作中，减少数据库往返
-            filter_doc: Dict[str, Any] = {"task_id": task_id}
-            if user_id is not None:
-                filter_doc["user_id"] = user_id
-
-            db = get_mongo_db()
-            result = await db.analysis_tasks.delete_one(filter_doc)
-
-            if result.deleted_count > 0:
-                await self.memory_manager.remove_task(task_id)
-                return True
-
-            # 删除失败时，区分"非本人任务"和"任务不存在"
-            if user_id is not None:
-                existing = await db.analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
-                if existing and existing.get("user_id") != user_id:
-                    logger.warning(f"⚠️ 用户 {user_id} 尝试删除非本人任务: {task_id}")
-                    return False
-
-            # 任务不在 MongoDB 中（可能仅在内存中），仍需清理内存状态
+        """移除已结束的任务记录，活跃任务抛 ActiveTaskError，归属不符或不存在返回 False。"""
+        tasks = get_mongo_db().analysis_tasks
+        record = await tasks.find_one({"task_id": task_id}, {"user_id": 1, "status": 1})
+        if not record or (user_id is not None and str(record.get("user_id") or "") != user_id):
+            return False
+        active = ("pending", "queued", "processing", "running")
+        if record.get("status") in active:
+            raise ActiveTaskError("任务尚未结束，请先取消或等待执行完成")
+        result = await tasks.delete_one({
+            "_id": record["_id"], "user_id": record.get("user_id"), "status": {"$nin": list(active)}
+        })
+        if result.deleted_count:
             await self.memory_manager.remove_task(task_id)
-            return False
-        except Exception as e:
-            logger.error(f"❌ delete_task_by_id 失败: {e}", exc_info=True)
-            return False
+            return True
+        return False
 
     async def get_analysis_stats(
         self,

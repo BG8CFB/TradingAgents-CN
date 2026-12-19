@@ -36,14 +36,11 @@ async def _bind_workflow(request: SingleAnalysisRequest | BatchAnalysisRequest) 
 async def _run_analysis_task(task_id: str, user_id: str, request: SingleAnalysisRequest) -> None:
     """BackgroundTasks 包装：在后台运行一次分析任务（首次提交与失败重试共用）。"""
     try:
-        logger.info(f"🚀 [BackgroundTask] 开始执行分析任务: {task_id}")
-        logger.info(f"📝 [BackgroundTask] task_id={task_id}, user_id={user_id}")
-        logger.info(f"📝 [BackgroundTask] request={request}")
         from app.services.analysis import get_analysis_service
 
         service = get_analysis_service()
-        await service.execute_analysis_background(task_id, user_id, request)
-        logger.info(f"✅ [BackgroundTask] 分析任务完成: {task_id}")
+        if await service.execute_analysis_background(task_id, user_id, request):
+            logger.info("分析任务完成: %s", task_id)
     except Exception as e:
         logger.error(f"❌ [BackgroundTask] 分析任务失败: {task_id}, 错误: {e}", exc_info=True)
 
@@ -682,37 +679,20 @@ async def cancel_task(
 ):
     """取消任务"""
     try:
-        # 验证任务所有权：队列(Redis qa:task:*) → analysis_tasks(Mongo) 逐级回退。
-        # 运行中任务被 worker 领取后 Redis 键即删除，仅查队列会恒 404（取消功能失效）。
-        # 管理员不受限；普通用户只能取消自己的任务，归属缺失的任务默认拒绝
-        # （与状态 / 结果 / 事件接口同口径）。
-        lookup_user_id = None if user.get("is_admin") else user["id"]
-        task = await svc.get_task(task_id)
-        owner = (task or {}).get("user") or (task or {}).get("user_id")
-        allowed = task is not None and owner is not None and (
-            lookup_user_id is None or owner == lookup_user_id
-        )
-        if task is None or owner is None:
-            # 队列里没有、或队列记录不带归属：按内存 / 库里的归属判定
-            from app.services.analysis import get_analysis_service
-            allowed = (
-                await get_analysis_service().get_task_with_status_fallback(
-                    task_id, user_id=lookup_user_id
-                )
-                is not None
-            )
-        if not allowed:
-            raise HTTPException(status_code=404, detail="任务不存在")
+        from app.services.analysis import get_analysis_service
 
-        success = await svc.cancel_task(task_id)
-        if success:
-            return {"success": True, "message": "任务已取消"}
-        else:
-            raise HTTPException(status_code=400, detail="取消任务失败")
+        service = get_analysis_service()
+        lookup_user_id = None if user.get("is_admin") else user["id"]
+        if not await service.can_cancel_task(task_id, lookup_user_id, queue=svc):
+            raise HTTPException(status_code=404, detail="任务不存在")
+        if not await service.cancel_task(task_id, queue=svc):
+            raise HTTPException(status_code=409, detail="任务已结束或正在保存报告，无法取消，请刷新查看")
+        return {"success": True, "message": "任务已取消"}
     except HTTPException:
         raise
-    except Exception as e:
-        raise HTTPException(status_code=400, detail=safe_error_message(e, "取消任务失败"))
+    except Exception as exc:
+        logger.error("取消任务 %s 失败", task_id, exc_info=True)
+        raise HTTPException(status_code=503, detail="暂时无法取消，请稍后重试") from exc
 
 @router.get("/user/history")
 async def get_user_analysis_history(
@@ -1077,20 +1057,17 @@ async def get_task_details(
 async def mark_task_as_failed(
     task_id: str,
     user: dict = Depends(get_current_user),
-    svc: QueueService = Depends(get_queue_service)
 ):
     """将指定任务标记为失败
 
     用于手动清理卡住的任务
     """
     try:
-        # 验证任务所有权：先查 Redis，未找到则回退 MongoDB
-        task = await svc.get_task(task_id)
         from app.services.analysis import get_analysis_service
+
         analysis_svc = get_analysis_service()
-        if not task or task.get("user") != user["id"]:
-            if not await analysis_svc.validate_task_ownership(task_id, user["id"]):
-                raise HTTPException(status_code=404, detail="任务不存在")
+        if not await analysis_svc.validate_task_ownership(task_id, user["id"]):
+            raise HTTPException(status_code=404, detail="任务不存在")
 
         modified = await analysis_svc.mark_task_failed(task_id, error_message="用户手动标记为失败")
 
@@ -1100,12 +1077,7 @@ async def mark_task_as_failed(
                 "success": True,
                 "message": "任务已标记为失败"
             }
-        else:
-            logger.warning(f"⚠️ 任务 {task_id} 未找到或已是失败状态")
-            return {
-                "success": True,
-                "message": "任务未找到或已是失败状态"
-            }
+        raise HTTPException(status_code=409, detail="任务已结束或正在保存报告，无法标记失败")
     except HTTPException:
         raise
     except Exception as e:
@@ -1121,13 +1093,18 @@ async def delete_task(
     """删除指定任务
 
     从内存和数据库中删除任务记录。
-    所有权验证支持 Redis → MongoDB 双源回退，兼容已过期的失败/完成任务。
+    持久化记录是所有权依据，活跃任务需先取消或等待执行结束。
     """
     try:
         from app.services.analysis import get_analysis_service
+        from app.services.analysis.tasks import ActiveTaskError
+
         analysis_svc = get_analysis_service()
 
-        deleted = await analysis_svc.delete_task_by_id(task_id, user_id=user["id"])
+        try:
+            deleted = await analysis_svc.delete_task_by_id(task_id, user_id=user["id"])
+        except ActiveTaskError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
         if deleted:
             logger.info(f"✅ 任务 {task_id} 已删除")
