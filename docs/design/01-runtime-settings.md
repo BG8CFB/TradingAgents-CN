@@ -1,0 +1,41 @@
+# 有效设置与预留市场
+
+## 事实与边界
+
+按 [任务目标](../任务目标.md) 方向一，本轮只采集 A 股；港美保留枚举、适配器、仓储、已有库只读、扩展配置及接口。当前 `app/core/config.py` 中 HK_UNIFIED_ENABLED 和 US_UNIFIED_ENABLED 默认关闭。旧实现仅暂停 `app/worker/scheduler_setup.py` 的辅助任务，另一套引擎从港美时间表注册定时任务，巡检也可能触发同步。本次不打开任何外部采集开关，也不清空或改写已有行情。
+
+设置方面，`app/services/config_provider.py` 向 API 返回含 config、version 和 cached_at 的对象，但启动、队列和批量分析曾尝试直接在外层读取业务字段，导致默认值盖住实际配置。十个历史数据源间隔与缓存控件已无实际消费者。
+
+## 统一规则和顺序
+
+1. 保留配置和接口的既有包裹结构。真实消费者取得扁平配置，优先级与缓存行为保持一致，清理没有消费路径的开关和无用转发。新库不再添加退役字段，旧库不迁移，设置页保存不回传退役字段。
+2. 复用已有两个市场级开关，默认仅 CN。注册能力与是否允许采集分开。关闭的市场不跑自动注册的同步、巡检补偿或后台采集。显式触发和自动补数不发外部请求，返回可识别的未启用原因，旧行情只读仍可用。保留既有港美扩展代码和语义。本次只验证默认关闭与内存配置决定的任务清单，禁止外部港美请求。
+3. 自动调度、巡检、手动入口和前端状态均验证，不修改生产环境。回退按逻辑提交撤回，无数据库迁移。撤回调度修复后旧 cron 会恢复，停用时应保持已有两级开关的有效性。
+
+## 文档—代码对应表
+
+| 范围 | 文件与入口 | 验收 |
+|---|---|---|
+| 注册与巡检 | `app/data/scheduler/engine.py`、`freshness_patrol.py` 和市场设置 | 真实 APScheduler 仅检查登记清单、运行条件，独立 MongoDB 核对未触发港美同步 |
+| 触发与反馈 | `app/data/core/refresh_service.py`、`app/data/sync/`、`app/routers/{hk,us}/` 消费同一判定 | 关闭时无上游访问、已有库仍可读、A 股不变 |
+| 生效范围 | `app/services/config_provider.py`、`app/main.py`、`app/worker/analysis_worker.py`、`app/services/analysis/tasks.py` | 测试库实际保存与回读、缓存失效、工作线程及批量默认模型 |
+| 设置入口 | `frontend/src/components/Settings/SystemConfigTab.vue`、`app/services/config/system_service.py` | Vue 类型、构建及 1440/375 浏览器核对 |
+
+主控执行 `python -m pytest tests/data tests/services tests/routers -m "not ai"` 相关集合以及整仓回归，检查 Ruff、导入契约、前端 Node 测试、类型和构建。
+
+### 同步触发与只读边界
+
+2026-12-20 核对 `rg -n 'SYNC_START|sync_trigger_callback' app tests`，没有生产回调注册或事件消费逻辑，写开始事件后即返回成功会留下未执行的任务。移除未用的构造回调，`DataInterface.trigger_sync` 保留成功时返回字符串标识的约定，新增仅关键字 `with_status=True` 供三市场路由读取实际状态。未启用的市场拒绝调度，不访问上游、不入队。引擎缺席或派发失败时记录 `SYNC_SKIPPED` 与原因，简单调用抛 RuntimeError，状态调用返回 failed，业务响应码 503，界面允许稍后重试。既有域任务已运行时复用标识。域刷新和底层派发也检查市场开关，显式刷新返回 skipped 及 market_disabled，查询既有资料不受影响。只读上下文禁止缺失补数和过期通知入队，历史查询仍不发送实时通知。通过 `tests/data/test_data_interface.py` 和 `tests/routers/test_sync_market_routes.py` 的独立库、真实 Redis 或进程锁和权限路径核对。
+
+### 设置保存与消费验收
+
+系统设置页退役 18 个没有消费方的控件和隐藏的供应商默认值。新库不再初始化十项 ta_ 间隔及开关、enable_cache 和 cache_ttl，盘点采用后端全仓按字段名查调用及运行时回读，旧库其他字段通过合并写保留。敏感项和环境覆盖项只读，只提交用户实际修改的字段。队列租约、心跳、执行超时分别管理，部署使用的 DEFAULT_USER_CONCURRENT_LIMIT、GLOBAL_CONCURRENT_LIMIT 和 QUEUE_VISIBILITY_TIMEOUT 在原设置对应键缺少环境覆盖时生效。问答及研判开关也经配置服务按布尔值读取。
+
+| 契约 | 对应实现 | 实测 |
+|---|---|---|
+| 有效设置与元数据同源，ENV 白名单含 20 个业务项 | `ConfigProvider.get_runtime_settings`、`get_system_settings_meta`、`app/services/{chat/chat_service,screening/insight_service}.py` | 原有不含开关的配置仍尊重显式关闭，未设置的未知环境项不进入响应 |
+| 用户并发、全局并发和租约分别回退 | `AnalysisWorker._configure_queue`、`app/services/queue_service.py` | 全仓源码字符串检查失败后改以同一真实 Worker、Redis 实测。部署覆盖 4、19、370 曾读成默认值，修后与空配置、DB 覆盖 2、9、720 均逐项核对。配置异常不影响其他项 |
+| 直接批次与 Redis 子任务 | `app/services/analysis/tasks.py`、`tests/services/test_runtime_settings.py` | 显式单角色保留，另一角色从设置补齐。验证用例从共享库迁到真实隔离库，逐项断言解析与落库的具体模型 |
+| 表单与提交 | `frontend/src/utils/runtimeSettings.ts`、`SystemConfigTab.vue`、`frontend/tests/runtimeSettings.test.ts` | 在专属库，1440 单改租约 300→301，[375 单改心跳](../research/screenshots/process-rt-mobile.png) 30→31。每次 PUT 只含一个字段，二者均 200，重开读回且保存按钮禁用，控制台错误 0 |
+
+主控重复两轮 `python -m pytest tests/services/test_runtime_settings.py tests/services/test_system_config_save.py tests/services/test_config_service.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_batch_manifest.py tests/services/test_insight_service.py tests/services/chat/test_chat_service.py tests/routers/test_chat_api.py tests/services/test_verification_default_models.py tests/lint/test_env_access_conventions.py tests/security/test_review_fixes_v3.py tests/models/test_models_analysis.py -m "not ai"`，每轮 131 项通过。前端首次并行改动期间出现模块尚未生成和解包类型错误，修正后 160 项通过，类型、ESLint、生产构建通过。恢复本提交前的代码会重新暴露退役项，不需修改用户数据库。

@@ -3,6 +3,7 @@
  */
 
 import { ApiClient, type ApiResponse } from './request'
+import { readRuntimeSettings, type RuntimeSettings } from '@/utils/runtimeSettings'
 
 // 配置相关类型定义
 
@@ -359,27 +360,18 @@ export const configApi = {
   },
 
   // 获取系统设置
-  getSystemSettings(): Promise<Record<string, any>> {
-    return ApiClient.get('/api/config/settings').then((response: any) => {
-      // 🔧 返回实际的配置对象，如果是嵌套结构则提取 config
-      return response.config || response
-    })
+  getSystemSettings(): Promise<RuntimeSettings> {
+    return ApiClient.get('/api/config/settings').then(readRuntimeSettings)
   },
 
   // 获取默认模型配置
-  getDefaultModels(): Promise<{ analyst_model: string; debate_model: string }> {
-    return ApiClient.get('/api/config/settings').then((response: any) => {
-      // 🔧 修复：后端返回的是 {config: {...}, version, cached_at}
-      const settings = response.config || response
-      return {
-        analyst_model: settings.analyst_model || '',
-        debate_model: settings.debate_model || ''
-      }
-    })
+  async getDefaultModels(): Promise<{ analyst_model: string; debate_model: string }> {
+    const { analyst_model, debate_model } = await configApi.getSystemSettings()
+    return { analyst_model, debate_model }
   },
 
   // 更新系统设置
-  updateSystemSettings(settings: Record<string, any>): Promise<ApiResponse<{ message: string }>> {
+  updateSystemSettings(settings: Partial<RuntimeSettings>): Promise<ApiResponse<{ message: string }>> {
     return ApiClient.put('/api/config/settings', settings)
   },
 

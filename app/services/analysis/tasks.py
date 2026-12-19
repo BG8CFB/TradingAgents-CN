@@ -330,27 +330,33 @@ class TasksMixin:
         """
         return await self.create_analysis_task(user_id, request)
 
+    @staticmethod
+    async def _batch_parameters(request: BatchAnalysisRequest) -> AnalysisParameters:
+        """按显式请求、运行设置、模型推荐的顺序补齐两个角色，保持原始批次参数不变。"""
+        params = request.parameters or AnalysisParameters()
+        roles = ("analyst_model", "debate_model")
+        # 旧版参数模型会自行填入模型名，只有字段集能区分用户显式选择与类默认值。
+        missing = [key for key in roles if key not in params.model_fields_set or not getattr(params, key)]
+        if not missing:
+            return params
+        effective = await config_provider.get_runtime_settings()
+        defaults = {key: effective.get(key) for key in missing}
+        if not all(defaults.values()):
+            from app.services.model_capability_service import get_model_capability_service
+
+            recommended = get_model_capability_service().recommend_models()
+            for key, model in zip(roles, recommended, strict=True):
+                if key in defaults and not defaults[key]:
+                    defaults[key] = model
+        return params.model_copy(update=defaults)
+
     async def submit_batch_analysis(self, user_id: str, request: BatchAnalysisRequest) -> Dict[str, Any]:
         """提交批量分析任务 (保留原功能)"""
         try:
             batch_id = str(uuid.uuid4())
             converted_user_id = await self._convert_user_id_async(user_id)
 
-            # 读取配置
-            effective_settings = await config_provider.get_effective_system_settings()
-            params = request.parameters or AnalysisParameters()
-
-            # 模型默认值：系统设置优先，未设置时按"第一个启用的模型"推荐，不写死具体模型 ID
-            if not getattr(params, "analyst_model", None) or not getattr(params, "debate_model", None):
-                from app.services.model_capability_service import (
-                    get_model_capability_service,
-                )
-
-                rec_analyst, rec_debate = get_model_capability_service().recommend_models()
-                if not getattr(params, "analyst_model", None):
-                    params.analyst_model = effective_settings.get("analyst_model") or rec_analyst
-                if not getattr(params, "debate_model", None):
-                    params.debate_model = effective_settings.get("debate_model") or rec_debate
+            params = await self._batch_parameters(request)
 
             stock_symbols = request.get_symbols()
 
@@ -424,7 +430,8 @@ class TasksMixin:
             raise ValueError("股票代码列表不能为空")
         if len(symbols) > 10:
             raise ValueError(f"批量分析最多支持 10 个股票，当前提交了 {len(symbols)} 个")
-        single_requests = request.single_requests()
+        params = await self._batch_parameters(request)
+        single_requests = request.model_copy(update={"parameters": params}).single_requests()
 
         resolved_batch_id = batch_id or str(uuid.uuid4())
         task_ids: List[str] = []

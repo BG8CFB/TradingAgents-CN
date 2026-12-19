@@ -41,10 +41,10 @@ class ChatService:
     # ── 设置 ────────────────────────────────────────────────
 
     async def get_settings(self) -> Dict[str, Any]:
-        from app.services.config import config_service
+        from app.services.config_provider import provider
 
         try:
-            stored = await config_service.get_system_settings() or {}
+            stored = await provider.get_runtime_settings(refresh=True)
         except Exception as e:
             logger.warning("读取 system_settings 失败，用默认值: %s", e)
             stored = {}

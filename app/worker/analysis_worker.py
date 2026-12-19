@@ -5,6 +5,7 @@
 
 import asyncio
 import logging
+import math
 import signal
 import sys
 import time
@@ -51,6 +52,35 @@ class AnalysisWorker:
         logger.info(f"收到信号 {signum}，准备关闭Worker...")
         self.running = False
 
+    async def _configure_queue(self) -> None:
+        """保留队列自身默认值，逐项应用动态设置，避免异常间隔中止整个 Worker。"""
+        self.queue_service = queue = get_queue_service()
+        try:
+            config = await config_provider.get_runtime_settings()
+        except Exception:
+            logger.warning("获取工作线程设置失败，沿用默认值", exc_info=True)
+            return
+
+        def positive(key, default):
+            # 并发数和租约使用整数，轮询与清理允许小数秒。非正间隔会导致空转。
+            raw = config.get(key, default)
+            try:
+                value = type(default)(raw)
+                if not isinstance(raw, bool) and value > 0 and math.isfinite(value):
+                    return value
+            except (TypeError, ValueError, OverflowError):
+                pass
+            logger.warning("工作线程设置 %s 无效，沿用默认值", key)
+            return default
+
+        queue.user_concurrent_limit = positive("max_concurrent_tasks_per_user", queue.user_concurrent_limit)
+        queue.global_concurrent_limit = positive("max_concurrent_tasks", queue.global_concurrent_limit)
+        # 旧键控制队列租约，与单次执行的 task_timeout 独立。
+        queue.visibility_timeout = positive("default_analysis_timeout", queue.visibility_timeout)
+        self.heartbeat_interval = positive("worker_heartbeat_interval_seconds", self.heartbeat_interval)
+        self.poll_interval = positive("queue_poll_interval_seconds", self.poll_interval)
+        self.cleanup_interval = positive("queue_cleanup_interval_seconds", self.cleanup_interval)
+
     async def start(self):
         """启动 Worker，只有真正运行的进程才接管关闭信号。"""
         signal.signal(signal.SIGINT, self._signal_handler)
@@ -62,51 +92,8 @@ class AnalysisWorker:
             # 初始化数据库连接（Redis 由 database.py 统一管理）
             await init_database()
 
-            # 读取系统设置（ENV 优先 → DB）
-            try:
-                effective_settings = await config_provider.get_effective_system_settings()
-            except Exception as e:
-                logger.debug(f"获取系统设置失败: {e}")
-                effective_settings = {}
-
-            # 获取队列服务
-            self.queue_service = get_queue_service()
-
+            await self._configure_queue()
             self.running = True
-
-            # 应用队列并发/超时配置 + Worker/轮询参数
-            # 并发上限的 fallback 统一从 settings 读取（唯一数据源）。
-            # 动态配置项语义：
-            #   - max_concurrent_tasks_per_user：单用户并发上限
-            #   - max_concurrent_tasks：全局并发上限（粗粒度）
-            # 历史问题：旧实现把 max_concurrent_tasks 同时用于 user 和 global，
-            # 导致两者永远相等，user 级限制形同虚设。这里拆分为两个独立配置项。
-            try:
-                self.queue_service.user_concurrent_limit = int(
-                    effective_settings.get(
-                        "max_concurrent_tasks_per_user",
-                        settings.DEFAULT_USER_CONCURRENT_LIMIT,
-                    )
-                )
-                self.queue_service.global_concurrent_limit = int(
-                    effective_settings.get(
-                        "max_concurrent_tasks",
-                        settings.GLOBAL_CONCURRENT_LIMIT,
-                    )
-                )
-                self.queue_service.visibility_timeout = int(
-                    effective_settings.get(
-                        "default_analysis_timeout",
-                        settings.QUEUE_VISIBILITY_TIMEOUT,
-                    )
-                )
-                # Worker intervals
-                self.heartbeat_interval = int(effective_settings.get("worker_heartbeat_interval_seconds", self.heartbeat_interval))
-                self.poll_interval = float(effective_settings.get("queue_poll_interval_seconds", self.poll_interval))
-                self.cleanup_interval = float(effective_settings.get("queue_cleanup_interval_seconds", self.cleanup_interval))
-            except Exception as e:
-                logger.debug(f"解析工作线程配置失败: {e}")
-                pass
             # 启动心跳任务
             heartbeat_task = asyncio.create_task(self._heartbeat_loop())
 

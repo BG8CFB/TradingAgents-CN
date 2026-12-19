@@ -309,7 +309,7 @@ async def _apply_dynamic_settings(logger):
     try:
         from app.services.config_provider import provider as config_provider
 
-        eff = await config_provider.get_effective_system_settings()
+        eff = await config_provider.get_runtime_settings()
 
         from app.engine.config.runtime_settings import set_cached_settings
 

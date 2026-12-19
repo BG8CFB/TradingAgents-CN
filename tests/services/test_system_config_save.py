@@ -126,7 +126,10 @@ async def test_first_settings_read_does_not_register_sample_models(threaded_mong
 
     service = SystemService()
     assert await threaded_mongo_db.system_configs.count_documents({}) == 0
-    assert (await service.get_system_settings())["app_timezone"] == "Asia/Shanghai"
+    settings = await service.get_system_settings()
+    assert settings["app_timezone"] == "Asia/Shanghai"
+    assert not any(k.startswith("ta_") for k in settings)
+    assert {"enable_cache", "cache_ttl"}.isdisjoint(settings)
     config = await service.get_system_config()
     assert config.default_llm is None
     assert not config.llm_configs

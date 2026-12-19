@@ -11,30 +11,27 @@ pytestmark = pytest.mark.requires_db
 
 
 @pytest.mark.asyncio
-async def test_create_task_fills_default_models_from_engine_config(real_mongo_db):
-    db = real_mongo_db
+async def test_create_task_fills_default_models_from_engine_config(threaded_mongo_db):
+    db = threaded_mongo_db
     marker = f"u-models-{uuid.uuid4().hex[:8]}"
-    # 预置一条启用的模型配置，保证解析器有可用配置（测试库可能为空）
-    active = await db.system_configs.find_one({"is_active": True}, sort=[("version", -1)])
-    created_cfg_id = None
-    if active is None:
-        res = await db.system_configs.insert_one(
-            {
-                "is_active": True,
-                "version": 1,
-                "system_settings": {},
-                "llm_configs": [
-                    {
-                        "model_name": "test-verif-model",
-                        "provider": "openai",
-                        "enabled": True,
-                        "api_key": "test-key",
-                        "api_base": "http://127.0.0.1:9/v1",
-                    }
-                ],
-            }
-        )
-        created_cfg_id = res.inserted_id
+    # 同步解析与异步创建任务共用一份空白测试库，与整套测试的运行顺序无关。
+    assert not await db.system_configs.count_documents({})
+    await db.system_configs.insert_one(
+        {
+            "is_active": True,
+            "version": 1,
+            "system_settings": {},
+            "llm_configs": [
+                {
+                    "model_name": "test-verif-model",
+                    "provider": "openai",
+                    "enabled": True,
+                    "api_key": "test-key",
+                    "api_base": "http://127.0.0.1:9/v1",
+                }
+            ],
+        }
+    )
     svc = VerificationService()
     req = CreateVerificationRequest(
         symbol="999771",
@@ -46,8 +43,8 @@ async def test_create_task_fills_default_models_from_engine_config(real_mongo_db
     try:
         out = await svc.create_task(req, marker)
         params = out["parameters"]
-        assert params.get("analyst_model")
-        assert params.get("debate_model")
+        assert params.get("analyst_model") == "test-verif-model"
+        assert params.get("debate_model") == "test-verif-model"
         # 落库快照与返回一致，执行阶段 _build_analysis_request 会带上模型
         doc = await svc._coll().find_one({"task_id": out["task_id"]})
         assert doc["parameters"]["analyst_model"] == params["analyst_model"]
@@ -55,5 +52,3 @@ async def test_create_task_fills_default_models_from_engine_config(real_mongo_db
     finally:
         await db.verification_tasks.delete_many({"user_id": marker})
         await db.analysis_tasks.delete_many({"user_id": marker})
-        if created_cfg_id is not None:
-            await db.system_configs.delete_one({"_id": created_cfg_id})

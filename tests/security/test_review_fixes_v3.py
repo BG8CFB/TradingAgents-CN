@@ -62,16 +62,34 @@ class TestQueueConfigSingleSource:
         assert qs.global_concurrent_limit == settings.GLOBAL_CONCURRENT_LIMIT
         assert qs.visibility_timeout == settings.QUEUE_VISIBILITY_TIMEOUT
 
-    def test_analysis_worker_uses_distinct_config_keys(self):
-        """analysis_worker 用不同 key 配置 user/global，不再共用。"""
-        from app.worker import analysis_worker
+    @pytest.mark.asyncio
+    async def test_analysis_worker_uses_distinct_config_keys(self, threaded_mongo_db, real_app_redis):
+        """真实队列分别继承三个配置默认值，显式部署变量各自优先，不能串用。"""
+        from app.core.config import settings
+        from app.models.config import SystemConfig
+        from app.services.config import config_service
+        from app.services.config_provider import provider
+        from app.worker.analysis_worker import AnalysisWorker
+        from tests.utils.environment import env_vars
 
-        src = inspect.getsource(analysis_worker)
-        assert "max_concurrent_tasks_per_user" in src
-        assert "DEFAULT_USER_CONCURRENT_LIMIT" in src
-        assert "max_concurrent_tasks" in src
-        assert "GLOBAL_CONCURRENT_LIMIT" in src
-        assert "QUEUE_VISIBILITY_TIMEOUT" in src
+        keys = ("DEFAULT_USER_CONCURRENT_LIMIT", "GLOBAL_CONCURRENT_LIMIT", "QUEUE_VISIBILITY_TIMEOUT")
+        aliases = ("MAX_CONCURRENT_TASKS_PER_USER", "MAX_CONCURRENT_TASKS", "DEFAULT_ANALYSIS_TIMEOUT")
+        assert await config_service.save_system_config(SystemConfig(
+            config_name="worker", config_type="system", system_settings={}
+        ))
+        try:
+            for values in [(None, None, None), ("4", "19", "370")]:
+                with env_vars({**dict.fromkeys(aliases), **dict(zip(keys, values, strict=True))}):
+                    provider.invalidate()
+                    worker = AnalysisWorker()
+                    await worker._configure_queue()
+                    queue = worker.queue_service
+                    assert queue.r is real_app_redis
+                    assert queue.user_concurrent_limit == int(values[0] or settings.DEFAULT_USER_CONCURRENT_LIMIT)
+                    assert queue.global_concurrent_limit == int(values[1] or settings.GLOBAL_CONCURRENT_LIMIT)
+                    assert queue.visibility_timeout == int(values[2] or settings.QUEUE_VISIBILITY_TIMEOUT)
+        finally:
+            provider.invalidate()
 
     def test_queue_init_has_all_declaration(self):
         """queue.__init__ 有 __all__ 声明，消除 re-export F401 警告。"""

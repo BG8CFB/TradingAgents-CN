@@ -173,27 +173,12 @@ class SystemService:
             system_settings={
                 "max_concurrent_tasks": 3,
                 "default_analysis_timeout": 300,
-                "enable_cache": True,
-                "cache_ttl": 3600,
                 "log_level": "INFO",
                 "enable_monitoring": True,
                 # Worker/Queue intervals
                 "worker_heartbeat_interval_seconds": 30,
                 "queue_poll_interval_seconds": 1.0,
                 "queue_cleanup_interval_seconds": 60.0,
-                # TradingAgents runtime intervals (optional; DB-managed)
-                "ta_hk_min_request_interval_seconds": 2.0,
-                "ta_hk_timeout_seconds": 60,
-                "ta_hk_max_retries": 3,
-                "ta_hk_rate_limit_wait_seconds": 60,
-                "ta_hk_cache_ttl_seconds": 86400,
-                # 新增：TradingAgents 数据来源策略
-                # 是否优先从 app 缓存(Mongo 集合 stock_basic_info / market_quotes) 读取
-                "ta_use_app_cache": False,
-                "ta_china_min_api_interval_seconds": 0.5,
-                "ta_us_min_api_interval_seconds": 1.0,
-                "ta_google_news_sleep_min_seconds": 2.0,
-                "ta_google_news_sleep_max_seconds": 6.0,
                 "app_timezone": "Asia/Shanghai"  # 默认时区，可通过运行时配置覆盖
             }
         )
@@ -354,30 +339,8 @@ class SystemService:
             if not config:
                 return False
 
-            # 打印更新前的系统设置
-            logger.debug(f"📝 更新前 system_settings 包含 {len(config.system_settings)} 项")
-            if 'analyst_model' in config.system_settings:
-                logger.debug(f"  ✓ 更新前包含 analyst_model: {config.system_settings['analyst_model']}")
-            else:
-                logger.debug("  ⚠️  更新前不包含 analyst_model")
-
-            # 更新系统设置
             config.system_settings.update(settings)
-
-            # 打印更新后的系统设置
-            logger.debug(f"📝 更新后 system_settings 包含 {len(config.system_settings)} 项")
-            if 'analyst_model' in config.system_settings:
-                logger.debug(f"  ✓ 更新后包含 analyst_model: {config.system_settings['analyst_model']}")
-            else:
-                logger.debug("  ⚠️  更新后不包含 analyst_model")
-            if 'debate_model' in config.system_settings:
-                logger.debug(f"  ✓ 更新后包含 debate_model: {config.system_settings['debate_model']}")
-            else:
-                logger.debug("  ⚠️  更新后不包含 debate_model")
-
-            result = await self.save_system_config(config)
-
-            return result
+            return await self.save_system_config(config)
 
         except Exception as e:
             logger.error(f"更新系统设置失败: {e}", exc_info=True)
