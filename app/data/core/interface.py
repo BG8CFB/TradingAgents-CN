@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 from app.data.core.as_of import compute_data_cutoff, normalize_as_of
 from app.data.core.errors import DataUnavailableError
+from app.data.core.index_universe import index_quote_window
 from app.data.core.result import RefreshResult
 from app.data.core.reader import Reader
 from app.data.core.refresh_service import HISTORY_DAYS_MAX_DAYS, DataRefreshService
@@ -208,6 +209,13 @@ class DataInterface:
             # 指数域（index_quotes 等）的存储口径带交易所后缀，归一化按域区分
             symbol = normalize_symbol(symbol, market, domain)
         as_of_norm = normalize_as_of(as_of)
+        if domain == "index_quotes" and symbol:
+            window = index_quote_window(market, symbol, as_of_norm, start_date, end_date)
+            if window:
+                start_date, end_date = window
+                if start_date > end_date:
+                    # 公开前的回溯行情不属于漏采，禁止用实时上游填充这个窗口。
+                    auto_refresh = False
 
         read_kwargs: Dict[str, Any] = dict(
             start_date=start_date, end_date=end_date, filters=filters,

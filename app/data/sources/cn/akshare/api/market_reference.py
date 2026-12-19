@@ -5,7 +5,8 @@
 ``is_open=False``，``pretrade_date`` 取该自然日之前最近的开市日。
 
 指数日线来自新浪 ``stock_zh_index_daily``（新版候选 ``index_zh_daily_sina``），
-仅接受 ``NNNNNN.SH`` / ``NNNNNN.SZ`` 规范码。输出只保留价格字段，不猜测
+接受 ``NNNNNN.SH`` / ``NNNNNN.SZ`` 规范码及注册表中已登记的北证 ``NNNNNN.BJ``
+规范码。输出只保留价格字段，不猜测
 成交量/成交额单位；``pre_close`` 由全量序列上一行收盘计算后再按请求区间裁剪。
 """
 
@@ -21,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 import pandas as pd
 
 from app.data.core.as_of import normalize_day
+from app.data.core.index_universe import is_cn_index_exchange_allowed
 from app.data.sources.base.exceptions import (
     DataFormatError,
     DataSourceError,
@@ -37,7 +39,7 @@ _SOURCE = "akshare"
 _DOMAIN_CALENDAR = "trade_calendar"
 _DOMAIN_INDEX = "index_quotes"
 _FETCH_TIMEOUT_SECONDS = 30.0
-_INDEX_SYMBOL_RE = re.compile(r"^(\d{6})\.(SH|SZ)$")
+_INDEX_SYMBOL_RE = re.compile(r"^(\d{6})\.(SH|SZ|BJ)$")
 
 
 def _parse_bound(value: Any, label: str, domain: str) -> Optional[str]:
@@ -186,7 +188,10 @@ async def fetch_trade_calendar(
 
 
 def _normalize_index_symbol(symbol: Any) -> Tuple[str, str]:
-    """校验并转换指数规范码，返回 (大写规范码, 新浪前缀码)。"""
+    """校验并转换指数规范码，返回 (大写规范码, 新浪前缀码)。
+
+    沪深指数沿用 6 位数字加 .SH/.SZ；北证指数仅放开指数宇宙中已登记的代码。
+    """
     if not isinstance(symbol, str):
         raise DataFormatError(_SOURCE, _DOMAIN_INDEX, f"非法指数规范码: {symbol!r}")
     canonical = symbol.strip().upper()
@@ -195,10 +200,12 @@ def _normalize_index_symbol(symbol: Any) -> Tuple[str, str]:
         raise DataFormatError(
             _SOURCE,
             _DOMAIN_INDEX,
-            f"非法指数规范码: {symbol!r}（仅支持 6 位数字加 .SH/.SZ）",
+            f"非法指数规范码: {symbol!r}（仅支持 6 位数字加 .SH/.SZ/.BJ）",
         )
-    prefix = match.group(2).lower()
-    return canonical, f"{prefix}{match.group(1)}"
+    digits, exchange = match.group(1), match.group(2)
+    if not is_cn_index_exchange_allowed(digits, exchange):
+        raise DataFormatError(_SOURCE, _DOMAIN_INDEX, f"未登记的北证指数或交易所标识错误: {symbol!r}")
+    return canonical, f"{exchange.lower()}{digits}"
 
 
 def _prepare_index_frame(raw_df: pd.DataFrame, symbol: str, start_day: str, end_day: str) -> pd.DataFrame:
@@ -246,7 +253,7 @@ async def fetch_index_quotes(
     """获取 A 股基准指数日线（新浪接口，无成交量/成交额单位猜测）。
 
     Args:
-        symbol: 指数规范码，仅接受 6 位数字加 ``.SH`` / ``.SZ``。
+        symbol: 指数规范码，接受 6 位数字加 ``.SH`` / ``.SZ``，以及已登记的北证 ``.BJ``。
         start_date: 请求起始日（闭区间）。
         end_date: 请求截止日（闭区间）。
 

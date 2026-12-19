@@ -176,6 +176,8 @@ async def evaluate_domain(market: str, domain: str) -> Dict:
       检查点 ≥ 应有 → 正常（周末/节假日自然持平时不算落后）。
     - 已配置 checkpoint_field 的域：检查点不落后时再核对实库最新业务日期，
       缺行或过旧同样判落后，并返回具体原因及 actual_trade_date。
+    - CN 指数在域级日期看似通过后逐只核对固定基准池，缺失或过旧时返回
+      reason=index_coverage_behind 与 behind_symbols。
     - 自然日域：检查点距今天超过容忍天数 → 落后。
     - 无检查点：落后（从未同步，交给首次全量补齐）。
     """
@@ -223,6 +225,24 @@ async def evaluate_domain(market: str, domain: str) -> Dict:
 
     actual = await latest_stored_day(market, domain, field)
     actual_behind, detail = _judge_actual_trade_date(actual, expected)
+    if not actual_behind and market == "CN" and domain == "index_quotes":
+        from app.data.core.index_universe import get_index_symbols
+
+        behind_symbols = []
+        for symbol in get_index_symbols("CN"):
+            symbol_day = await latest_stored_day(market, domain, field, symbol=symbol)
+            symbol_behind, _ = _judge_actual_trade_date(symbol_day, expected)
+            if symbol_behind:
+                behind_symbols.append(symbol)
+        if behind_symbols:
+            return {
+                "behind": True,
+                "expected": expected.isoformat(),
+                "checkpoint": checkpoint.isoformat(),
+                "reason": "index_coverage_behind",
+                "actual_trade_date": actual.isoformat() if actual else None,
+                "behind_symbols": behind_symbols,
+            }
     return {
         "behind": actual_behind,
         "expected": expected.isoformat(),

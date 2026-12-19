@@ -5,12 +5,10 @@ import re
 from datetime import date
 from typing import Optional, TypedDict
 
+from app.data.core.index_universe import INDEX_UNIVERSE
+
 # 指数按带市场后缀的标准代码匹配，不使用个股代码推导。
-MARKET_INDICES = {
-    "000001.SH": "上证指数",
-    "399001.SZ": "深证成指",
-    "399006.SZ": "创业板指",
-}
+MARKET_INDICES = {code: meta["name"] for code, meta in INDEX_UNIVERSE["CN"].items() if meta.get("overview")}
 _SOURCE = re.compile(r"[A-Za-z0-9._-]{1,64}")
 
 

@@ -362,7 +362,7 @@ class SettlementService:
         if key in cache:
             return cache[key]
         resp = await DataInterface.get_instance().read(
-            market, "index_quotes", bench_symbol, start_date=start, end_date=end
+            market, "index_quotes", bench_symbol, start_date=start, end_date=end, as_of=end
         )
         rows = (resp or {}).get("data") or []
         series = {r["trade_date"]: r for r in rows if r.get("trade_date")}
@@ -399,7 +399,7 @@ class SettlementService:
             "alpha_pct": None,
             "direction_hit_vs_benchmark": None,
         }
-        bench_symbol = resolve_benchmark(market, board if market == "CN" else None)
+        bench_symbol = resolve_benchmark(market, board if market == "CN" else None, entry_day=entry_day)
         if not bench_symbol:
             return fields
         # 入场端留 30 天余量：入场日指数缺 bar 时回退前收

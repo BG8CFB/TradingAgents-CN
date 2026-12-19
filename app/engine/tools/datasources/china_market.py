@@ -118,108 +118,145 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
         normalized = normalize_day(date_day)
         cutoff_day = calendar_date.fromisoformat(normalized) if normalized else None
         indices_data = []
+        missing_indices = []
         try:
             di = DataInterface.get_instance()
-            for index_symbol, name in MARKET_INDICES.items():
-                # 指数日线历史（基准日或之前最近交易日）
-                try:
-                    result = run_async(
-                        di.read(
-                            "CN", "index_quotes", symbol=index_symbol,
-                            end_date=date_day, as_of=date_day,
-                        )
-                    )
-                    rows = result.get("data")
-                    valid_rows = [
-                        row for row in (
-                            index_row(doc, cutoff_day, expected=index_symbol)
-                            for doc in (rows if isinstance(rows, list) else [])
-                        ) if row is not None
-                    ]
-                    if valid_rows:
-                        latest = max(valid_rows, key=lambda row: row["trade_date"])
-                        indices_data.append(
-                            f"- **{name}**: {latest['close']}（交易日: {latest['trade_date']}）"
-                        )
-                        index_snapshot.append(latest)
-                except Exception as e:
-                    logger.debug(f"读取 {name} 指数日线失败: {e}")
-
-            if indices_data:
-                result_sections.append("## 主要指数\n\n" + "\n".join(indices_data))
-            else:
-                result_sections.append("## 主要指数\n\n无记录：index_quotes 无指数数据（未同步或读取失败，详见服务日志）")
         except Exception as e:
-            logger.warning(f"获取指数数据异常: {e}")
+            logger.warning(f"获取 DataInterface 失败: {e}")
+            di = None
+
+        for index_symbol, name in MARKET_INDICES.items():
+            if di is None:
+                missing_indices.append(f"- **{name}**（{index_symbol}）：读取失败")
+                continue
+            # 指数日线历史（基准日或之前最近交易日）
+            try:
+                result = run_async(
+                    di.read(
+                        "CN", "index_quotes", symbol=index_symbol,
+                        end_date=date_day, as_of=date_day,
+                    )
+                )
+                rows = result.get("data")
+                valid_rows = [
+                    row for row in (
+                        index_row(doc, cutoff_day, expected=index_symbol)
+                        for doc in (rows if isinstance(rows, list) else [])
+                    ) if row is not None
+                ]
+                if valid_rows:
+                    latest = max(valid_rows, key=lambda row: row["trade_date"])
+                    indices_data.append(
+                        f"- **{name}**: {latest['close']}（交易日: {latest['trade_date']}）"
+                    )
+                    index_snapshot.append(latest)
+                else:
+                    missing_indices.append(f"- **{name}**（{index_symbol}）：库内未查到")
+            except Exception as e:
+                logger.debug(f"读取 {name} 指数日线失败: {e}")
+                missing_indices.append(f"- **{name}**（{index_symbol}）：读取失败")
+
+        if indices_data or missing_indices:
+            index_lines = list(indices_data)
+            if missing_indices:
+                if index_lines:
+                    index_lines.append("")
+                index_lines.append("未取得数据的指数：")
+                index_lines.extend(missing_indices)
+            result_sections.append("## 主要指数\n\n" + "\n".join(index_lines))
         index_snapshot.sort(key=lambda row: row["symbol"])
 
     if include_sectors:
-        di = DataInterface.get_instance()
         try:
+            di = DataInterface.get_instance()
             if historical:
                 # 历史基准日只读 as_of 快照（<= 基准日），不触发刷新、不引入未来数据
-                envelope = run_async(
-                    di.read("CN", "sector_quotes", as_of=date_day)
-                )
-                rows = envelope.get("data") or []
-                if rows:
-                    result_sections.append(_format_sector_section(rows))
-                else:
-                    result_sections.append(
-                        f"## 板块表现\n\n历史基准日 {date_day} 无板块行情数据"
-                        "（未使用实时板块行情）"
-                    )
-            else:
-                # 当日快照：先读库；库空时经数据层按需刷新一次并重读
-                envelope = run_async(
-                    di.read(
-                        "CN", "sector_quotes",
-                        start_date=date_day, end_date=date_day,
-                    )
-                )
-                rows = envelope.get("data") or []
-                refresh_note = None
-                if not rows:
-                    try:
-                        refresh_result = run_async(
-                            di.refresh(
-                                "CN", "__all__", domains=["sector_quotes"],
-                                force=False, timeout=15,
-                            )
-                        )
-                        domain_result = (
-                            refresh_result.domains.get("sector_quotes")
-                            if refresh_result else None
-                        )
-                        if domain_result is not None and domain_result.status in (
-                            "failed", "timeout", "skipped",
-                        ):
-                            refresh_note = (
-                                f"板块行情刷新降级（{domain_result.status}: "
-                                f"{domain_result.error or '数据源不可用'}），"
-                                "以下为库内已有数据"
-                            )
-                        elif domain_result is not None and domain_result.status == "no_data":
-                            refresh_note = "板块行情数据源暂无新数据，以下为库内已有数据"
-                        envelope = run_async(
-                            di.read(
-                                "CN", "sector_quotes",
-                                start_date=date_day, end_date=date_day,
-                            )
-                        )
-                        rows = envelope.get("data") or []
-                    except Exception as e:
-                        logger.warning(f"[中国市场工具] 板块行情刷新失败，降级读库: {e}")
-                        refresh_note = f"板块行情刷新失败（{e}），以下为库内已有数据"
-
-                if not rows:
-                    # 当日无数据时回退到库内最近一个交易日快照
+                read_note = None
+                try:
                     envelope = run_async(
                         di.read("CN", "sector_quotes", as_of=date_day)
                     )
                     rows = envelope.get("data") or []
-                    if rows and not refresh_note:
-                        refresh_note = "当日板块行情暂未入库，以下为库内最近交易日数据"
+                except Exception as e:
+                    logger.warning(
+                        f"[中国市场工具] 历史板块行情读取失败: {e}", exc_info=True,
+                    )
+                    rows = []
+                    read_note = "板块行情读取失败（详见服务日志）"
+
+                if rows:
+                    result_sections.append(_format_sector_section(rows))
+                else:
+                    note = f"{read_note}；" if read_note else ""
+                    result_sections.append(
+                        f"## 板块表现\n\n{note}历史基准日 {date_day} 无板块行情数据"
+                        "（未使用实时板块行情）"
+                    )
+            else:
+                # 当日快照：库空时经数据层按需补采，自动遵循只读库上下文
+                rows = []
+                refresh_note = None
+                try:
+                    envelope = run_async(
+                        di.read(
+                            "CN", "sector_quotes",
+                            symbol="__all__",
+                            start_date=date_day, end_date=date_day,
+                            auto_refresh=True, refresh_timeout=15,
+                        )
+                    )
+                    rows = envelope.get("data") or []
+                    refresh_info = (
+                        envelope.get("refresh")
+                        if envelope.get("auto_refreshed") else None
+                    )
+                    status = (
+                        refresh_info.get("status")
+                        if isinstance(refresh_info, dict) else None
+                    )
+                    if status == "skipped":
+                        refresh_note = "板块行情本轮未执行刷新"
+                    elif status == "timeout":
+                        refresh_note = "板块行情刷新超时"
+                    elif status == "failed":
+                        refresh_note = "板块行情刷新失败"
+                    elif status == "no_data":
+                        refresh_note = "板块行情数据源暂无新数据"
+                    elif status == "fresh":
+                        refresh_note = "板块行情已是最新"
+                    elif status == "refreshed":
+                        refresh_note = "板块行情已按需刷新"
+                    elif envelope.get("auto_refreshed"):
+                        refresh_note = "板块行情补采未返回明确状态"
+                except Exception as e:
+                    logger.warning(
+                        f"[中国市场工具] 当日板块行情读取失败: {e}", exc_info=True,
+                    )
+                    refresh_note = "板块行情读取失败（详见服务日志）"
+
+                if not rows:
+                    # 当日无数据时回退到库内最近一个交易日快照
+                    try:
+                        envelope = run_async(
+                            di.read("CN", "sector_quotes", as_of=date_day)
+                        )
+                        rows = envelope.get("data") or []
+                    except Exception as e:
+                        logger.warning(
+                            f"[中国市场工具] 回退最近交易日板块行情读取失败: {e}",
+                            exc_info=True,
+                        )
+                        if not refresh_note:
+                            refresh_note = "板块行情读取失败（详见服务日志）"
+                    else:
+                        if rows:
+                            fallback_note = (
+                                "当日板块行情暂未入库，以下为库内最近交易日数据"
+                            )
+                            refresh_note = (
+                                f"{refresh_note}；{fallback_note}"
+                                if refresh_note else fallback_note
+                            )
 
                 if rows:
                     section = _format_sector_section(rows)
@@ -232,13 +269,15 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
                     result_sections.append(section)
                 elif refresh_note:
                     result_sections.append(
-                        f"## 板块表现\n\n{refresh_note}\n\n板块数据暂时无法获取 (空数据)"
+                        f"## 板块表现\n\n{refresh_note}；板块数据暂时无法获取 (空数据)"
                     )
                 else:
                     result_sections.append("## 板块表现\n\n板块数据暂时无法获取 (空数据)")
         except Exception as e:
             logger.error(f"[中国市场工具] 获取板块数据失败: {e}", exc_info=True)
-            result_sections.append(f"## 板块表现\n\n获取失败: {e}")
+            result_sections.append(
+                "## 板块表现\n\n板块数据暂时无法获取（详见服务日志）"
+            )
 
     execution_time = (now_utc() - start_time).total_seconds()
     if historical:
@@ -249,7 +288,7 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
     else:
         source_note = (
             "标准数据库（DataInterface，自动降级）；板块行情为 sector_quotes "
-            "标准域当日快照，库空时经数据层按需刷新"
+            "标准域当日快照，缺失时按任务设置补采或使用最近交易日记录"
         )
 
     combined_result = f"""# 中国A股市场概览

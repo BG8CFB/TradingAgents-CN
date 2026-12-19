@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
+from app.data.core.index_universe import is_cn_index_exchange_allowed
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
@@ -91,24 +92,26 @@ def _parse_calendar_is_open(value: Any) -> Optional[bool]:
 
 
 def _normalize_index_symbol(value: Any) -> str:
-    """规范 A 股指数代码为 6 位数字加大写 .SH/.SZ 后缀；无法唯一确定交易所返回空串。"""
+    """规范 A 股指数代码为 6 位数字加大写交易所后缀；无法唯一确定交易所返回空串。
+
+    北证指数仅接受指数宇宙中已登记的代码，可使用明确前缀或后缀；未知北证、
+    前后缀冲突以及把已登记北证代码标为沪深的输入均返回空串。
+    """
     if _is_missing(value):
         return ""
     text = str(value).strip().upper()
-    match = re.fullmatch(r"(?:(SH|SZ)\.?)?(\d{6})(?:\.(SH|SS|SZ))?", text)
+    match = re.fullmatch(r"(?:(SH|SZ|BJ)\.?)?(\d{6})(?:\.(SH|SS|SZ|BJ))?", text)
     if not match:
         return ""
     prefix, digits, suffix = match.groups()
-    prefix_exchange = "SH" if prefix == "SH" else "SZ" if prefix else None
-    suffix_exchange = (
-        "SH" if suffix in ("SH", "SS") else "SZ" if suffix == "SZ" else None
-    )
+    prefix_exchange = prefix or None
+    suffix_exchange = "SH" if suffix in ("SH", "SS") else suffix or None
     if prefix_exchange and suffix_exchange and prefix_exchange != suffix_exchange:
         return ""
     exchange = suffix_exchange or prefix_exchange
     if not exchange:
         return ""
-    return f"{digits}.{exchange}"
+    return f"{digits}.{exchange}" if is_cn_index_exchange_allowed(digits, exchange) else ""
 
 
 _VOLUME_UNIT_FACTORS: Dict[str, float] = {"股": 1.0, "手": 100.0}

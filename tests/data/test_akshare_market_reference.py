@@ -7,12 +7,16 @@ import pytest
 from app.data.core.interface import DataInterface
 from app.data.processor.normalizer import Normalizer
 from app.data.sources.base.exceptions import DataFormatError, EmptyResultError
-from app.data.sources.cn.akshare.adapter import AKShareCNAdapter
+from app.data.sources.cn.akshare.adapter import (
+    AKShareCNAdapter,
+    _normalize_index_symbol as _normalize_adapter_index_symbol,
+)
 from app.data.sources.cn.akshare.api.market_reference import (
     _build_calendar,
     _normalize_index_symbol,
     _prepare_index_frame,
     _trade_days_from_frame,
+    fetch_index_quotes,
     fetch_trade_calendar,
 )
 from app.data.storage.mongo.collections import get_collection_name
@@ -60,6 +64,84 @@ def test_index_quotes_keep_previous_close_before_window():
     frame = _prepare_index_frame(raw, "000300.SH", "2026-05-06", "2026-05-06")
     assert list(frame.trade_date) == ["2026-05-06"]
     assert list(frame.pre_close) == [4807.307]
+
+
+def test_request_index_symbol_accepts_registered_bj_and_rejects_conflicts():
+    assert _normalize_index_symbol("899050.BJ") == ("899050.BJ", "bj899050")
+    assert _normalize_index_symbol("899050.bj") == ("899050.BJ", "bj899050")
+    for bad in ("899050.SH", "899050.SZ", "000300.BJ", "899999.BJ", "bj899050"):
+        with pytest.raises(DataFormatError):
+            _normalize_index_symbol(bad)
+
+
+@pytest.mark.asyncio
+async def test_fetch_index_quotes_rejects_invalid_bj_without_request():
+    for bad in ("000300.BJ", "899050.SH", "899050.SZ"):
+        with pytest.raises(DataFormatError):
+            await fetch_index_quotes(bad, "2026-02-27", "2026-02-27")
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        ("899050.BJ", "899050.BJ"),
+        ("899050.bj", "899050.BJ"),
+        ("BJ899050", "899050.BJ"),
+        ("bj899050", "899050.BJ"),
+        ("BJ.899050", "899050.BJ"),
+        ("000300.SS", "000300.SH"),
+        ("899050.SH", ""),
+        ("899050.SS", ""),
+        ("sh899050", ""),
+        ("BJ899050.SH", ""),
+        ("SH899050.BJ", ""),
+        ("000300.BJ", ""),
+        ("bj000300", ""),
+        ("899050", ""),
+    ],
+)
+def test_adapter_index_symbol_bj_prefix_suffix_and_rejections(raw, expected):
+    assert _normalize_adapter_index_symbol(raw) == expected
+
+
+def test_adapt_index_quotes_bj_dataframe_and_rejections():
+    df = pd.DataFrame(
+        [
+            {
+                "symbol": "899050.BJ",
+                "trade_date": "2026-02-27",
+                "open": 1530.0,
+                "high": 1540.0,
+                "low": 1520.0,
+                "close": 1537.132,
+                "pre_close": 1530.0,
+            },
+            {
+                "symbol": "bj899050",
+                "trade_date": "2026-02-26",
+                "open": 1520.0,
+                "high": 1532.0,
+                "low": 1518.0,
+                "close": 1530.0,
+                "pre_close": 1520.0,
+            },
+            {"symbol": "000300.BJ", "trade_date": "2026-02-26", "close": 1.0, "pre_close": 1.0},
+            {"symbol": "899050.SH", "trade_date": "2026-02-26", "close": 1.0, "pre_close": 1.0},
+        ]
+    )
+
+    out = AKShareCNAdapter().adapt_index_quotes(df)
+
+    assert [r.symbol for r in out] == ["899050.BJ", "899050.BJ"]
+    first, second = out
+    assert first.trade_date == "2026-02-27"
+    assert first.close == 1537.132
+    assert first.pre_close == 1530.0
+    assert first.change == 7.132
+    assert first.pct_chg == 0.4661
+    assert first.volume is None and first.amount is None
+    assert second.symbol == "899050.BJ"
+    assert second.trade_date == "2026-02-26"
 
 
 def test_adapt_trade_calendar_accepts_only_explicit_flags():

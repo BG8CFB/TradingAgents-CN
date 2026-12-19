@@ -24,11 +24,18 @@ def checkpoint_field(market: str, domain: str) -> Optional[str]:
     return field
 
 
-async def latest_stored_day(market: str, domain: str, field: str) -> Optional[date]:
-    """按日期索引回查主键完整、日期不晚于市场当天的最近记录，空库返回 None。"""
+async def latest_stored_day(
+    market: str, domain: str, field: str, symbol: Optional[str] = None
+) -> Optional[date]:
+    """按日期索引回查主键完整、日期不晚于市场当天的最近记录，空库返回 None。
+
+    传入 symbol 时只在该标的的行内回查（指数逐只覆盖核对用）。
+    """
     collection = get_motor_db()[get_collection_name(domain, market)]
     today = datetime.now(get_market_timezone(market)).date()
     query = {k: {"$type": "string", "$regex": r"\S"} for k in get_domain_key(domain) if k != field}
+    if symbol is not None:
+        query["symbol"] = symbol
     query[field] = {"$lte": today.isoformat()}
     while True:
         row = await collection.find_one(query, {field: 1, "_id": 0}, sort=[(field, -1)])

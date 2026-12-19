@@ -163,12 +163,20 @@ class BaseSyncJob(ABC):
             checkpoint = await self._checkpoint.get_checkpoint(
                 self.market, self.domain, "scheduled"
             )
-            start_date = await self._start_date(checkpoint)
 
             # 获取符号列表（basic_info/trade_calendar 不需要逐符号）
             symbols = (
                 await self._get_symbols() if self._needs_symbol_list() else ["__all__"]
             )
+            # CN 指数逐只核对实库，避免个别标的缺历史时带偏整批起点；
+            # 其它域仍只查询一次。
+            if self.market == "CN" and self.domain == DataDomain.INDEX_QUOTES.value:
+                start_dates = {
+                    sym: await self._start_date(checkpoint, sym) for sym in symbols
+                }
+            else:
+                start_date = await self._start_date(checkpoint)
+                start_dates = {sym: start_date for sym in symbols}
 
             total_count = 0
             last_source = None
@@ -196,7 +204,7 @@ class BaseSyncJob(ABC):
                 for symbol in symbols:
                     try:
                         outcomes.append(
-                            (symbol, await self._fetch_and_write(router, symbol, start_date))
+                            (symbol, await self._fetch_and_write(router, symbol, start_dates[symbol]))
                         )
                     except Exception as e:  # noqa: BLE001 - 单 symbol 异常计入失败，不中断整体
                         outcomes.append((symbol, e))
@@ -209,7 +217,7 @@ class BaseSyncJob(ABC):
 
                 async def _limited_fetch(sym: str) -> dict:
                     async with semaphore:
-                        return await self._fetch_and_write(router, sym, start_date)
+                        return await self._fetch_and_write(router, sym, start_dates[sym])
 
                 results = await asyncio.gather(
                     *[_limited_fetch(sym) for sym in symbols],
@@ -346,14 +354,26 @@ class BaseSyncJob(ABC):
         """一次作业使用同一检查点策略，避免对每个标的重复解析配置。"""
         return checkpoint_field(self.market, self.domain)
 
-    async def _start_date(self, checkpoint: Optional[str]) -> str:
-        """虚高的旧检查点不能截断待补窗口，空库或全量同步走首次同步路径。"""
+    async def _start_date(
+        self, checkpoint: Optional[str], symbol: Optional[str] = None
+    ) -> str:
+        """虚高的旧检查点不能截断待补窗口，空库或全量同步走首次同步路径。
+
+        传入 symbol 时按该标的实库最新日期核对（CN 指数逐只补采），否则按域整体核对。
+        """
         initial = "1970-01-01"
         if self.sync_mode == "full" or not checkpoint:
             return initial
         if not self._date_field:
             return checkpoint
-        actual = await latest_stored_day(self.market, self.domain, self._date_field)
+        target = (
+            symbol
+            if symbol and self.market == "CN" and self.domain == DataDomain.INDEX_QUOTES.value
+            else None
+        )
+        actual = await latest_stored_day(
+            self.market, self.domain, self._date_field, symbol=target
+        )
         return min(normalize_day(checkpoint) or initial, actual.isoformat() if actual else initial)
 
     def _track_checkpoint_candidate(self, records: list) -> None:

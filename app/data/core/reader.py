@@ -18,6 +18,7 @@ from app.data.core.as_of import (
     normalize_timestamp,
     timestamp_to_epoch,
 )
+from app.data.core.index_universe import index_quote_window
 from app.data.schema.base.enums import FreshnessState
 
 logger = logging.getLogger(__name__)
@@ -755,7 +756,14 @@ class Reader:
         sort_field = self._latest_sort_field(domain)
         query: Dict[str, Any] = {"symbol": symbol}
         if as_of_date is not None:
-            query[sort_field] = {"$lte": as_of_date}
+            window = index_quote_window(market, symbol, as_of_date) if domain == "index_quotes" else None
+            if window:
+                start, end = window
+                if start > end:
+                    return None
+                query[sort_field] = {"$gte": start, "$lte": end}
+            else:
+                query[sort_field] = {"$lte": as_of_date}
         sort_spec = [(sort_field, -1), ("updated_at", -1)]
         coll = self._get_coll(market, domain)
         doc = await coll.find_one(
