@@ -29,6 +29,32 @@ _DEFAULT_SIGNAL_FALLBACK = (
 )
 
 
+def _summary_fallback_active(final_state: Dict[str, Any]) -> bool:
+    """结构化摘要是否为系统兜底占位（仅原生 bool True 视为占位）。"""
+    summary = final_state.get("structured_summary")
+    return isinstance(summary, dict) and summary.get("summary_fallback") is True
+
+
+def _is_summary_field_path(path: str) -> bool:
+    """点路径是否来自结构化摘要（structured_summary 及其下字段）。"""
+    return "structured_summary" in (path or "").split(".")
+
+
+def _no_terminal_decision() -> Dict[str, Any]:
+    """终端无有效信号时的兼容占位决策：保留观望动作，标记兜底供下游过滤。"""
+    reason = "未开启深度决策阶段，未生成最终决策"
+    return {
+        "action": "观望",
+        "target_price": None,
+        "confidence": 0,
+        "risk_score": 0,
+        "risk_level": "未知",
+        "reasoning": reason,
+        "reason": reason,
+        "decision_fallback": True,
+    }
+
+
 def _extract_final_signal(final_state: Dict[str, Any], terminal: Dict[str, Any]) -> Any:
     """终端契约驱动的最终信号文本探取（P4-b：点路径链参数化）。
 
@@ -36,12 +62,18 @@ def _extract_final_signal(final_state: Dict[str, Any], terminal: Dict[str, Any])
     字段缺失时按序下探，§4.8）；未声明链时 = decision_field 优先 + 内置
     默认链兜底；快照无终端契约（旧任务）时直接用内置默认链（与历史
     硬编码行为一致）。取首个非空值，全空返回 ""。
+
+    structured_summary.summary_fallback 为 True 时，摘要内容均为占位值，
+    跳过所有来自 structured_summary 的路径，继续按契约顺序探取其余字段。
     """
     decision_field = (terminal or {}).get("decision_field") or ""
     paths = (terminal or {}).get("signal_fallback") or (
         (decision_field, *_DEFAULT_SIGNAL_FALLBACK) if decision_field else _DEFAULT_SIGNAL_FALLBACK
     )
+    skip_summary = _summary_fallback_active(final_state)
     for path in paths:
+        if skip_summary and _is_summary_field_path(path):
+            continue
         value = resolve_field(final_state, path)
         if value:
             return value
@@ -251,15 +283,7 @@ class AnalysisRuntime:
             if event_sink is not None:
                 await event_sink.emit("status", text="最终决策生成完毕")
         else:
-            decision = {
-                "action": "观望",
-                "target_price": None,
-                "confidence": 0,
-                "risk_score": 0,
-                "risk_level": "未知",
-                "reasoning": "未开启深度决策阶段，未生成最终决策",
-                "reason": "未开启深度决策阶段，未生成最终决策",
-            }
+            decision = _no_terminal_decision()
         decision["model_info"] = model_info
 
         return final_state, decision
@@ -461,6 +485,7 @@ class AnalysisRuntime:
                     "confidence": 0.5,
                     "risk_score": 0.5,
                     "reasoning": "信号处理初始化失败",
+                    "decision_fallback": True,
                 }
         return await self._signal_processor.process_signal(full_signal, stock_symbol)
 

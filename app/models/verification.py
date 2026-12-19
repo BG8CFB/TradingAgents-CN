@@ -71,6 +71,25 @@ def parse_as_of_date(value: Any) -> str:
     return day.isoformat()
 
 
+def normalize_strict_bool(value: Any) -> bool:
+    """仅接受原生 bool；字符串、数字、None 等其他类型一律归为 False。"""
+    return value if isinstance(value, bool) else False
+
+
+def normalize_degraded_inputs(value: Any) -> List[str]:
+    """清洗降级输入标签：仅保留非空字符串，去除首尾空白并按首次出现去重。"""
+    if not isinstance(value, (list, tuple)):
+        return []
+    out: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            continue
+        label = item.strip()
+        if label and label not in out:
+            out.append(label)
+    return out
+
+
 class VerificationParameters(BaseModel):
     """分析参数（workflow_slug / selected_nodes / stage_overrides 等直通分析管线）。
 
@@ -180,6 +199,23 @@ class DecisionOut(BaseModel):
     summary: Optional[str] = None
     key_indicators: Dict[str, Any] = Field(default_factory=dict)
     signal_source: Optional[str] = None
+    degraded: bool = Field(default=False, description="结构化汇总是否处于降级状态")
+    degraded_inputs: List[str] = Field(
+        default_factory=list, description="失败或降级的输入标签（清洗后的非空字符串）"
+    )
+    summary_fallback: bool = Field(
+        default=False, description="汇总节点自身失败并返回占位摘要（占位信号/置信度/价格不作为真实结果）"
+    )
+
+    @field_validator("degraded", "summary_fallback", mode="before")
+    @classmethod
+    def _strict_bool(cls, v: Any) -> bool:
+        return normalize_strict_bool(v)
+
+    @field_validator("degraded_inputs", mode="before")
+    @classmethod
+    def _clean_degraded_inputs(cls, v: Any) -> List[str]:
+        return normalize_degraded_inputs(v)
 
     model_config = {"extra": "allow"}
 

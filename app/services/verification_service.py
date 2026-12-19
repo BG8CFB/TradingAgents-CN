@@ -50,6 +50,8 @@ from app.models.verification import (
     VerificationTaskListOut,
     VerificationTaskOut,
     VerdictStatOut,
+    normalize_degraded_inputs,
+    normalize_strict_bool,
     parse_as_of_date,
 )
 from app.services.memory_state_manager import TaskStatus
@@ -138,39 +140,68 @@ def _find_price(container: Any, aliases: Tuple[str, ...]) -> Optional[float]:
 
 
 def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
-    """从隔离分析结果提取当时视角结论（与结算登记同源：summary 优先，回退 decision）。"""
+    """从隔离分析结果提取当时视角结论（与结算登记同源：summary 优先，回退 decision）。
+
+    同步持久化输入完整性字段：degraded / degraded_inputs / summary_fallback。
+    汇总节点自身失败（summary_fallback=true）时忽略 summary 中的占位信号、置信度与
+    自动价格，仅保留真实 decision 的方向与信心；均不存在时信号为 None。
+    """
     result = result if isinstance(result, dict) else {}
     summary = result.get("structured_summary") if isinstance(result.get("structured_summary"), dict) else {}
     decision_raw = result.get("decision") if isinstance(result.get("decision"), dict) else {}
+    if decision_raw.get("decision_fallback") is True:
+        decision_raw = {}
 
-    signal = normalize_signal(summary.get("final_signal"))
-    confidence = to_confidence(summary.get("model_confidence"))
-    source = "summary" if signal is not None else None
-    if signal is None:
+    degraded = normalize_strict_bool(summary.get("degraded"))
+    degraded_inputs = normalize_degraded_inputs(summary.get("degraded_inputs"))
+    summary_fallback = normalize_strict_bool(summary.get("summary_fallback"))
+
+    if summary_fallback:
         signal = normalize_signal(decision_raw.get("action") or decision_raw.get("signal"))
-        if signal is not None:
-            source = "decision"
-    if confidence is None and decision_raw.get("confidence") is not None:
-        confidence = to_confidence(decision_raw.get("confidence"))
+        confidence = (
+            to_confidence(decision_raw.get("confidence"))
+            if decision_raw.get("confidence") is not None
+            else None
+        )
+        source = "decision" if signal is not None else None
+        key_indicators: Dict[str, Any] = {}
+        target_price = None
+        stop_loss = None
+        summary_text = decision_raw.get("summary") or decision_raw.get("reasoning") or ""
+    else:
+        signal = normalize_signal(summary.get("final_signal"))
+        confidence = to_confidence(summary.get("model_confidence"))
+        source = "summary" if signal is not None else None
+        if signal is None:
+            signal = normalize_signal(decision_raw.get("action") or decision_raw.get("signal"))
+            if signal is not None:
+                source = "decision"
+        if confidence is None and decision_raw.get("confidence") is not None:
+            confidence = to_confidence(decision_raw.get("confidence"))
 
-    key_indicators: Dict[str, Any] = {}
-    if isinstance(summary.get("key_indicators"), dict):
-        key_indicators = dict(summary["key_indicators"])
-    elif isinstance(decision_raw.get("key_indicators"), dict):
-        key_indicators = dict(decision_raw["key_indicators"])
+        key_indicators = {}
+        if isinstance(summary.get("key_indicators"), dict):
+            key_indicators = dict(summary["key_indicators"])
+        elif isinstance(decision_raw.get("key_indicators"), dict):
+            key_indicators = dict(decision_raw["key_indicators"])
 
-    target_price = _find_price(key_indicators, _TARGET_PRICE_ALIASES)
-    if target_price is None:
-        target_price = _find_price(decision_raw, _TARGET_PRICE_ALIASES)
-    if target_price is None:
-        target_price = _find_price(summary, _TARGET_PRICE_ALIASES)
-    stop_loss = _find_price(key_indicators, _STOP_LOSS_ALIASES)
-    if stop_loss is None:
-        stop_loss = _find_price(decision_raw, _STOP_LOSS_ALIASES)
-    if stop_loss is None:
-        stop_loss = _find_price(summary, _STOP_LOSS_ALIASES)
+        target_price = _find_price(key_indicators, _TARGET_PRICE_ALIASES)
+        if target_price is None:
+            target_price = _find_price(decision_raw, _TARGET_PRICE_ALIASES)
+        if target_price is None:
+            target_price = _find_price(summary, _TARGET_PRICE_ALIASES)
+        stop_loss = _find_price(key_indicators, _STOP_LOSS_ALIASES)
+        if stop_loss is None:
+            stop_loss = _find_price(decision_raw, _STOP_LOSS_ALIASES)
+        if stop_loss is None:
+            stop_loss = _find_price(summary, _STOP_LOSS_ALIASES)
 
-    summary_text = summary.get("analysis_summary") or decision_raw.get("summary") or decision_raw.get("reasoning") or ""
+        summary_text = (
+            summary.get("analysis_summary")
+            or decision_raw.get("summary")
+            or decision_raw.get("reasoning")
+            or ""
+        )
     return {
         "signal": signal,
         "confidence": confidence,
@@ -179,6 +210,9 @@ def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
         "summary": str(summary_text)[:_SUMMARY_MAX_CHARS],
         "key_indicators": key_indicators,
         "signal_source": source,
+        "degraded": degraded,
+        "degraded_inputs": degraded_inputs,
+        "summary_fallback": summary_fallback,
     }
 
 
@@ -856,7 +890,11 @@ class VerificationService:
         as_of_date = doc["as_of_date"]
         horizon_days = doc.get("horizon_days") or horizon_days_of(doc.get("horizon")) or DEFAULT_HORIZON_DAYS
         decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
-        signal = normalize_signal(decision.get("signal")) or "Hold"
+        signal = normalize_signal(decision.get("signal"))
+        if signal is None or (
+            decision.get("summary_fallback") is True and decision.get("signal_source") != "decision"
+        ):
+            return self._score_stored_result(doc, reason="no_signal")
         board = infer_board(symbol) if market == "CN" else None
 
         settlement = self.settlement
@@ -1494,6 +1532,9 @@ class VerificationService:
             "target_price": dec.target_price,
             "stop_loss": dec.stop_loss,
             "summary": dec.summary,
+            "degraded": dec.degraded,
+            "degraded_inputs": ",".join(dec.degraded_inputs),
+            "summary_fallback": dec.summary_fallback,
             "settlement_status": outcome.settlement_status,
             "entry_date": outcome.entry_date,
             "entry_price": outcome.entry_price,
@@ -1526,6 +1567,15 @@ class VerificationService:
         outcome = out.outcome or OutcomeOut()
         prelim = out.prelim_score or PrelimScoreOut()
         review = out.review or ReviewOut()
+        if dec.summary_fallback:
+            integrity_hint = (
+                "汇总节点失败并返回占位摘要，占位信号、置信度与自动价格未视为真实结果；"
+                "仅保留真实交易决策的方向与信心。"
+            )
+        elif dec.degraded or dec.degraded_inputs:
+            integrity_hint = "部分输入失败或降级，结论基于剩余有效输入生成，请结合降级输入标签评估可靠性。"
+        else:
+            integrity_hint = "未记录输入缺失。旧任务可能没有完整性标记。"
         lines: List[str] = [
             f"# 预测验证任务 {out.task_id}",
             "",
@@ -1545,6 +1595,12 @@ class VerificationService:
             f"- 目标价：{self._fmt_val(dec.target_price)}",
             f"- 止损价：{self._fmt_val(dec.stop_loss)}",
             f"- 摘要：{self._fmt_val(dec.summary)}",
+            "",
+            "## 输入完整性",
+            f"- 降级（degraded）：{self._fmt_val(dec.degraded)}",
+            f"- 汇总占位兜底（summary_fallback）：{self._fmt_val(dec.summary_fallback)}",
+            f"- 降级输入（degraded_inputs）：{('、'.join(dec.degraded_inputs)) or '—'}",
+            f"- 提示：{integrity_hint}",
             "",
             "## 真实结果对照",
             f"- 结算状态：{self._fmt_val(outcome.settlement_status)}",

@@ -152,3 +152,18 @@
 | 辩论、决策与单个分析师复用任务标记 | `app/engine/agents/generic_node.py::build_tools_for_agent`、`create_analyst_single_node`、`debaters/generic.py::_extra_tools_for` | 不装配外部工具、技能和子代理，保留原有关闭工具选项与结构化提交 |
 
 主控执行 `python -m pytest tests/engine/test_historical_stage_tools.py tests/engine/test_historical_tools.py tests/engine/test_historical_clock.py tests/engine/test_knowledge_injection.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow tests/services/test_verification_service.py tests/routers/test_verification_api.py -m "not ai" -q`，355 项通过。另执行 `ruff check app tests scripts` 和 `lint-imports`，3 条依赖契约均通过。
+
+## 失败输入和终端方向的区分（2026-12-19）
+
+在隔离库的真实短线样本 `600519_20261219_005141` 中，市场报告只有 67 个字符，正文已写明分析失败，其他阶段有有效输出，旧摘要却仍标为完整。直接将空字段也算作失败又会误判用户关闭的阶段。由服务端在拼接汇总前按报告逐项分类，再标注汇总结果。历史文档保持原样，读取旧报告时可根据明确的失败前缀提醒用户。
+
+### 文档—代码对应表
+
+| 业务规则 | 实现位置 | 验收 |
+|---|---|---|
+| 空槽、失败、有效输入分开，正文里的个别失败不否定整篇报告 | `app/engine/agents/stage_4/summary_agent.py` 的 `classify_summary_input`、`assess_summary_inputs` | 未选节点不计入缺失清单，显式失败按项目名展示，失败说明不进入推理素材 |
+| 标记由程序写入，模型不能抹掉缺失项。摘要无方向时标记 `summary_fallback`，预留的 Hold 只供兼容 | 同文件 `_ensure_required_fields`、`create_summary_agent` | 有效方向仍可评，失败摘要单独标记 |
+| 终点字段按工作流优先级读取，跳过已标注的占位摘要。默认观望和无法识别的方向附 `decision_fallback` | `app/engine/runtime.py::_extract_final_signal`、`_no_terminal_decision`，`app/engine/agents/postprocess/signal_processor.py::_resolve_action`、`SignalProcessor.process_signal` | 未生成信号与模型明确选择持有有不同结果 |
+| 两种报告视图共用解释，不在提示中回显异常详情 | `frontend/src/utils/analysisIntegrity.ts`，`frontend/src/components/Analysis/TaskReportPanel.vue`，`frontend/src/views/Reports/ReportDetail.vue` | 在 frontend 运行 `node --test tests/analysisIntegrity.test.ts` |
+
+复验用 `python -m pytest tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py tests/engine/workflow/test_p4b_terminal_contract.py -m "not ai" -q`。这些检查覆盖程序分支，真实生成质量另按独立评审量表记录。

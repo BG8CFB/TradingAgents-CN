@@ -64,6 +64,29 @@ _PRICE_PATTERNS = [
 ]
 
 
+# 模型返回动作别名 → 中文规范动作；未命中映射见表外方向
+_ACTION_ALIASES = {
+    'buy': '买入', 'hold': '持有', 'sell': '卖出',
+    '买入': '买入', '持有': '持有', '卖出': '卖出',
+    '购买': '买入', '保持': '持有', '出售': '卖出',
+    '观望': '持有',
+    'purchase': '买入', 'keep': '持有', 'dispose': '卖出',
+}
+
+
+def _resolve_action(raw_action):
+    """将模型返回的 action 归一为中文动作。
+
+    返回 (action, is_fallback)：缺失或无法识别时返回 ('持有', True)，
+    有效方向（买入/卖出/持有/观望及其别名）返回对应动作且 is_fallback=False。
+    """
+    if isinstance(raw_action, str):
+        mapped = _ACTION_ALIASES.get(raw_action.strip().lower())
+        if mapped:
+            return mapped, False
+    return '持有', True
+
+
 class SignalProcessor:
     """Processes trading signals to extract actionable decisions."""
 
@@ -94,7 +117,8 @@ class SignalProcessor:
                 'target_price': None,
                 'confidence': 0.5,
                 'risk_score': 0.5,
-                'reasoning': '输入信号无效，默认持有建议'
+                'reasoning': '输入信号无效，默认持有建议',
+                'decision_fallback': True,
             }
 
         # 清理和验证信号内容
@@ -168,17 +192,12 @@ class SignalProcessor:
                 logger.debug(f"🔍 [SignalProcessor] 提取的JSON: {json_text}")
                 decision_data = json.loads(json_text)
 
-                action = decision_data.get('action', '持有')
-                if action not in ['买入', '持有', '卖出']:
-                    action_map = {
-                        'buy': '买入', 'hold': '持有', 'sell': '卖出',
-                        'BUY': '买入', 'HOLD': '持有', 'SELL': '卖出',
-                        '购买': '买入', '保持': '持有', '出售': '卖出',
-                        'purchase': '买入', 'keep': '持有', 'dispose': '卖出'
-                    }
-                    action = action_map.get(action, '持有')
-                    if action != decision_data.get('action', '持有'):
-                        logger.debug(f"🔍 [SignalProcessor] 投资建议映射: {decision_data.get('action')} -> {action}")
+                raw_action = decision_data.get('action')
+                action, action_fallback = _resolve_action(raw_action)
+                if action_fallback:
+                    logger.debug(f"🔍 [SignalProcessor] action 缺失或无法识别，按兜底持有处理: {raw_action!r}")
+                elif raw_action != action:
+                    logger.debug(f"🔍 [SignalProcessor] 投资建议映射: {raw_action} -> {action}")
 
                 target_price = decision_data.get('target_price')
                 if target_price is None or target_price == "null" or target_price == "":
@@ -229,6 +248,8 @@ class SignalProcessor:
                     'risk_score': risk_score,
                     'reasoning': decision_data.get('reasoning', '基于综合分析的投资建议')
                 }
+                if action_fallback:
+                    result['decision_fallback'] = True
                 logger.info(f"🔍 [SignalProcessor] 处理结果: {result}",
                            extra={'action': result['action'], 'target_price': result['target_price'],
                                  'confidence': result['confidence'], 'stock_symbol': stock_symbol})
@@ -248,12 +269,16 @@ class SignalProcessor:
         优先级：卖出 > 买入 > 持有（保守策略，明确卖出信号优先处理）
         """
         action = '持有'
+        has_direction = False
         if re.search(r'(?:建议|推荐|应该|应当)?\s*(?:卖出|SELL|出售|清仓|减仓)', text, re.IGNORECASE):
             action = '卖出'
+            has_direction = True
         elif re.search(r'(?:建议|推荐|应该|应当)?\s*(?:买入|BUY|购买|加仓|建仓|增持)', text, re.IGNORECASE):
             action = '买入'
+            has_direction = True
         elif re.search(r'(?:建议|推荐|应该|应当)?\s*(?:持有|HOLD|观望|维持)', text, re.IGNORECASE):
             action = '持有'
+            has_direction = True
 
         target_price = None
         for pattern in _PRICE_PATTERNS:
@@ -268,13 +293,16 @@ class SignalProcessor:
                 except ValueError:
                     continue
 
-        return {
+        decision = {
             'action': action,
             'target_price': target_price,
             'confidence': 0.7,
             'risk_score': 0.5,
             'reasoning': '基于综合分析的投资建议'
         }
+        if not has_direction:
+            decision['decision_fallback'] = True
+        return decision
 
     def _get_default_decision(self) -> dict:
         """返回默认的投资决策"""
@@ -283,5 +311,6 @@ class SignalProcessor:
             'target_price': None,
             'confidence': 0.5,
             'risk_score': 0.5,
-            'reasoning': '输入数据无效，默认持有建议'
+            'reasoning': '输入数据无效，默认持有建议',
+            'decision_fallback': True,
         }

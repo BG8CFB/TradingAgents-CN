@@ -320,6 +320,114 @@ class TestModelValidation:
         assert dec2["confidence"] == pytest.approx(60.0)
         assert dec2["signal_source"] == "decision"
 
+    def test_decision_placeholder_cannot_turn_summary_failure_into_a_prediction(self):
+        for summary in ({}, {"final_signal": "Hold", "summary_fallback": True}):
+            dec = extract_decision({
+                "structured_summary": summary,
+                "decision": {"action": "观望", "confidence": 0.5, "decision_fallback": True},
+            })
+            assert dec["signal"] is None
+            assert dec["signal_source"] is None
+            assert dec["confidence"] is None
+
+    def test_extract_decision_keeps_partial_degraded_conclusion_and_filters_labels(self):
+        dec = extract_decision(
+            {
+                "structured_summary": {
+                    "final_signal": "Buy",
+                    "model_confidence": 0.8,
+                    "key_indicators": {"target_price": "12.5", "stop_loss": "9.8"},
+                    "analysis_summary": "部分输入失败但结论明确",
+                    "degraded": True,
+                    "degraded_inputs": ["技术分析报告", "", "  ", 123, None, " 技术分析报告 ", "情绪报告"],
+                    "summary_fallback": False,
+                },
+                "decision": {"action": "Sell", "confidence": 0.2},
+            }
+        )
+        assert dec["signal"] == "Buy"
+        assert dec["confidence"] == pytest.approx(80.0)
+        assert dec["target_price"] == pytest.approx(12.5)
+        assert dec["stop_loss"] == pytest.approx(9.8)
+        assert dec["signal_source"] == "summary"
+        assert dec["degraded"] is True
+        assert dec["degraded_inputs"] == ["技术分析报告", "情绪报告"]
+        assert dec["summary_fallback"] is False
+
+    def test_extract_decision_strictly_ignores_bad_integrity_types(self):
+        dec = extract_decision(
+            {
+                "structured_summary": {
+                    "final_signal": "Buy",
+                    "degraded": "true",
+                    "degraded_inputs": "技术分析报告",
+                    "summary_fallback": 1,
+                }
+            }
+        )
+        assert dec["signal"] == "Buy"
+        assert dec["degraded"] is False
+        assert dec["degraded_inputs"] == []
+        assert dec["summary_fallback"] is False
+
+        dec_bad_list = extract_decision(
+            {
+                "structured_summary": {
+                    "degraded": True,
+                    "degraded_inputs": {"市场报告": True},
+                    "summary_fallback": None,
+                }
+            }
+        )
+        assert dec_bad_list["degraded"] is True
+        assert dec_bad_list["degraded_inputs"] == []
+        assert dec_bad_list["summary_fallback"] is False
+
+    def test_extract_decision_summary_fallback_ignores_placeholder_and_uses_real_decision(self):
+        dec = extract_decision(
+            {
+                "structured_summary": {
+                    "final_signal": "Hold",
+                    "model_confidence": 0,
+                    "key_indicators": {"target_price": "11.1", "stop_loss": "9.1"},
+                    "analysis_summary": "系统错误：无法生成分析摘要",
+                    "degraded": True,
+                    "degraded_inputs": ["市场报告"],
+                    "summary_fallback": True,
+                },
+                "decision": {"action": "Sell", "confidence": 0.75, "target_price": "10.5"},
+            }
+        )
+        assert dec["signal"] == "Sell"
+        assert dec["confidence"] == pytest.approx(75.0)
+        assert dec["signal_source"] == "decision"
+        assert dec["target_price"] is None
+        assert dec["stop_loss"] is None
+        assert dec["key_indicators"] == {}
+        assert dec["summary"] == ""
+        assert dec["summary_fallback"] is True
+        assert dec["degraded"] is True
+        assert dec["degraded_inputs"] == ["市场报告"]
+
+        dec_no_signal = extract_decision(
+            {
+                "structured_summary": {
+                    "final_signal": "Hold",
+                    "model_confidence": 0,
+                    "key_indicators": {"target_price": "11.1"},
+                    "analysis_summary": "系统错误：无法生成分析摘要",
+                    "degraded": True,
+                    "summary_fallback": True,
+                },
+                "decision": {},
+            }
+        )
+        assert dec_no_signal["signal"] is None
+        assert dec_no_signal["confidence"] is None
+        assert dec_no_signal["target_price"] is None
+        assert dec_no_signal["stop_loss"] is None
+        assert dec_no_signal["signal_source"] is None
+
 
 # ── 创建与状态流转 ──────────────────────────────────────────────────────
 
@@ -739,6 +847,72 @@ class TestScore:
         )
         assert settle["status"] == "unfillable"
         assert settle["error_type"] == "unfillable"
+
+    async def test_partial_input_degradation_keeps_signal_and_allows_scoring(self, real_mongo_db, trade_days):
+        db = real_mongo_db
+        as_of = trade_days[-15]
+        await _seed_known_window(db, FAKE_SCORE, trade_days[-14:])
+        decision = extract_decision({
+            "structured_summary": {
+                "final_signal": "Buy", "model_confidence": 80.0,
+                "key_indicators": {"target_price": 10.7, "stop_loss": 9.8},
+                "degraded": True, "degraded_inputs": [" 技术分析报告 ", "情绪报告", "情绪报告"],
+                "summary_fallback": False,
+            }
+        })
+        task_id = await _insert_task(
+            db, symbol=FAKE_SCORE, status="analyzed", as_of_date=as_of, decision=decision,
+            prelim_score=None, outcome=None, data_cutoff=as_of,
+        )
+        svc = VerificationService()
+        stored = (await svc.get_task(task_id))["decision"]
+        assert stored["confidence"] == pytest.approx(80.0)
+        assert stored["target_price"] == pytest.approx(10.7)
+        assert stored["stop_loss"] == pytest.approx(9.8)
+        assert stored["degraded"] is True
+        assert stored["degraded_inputs"] == ["技术分析报告", "情绪报告"]
+        assert stored["summary_fallback"] is False
+        res = await svc.score_task(task_id)
+        assert res["scored"] is True
+        assert res["task"]["prelim_score"]["direction_hit"] is True
+        assert res["task"]["prelim_score"]["range_hit"] is True
+        settle = await db["decision_settlements"].find_one({"task_id": task_id, "channel": "backtest"})
+        assert settle["signal"] == "Buy"
+        assert settle["status"] == "settled"
+
+    @pytest.mark.parametrize("direction", [None, "Buy"])
+    async def test_only_a_real_decision_can_replace_a_fallback_summary(self, real_mongo_db, trade_days, direction):
+        db = real_mongo_db
+        await _seed_known_window(db, FAKE_SCORE, trade_days[-14:])
+        decision = extract_decision({
+            "structured_summary": {
+                "final_signal": "Hold", "model_confidence": 0,
+                "key_indicators": {"target_price": 9.5, "stop_loss": 9.2},
+                "summary_fallback": True, "degraded": True, "degraded_inputs": ["市场报告"],
+            },
+            "decision": {"action": direction, "confidence": 65} if direction else {},
+        })
+        task_id = await _insert_task(
+            db, symbol=FAKE_SCORE, status="analyzed", as_of_date=trade_days[-15],
+            decision=decision, prelim_score=None, outcome=None, data_cutoff=trade_days[-15],
+        )
+        svc = VerificationService()
+        stored = (await svc.get_task(task_id))["decision"]
+        assert stored["summary_fallback"] is True and stored["degraded"] is True
+        assert stored["degraded_inputs"] == ["市场报告"]
+        assert stored["target_price"] is None and stored["stop_loss"] is None
+        assert stored["signal"] == direction
+        assert stored["signal_source"] == ("decision" if direction else None)
+        assert stored["confidence"] == (65.0 if direction else None)
+        res = await svc.score_task(task_id)
+        settle = await db["decision_settlements"].find_one({"task_id": task_id, "channel": "backtest"})
+        if not direction:
+            assert not res["scored"] and res["reason"] == "no_signal"
+            assert res["task"]["status"] == "analyzed"
+            assert res["task"]["prelim_score"] is None and settle is None
+        else:
+            assert res["scored"] and res["task"]["prelim_score"]["direction_hit"] is True
+            assert settle["signal"] == direction and settle["status"] == "settled"
 
 
 # ── 人工审核 ────────────────────────────────────────────────────────────
@@ -1377,6 +1551,8 @@ class TestExport:
         assert "区间内利好公告" in md
         assert "方向与目标价均命中" in md
         assert "数据缺失" in md
+        assert "输入完整性" in md
+        assert "降级输入" in md
 
         csv_text, csv_type = await svc.export_task(task_id, "csv")
         assert csv_type == "text/csv; charset=utf-8"
@@ -1389,6 +1565,9 @@ class TestExport:
         assert rows[0]["verdict"] == "accurate"
         assert rows[0]["controllable_factors"] == "data_missing,info_lag"
         assert rows[0]["events_count"] == "1"
+        assert rows[0]["degraded"] == "False"
+        assert rows[0]["degraded_inputs"] == ""
+        assert rows[0]["summary_fallback"] == "False"
 
         json_text, json_type = await svc.export_task(task_id, "json")
         assert json_type == "application/json; charset=utf-8"
@@ -1398,6 +1577,58 @@ class TestExport:
         assert payload["prelim_score"]["direction_hit"] is True
         assert payload["review"]["verdict"] == "accurate"
         assert payload["review"]["controllable_factors"] == ["data_missing", "info_lag"]
+        assert payload["decision"]["degraded"] is False
+        assert payload["decision"]["degraded_inputs"] == []
+        assert payload["decision"]["summary_fallback"] is False
+
+    async def test_export_degraded_integrity_fields_in_md_csv_json(self, real_mongo_db):
+        db = real_mongo_db
+        task_id = _task_uid()
+        now = datetime.now(ZoneInfo("Asia/Shanghai"))
+        await db["verification_tasks"].insert_one(
+            {
+                "task_id": task_id,
+                "user_id": "user-export",
+                "symbol": FAKE_EXPORT,
+                "market": "CN",
+                "as_of_date": "2026-06-01",
+                "horizon": "short",
+                "horizon_days": 7,
+                "parameters": {},
+                "status": "analyzed",
+                "decision": {
+                    "signal": "Buy",
+                    "confidence": 80.0,
+                    "summary": "降级样本",
+                    "degraded": True,
+                    "degraded_inputs": ["技术分析报告", "情绪报告"],
+                    "summary_fallback": True,
+                },
+                "channel": "backtest",
+                "created_at": now,
+                "updated_at": now,
+            }
+        )
+        svc = VerificationService()
+
+        md, _ = await svc.export_task(task_id, "md")
+        assert "输入完整性" in md
+        assert "降级（degraded）：是" in md
+        assert "汇总占位兜底（summary_fallback）：是" in md
+        assert "技术分析报告" in md and "情绪报告" in md
+        assert "提示：" in md and "占位信号" in md
+
+        csv_text, _ = await svc.export_task(task_id, "csv")
+        rows = list(csv.DictReader(io.StringIO(csv_text)))
+        assert rows[0]["degraded"] == "True"
+        assert rows[0]["degraded_inputs"] == "技术分析报告,情绪报告"
+        assert rows[0]["summary_fallback"] == "True"
+
+        json_text, _ = await svc.export_task(task_id, "json")
+        payload = json.loads(json_text)
+        assert payload["decision"]["degraded"] is True
+        assert payload["decision"]["degraded_inputs"] == ["技术分析报告", "情绪报告"]
+        assert payload["decision"]["summary_fallback"] is True
 
     async def test_export_invalid_format_and_missing(self, real_mongo_db):
         db = real_mongo_db

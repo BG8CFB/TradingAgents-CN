@@ -31,29 +31,100 @@ _DEFAULT_STRUCTURED_DATA = {
     "non_investment_advice": True,
     "experience_refs": [],
     "data_sources": [],
+    "degraded": True,
+    "degraded_inputs": [],
+    "summary_fallback": True,
 }
 
 # 输入体检：占位/失败报告的确定性识别（不依赖 LLM 判断）
-_PLACEHOLDER_PREFIX = "⚠️"
-_FAILURE_KEYWORDS = ("数据获取失败", "获取数据失败", "工具调用失败")
+_PLACEHOLDER_PREFIXES = ("⚠️", "❌")
+_FAILURE_KEYWORDS = (
+    "数据获取失败",
+    "获取数据失败",
+    "工具调用失败",
+    "分析失败",
+)
 # 短于该长度且含失败关键字 → 整体失败说明；长报告仅个别小节失败不算无效
 _INVALID_REPORT_MAX_LEN = 200
 _MISSING_PLACEHOLDER = "（该项数据缺失）"
+_INPUT_MISSING = "missing"
+_INPUT_FAILED = "failed"
+_INPUT_VALID = "valid"
 
 
 def _is_invalid_report(text: str) -> bool:
     """判断报告是否为占位/整体失败说明。
 
-    - `⚠️` 开头：上游节点降级时写入的占位文本（如"分析师未生成有效报告（工具调用轮数达到上限）"）
+    - 去除首部空白后以 `⚠️` / `❌` 开头：上游节点降级或显式失败时写入的说明文本
+      （如"分析师未生成有效报告（工具调用轮数达到上限）"、
+      "❌ 分析失败：带工具模式下模型输出不是合法 JSON"）
     - 含失败关键字且长度低于阈值：整体即为失败说明，而非正常报告中个别小节失败
     """
     if not text or not isinstance(text, str):
         return True
-    if text.startswith(_PLACEHOLDER_PREFIX):
+    stripped = text.strip()
+    if not stripped:
         return True
-    if len(text) < _INVALID_REPORT_MAX_LEN and any(k in text for k in _FAILURE_KEYWORDS):
+    if stripped.startswith(_PLACEHOLDER_PREFIXES):
+        return True
+    if len(stripped) < _INVALID_REPORT_MAX_LEN and any(k in stripped for k in _FAILURE_KEYWORDS):
         return True
     return False
+
+
+def classify_summary_input(text: object) -> str:
+    """确定性区分摘要输入的三类状态：未选/空槽、显式失败、有效分析。
+
+    空字符串、纯空白、None 视为未配置或未选阶段的空槽，不计入失败；
+    非空且命中占位/失败特征（如首部空白 + `❌ 分析失败`）视为显式失败；
+    其余视为有效分析。长文本仅局部出现失败字样时仍按有效处理。
+    """
+    if text is None:
+        return _INPUT_MISSING
+    if not isinstance(text, str):
+        text = str(text)
+    if not text.strip():
+        return _INPUT_MISSING
+    if _is_invalid_report(text):
+        return _INPUT_FAILED
+    return _INPUT_VALID
+
+
+def assess_summary_inputs(entries: list[tuple[str, object]]) -> dict:
+    """对一组摘要输入做确定性体检（纯函数，摘要节点与单测共用）。
+
+    entries 为 (标签, 原始文本) 列表，保持顺序。返回：
+    - sanitized：标签 → 写入 prompt 的文本；缺失/失败项替换为 _MISSING_PLACEHOLDER，
+      有效项原样保留，避免把异常细节送给模型
+    - missing_labels：缺失与失败项标签（供提示词说明数据缺失）
+    - degraded_inputs：仅实际非空失败项标签（如 ["市场报告"]），空槽不计入
+    - all_non_empty_failed：存在非空输入且全部为显式失败，用于跳过 LLM 直接降级
+    """
+    sanitized: dict[str, str] = {}
+    missing_labels: list[str] = []
+    degraded_inputs: list[str] = []
+    non_empty_count = 0
+    failed_count = 0
+    for label, raw in entries:
+        status = classify_summary_input(raw)
+        if status == _INPUT_MISSING:
+            sanitized[label] = _MISSING_PLACEHOLDER
+            missing_labels.append(label)
+            continue
+        non_empty_count += 1
+        if status == _INPUT_FAILED:
+            failed_count += 1
+            degraded_inputs.append(label)
+            missing_labels.append(label)
+            sanitized[label] = _MISSING_PLACEHOLDER
+        else:
+            sanitized[label] = raw if isinstance(raw, str) else str(raw)
+    return {
+        "sanitized": sanitized,
+        "missing_labels": missing_labels,
+        "degraded_inputs": degraded_inputs,
+        "all_non_empty_failed": non_empty_count > 0 and failed_count == non_empty_count,
+    }
 
 
 def _default_structured_data(state: dict | None = None) -> dict:
@@ -65,13 +136,17 @@ def _default_structured_data(state: dict | None = None) -> dict:
     return data
 
 
-def _ensure_required_fields(data: dict, state: dict | None = None) -> dict:
+def _ensure_required_fields(
+    data: dict, state: dict | None = None, *, degraded_inputs: list[str] | None = None
+) -> dict:
     """补齐 LLM 返回 JSON 中缺失的字段，已有字段保留 LLM 值。
 
     新契约字段（data_cutoff/freshness/uncertainty/non_investment_advice/
     experience_refs/data_sources）缺失时回退默认值；data_cutoff 为空时回退
     state 的 trade_date；non_investment_advice 恒为 True。
     """
+    # 必须在补齐字段前识别缺省决策，避免下游将界面兼容用的 Hold 当成有效预测。
+    missing_signal = not str(data.get("final_signal") or "").strip()
     defaults = _default_structured_data(state)
     for key, default_val in defaults.items():
         if key not in data or data.get(key) is None:
@@ -95,6 +170,9 @@ def _ensure_required_fields(data: dict, state: dict | None = None) -> dict:
         except Exception as e:  # noqa: BLE001 - 兜底解析路径不因字段归一中断
             logger.warning(f"⚠️ [Summary Agent] analysis_reference 归一失败，保留原值: {e}")
     data["non_investment_advice"] = True
+    data["summary_fallback"] = missing_signal
+    data["degraded_inputs"] = list(degraded_inputs or [])
+    data["degraded"] = missing_signal or bool(degraded_inputs)
     return data
 
 
@@ -281,51 +359,40 @@ def create_summary_agent(llm, horizon: str | None = None):
         }
 
         # 输入体检（代码层确定性判断，不依赖 LLM）：
-        # 占位/整体失败的报告替换为缺失占位，避免 LLM 见到失败字样后
+        # 占位/显式失败的报告替换为缺失占位，避免 LLM 见到失败字样或异常细节后
         # 按"真实性检查"规则把整个总结判死（历史回归：多空辩论 8k+ 字符
         # 完整，仅因市场报告为空响应占位 + 新闻小节失败即整体输出失败）。
-        def _sanitize(label: str, text: str) -> str:
-            if _is_invalid_report(text):
-                missing_labels.append(label)
-                return _MISSING_PLACEHOLDER
-            return text
+        # 空槽（未配置/未选阶段）只记缺失，不计入 degraded_inputs。
+        input_entries: list[tuple[str, object]] = [
+            ("交易计划", trader_plan),
+            ("最终决策", final_decision),
+            ("市场报告", market_report),
+            ("新闻报告", news_report),
+            ("基本面报告", fundamentals_report),
+            ("情绪报告", sentiment_report),
+            ("风险辩论", risk_debate_history or ""),
+            *other_reports.items(),
+            *extra_inputs.items(),
+        ]
+        assessment = assess_summary_inputs(input_entries)
+        sanitized = assessment["sanitized"]
+        missing_labels = assessment["missing_labels"]
+        degraded_inputs = assessment["degraded_inputs"]
 
-        missing_labels: list[str] = []
-        trader_plan_s = _sanitize("交易计划", trader_plan)
-        final_decision_s = _sanitize("最终决策", final_decision)
-        market_report_s = _sanitize("市场报告", market_report)
-        news_report_s = _sanitize("新闻报告", news_report)
-        fundamentals_report_s = _sanitize("基本面报告", fundamentals_report)
-        sentiment_report_s = _sanitize("情绪报告", sentiment_report)
-        risk_debate_s = _sanitize("风险辩论", risk_debate_history or "")
+        trader_plan_s = sanitized["交易计划"]
+        final_decision_s = sanitized["最终决策"]
+        market_report_s = sanitized["市场报告"]
+        news_report_s = sanitized["新闻报告"]
+        fundamentals_report_s = sanitized["基本面报告"]
+        sentiment_report_s = sanitized["情绪报告"]
+        risk_debate_s = sanitized["风险辩论"]
+        other_reports_s = {k: sanitized[k] for k in other_reports}
+        extra_inputs_s = {k: sanitized[k] for k in extra_inputs}
 
-        other_reports_s: dict = {}
-        for k, v in other_reports.items():
-            other_reports_s[k] = _sanitize(k, v)
-
-        extra_inputs_s: dict = {}
-        for k, v in extra_inputs.items():
-            extra_inputs_s[k] = _sanitize(k, v)
-
-        # 全部非空输入均无效 → 不调 LLM，直接返回诚实失败结构。
+        # 全部非空输入均显式失败 → 不调 LLM，直接返回诚实失败结构。
         # 输入全为空（如上游未产出任何报告）时不短路，仍交给 LLM 按
         # SYSTEM_PROMPT 的真实性检查处理，保持既有空态行为不变。
-        non_empty_inputs = [
-            t
-            for t in (
-                trader_plan,
-                final_decision,
-                market_report,
-                news_report,
-                fundamentals_report,
-                sentiment_report,
-                risk_debate_history or "",
-                *other_reports.values(),
-                *extra_inputs.values(),
-            )
-            if t
-        ]
-        if non_empty_inputs and all(_is_invalid_report(t) for t in non_empty_inputs):
+        if assessment["all_non_empty_failed"]:
             logger.warning(f"⚠️ [Summary Agent] 全部输入无效（{missing_labels}），跳过 LLM 调用，直接返回失败结构")
             return {
                 "structured_summary": {
@@ -337,9 +404,7 @@ def create_summary_agent(llm, horizon: str | None = None):
                         "score": 10.0,
                         "description": "数据获取失败，无法生成报告",
                     },
-                    # 降级透明化：兜底包打标，前端/报告显示"降级结果"徽标
-                    # （结算登记侧已有占位包过滤，本标记只影响展示不影响统计）
-                    "degraded": True,
+                    "degraded_inputs": list(degraded_inputs),
                 }
             }
 
@@ -378,7 +443,9 @@ def create_summary_agent(llm, horizon: str | None = None):
 
             if submission.fields:
                 # structured 提交：字段经工具 schema 校验并规范化（§4.7 表）
-                structured_data = _ensure_required_fields(dict(submission.fields), state)
+                structured_data = _ensure_required_fields(
+                    dict(submission.fields), state, degraded_inputs=degraded_inputs
+                )
             else:
                 # fallback_text 提交：解析正文 JSON（原兜底链的唯一存留分支）
                 content = submission.content.strip()
@@ -409,15 +476,13 @@ def create_summary_agent(llm, horizon: str | None = None):
                 missing = required_keys - set(structured_data.keys())
                 if missing:
                     logger.warning(f"⚠️ [Summary Agent] LLM 返回 JSON 缺少必需字段: {missing}，使用兜底值补齐")
-                structured_data = _ensure_required_fields(structured_data, state)
+                structured_data = _ensure_required_fields(structured_data, state, degraded_inputs=degraded_inputs)
 
             logger.info(f"✅ [Summary Agent] 成功生成结构化数据（{submission.source}）: {list(structured_data.keys())}")
-            # 成功路径显式打标（含 fallback_text 解析与缺字段补齐），保证下游恒有该键
-            structured_data["degraded"] = False
 
         except json.JSONDecodeError as e:
             logger.error(f"❌ [Summary Agent] JSON 解析失败: {e}", exc_info=True)
-            logger.error(f"   原始内容: {content}", exc_info=True)
+            logger.debug("摘要解析失败，响应字符数 %d", len(content))
             # 回退默认值（口径与其他兜底一致：confidence=0 / risk=High，
             # 不再给 50/Medium 的"看似正常"数值）
             structured_data = {
@@ -425,6 +490,7 @@ def create_summary_agent(llm, horizon: str | None = None):
                 "risk_assessment": {"level": "High", "score": 10.0, "description": "解析失败，无法生成分析摘要"},
                 "analysis_summary": "JSON解析失败，无法生成分析摘要",
                 "degraded": True,
+                "degraded_inputs": list(degraded_inputs),
             }
         except Exception as e:
             logger.error(f"❌ [Summary Agent] 生成失败: {e}", exc_info=True)
@@ -433,6 +499,7 @@ def create_summary_agent(llm, horizon: str | None = None):
                 **_default_structured_data(state),
                 "analysis_summary": "系统错误：无法生成分析摘要",
                 "degraded": True,
+                "degraded_inputs": list(degraded_inputs),
             }
 
         return {"structured_summary": structured_data}

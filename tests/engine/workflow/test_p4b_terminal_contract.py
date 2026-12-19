@@ -17,7 +17,7 @@ BaseLLMClient 真实子类；记忆库用记录型真对象（add_situations 收
 
 import pytest
 
-from app.engine.runtime import AnalysisRuntime, _extract_final_signal
+from app.engine.runtime import AnalysisRuntime, _extract_final_signal, _no_terminal_decision
 from app.engine.orchestrator.pipeline import PipelineDeps
 from app.engine.orchestrator.state import (
     append_round,
@@ -101,6 +101,54 @@ class TestExtractFinalSignal:
         # decision_field 也无值 → 回退内置默认链（旧任务快照无契约的兜底）
         assert _extract_final_signal({"trader_investment_plan": "计划"}, terminal) == "计划"
         assert _extract_final_signal({"final_trade_decision": "决策"}, {}) == "决策"
+
+    def test_summary_fallback_skips_summary_fields_and_continues_chain(self):
+        """摘要占位时跳过 structured_summary 字段，继续按终端契约顺序探取"""
+        terminal = {
+            "decision_field": "structured_summary.final_signal",
+            "signal_fallback": [
+                "structured_summary.final_signal",
+                "final_trade_decision",
+                "structured_summary.investment_recommendation",
+                "trader_investment_plan",
+            ],
+        }
+        state = {
+            "structured_summary": {
+                "final_signal": "Hold",
+                "investment_recommendation": "暂无建议",
+                "summary_fallback": True,
+            },
+            "final_trade_decision": "",
+            "trader_investment_plan": "建议买入，目标价位10元",
+        }
+        assert _extract_final_signal(state, terminal) == "建议买入，目标价位10元"
+
+    def test_summary_fallback_without_other_terminal_yields_blank(self):
+        """摘要占位且无其他终端结果 → 返回空，交给无终端占位分支"""
+        terminal = {"decision_field": "structured_summary.final_signal", "signal_fallback": []}
+        state = {"structured_summary": {"final_signal": "Hold", "summary_fallback": True}}
+        assert _extract_final_signal(state, terminal) == ""
+
+    def test_normal_summary_fields_still_probed(self):
+        """非占位摘要正常参与探取；非原生 bool 不算占位"""
+        terminal = {"decision_field": "structured_summary.final_signal", "signal_fallback": []}
+        state = {"structured_summary": {"final_signal": "Buy", "summary_fallback": False}}
+        assert _extract_final_signal(state, terminal) == "Buy"
+        state["structured_summary"]["summary_fallback"] = 1
+        assert _extract_final_signal(state, terminal) == "Buy"
+        state["structured_summary"]["summary_fallback"] = None
+        assert _extract_final_signal(state, terminal) == "Buy"
+
+
+class TestNoTerminalDecision:
+    def test_placeholder_marked_fallback(self):
+        """无有效终端结果的兼容占位决策保留观望动作并标记兜底"""
+        decision = _no_terminal_decision()
+        assert decision["action"] == "观望"
+        assert decision["target_price"] is None
+        assert decision["reasoning"] == "未开启深度决策阶段，未生成最终决策"
+        assert decision["decision_fallback"] is True
 
 
 # ---------------------------------------------------------------------------

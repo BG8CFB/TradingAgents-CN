@@ -108,6 +108,14 @@
             <span>关键指标</span>
           </div>
         </template>
+        <el-alert
+          v-if="integrity.notice"
+          class="analysis-integrity"
+          type="warning"
+          :title="integrity.notice"
+          :closable="false"
+          show-icon
+        />
         <div class="metrics-content">
           <el-row :gutter="24">
             <!-- 分析参考 -->
@@ -120,17 +128,9 @@
                     <el-icon style="margin-left: 4px; cursor: help; font-size: 14px;"><QuestionFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div class="metric-value recommendation-value markdown-content" v-html="renderSafeMarkdown(report.recommendation || '暂无')"></div>
+                <div class="metric-value recommendation-value markdown-content" v-html="renderSafeMarkdown(integrity.fallback ? '暂无汇总结论' : report.recommendation || '暂无')"></div>
                 <div style="margin-top: 8px;">
                   <el-tag type="info" size="small">仅供参考</el-tag>
-                  <el-tag
-                    v-if="report.structured_summary?.degraded"
-                    type="warning"
-                    size="small"
-                    effect="dark"
-                    style="margin-left: 8px;"
-                    title="总结生成失败后的降级占位结果，信号与置信度不可信"
-                  >降级结果</el-tag>
                 </div>
               </div>
             </el-col>
@@ -188,7 +188,8 @@
                     <el-icon style="margin-left: 4px; cursor: help; font-size: 14px;"><QuestionFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div class="confidence-display">
+                <div v-if="integrity.fallback" class="metric-value">暂无</div>
+                <div v-else class="confidence-display">
                   <el-progress
                     type="circle"
                     :percentage="normalizeConfidenceScore(report.confidence_score || 0)"
@@ -224,7 +225,7 @@
           </div>
 
           <!-- 🔥 关键点位参考（来自结构化总结） -->
-          <div v-if="report.structured_summary && report.structured_summary.key_indicators" class="key-indicators-section">
+          <div v-if="!integrity.fallback && report.structured_summary?.key_indicators" class="key-indicators-section">
             <h4>
               <el-icon><TrendCharts /></el-icon>
               关键点位参考
@@ -417,6 +418,7 @@ import {
 import { reportsApi } from '@/api/reports'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
+import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 
@@ -543,6 +545,7 @@ const structuredSummary = computed<Record<string, any> | null>(() => {
 })
 const reportReferences = computed(() => normalizeReferences(structuredSummary.value?.analysis_reference))
 const experiences = computed(() => resolveReportExperiences(structuredSummary.value))
+const integrity = computed(() => analysisIntegrity(structuredSummary.value, report.value?.reports))
 const reportFreshnessEntries = computed(() => {
   const f = structuredSummary.value?.freshness
   if (!f || typeof f !== 'object' || Array.isArray(f)) return []

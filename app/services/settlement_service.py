@@ -185,13 +185,16 @@ class SettlementService:
             summary = result.get("structured_summary")
             if not isinstance(summary, dict):
                 summary = {}
+            # 失败摘要的 Hold 是界面占位，不能遮住交易员独立提交的有效方向。
+            if summary.get("summary_fallback") is True:
+                summary = {}
             signal = normalize_signal(summary.get("final_signal"))
             confidence = to_confidence(summary.get("model_confidence"))
             signal_source = "summary"
 
             if signal is None:
                 decision = result.get("decision")
-                if isinstance(decision, dict):
+                if isinstance(decision, dict) and decision.get("decision_fallback") is not True:
                     signal = normalize_signal(decision.get("action") or decision.get("signal"))
                     if signal is not None:
                         confidence = to_confidence(decision.get("confidence"))
@@ -223,6 +226,11 @@ class SettlementService:
             if not isinstance(analysis_date, str) or len(analysis_date) < 10:
                 analysis_date = now_tz().strftime("%Y-%m-%d")
 
+            source_data = summary if signal_source == "summary" else result["decision"]
+            reasoning = (
+                summary.get("analysis_summary") if signal_source == "summary"
+                else source_data.get("summary") or source_data.get("reasoning")
+            )
             doc = {
                 "task_id": task_id,
                 "user_id": str(user_id),
@@ -232,16 +240,15 @@ class SettlementService:
                 "decision_date": analysis_date[:10],
                 "signal": signal,
                 "stated_confidence": confidence,
-                "key_prices": summary.get("key_indicators") or {},
+                "key_prices": source_data.get("key_indicators") or {},
                 # 期限贯通：result 内存值（None=旧任务/未指定 → 默认 7 交易日）
                 "horizon_days": horizon_days_of(result.get("horizon")) or DEFAULT_HORIZON_DAYS,
                 "channel": "online",
                 "status": "pending",
                 "board": infer_board(symbol),
                 "signal_source": signal_source,
-                # 反思输入自包含（避免结算时反查 analysis_reports；decision 源为空串，
-                # 反思 prompt 允许基于数字直接复盘）
-                "decision_summary": str(summary.get("analysis_summary") or "")[:600],
+                # 理由与价格锚点必须来自同一个有效决策，避免把占位摘要带入复盘。
+                "decision_summary": str(reasoning or "")[:600],
                 "reflection_status": None,
                 "reflected_at": None,
                 "reflection_retry_count": 0,

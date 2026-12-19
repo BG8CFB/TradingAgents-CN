@@ -132,3 +132,17 @@
 | 编辑、保存、确认 | `frontend/src/views/Verification/index.vue` 的 `submitReview`、`isReviewDirty`、`confirmReview` | 表单变更时禁用确认，保存后从服务端取回标准化结果，已有判定时停用重评 |
 
 回归命令为 `python -m pytest tests/services/test_verification_service.py tests/routers/test_verification_api.py tests/services/test_verification_auto_score.py tests/services/test_verification_isolation.py -q`，44 项通过。前端目录运行 `npm run type-check`、ESLint 和 `npm run build` 均通过。
+
+## 缺失输入如何影响评分（2026-12-19）
+
+复现和分类依据见 [分析工作流](03-analysis-workflow.md#失败输入和终端方向的区分2026-12-19)。先检查结果来源，再登记可验证假设。遗漏单份市场报告会降低证据完整性，仍有独立方向时不删除整条记录。摘要和终端均无有效方向时不把默认观望计入样本。
+
+### 文档—代码对应表
+
+| 步骤 | 实现位置 | 数据与验收 |
+|---|---|---|
+| 持久化输入信息 | `app/models/verification.py` 的 `normalize_strict_bool`、`normalize_degraded_inputs`，`app/services/verification_service.py::extract_decision` | 决策保存 `degraded`、`degraded_inputs`、`summary_fallback` 和 `signal_source`。仅布尔真值表示占位。旧记录没有这些字段不能反推为完整 |
+| 结算、评分、知识效果统计 | `app/services/settlement_service.py::register_from_result`、`VerificationService.score_task`、`app/services/knowledge_entry_service.py::_load_outcomes` | 真实摘要优先，失败摘要可回退独立决策。无有效方向时不登记、评分返回 `no_signal`，不计入知识效果 |
+| 导出 | `app/services/verification_service.py` 中的 Markdown、CSV、JSON 构建逻辑 | 三种格式均保留标志和缺失清单。Markdown 说明无信号及缺少历史标志的含义 |
+
+复验用 `python -m pytest tests/services/test_verification_service.py tests/services/test_settlement_service.py tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py tests/routers/test_verification_api.py tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py tests/engine/workflow/test_p4b_terminal_contract.py -m "not ai" -q`，134 项通过，2 项 AI 用例不在该命令范围。

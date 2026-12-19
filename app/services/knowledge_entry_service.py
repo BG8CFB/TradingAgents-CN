@@ -935,6 +935,12 @@ class KnowledgeEntryService:
                 {"scored_at": {"$exists": False}, "updated_at": available},
             ]
         async for doc in db["verification_tasks"].find(vquery, {"_id": 0}):
+            decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+            # 兼容未记录标记的旧任务。明确为占位摘要时只认可独立交易决策。
+            if decision.get("summary_fallback") is True and (
+                decision.get("signal_source") != "decision" or decision.get("signal") not in ("Buy", "Sell", "Hold")
+            ):
+                continue
             prelim = doc.get("prelim_score") or {}
             outcome = doc.get("outcome") or {}
             if cutoff is not None and not _resolved_by(doc.get("as_of_date"), outcome.get("exit_date"), cutoff):

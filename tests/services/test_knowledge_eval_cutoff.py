@@ -88,3 +88,25 @@ async def test_evaluation_uses_resolution_date_and_complete_log(real_mongo_db):
 async def test_invalid_cutoff_never_opens_unbounded_query(real_mongo_db, invalid):
     with pytest.raises(KnowledgeValidationError):
         await KnowledgeEntryService().get_eval(invalid)
+
+
+@pytest.mark.asyncio
+async def test_learning_needs_a_real_decision_when_summary_failed(real_mongo_db):
+    db = real_mongo_db
+    ids = [uuid4().hex for _ in range(3)]
+    try:
+        for task_id, decision in zip(ids, [
+            {"summary_fallback": True, "signal": "Hold", "signal_source": "summary"},
+            {"summary_fallback": True, "signal_source": "decision", "signal": "Buy"},
+            {"summary_fallback": False, "degraded": True, "signal": "Sell", "signal_source": "summary"},
+        ]):
+            await db["verification_tasks"].insert_one({
+                "task_id": task_id, "status": "scored", "decision": decision,
+                "outcome": {"return_pct": 2.1}, "prelim_score": {"direction_hit": True},
+            })
+        outcomes = await KnowledgeEntryService()._load_outcomes(None)
+        seen = {alias for row in outcomes for alias in row["task_ids"]}
+        assert ids[0] not in seen
+        assert set(ids[1:]) <= seen
+    finally:
+        await db["verification_tasks"].delete_many({"task_id": {"$in": ids}})

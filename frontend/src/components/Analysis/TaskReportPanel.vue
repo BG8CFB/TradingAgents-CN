@@ -35,6 +35,14 @@
         </template>
       </el-alert>
 
+      <el-alert
+        v-if="integrity.notice"
+        type="warning"
+        class="analysis-integrity"
+        :title="integrity.notice"
+        :closable="false"
+        show-icon
+      />
       <!-- 最终决策卡（structured_summary 优先，decision 兜底） -->
       <div v-if="result?.structured_summary || result?.decision" class="decision-section">
         <h4 class="section-title">🎯 分析参考</h4>
@@ -44,21 +52,13 @@
               <span class="label">分析倾向:</span>
               <el-tag :type="actionTagType" size="large">{{ finalSignal || '暂无' }}</el-tag>
               <el-tag type="info" size="small" style="margin-left: 8px;">仅供参考</el-tag>
-              <el-tag
-                v-if="structured?.degraded"
-                type="warning"
-                size="small"
-                effect="dark"
-                style="margin-left: 8px;"
-                title="总结生成失败后的降级占位结果，信号与置信度不可信，请勿依据此报告决策"
-              >降级结果</el-tag>
               <SettlementBadge :task-id="taskId" style="margin-left: 8px;" />
             </div>
 
             <div class="decision-metrics">
               <div class="metric-item">
                 <span class="label">参考价格:</span>
-                <span class="value">{{ structured?.key_indicators?.target_price || decision?.target_price || '暂无' }}</span>
+                <span class="value">{{ (!integrity.fallback && structured?.key_indicators?.target_price) || decision?.target_price || '暂无' }}</span>
               </div>
               <div class="metric-item">
                 <span class="label">模型置信度:</span>
@@ -83,7 +83,7 @@
             <p v-else>{{ decision?.reasoning || decision?.reason || '暂无分析依据' }}</p>
 
             <!-- 关键指标 -->
-            <div v-if="structured?.key_indicators" class="key-indicators">
+            <div v-if="!integrity.fallback && structured?.key_indicators" class="key-indicators">
               <h5 class="key-indicators-title">🔑 关键点位参考:</h5>
               <div class="key-indicators-grid">
                 <div class="key-indicator-item">
@@ -222,6 +222,7 @@ import { reportsApi } from '@/api/reports'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
+import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 
@@ -235,6 +236,7 @@ interface TaskResultData {
   recommendation?: string
   decision?: {
     action?: string
+    decision_fallback?: boolean
     confidence?: number
     target_price?: string | number
     risk_score?: number
@@ -245,6 +247,8 @@ interface TaskResultData {
     final_signal?: string
     model_confidence?: number
     degraded?: boolean
+    degraded_inputs?: string[]
+    summary_fallback?: boolean
     analysis_summary?: string
     investment_recommendation?: string
     risk_assessment?: { level?: string; description?: string }
@@ -326,11 +330,12 @@ const structured = computed(() => {
 })
 const decision = computed(() => {
   const d = result.value?.decision
-  return d && Object.keys(d).length ? d : null
+  return d && d.decision_fallback !== true && Object.keys(d).length ? d : null
 })
 const SIGNAL_LABELS: Record<string, string> = { Buy: '买入', Sell: '卖出', Hold: '持有' }
+const integrity = computed(() => analysisIntegrity(structured.value, result.value?.reports))
 const finalSignal = computed(() => {
-  const raw = structured.value?.final_signal || decision.value?.action || ''
+  const raw = (!integrity.value.fallback && structured.value?.final_signal) || decision.value?.action || ''
   return SIGNAL_LABELS[raw] || raw
 })
 const actionTagType = computed((): 'primary' | 'success' | 'warning' | 'info' | 'danger' => {
@@ -343,7 +348,7 @@ const actionTagType = computed((): 'primary' | 'success' | 'warning' | 'info' | 
   return actionTypes[finalSignal.value] || 'info'
 })
 const confidenceText = computed(() =>
-  structured.value
+  structured.value && !integrity.value.fallback
     ? formatPercentage(structured.value.model_confidence === undefined ? undefined : structured.value.model_confidence / 100)
     : formatPercentage(decision.value?.confidence),
 )

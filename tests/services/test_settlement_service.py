@@ -196,6 +196,38 @@ class TestRegister:
         count = await db["decision_settlements"].count_documents({"task_id": task_id})
         assert count == 1
 
+    @pytest.mark.parametrize("action", [None, "Sell"])
+    async def test_register_fallback_uses_only_independent_decision(self, real_mongo_db, action):
+        task_id = _task_id("explicit-fallback")
+        result = {
+            "stock_symbol": FAKE_REGISTER,
+            "market_type": "A股",
+            "structured_summary": {**_summary("Hold", 15), "summary_fallback": True},
+            "decision": {"action": action, "confidence": 74, "reasoning": "独立判断"} if action else {},
+        }
+        registered = await get_settlement_service().register_from_result(task_id, "u1", result)
+        doc = await real_mongo_db["decision_settlements"].find_one({"task_id": task_id})
+        if not action:
+            assert registered is None and doc is None
+        else:
+            assert registered == task_id
+            assert doc["signal"] == action
+            assert doc["stated_confidence"] == 74
+            assert doc["signal_source"] == "decision"
+            assert doc["decision_summary"] == "独立判断"
+            assert not doc["key_prices"]
+
+    async def test_two_fallbacks_never_register_an_online_prediction(self, real_mongo_db):
+        task_id = _task_id("double-fallback")
+        result = {
+            "stock_symbol": FAKE_REGISTER,
+            "market_type": "A股",
+            "structured_summary": {"final_signal": "Hold", "summary_fallback": True},
+            "decision": {"action": "持有", "confidence": 0.5, "decision_fallback": True},
+        }
+        assert await get_settlement_service().register_from_result(task_id, "u1", result) is None
+        assert await real_mongo_db["decision_settlements"].find_one({"task_id": task_id}) is None
+
     async def test_register_skips_placeholder_signature(self, real_mongo_db):
         # 兜底包签名：Hold + 置信度 0 → 不登记
         task_id = _task_id("skip1")

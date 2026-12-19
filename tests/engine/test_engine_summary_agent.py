@@ -8,7 +8,12 @@ LLM 集成测试：标记 @pytest.mark.ai，使用真实 API
 import json
 import pytest
 
-from app.engine.agents.stage_4.summary_agent import create_summary_agent
+from app.engine.agents.stage_4.summary_agent import (
+    _ensure_required_fields,
+    assess_summary_inputs,
+    classify_summary_input,
+    create_summary_agent,
+)
 from app.llm.core.base import BaseLLMClient, StreamEvent
 from app.llm.core.types import ChatResponse, Message, Role, StopReason
 
@@ -378,6 +383,101 @@ class TestInputHealthCheck:
         assert structured["non_investment_advice"] is True  # 固定 true
         assert structured["experience_refs"] == [{"entry_id": "e1", "summary": "教训"}]
         assert structured["data_sources"][0]["domain"] == "daily_quotes"
+
+
+class TestSummaryInputAssessment:
+    """显式失败 / 未选空槽 / 有效分析的确定性区分与框架降级标记。"""
+
+    def test_failure_prefix_with_leading_whitespace_is_invalid(self):
+        from app.engine.agents.stage_4.summary_agent import _is_invalid_report
+
+        failure = "  \n\t❌ 分析失败：带工具模式下模型输出不是合法 JSON"
+        assert _is_invalid_report(failure)
+        assert classify_summary_input(failure) == "failed"
+
+    def test_assessment_distinguishes_failed_missing_and_valid(self):
+        valid = "基本面稳健，现金流持续改善。" * 10
+        entries = [
+            ("市场报告", "  ❌ 分析失败：带工具模式下模型输出不是合法 JSON"),
+            ("新闻报告", ""),
+            ("情绪报告", "   "),
+            ("基本面报告", valid),
+        ]
+        result = assess_summary_inputs(entries)
+        assert result["degraded_inputs"] == ["市场报告"]
+        assert result["missing_labels"] == ["市场报告", "新闻报告", "情绪报告"]
+        assert result["sanitized"]["市场报告"] == "（该项数据缺失）"
+        assert result["sanitized"]["新闻报告"] == "（该项数据缺失）"
+        assert result["sanitized"]["情绪报告"] == "（该项数据缺失）"
+        assert result["sanitized"]["基本面报告"] == valid
+        assert result["all_non_empty_failed"] is False
+
+    def test_all_failed_inputs_sets_all_non_empty_failed(self):
+        entries = [
+            ("市场报告", "  ❌ 分析失败：带工具模式下模型输出不是合法 JSON"),
+            ("交易计划", "⚠️ 分析师未生成有效报告（LLM 返回空响应）。"),
+            ("风险辩论", ""),
+        ]
+        result = assess_summary_inputs(entries)
+        assert result["degraded_inputs"] == ["市场报告", "交易计划"]
+        assert result["missing_labels"] == ["市场报告", "交易计划", "风险辩论"]
+        assert result["all_non_empty_failed"] is True
+
+    def test_unselected_empty_slots_do_not_count_as_failure(self):
+        result = assess_summary_inputs(
+            [("市场报告", ""), ("新闻报告", "   "), ("基本面报告", None)]
+        )
+        assert result["degraded_inputs"] == []
+        assert result["missing_labels"] == ["市场报告", "新闻报告", "基本面报告"]
+        assert result["all_non_empty_failed"] is False
+
+    def test_long_report_with_local_failure_is_valid(self):
+        long_news = "新闻分析正常内容。" * 200 + "\n| 政策监管类 | 0条 | 无相关新闻（数据获取失败）|"
+        assert classify_summary_input(long_news) == "valid"
+        result = assess_summary_inputs([("新闻报告", long_news)])
+        assert result["degraded_inputs"] == []
+        assert result["sanitized"]["新闻报告"] == long_news
+
+    @pytest.mark.parametrize("failed", [[], ["市场报告"]])
+    def test_model_reported_degraded_flag_is_overridden(self, failed):
+        summary = _ensure_required_fields(
+            {
+                "final_signal": "Hold",
+                "model_confidence": 60,
+                "degraded": not failed,
+                "degraded_inputs": ["伪造项"],
+                "summary_fallback": True,
+            },
+            degraded_inputs=failed,
+        )
+        assert summary["degraded"] is bool(failed)
+        assert summary["degraded_inputs"] == failed
+        assert summary["summary_fallback"] is False
+        assert summary["model_confidence"] == 60
+
+    def test_omitted_signal_does_not_authorize_the_default_hold(self):
+        summary = _ensure_required_fields({"summary_fallback": False})
+        assert summary["final_signal"] == "Hold"
+        assert summary["summary_fallback"] is True
+        assert summary["degraded"] is True
+
+    @pytest.mark.asyncio
+    async def test_all_failed_inputs_skip_llm_and_report_degraded_inputs(self):
+        node = create_summary_agent(None)
+        failure = "  ❌ 分析失败：带工具模式下模型输出不是合法 JSON"
+        result = await node(
+            _summary_state(
+                {"market_report": failure, "news_report": failure},
+                trader_plan=failure,
+                final_decision=failure,
+            )
+        )
+        structured = result["structured_summary"]
+        assert structured["degraded"] is True
+        assert structured["summary_fallback"] is True
+        assert structured["degraded_inputs"] == ["交易计划", "最终决策", "市场报告", "新闻报告"]
+        assert structured["analysis_summary"] == "数据获取失败，无法生成报告"
+        assert "带工具模式" not in str(structured)
 
 
 class TestSummaryWithRealLLM:
