@@ -542,6 +542,7 @@ async def dry_run_workflow(
     """试运行：加载 + 校验 + 编译 + required 检查，返回计划摘要（不执行 LLM、不落任务）。"""
     from app.engine.orchestrator.workflow.compiler import CompileError, compile_workflow
     from app.engine.orchestrator.workflow.loader import load_workflow_by_slug
+    from app.services.workflow_runner_service import ServiceWorkflowError, planned_service_slugs
 
     _require_doc(slug)
     errors: List[str] = []
@@ -552,8 +553,10 @@ async def dry_run_workflow(
         spec, spec_hash = load_workflow_by_slug(slug)
         params = _dry_run_params(payload, spec)
         plan = compile_workflow(spec, params, spec_hash=spec_hash)
+        if spec.service_only:
+            planned_service_slugs(plan)
         errors.extend(check_required_inputs(spec, plan))
-    except (WorkflowLoadError, CompileError, WorkflowValidationError) as e:
+    except (WorkflowLoadError, CompileError, WorkflowValidationError, ServiceWorkflowError) as e:
         errors.append(str(e))
 
     data: Dict[str, Any] = {"valid": not errors, "errors": errors}
@@ -588,9 +591,10 @@ async def run_service_workflow_endpoint(
     from app.models.screening_dsl import ScreeningDSLError
     from app.services.review_service import ReviewNotFoundError, ReviewStateError, ReviewValidationError
     from app.services.screening.strategy_service import StrategyNotFoundError
-    from app.services.workflow_service_nodes import ServiceNodeInputError
+    from app.services.workflow_service_nodes import ServiceNodeInputError, ServiceNodeNoSignalError
     from app.services.workflow_runner_service import (
         ServiceWorkflowError,
+        VerificationOrderError,
         WorkflowRevisionConflict,
         run_service_workflow,
     )
@@ -627,10 +631,17 @@ async def run_service_workflow_endpoint(
         raise HTTPException(status_code=409, detail="复盘记录状态已变化，请重新查询") from exc
     except (ReviewNotFoundError, StrategyNotFoundError) as exc:
         raise HTTPException(status_code=404, detail="所选记录或策略不存在，请重新查询") from exc
+    except ServiceNodeNoSignalError as exc:
+        raise HTTPException(status_code=422, detail="缺少有效方向信号，请选择已给出交易方向的验证任务") from exc
+    except VerificationOrderError as exc:
+        raise HTTPException(status_code=422, detail="请将评分放在复核之前，并且只保留一次复核") from exc
     except (ServiceNodeInputError, ScreeningDSLError, ValidationError, ReviewValidationError) as exc:
         raise HTTPException(status_code=422, detail="业务参数不符合要求，请核对输入后重试") from exc
     except WorkflowLoadError as exc:
-        raise HTTPException(status_code=404, detail=safe_error_message(exc, "工作流不存在"))
+        # 入口已区分缺失规格。历史版本不符合当前规则时，引导用户检查，避免回显原始规格。
+        if exc.__cause__ is not None:
+            raise HTTPException(status_code=422, detail="工作流定义无效，请先试运行并修正配置") from exc
+        raise HTTPException(status_code=404, detail="工作流不存在") from exc
     except (ServiceWorkflowError, WorkflowValidationError, CompileError) as exc:
         raise HTTPException(status_code=422, detail=safe_error_message(exc, "工作流执行参数非法"))
     except Exception:  # noqa: BLE001

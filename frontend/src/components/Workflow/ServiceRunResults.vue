@@ -194,7 +194,10 @@ const asRecord = (value: unknown): UnknownRecord =>
 const asList = (value: unknown): UnknownRecord[] =>
   Array.isArray(value) ? value.map((item) => asRecord(item)) : []
 
-const nodeData = (slug: string): UnknownRecord => asRecord(props.result.service_results?.[slug])
+const nodeResults = computed(() => Object.fromEntries(
+  Object.entries(props.result.service_results || {}).map(([slug, value]) => [slug.trim(), value])
+))
+const nodeData = (slug: string): UnknownRecord => asRecord(nodeResults.value[slug])
 
 const screenItems = computed(() => asList(nodeData('screening-run').items))
 const quoteSources = computed(() => {
@@ -213,7 +216,7 @@ const formatValue = (value: unknown, suffix = ''): string => {
 const reviewStatus = (value: unknown): string => REVIEW_STATUS_LABELS[String(value)] || formatValue(value)
 
 const reportEntries = computed(() => Object.entries(props.result.reports || {}))
-const resultNodeKeys = computed(() => Object.keys(props.result.service_results || {}))
+const resultNodeKeys = computed(() => Object.keys(nodeResults.value))
 </script>
 
 <style lang="scss" scoped>

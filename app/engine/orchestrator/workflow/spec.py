@@ -279,12 +279,20 @@ class WorkflowSpec(BaseModel):
 
     @property
     def service_only(self) -> bool:
-        """无需分析模型的业务工作流。分析师动态池也算分析节点，不能通过业务入口运行。"""
-        return (
-            bool(self.nodes)
-            and all(node.type.value == "service" for node in self.nodes)
-            and not any(isinstance(stage, ParallelBatchStage) and stage.pool is not None for stage in self.stages)
-        )
+        """按实际启用的阶段区分业务与分析。空计划保留节点库类别，由编译器拒绝运行。"""
+        active = set()
+        for stage in self.stages:
+            # 编译器会跳过全禁用的固定批次，动态池仍保留分析师选择入口。
+            if isinstance(stage, ParallelBatchStage) and stage.pool is None and all(ref.disabled for ref in stage.nodes):
+                continue
+            if not isinstance(stage, SingleStage):
+                return False
+            if not stage.disabled:
+                active.add(stage.node)
+        if not active:
+            return bool(self.nodes) and all(node.type.value == "service" for node in self.nodes)
+        # 动态引用的 phase1 分析师不在 nodes 库内，不能因库内只有业务节点而误判。
+        return active.issubset(node.slug for node in self.nodes if node.type.value == "service")
 
     def node_by_slug(self, slug: str) -> Optional[NodeSpec]:
         """slug → 库内 NodeSpec（未命中 None）"""

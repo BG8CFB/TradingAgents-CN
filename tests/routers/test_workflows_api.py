@@ -673,6 +673,11 @@ async def test_dry_run_unknown_workflow_404_and_broken_spec(authed_client, workf
     assert data["valid"] is False
     assert data["errors"]
 
+    assert (await authed_client.post("/api/workflows/no-such-flow/run")).status_code == 404
+    invalid = await authed_client.post("/api/workflows/broken-dry-flow/run")
+    assert invalid.status_code == 422 and "试运行" in invalid.text
+    assert "坏工作流" not in invalid.text
+
 
 @pytest.mark.asyncio
 async def test_dry_run_does_not_create_tasks(authed_client, workflow_env):
@@ -1315,3 +1320,54 @@ async def test_dry_run_fixed_analysts_outside_default_pool(authed_client, workfl
     assert result["plan"]["stages"][0]["nodes"] == ["fundamentals-analyst"]
     assert not result["valid"]
     assert any("short_term_capital_report" in error for error in result["errors"])
+
+
+@pytest.mark.asyncio
+async def test_service_score_no_signal_returns_actionable_error(workflow_env, authed_client):
+    """无方向信号不能伪作评分成功，未评分的原记录和失败审计都须可追溯。"""
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "score-only-" + uuid4().hex
+    spec = _service_spec(slug, source="flow-verification")
+    spec["stages"].pop()
+    assert (await authed_client.post("/api/workflows", json=spec)).status_code == 200
+    db = workflow_env._db()
+    task_id = uuid4().hex
+    tasks, runs = db.verification_tasks, db[SERVICE_RUNS_COLLECTION]
+    selector = {"task_id": task_id}
+    try:
+        tasks.insert_one({
+            **selector, "user_id": "analysis-owner", "symbol": "000001", "market": "CN",
+            "as_of_date": "2026-06-01", "horizon": "short", "horizon_days": 7,
+            "status": "analyzed", "decision": {}, "updated_at": datetime.now(timezone.utc),
+        })
+        before = tasks.find_one(selector)
+        response = await authed_client.post(
+            f"/api/workflows/{slug}/run", json={"service_params": selector},
+        )
+        assert response.status_code == 422
+        assert "方向信号" in response.text and task_id not in response.text
+        assert tasks.find_one(selector) == before
+        assert runs.find_one({"workflow_slug": slug})["status"] == "failed"
+    finally:
+        tasks.delete_one(selector)
+        runs.delete_many({"workflow_slug": slug})
+
+
+@pytest.mark.asyncio
+async def test_review_before_score_rejected_in_preview_and_execution(workflow_env, authed_client):
+    """服务计划的同一版本约束须在预览时可见，执行时不能留下半次写入。"""
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    spec = _service_spec("invalid-verification-order", source="flow-verification")
+    spec["stages"].reverse()
+    assert (await authed_client.post("/api/workflows", json=spec)).status_code == 200
+    url = f"/api/workflows/{spec['slug']}"
+    preview = (await authed_client.post(url + "/dry-run")).json()["data"]
+    assert not preview["valid"] and "复核" in str(preview["errors"])
+    response = await authed_client.post(url + "/run")
+    assert response.status_code == 422 and "复核" in response.text
+    assert workflow_env._db()[SERVICE_RUNS_COLLECTION].count_documents({"workflow_slug": spec["slug"]}) == 0

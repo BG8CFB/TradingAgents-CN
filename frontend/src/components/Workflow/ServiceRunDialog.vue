@@ -40,13 +40,13 @@
 
         <div class="node-line">
           <span class="node-line-label">执行节点</span>
-          <el-tag v-for="node in nodes" :key="node" size="small" effect="plain">
+          <el-tag v-for="(node, index) in nodes" :key="`${index}-${node}`" size="small" effect="plain">
             {{ SERVICE_NODE_LABELS[node] || node }}（{{ node }}）
           </el-tag>
         </div>
 
         <!-- 筛选 -->
-        <template v-if="workflowMode === 'screening'">
+        <template v-if="workflowModes.has('screening')">
           <el-form label-position="top" size="small" class="run-form" @submit.prevent>
             <div class="form-grid">
               <el-form-item label="策略模板（strategy_id）">
@@ -147,19 +147,20 @@
         </template>
 
         <!-- 验证评分 / 人工复核 -->
-        <template v-else-if="workflowMode === 'verification'">
+        <template v-if="workflowModes.has('verification')">
           <el-form label-position="top" size="small" class="run-form" @submit.prevent>
             <el-form-item label="验证任务 task_id（必填）" required>
               <div class="task-query-row">
                 <el-input
                   v-model="verificationForm.task_id"
                   clearable
-                  placeholder="粘贴验证任务 task_id，查询结果后再复核"
+                  placeholder="输入验证任务 task_id 后查询"
                   @keyup.enter="loadVerificationTask"
                 />
                 <el-button :loading="taskLoading" @click="loadVerificationTask">查询任务</el-button>
               </div>
-              <div class="form-hint">先查询任务并校验已有评分结果；只读查询，不产生副作用。复核会绑定查询到的最新任务版本，任务变更时需重新查询。</div>
+              <div v-if="hasVerificationReview" class="form-hint">先查询任务并核对已有评分结果。复核会绑定查询时的任务版本，任务变更后需重新查询。</div>
+              <div v-else class="form-hint">先查询任务，确认任务已完成分析后再评分。</div>
             </el-form-item>
 
             <el-alert v-if="taskError" type="error" :closable="false" show-icon :title="taskError" />
@@ -276,7 +277,7 @@
         </template>
 
         <!-- 复盘 / 知识沉淀 -->
-        <template v-else-if="workflowMode === 'review'">
+        <template v-if="workflowModes.has('review')">
           <el-form label-position="top" size="small" class="run-form" @submit.prevent>
             <template v-if="hasReviewCreate">
               <el-form-item label="复盘记录来源">
@@ -391,13 +392,13 @@
                 title="晋升仅创建待审核（pending_review）知识条目，不会自动审核通过；执行后不会自动批准任何知识。"
               />
               <el-alert
-                v-if="hasReviewCreate"
+                v-if="!needsRecordId"
                 type="info"
                 :closable="false"
                 show-icon
                 title="组合流程不提交 record_id，晋升优先使用上一步生成的复盘记录号；创建参数在 payload，晋升参数在 promotion，互不混用。"
               />
-              <el-form-item v-if="!hasReviewCreate" label="复盘记录编号 record_id（必填）" required>
+              <el-form-item v-if="needsRecordId" label="复盘记录编号 record_id（必填）" required>
                 <el-input
                   v-model="promoteForm.record_id"
                   clearable
@@ -475,16 +476,16 @@
         </template>
 
         <!-- 其它业务节点 -->
-        <template v-else>
+        <template v-if="workflowModes.has('generic')">
           <el-form label-position="top" size="small" class="run-form" @submit.prevent>
             <el-form-item label="service_params（JSON 对象）" required>
               <el-input
                 v-model="genericText"
                 type="textarea"
                 :rows="6"
-                placeholder='按服务节点参数填写 JSON，例如 {"task_id":"..."}'
+                placeholder="按自定义业务节点要求填写 JSON 对象"
               />
-              <div class="form-hint">未识别的业务节点按原始 service_params 传递；不得填写 user_id/actor/owner_id/reviewer 等身份字段。</div>
+              <div class="form-hint">仅填写自定义节点参数。不能覆盖业务表单或填写 user_id/actor/owner_id/reviewer 等身份字段。</div>
             </el-form-item>
           </el-form>
         </template>
@@ -587,13 +588,13 @@ import {
   buildServiceRunPayload,
   evaluateVerificationTask,
   extractServiceNodeSlugs,
-  resolveWorkflowMode,
+  resolveWorkflowModes,
+  reviewPromotionSources,
   type ReviewCreateForm,
   type ReviewPromoteForm,
   type ScreeningRunForm,
   type ServiceRunRequest,
   type VerificationRunForm,
-  type WorkflowMode,
 } from './serviceRunParams'
 
 const REVIEW_CONTROLLABLE_OPTIONS = [
@@ -708,7 +709,8 @@ interface PreviewSnapshot {
 }
 const previewSnapshot = ref<PreviewSnapshot | null>(null)
 
-const workflowMode = computed<WorkflowMode>(() => resolveWorkflowMode(nodes.value))
+const workflowModes = computed(() => resolveWorkflowModes(nodes.value))
+const needsRecordId = computed(() => reviewPromotionSources(nodes.value).needsRecordId)
 const hasVerificationReview = computed(() => nodes.value.includes('verification-review'))
 const hasReviewCreate = computed(() => nodes.value.includes('review-create'))
 const hasReviewPromote = computed(() => nodes.value.includes('review-promote'))
@@ -794,20 +796,15 @@ const init = async () => {
     const detail = res.data as (WorkflowDetail & { spec_hash?: unknown }) | undefined
     const spec = detail?.workflow
     specHash.value = typeof detail?.spec_hash === 'string' ? detail.spec_hash.trim() : ''
-    nodes.value = extractServiceNodeSlugs(spec?.nodes || [])
-    if (!nodes.value.length && spec) {
-      specError.value = '该工作流未包含 service 业务节点，不能在此执行业务'
-    } else if (!spec) {
-      specError.value = '未读取到工作流定义'
-    }
+    if (!spec) specError.value = '未读取到工作流定义'
+    else nodes.value = extractServiceNodeSlugs(spec.nodes || [], spec.stages || [])
   } catch (error) {
     if (seq !== initSeq) return
-    console.error('加载业务工作流配置失败', error)
     specError.value = extractApiError(error, '加载工作流配置失败')
   } finally {
     if (seq === initSeq) loadingSpec.value = false
   }
-  if (seq === initSeq && workflowMode.value === 'screening') void loadStrategies()
+  if (seq === initSeq && workflowModes.value.has('screening')) void loadStrategies()
 }
 
 watch(
@@ -873,11 +870,10 @@ const currentSignature = computed(() =>
   JSON.stringify({
     specHash: specHash.value,
     slug: props.slug,
-    mode: workflowMode.value,
     nodes: nodes.value,
-    screening: workflowMode.value === 'screening' ? { ...screeningForm } : null,
+    screening: workflowModes.value.has('screening') ? { ...screeningForm } : null,
     verification:
-      workflowMode.value === 'verification'
+      workflowModes.value.has('verification')
         ? {
             ...verificationForm,
             task: loadedTask.value
@@ -892,11 +888,9 @@ const currentSignature = computed(() =>
               : null,
           }
         : null,
-    review:
-      workflowMode.value === 'review'
-        ? { ...reviewCreateForm, promote: { ...promoteForm } }
-        : null,
-    generic: workflowMode.value === 'generic' ? genericText.value : null,
+    reviewCreate: hasReviewCreate.value ? { ...reviewCreateForm } : null,
+    promote: hasReviewPromote.value ? { ...promoteForm } : null,
+    generic: workflowModes.value.has('generic') ? genericText.value : null,
   }),
 )
 
@@ -979,7 +973,7 @@ const execute = async () => {
     const status = getErrorStatus(error)
     if (status === 409) {
       const detail = extractApiError(error, '')
-      if (workflowMode.value === 'verification' && hasVerificationReview.value && isTaskConflict(detail)) {
+      if (hasVerificationReview.value && isTaskConflict(detail)) {
         handleTaskConflict()
       } else {
         handleSpecConflict()

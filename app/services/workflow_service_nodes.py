@@ -12,7 +12,11 @@ from typing import Any, Dict
 
 
 class ServiceNodeInputError(ValueError):
-    """业务节点缺少必填输入。允许向用户提示核对表单，不回显输入值。"""
+    """业务节点缺少必要输入或有效信号。允许提示核对任务或表单，不回显输入值。"""
+
+
+class ServiceNodeNoSignalError(ServiceNodeInputError):
+    """已分析任务缺少可用于评分的有效方向。"""
 
 
 def _json_text(data: Any) -> str:
@@ -52,7 +56,10 @@ async def verification_score_handler(request: Dict[str, Any]) -> Dict[str, Any]:
         owner_id=params.get("owner_id"),
         expected_updated_at=params.get("expected_task_updated_at"),
     )
-    return {"report": f"验证评分完成: task_id={task_id}\n{_json_text(result)}", "data": result}
+    if result["reason"] == "no_signal" and result["task_status"] == "analyzed":
+        raise ServiceNodeNoSignalError("验证任务缺少有效方向信号，无法评分")
+    summary = "验证评分完成" if result["scored"] else "本次未重新评分"
+    return {"report": f"{summary}: task_id={task_id}\n{_json_text(result)}", "data": result}
 
 
 async def verification_review_handler(request: Dict[str, Any]) -> Dict[str, Any]:
@@ -103,7 +110,9 @@ async def review_create_handler(request: Dict[str, Any]) -> Dict[str, Any]:
 async def review_promote_handler(request: Dict[str, Any]) -> Dict[str, Any]:
     """复盘沉淀节点：把复盘记录晋升为待审核知识条目。"""
     params = dict(request.get("params") or {})
-    created = (request.get("service_results") or {}).get("review-create")
+    # 注册表兼容带空白的旧标识。已创建草稿时不得回退到请求中的其他 record_id。
+    results = request.get("service_results") or {}
+    created = next((value for key, value in reversed(results.items()) if key.strip() == "review-create"), None)
     source = created if isinstance(created, dict) else params
     record_id = str(source.get("record_id") or "").strip()
     if not record_id:

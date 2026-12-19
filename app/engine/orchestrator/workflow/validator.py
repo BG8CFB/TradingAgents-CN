@@ -258,10 +258,10 @@ def validate(spec: WorkflowSpec) -> List[str]:
     if dup_ids:
         errors.append(f"stages: id 重复 {sorted(dup_ids)}")
 
-    node_slugs = {n.slug for n in spec.nodes}
+    node_type_by_slug = {n.slug: n.type.value for n in spec.nodes}
 
     # ── nodes 库内 slug 唯一 / report_key 唯一 / type-execution 匹配 ──
-    if len(node_slugs) != len(spec.nodes):
+    if len(node_type_by_slug) != len(spec.nodes):
         errors.append("nodes: slug 重复")
     seen_report_keys: dict = {}
     from . import node_types as node_types_mod
@@ -285,39 +285,51 @@ def validate(spec: WorkflowSpec) -> List[str]:
 
     # ── phase1 引用合法性（池阶段节点 + stage ref）──
     phase1 = _phase1_slugs()
+    used_types = set()
+
+    def _check_ref(slug: str, path: str, *, disabled: bool = False, single: bool = False) -> str | None:
+        """停用节点保留引用完整性检查，不参与本次执行类型和终端契约判断。"""
+        kind = node_type_by_slug.get(slug)
+        if kind is None:
+            if slug not in phase1:
+                errors.append(f"{path}: '{slug}' 未命中 nodes 库或 phase1 分析师池")
+                return None
+            kind = "analyst"
+        if disabled:
+            return None
+        if kind == "service" and not single:
+            errors.append(f"{path}: 业务节点 '{slug}' 仅支持单节点阶段 (single)")
+            return None
+        used_types.add(kind)
+        return kind
+
     for idx, stage in enumerate(spec.stages):
         path = f"stages[{idx}] ({stage.id})"
         if isinstance(stage, ParallelBatchStage):
             if bool(stage.nodes) == (stage.pool is not None):
                 errors.append(f"{path}: nodes 与 pool 必须二选一")
+            if stage.pool is not None:
+                used_types.add("analyst")
             for ref_idx, ref in enumerate(stage.nodes):
-                if ref.ref not in node_slugs and ref.ref not in phase1:
-                    errors.append(f"{path}.nodes[{ref_idx}]: ref '{ref.ref}' 未命中 nodes 库或 phase1")
+                _check_ref(ref.ref, f"{path}.nodes[{ref_idx}]", disabled=ref.disabled)
         elif isinstance(stage, DebateStage):
             if len(stage.sides) < 2:
                 errors.append(f"{path}.sides: 辩论组至少 2 方（当前 {len(stage.sides)}）")
             for side_idx, side in enumerate(stage.sides):
-                if side not in node_slugs and side not in phase1:
-                    errors.append(f"{path}.sides[{side_idx}]: '{side}' 未命中 nodes 库或 phase1 分析师池")
+                _check_ref(side, f"{path}.sides[{side_idx}]")
             if not stage.judge:
                 errors.append(f"{path}.judge: 辩论组必须有 judge")
             else:
-                judge_node = spec.node_by_slug(stage.judge)
-                if judge_node is None:
-                    if stage.judge in phase1:
-                        errors.append(f"{path}.judge: '{stage.judge}' type=analyst 不是 judge/terminal")
-                    else:
-                        errors.append(f"{path}.judge: '{stage.judge}' 未命中 nodes 库或 phase1 分析师池")
-                elif judge_node.type.value not in ("judge", "terminal"):
-                    errors.append(f"{path}.judge: '{stage.judge}' type={judge_node.type.value} 不是 judge/terminal")
+                kind = _check_ref(stage.judge, f"{path}.judge")
+                if kind is not None and kind not in ("judge", "terminal"):
+                    errors.append(f"{path}.judge: '{stage.judge}' type={kind} 不是 judge/terminal")
+                if stage.judge in stage.sides:
+                    errors.append(f"{path}: judge '{stage.judge}' 不能同时是辩手")
         elif isinstance(stage, SingleStage):
-            if stage.node not in node_slugs and stage.node not in phase1:
-                errors.append(f"{path}.node: '{stage.node}' 未命中 nodes 库或 phase1 分析师池")
+            _check_ref(stage.node, f"{path}.node", disabled=stage.disabled, single=True)
 
-    # ── 辩手不能同时是 judge ──
-    for idx, stage in enumerate(spec.stages):
-        if isinstance(stage, DebateStage) and stage.judge in stage.sides:
-            errors.append(f"stages[{idx}] ({stage.id}): judge '{stage.judge}' 不能同时是辩手")
+    if "service" in used_types and len(used_types) > 1:
+        errors.append("stages: 业务节点与分析节点不能同时启用，请拆分工作流或禁用其中一类阶段")
 
     # ── terminal 契约（可选：非分析类工作流可整体省略 terminal）──
     if spec.terminal is not None:
@@ -337,24 +349,6 @@ def validate(spec: WorkflowSpec) -> List[str]:
                 errors.append(f"terminal.summary_node: '{spec.terminal.summary_node}' 未命中 nodes 库")
     else:
         # 无终端契约：节点类型声明 allow_no_terminal=False 时拒绝
-        used_types = set()
-        for stage in spec.stages:
-            if isinstance(stage, ParallelBatchStage):
-                for ref in stage.nodes:
-                    node = spec.node_by_slug(ref.ref)
-                    if node is not None:
-                        used_types.add(node.type.value)
-                if stage.pool is not None:
-                    used_types.add("analyst")
-            elif isinstance(stage, DebateStage):
-                for slug in (*stage.sides, stage.judge):
-                    node = spec.node_by_slug(slug)
-                    if node is not None:
-                        used_types.add(node.type.value)
-            elif isinstance(stage, SingleStage):
-                node = spec.node_by_slug(stage.node)
-                if node is not None:
-                    used_types.add(node.type.value)
         for type_name in sorted(used_types):
             type_spec = node_types_mod.get_node_type(type_name)
             if type_spec is not None and not type_spec.allow_no_terminal:

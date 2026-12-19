@@ -1,18 +1,30 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import type { WorkflowSpecDto } from '../src/api/workflows.ts'
 import { isFutureDate, isValidScreeningDate } from '../src/constants/screening.ts'
 import {
   buildServiceRunPayload,
   evaluateVerificationTask,
   extractServiceNodeSlugs,
   findIdentityFields,
-  resolveWorkflowMode,
+  resolveWorkflowModes,
   type ServiceRunState,
 } from '../src/components/Workflow/serviceRunParams.ts'
 
 type Task = NonNullable<ServiceRunState['task']>
 
 const validators = { isValidScreeningDate }
+
+const seeds: WorkflowSpecDto[] = JSON.parse(
+  readFileSync(new URL('../../config/seeds/workflows.json', import.meta.url), 'utf8'),
+).workflows
+
+function cloneFlow(slug: string) {
+  const spec = seeds.find((flow) => flow.slug === slug)
+  assert.ok(spec)
+  return structuredClone(spec)
+}
 
 function makeState(overrides: Partial<ServiceRunState> = {}): ServiceRunState {
   return {
@@ -338,6 +350,127 @@ test('单独晋升保留顶层 record_id，手动复盘创建只放 payload', ()
   assert.deepEqual(findIdentityFields(createOnly.payload.service_params), [])
 })
 
+test('克隆复盘流后删除或禁用创建阶段，保留节点库也只要求已有复盘编号', () => {
+  const { nodes, stages: [create, promote] } = cloneFlow('flow-review-learning')
+  for (const stages of [[promote], [{ ...create, disabled: true }, promote]]) {
+    const active = extractServiceNodeSlugs(nodes, stages)
+    assert.deepEqual(active, ['review-promote'])
+    const state = makeState({ nodes: active })
+    assert.match(buildServiceRunPayload(state, validators).errors.join(), /record_id/)
+    state.promote.record_id = ' rr-2 '
+    assert.deepEqual(buildServiceRunPayload(state, validators).payload?.service_params, { record_id: 'rr-2' })
+  }
+})
+
+test('按阶段顺序保留重复节点，仅在首次晋升前已创建时沿用新记录', () => {
+  const { nodes, stages: [create, promote] } = cloneFlow('flow-review-learning')
+  const active = extractServiceNodeSlugs(nodes.reverse(), [create, promote, { ...promote, id: 'second' }])
+  assert.deepEqual(active, ['review-create', 'review-promote', 'review-promote'])
+  const state = makeState({ nodes: active })
+  state.reviewCreate.verification_id = 'v1'
+  state.promote.record_id = 'rr-1'
+  assert.deepEqual(buildServiceRunPayload(state, validators).payload?.service_params, {
+    payload: { verification_id: 'v1' },
+  })
+  state.nodes = extractServiceNodeSlugs(nodes, [promote, create])
+  assert.deepEqual(state.nodes, ['review-promote', 'review-create'])
+  assert.deepEqual(buildServiceRunPayload(state, validators).payload?.service_params, {
+    record_id: 'rr-1', payload: { verification_id: 'v1' }, promotion: {},
+  })
+  state.nodes = extractServiceNodeSlugs(nodes, [promote, create, { ...promote, id: 'second' }])
+  state.reviewCreate.mode = 'manual'
+  state.reviewCreate.symbol = '600519'
+  assert.match(buildServiceRunPayload(state, validators).errors.join(), /晋升知识条目需要经验正文/)
+  state.reviewCreate.summary = '新复盘摘要'
+  const repeated = buildServiceRunPayload(state, validators)
+  assert.equal(repeated.payload?.service_params.record_id, 'rr-1')
+  assert.ok(repeated.warnings.some((warning) => warning.includes('首次晋升')))
+})
+
+test('仅评分或仅复核的流程只收集所需参数，未引用的筛选节点不改变表单', () => {
+  const { nodes, stages: [score, review] } = cloneFlow('flow-verification')
+  nodes.push(...cloneFlow('flow-screening').nodes)
+  const state = makeState({ nodes: extractServiceNodeSlugs(nodes, [score]), task: makeTask({ status: 'analyzed', decision: null }) })
+  state.verification.task_id = 'task-1'
+  for (const decision of [null, { signal: null }]) {
+    state.task = makeTask({ status: 'analyzed', decision })
+    const blocked = buildServiceRunPayload(state, validators)
+    assert.equal(blocked.payload, null)
+    assert.match(blocked.errors.join(), /无有效交易信号/)
+  }
+  state.task = makeTask({ status: 'analyzed', decision: { signal: 'Hold' } })
+  assert.deepEqual(state.nodes, ['verification-score'])
+  assert.deepEqual(buildServiceRunPayload(state, validators).payload?.service_params, { task_id: 'task-1' })
+  const unqueried = buildServiceRunPayload({ ...state, task: null }, validators)
+  assert.equal(unqueried.payload, null)
+  assert.ok(!unqueried.errors.join().includes('已有评分'))
+  state.nodes = extractServiceNodeSlugs(nodes, [review])
+  assert.deepEqual(state.nodes, ['verification-review'])
+  state.verification.reason = '已有结算证据'
+  assert.equal(buildServiceRunPayload(state, validators).payload, null)
+  state.task = makeTask()
+  const result = buildServiceRunPayload(state, validators)
+  assert.equal(result.payload?.service_params.review_status, 'pending')
+  assert.equal(result.payload?.service_params.expected_task_updated_at, state.task.updated_at)
+  assert.ok(!result.warnings.some((warning) => warning.includes('组合流程')))
+})
+
+test('筛选、复核和复盘组合保留各自参数与校验，单独筛选不读取闲置定义', () => {
+  const screening = cloneFlow('flow-screening')
+  const verify = cloneFlow('flow-verification')
+  const review = cloneFlow('flow-review-learning')
+  const nodes = [...verify.nodes, ...review.nodes, ...screening.nodes]
+  assert.deepEqual(extractServiceNodeSlugs(nodes, screening.stages), ['screening-run'])
+  const state = makeState({
+    nodes: extractServiceNodeSlugs(nodes, [...screening.stages, ...verify.stages, ...review.stages]),
+  })
+  state.screening.date = '2024-01-03'
+  assert.equal(buildServiceRunPayload(state, validators).payload, null)
+  state.task = makeTask()
+  state.verification.task_id = 'task-1'
+  state.verification.reason = '覆盖证据'
+  state.reviewCreate.verification_id = 'v1'
+  state.promote.lesson = '证据需复核'
+  const params = buildServiceRunPayload(state, validators).payload?.service_params
+  assert.equal(params?.market, 'CN')
+  assert.equal(params?.date, '2024-01-03')
+  assert.equal(params?.task_id, 'task-1')
+  assert.equal(params?.expected_task_updated_at, state.task.updated_at)
+  assert.equal(params?.review_status, 'pending')
+  assert.deepEqual(params?.payload, { verification_id: 'v1' })
+  assert.deepEqual(params?.promotion, { lesson: '证据需复核' })
+
+  state.nodes = [...state.nodes, 'custom-node']
+  for (const key of ['payload', 'review', 'order_by', 'record_id', 'expected_task_updated_at']) {
+    state.genericText = JSON.stringify({ [key]: {} })
+    const blocked = buildServiceRunPayload(state, validators)
+    assert.equal(blocked.payload, null)
+    assert.ok(blocked.errors.some((error) => error.includes(key)))
+  }
+  state.genericText = '{"flag":true}'
+  assert.deepEqual(buildServiceRunPayload(state, validators).payload?.service_params, { ...params, flag: true })
+})
+
+test('无有效阶段时禁止生成请求，不支持的组合必须明确提示', () => {
+  const { nodes, stages } = cloneFlow('flow-verification')
+  const disabled = stages.map((s) => ({ ...s, disabled: true }))
+  const batch = { id: 'team', mode: 'parallel_batch' as const, nodes: nodes.map((n) => ({ ref: n.slug })) }
+  const inactiveBatch = { ...batch, nodes: batch.nodes.map((n) => ({ ...n, disabled: true })) }
+  assert.deepEqual(extractServiceNodeSlugs(nodes, [...disabled, inactiveBatch]), [])
+  const empty = makeState({ nodes: extractServiceNodeSlugs(nodes, []), genericText: '{}' })
+  assert.equal(buildServiceRunPayload(empty, validators).payload, null)
+  assert.throws(() => extractServiceNodeSlugs(nodes, [batch]), /并行/)
+  assert.throws(() => extractServiceNodeSlugs(nodes, [{ id: 'debate', mode: 'debate' }]), /辩论/)
+  const [score, review] = stages
+  assert.throws(() => extractServiceNodeSlugs(nodes, [review, score]), /评分放在复核之前/)
+  const spaced = { ...score, node: ' verification-score ' }
+  const legacy = nodes.map(n => n.slug === score.node ? { ...n, slug: spaced.node } : n)
+  assert.deepEqual(extractServiceNodeSlugs(legacy, [spaced]), ['verification-score'])
+  assert.throws(() => extractServiceNodeSlugs(legacy, [review, spaced]), /评分放在复核之前/)
+  assert.throws(() => extractServiceNodeSlugs(nodes, [review, { ...review, id: 'again' }]), /一次复核/)
+  assert.throws(() => extractServiceNodeSlugs(nodes, [{ ...score, node: 'unknown' }]), /有效的业务节点/)
+})
+
 test('通用节点 JSON 拒绝身份字段，并正确识别节点模式', () => {
   const blocked = buildServiceRunPayload(
     makeState({
@@ -364,11 +497,14 @@ test('通用节点 JSON 拒绝身份字段，并正确识别节点模式', () =>
       { slug: 'a', type: 'service' },
       { slug: 'b', type: 'analyst' },
       { slug: 'c' },
+    ], [
+      { id: 'one', mode: 'single', node: 'a' },
+      { id: 'two', mode: 'single', node: 'c' },
     ]),
     ['a', 'c'],
   )
-  assert.equal(resolveWorkflowMode(['screening-run']), 'screening')
-  assert.equal(resolveWorkflowMode(['verification-score']), 'verification')
-  assert.equal(resolveWorkflowMode(['review-create']), 'review')
-  assert.equal(resolveWorkflowMode(['custom-node']), 'generic')
+  assert.deepEqual([...resolveWorkflowModes(['screening-run'])], ['screening'])
+  assert.deepEqual([...resolveWorkflowModes(['verification-score'])], ['verification'])
+  assert.deepEqual([...resolveWorkflowModes(['review-create'])], ['review'])
+  assert.deepEqual([...resolveWorkflowModes(['custom-node'])], ['generic'])
 })

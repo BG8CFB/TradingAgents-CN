@@ -5,7 +5,7 @@
  * 日期校验由调用方传入 constants/screening.ts 的真实实现。
  * 请求体不含任何身份字段，操作身份由服务端登录上下文派生。
  */
-import type { ServiceRunPayload } from '@/api/workflows'
+import type { NodeSpecDto, ServiceRunPayload, StageSpecDto } from '@/api/workflows'
 import type { VerificationTask, VerificationVerdict } from '@/api/verification'
 
 export type WorkflowMode = 'screening' | 'verification' | 'review' | 'generic'
@@ -112,7 +112,7 @@ export const SERVICE_NODE_LABELS: Record<string, string> = {
 export const TASK_STATUS_LABELS: Record<string, string> = {
   pending: '排队中',
   running: '分析中',
-  analyzed: '已分析（待评分）',
+  analyzed: '已分析',
   scored: '已评分（待复核）',
   reviewed: '已审核（已确认）',
   failed: '失败',
@@ -176,17 +176,48 @@ export function findIdentityFields(record: Record<string, unknown>): string[] {
   return IDENTITY_FIELDS.filter((key) => Object.prototype.hasOwnProperty.call(record, key))
 }
 
-export function resolveWorkflowMode(nodes: readonly string[]): WorkflowMode {
-  if (nodes.includes('screening-run')) return 'screening'
-  if (nodes.includes('verification-score') || nodes.includes('verification-review')) return 'verification'
-  if (nodes.includes('review-create') || nodes.includes('review-promote')) return 'review'
-  return 'generic'
+/** 同一个服务流程可同时需要多组表单，每组只填写一次。 */
+export function resolveWorkflowModes(nodes: readonly string[]): Set<WorkflowMode> {
+  const modes = new Set<WorkflowMode>()
+  for (const node of nodes) {
+    if (node === 'screening-run') modes.add('screening')
+    else if (node === 'verification-score' || node === 'verification-review') modes.add('verification')
+    else if (node === 'review-create' || node === 'review-promote') modes.add('review')
+    else modes.add('generic')
+  }
+  return modes
 }
 
+/** 晋升可在创建前后各出现一次，此时既要已有编号，也需校验新建复盘的正文。 */
+export function reviewPromotionSources(nodes: readonly string[]) {
+  const create = nodes.indexOf('review-create')
+  const promote = nodes.indexOf('review-promote')
+  return {
+    needsRecordId: promote >= 0 && (create < 0 || promote < create),
+    fromCreate: create >= 0 && create < nodes.lastIndexOf('review-promote'),
+  }
+}
+
+/** 节点库可保留未使用的定义。按执行阶段顺序保留重复引用，不支持的阶段须在写入前提示。 */
 export function extractServiceNodeSlugs(
-  nodes: readonly { slug: string; type?: string }[],
+  nodes: readonly NodeSpecDto[],
+  stages: readonly (StageSpecDto & { disabled?: boolean })[],
 ): string[] {
-  return nodes.filter((node) => !node.type || node.type === 'service').map((node) => node.slug)
+  const services = new Set(nodes.filter((n) => !n.type || n.type === 'service').map((n) => n.slug))
+  const active: string[] = []
+  for (const stage of stages) {
+    if (stage.mode === 'parallel_batch' && !stage.pool && stage.nodes?.every((n) => n.disabled)) continue
+    if (stage.mode !== 'single') throw new Error('业务节点仅支持单节点阶段，请先调整并行组或辩论组')
+    if (stage.disabled) continue
+    if (!stage.node || !services.has(stage.node)) throw new Error(`阶段「${stage.id}」未引用有效的业务节点`)
+    // 节点注册表按去除首尾空白后的标识查找处理器，规格引用仍按原值检查。
+    const slug = stage.node.trim()
+    if (active.includes('verification-review') && ['verification-score', 'verification-review'].includes(slug)) {
+      throw new Error('复核会更新任务版本，请将评分放在复核之前，并且只保留一次复核')
+    }
+    active.push(slug)
+  }
+  return active
 }
 
 /**
@@ -205,9 +236,13 @@ export function evaluateVerificationTask(input: {
   if (!taskId) return { ok: false, message: '请填写验证任务 task_id 并点击「查询任务」' }
   if (input.loading) return { ok: false, message: '正在查询验证任务…' }
   if (!input.task || input.task.task_id !== taskId) {
-    return { ok: false, message: input.error || '请先查询验证任务并确认已有评分结果' }
+    const message = input.hasReview ? '请先查询验证任务并确认已有评分结果' : '请先查询验证任务并确认已完成分析'
+    return { ok: false, message: input.error || message }
   }
   const task = input.task
+  if (task.status === 'analyzed' && !task.decision?.signal?.trim()) {
+    return { ok: false, message: '本次分析无有效交易信号，不能评分或复核。请选择含交易方向的任务。' }
+  }
   if (input.hasReview) {
     if (task.status === 'reviewed' || task.review?.review_status === 'reviewed') {
       return {
@@ -291,11 +326,13 @@ export function buildServiceRunPayload(
   const errors: string[] = []
   const warnings: string[] = []
   const serviceParams: Record<string, unknown> = {}
-  const mode = resolveWorkflowMode(state.nodes)
+  const modes = resolveWorkflowModes(state.nodes)
+  if (!modes.size) return { payload: null, errors: ['该工作流没有可执行的业务节点'], warnings }
   const hasScore = state.nodes.includes('verification-score')
   const hasReview = state.nodes.includes('verification-review')
   const hasCreate = state.nodes.includes('review-create')
   const hasPromote = state.nodes.includes('review-promote')
+  const { fromCreate, needsRecordId } = reviewPromotionSources(state.nodes)
   let ticker = ''
   let tradeDate = ''
 
@@ -304,7 +341,7 @@ export function buildServiceRunPayload(
     errors.push('缺少工作流版本标识 spec_hash，已禁止执行；请关闭后重新打开流程')
   }
 
-  if (mode === 'screening') {
+  if (modes.has('screening')) {
     const strategyId = state.screening.strategy_id.trim()
     if (strategyId) serviceParams.strategy_id = strategyId
 
@@ -349,7 +386,8 @@ export function buildServiceRunPayload(
     if (!strategyId && conditions === undefined && !errors.length) {
       warnings.push('未选择策略模板且未填写条件 DSL，将按无条件筛选执行，可能返回大量标的。')
     }
-  } else if (mode === 'verification') {
+  }
+  if (modes.has('verification')) {
     const taskId = state.verification.task_id.trim()
     if (taskId) serviceParams.task_id = taskId
     const precheck = evaluateVerificationTask({
@@ -397,9 +435,10 @@ export function buildServiceRunPayload(
     }
     if (matchingTask) {
       ticker = matchingTask.symbol || ''
-      tradeDate = matchingTask.as_of_date || ''
+      tradeDate ||= matchingTask.as_of_date || ''
     }
-  } else if (mode === 'review') {
+  }
+  if (modes.has('review')) {
     if (hasCreate) {
       const create = state.reviewCreate
       const createPayload: Record<string, unknown> = {}
@@ -408,7 +447,7 @@ export function buildServiceRunPayload(
         if (!verificationId) errors.push('请填写验证任务编号 verification_id')
         else createPayload.verification_id = verificationId
         warnings.push('已有复盘记录时按幂等规则返回既有记录，不覆盖他人记录。')
-        if (hasPromote) {
+        if (fromCreate) {
           warnings.push('若该验证任务生成的复盘记录正文为空且未填写 lesson，晋升节点会失败，请补充 lesson。')
         }
       } else {
@@ -445,7 +484,7 @@ export function buildServiceRunPayload(
           createPayload.uncontrollable_factors = [...create.uncontrollable_factors]
         }
         if (
-          hasPromote &&
+          fromCreate &&
           !state.promote.lesson.trim() &&
           !whyRight &&
           !whyWrong &&
@@ -459,9 +498,9 @@ export function buildServiceRunPayload(
 
     if (hasPromote) {
       const promote = state.promote
-      if (!hasCreate) {
+      if (needsRecordId) {
         const recordId = promote.record_id.trim()
-        if (!recordId) errors.push('当前流程仅含晋升节点，请填写复盘记录 record_id')
+        if (!recordId) errors.push('晋升前没有创建复盘，请填写已有复盘记录 record_id')
         else serviceParams.record_id = recordId
       }
       const promotion: Record<string, unknown> = {}
@@ -498,9 +537,12 @@ export function buildServiceRunPayload(
           promotion.confidence = confidence
         }
       }
-      if (Object.keys(promotion).length) serviceParams.promotion = promotion
+      // 先晋升后创建时显式隔离参数，避免晋升节点把后续创建的 payload 当作自己的旧格式输入。
+      if (Object.keys(promotion).length || (hasCreate && needsRecordId)) serviceParams.promotion = promotion
 
-      if (hasCreate) {
+      if (fromCreate && needsRecordId) {
+        warnings.push('首次晋升使用已有复盘编号，创建后的晋升会使用新生成的复盘编号。')
+      } else if (fromCreate) {
         warnings.push('组合流程不提交 record_id，晋升优先使用上一步生成的记录号；创建参数在 payload，晋升参数在 promotion。')
       }
     }
@@ -511,16 +553,24 @@ export function buildServiceRunPayload(
     if (hasPromote) {
       warnings.push('晋升仅创建待审核（pending_review）知识条目，不会自动批准；可凭 record_id / entry_id 追溯。')
     }
-  } else {
+  }
+  if (modes.has('generic')) {
     const raw = state.genericText.trim()
     if (!raw) {
       errors.push('请填写 service_params JSON 对象')
     } else {
       const parsed = parseJsonText(raw, 'service_params', errors)
       if (isObject(parsed)) {
-        const blocked = findIdentityFields(parsed)
-        if (blocked.length) {
-          errors.push(`service_params 不得包含身份字段：${blocked.join('、')}`)
+        // 同一请求的参数由各节点共享，含旧格式备用入口在内都不得绕过内置表单校验。
+        const reserved = new Set([
+          ...Object.keys(serviceParams),
+          ...(modes.has('screening') ? ['date', 'conditions', 'order_by', 'sort', 'strategy_id', 'universe', 'score_style'] : []),
+          ...(modes.has('verification') ? ['review', 'expected_task_updated_at'] : []),
+          ...(modes.has('review') ? ['payload', 'promotion', 'record_id', 'lesson', 'category', 'tags'] : []),
+        ])
+        const conflicts = Object.keys(parsed).filter((key) => reserved.has(key))
+        if (conflicts.length) {
+          errors.push(`自定义参数不得覆盖业务表单字段：${conflicts.join('、')}`)
         } else {
           Object.assign(serviceParams, parsed)
         }

@@ -190,3 +190,27 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 单股与批量的分析师、阶段和表单一致性 | `frontend/src/composables/useAnalysisWorkflow.ts`、`components/Workflow/WorkflowSelector.vue`、`views/Analysis/{SingleAnalysis,BatchAnalysis}.vue`、`utils/stockValidator.ts` | `frontend/tests/stockValidator.test.ts`，浏览器核对确认页和实际请求 |
 
 验证命令与截图见[联合回归](../research/2026-12-19-workflow-run.md)。撤回时还原相应代码即可。已有 `workflow_service_runs` 和新增只读查询索引可以保留，旧程序不会使用它们。
+
+### 运行表单只识别实际执行的阶段
+
+复盘流克隆后删除创建阶段时，画布会保留可供重新编排的节点定义。运行表单若扫描全部定义，仍会隐藏已有记录编号，导致 `app/services/workflow_service_nodes.py` 的晋升节点收不到 record_id。保留节点库，按实际 stages 引用顺序和编译规则确定可执行的服务节点。未引用节点不触发多余输入或模式，缺有效服务阶段提示不可运行。纯晋升必须提交已有记录编号，先创建再晋升仍由上一步传递。兼顾纯评分、纯复核及普通筛选。已保存规格不改写。分析和业务使用不同的运行上下文，允许保留闲置定义，禁止同时启用两类阶段。业务节点需要单节点阶段。未通过验证的旧规格可以查看，须修改后再运行。
+
+| 规则 | 文件与位置 | 验收 |
+|---|---|---|
+| 阶段顺序、重复及未使用定义 | `frontend/src/components/Workflow/serviceRunParams.ts` 的服务节点提取逻辑，`ServiceRunDialog.vue` 的 init | `cd frontend` 后 `node --test tests/serviceRunParams.test.ts`、类型与构建 |
+| 删除创建后仅执行晋升 | 同表单 record_id 与参数组装，`app/services/workflow_service_nodes.py` 接收 | 桌面和手机核对改变阶段后的输入及真实执行记录 |
+
+回退本次提交不需要迁移，回退后需手工去除规格中的闲置节点才能避免旧表单判错。
+
+### 执行和预览共同约束
+
+| 约束 | 实现 | 验收 |
+|---|---|---|
+| 入口仅取启用阶段，禁用项保留引用检查 | `app/engine/orchestrator/workflow/spec.py` 的 `service_only` 和 `validator.py` | `tests/engine/workflow/test_service_workflow_nodes.py` 涵盖混合、禁用、未使用的分析定义及仅有空批次等边界 |
+| 复核修改任务版本，复核后不能再次评分或复核 | `app/services/workflow_runner_service.py::planned_service_slugs` 同时接入 `app/routers/workflows.py` 的试运行和正式入口 | `tests/routers/test_workflows_api.py` 先复现预览有效但无法执行，现已拒绝且不写半次操作。已删除返回 404，旧规格无效返回 422 |
+| 评分只接受可判定方向 | `app/services/workflow_service_nodes.py` 与前端参数校验 | 已分析但缺方向的任务，网页不生成可执行预览。直接请求返回明确 422，保留失败审计，原验证记录不变。其他入参错误不回显请求 |
+| 旧标识含空白时绑定本次创建的复盘 | `review_promote_handler`、`ServiceRunResults.vue` 和表单按处理器注册名识别，接口返回键仍按旧规格 | 原用例把外部编号当作来源，先复现找不到记录，修正后正确关联新草稿 |
+
+仅在隔离开发库克隆 `flow-review-learning`，去掉创建阶段，保留两个节点定义。按[桌面](../research/screenshots/workflow-standalone-desktop-result.png)和[手机](../research/screenshots/workflow-standalone-mobile-result.png)各运行一次，业务入参均只有 `record_id`。两条运行记录只关联同一知识条目，状态为 `pending_review`，草稿未自动审核。仅评分副本以真实无信号分析试验，两端[阻止执行](../research/screenshots/workflow-standalone-score-mobile-signal.png)，后台计数为零。
+
+主控复跑 `python -m pytest tests/engine/workflow tests/routers/test_workflows_api.py tests/services/test_verification_workflow_selection.py tests/lint/test_router_conventions.py -m "not ai"` 共 413 项通过。前端 `node --test tests/*.test.ts` 共 160 项通过，类型、ESLint、构建与后端 Ruff、导入契约通过。本次不改变知识审核或自动发布策略。回退时一起还原前端表单和后端规则。
