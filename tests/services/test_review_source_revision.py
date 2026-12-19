@@ -55,6 +55,97 @@ async def _confirm(tid, verdict="partial", reason="观望规避波动，但未�
     )
 
 
+async def test_hold_partial_keeps_market_and_review_in_summary_only(scored_verification):
+    db, tid = scored_verification
+    confirmed = await _confirm(tid)
+    service = ReviewService()
+    record = await service.create_from_verification(tid)
+    assert record["verdict"] == "partial"
+    assert record["why_right"] == record["why_wrong"] == ""
+    assert record["controllable_factors"] == record["uncontrollable_factors"] == []
+    for fact in (
+        "方向未判定", "区间未判定", "标的涨跌 +1.78%", "基准涨跌 -1.60%", "超额 +3.38 个百分点",
+        "缩量微跌，紧邻阻力区", confirmed["review"]["reason"],
+    ):
+        assert record["summary"].count(fact) == 1
+    assert "3.38%" not in record["summary"]
+    assert (await db.review_records.find_one({"record_id": record["record_id"]}))["summary"] == record["summary"]
+
+    edits = {
+        "why_right": "保留观望条件", "why_wrong": "补足区间证据",
+        "controllable_factors": ["data"], "uncontrollable_factors": ["external_event"],
+    }
+    await service.update_review_record(record["record_id"], edits)
+    repeated = await service.create_from_verification(tid)
+    assert repeated["record_id"] == record["record_id"]
+    assert all(repeated[key] == value for key, value in edits.items())
+
+
+async def test_sell_decline_does_not_count_as_an_error(scored_verification):
+    db, tid = scored_verification
+    await db.verification_tasks.update_one({"task_id": tid}, {"$set": {
+        "decision": {"signal": "Sell", "confidence": 80, "summary": "跌破支撑，建议卖出"},
+        "outcome.actual_direction": "down",
+        "outcome.return_pct": -1.78,
+        "outcome.alpha_pct": -0.18,
+        "prelim_score": {"direction_hit": True, "range_hit": None, "confidence_calibrated": True},
+    }})
+    await _confirm(tid, "accurate", "收盘下跌与卖出判断一致")
+    record = await ReviewService().create_from_verification(tid)
+    assert "方向判断命中" in record["why_right"]
+    assert "置信度" in record["why_right"]
+    assert record["why_wrong"] == ""
+    for fact in ("-1.78%", "-0.18 个百分点", "跌破支撑，建议卖出", "收盘下跌与卖出判断一致"):
+        assert record["summary"].count(fact) == 1
+        assert fact not in record["why_right"]
+
+
+async def test_partial_scores_do_not_imply_causes(scored_verification):
+    db, tid = scored_verification
+    await db.verification_tasks.update_one({"task_id": tid}, {"$set": {
+        "decision": {"signal": "Buy", "confidence": 45, "summary": "预计反弹至阻力区上方"},
+        "prelim_score": {"direction_hit": True, "range_hit": False, "confidence_calibrated": False},
+    }})
+    await _confirm(tid, "partial", "股价上涨但未到目标位")
+    record = await ReviewService().create_from_verification(tid)
+    assert "方向判断命中" in record["why_right"]
+    assert "未命中" in record["why_wrong"] and "置信度" in record["why_wrong"]
+    assert record["controllable_factors"] == record["uncontrollable_factors"] == []
+    for fact in ("预计反弹至阻力区上方", "股价上涨但未到目标位", "+1.78%", "+3.38 个百分点"):
+        assert record["summary"].count(fact) == 1
+        assert fact not in record["why_right"] + record["why_wrong"]
+
+
+async def test_unfillable_without_scores_preserves_reason_not_blame(scored_verification):
+    db, tid = scored_verification
+    await db.verification_tasks.update_one({"task_id": tid}, {"$set": {
+        "decision": {"signal": "Buy", "summary": "等待回踩"},
+        "outcome": {"settlement_status": "unfillable", "failure_reason": "入场日停牌"},
+        "prelim_score": {"direction_hit": None, "range_hit": None, "confidence_calibrated": None},
+    }})
+    await _confirm(tid, "inaccurate", "成交条件不满足")
+    record = await ReviewService().create_from_verification(tid)
+    assert record["why_right"] == record["why_wrong"] == ""
+    assert record["controllable_factors"] == record["uncontrollable_factors"] == []
+    assert "不可成交" in record["summary"]
+    assert record["summary"].count("入场日停牌") == 1
+    assert "%" not in record["summary"] and "百分点" not in record["summary"]
+
+
+async def test_zero_return_and_missing_benchmark_are_distinct(scored_verification):
+    db, tid = scored_verification
+    await db.verification_tasks.update_one({"task_id": tid}, {"$set": {
+        "outcome.actual_direction": "flat", "outcome.return_pct": 0.0,
+        "outcome.benchmark_return_pct": None, "outcome.alpha_pct": None,
+    }})
+    await _confirm(tid, "partial", "收盘持平，基准数据缺失")
+    record = await ReviewService().create_from_verification(tid)
+    assert "标的涨跌 0.00%" in record["summary"]
+    assert "基准涨跌 暂无" in record["summary"] and "超额 暂无" in record["summary"]
+    assert record["summary"].count("%") == 1 and "百分点" not in record["summary"]
+    assert record["why_right"] == record["why_wrong"] == ""
+
+
 async def test_neither_ingress_uses_provisional_or_withdrawn_verdict(scored_verification):
     db, tid = scored_verification
     service = ReviewService()

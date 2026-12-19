@@ -442,8 +442,10 @@ class TestLearningLoopE2E:
         assert record["controllable_factors"] == ["data", "rule"]
         assert record["uncontrollable_factors"] == ["market_regime"]
         assert "方向判断偏离" in record["why_wrong"]
-        assert "持有期收益 -7.0%" in record["why_wrong"]
-        assert "人工审核意见" in record["why_wrong"]
+        for fact in ("标的涨跌 -7.00%", "人工审核意见", confirmed1["review"]["reason"]):
+            assert record["summary"].count(fact) == 1
+            assert fact not in record["why_right"] + record["why_wrong"]
+        assert "持有期收益" not in record["why_right"] + record["why_wrong"]
         assert "判定 inaccurate" in record["summary"]
         again = await review_svc.create_from_verification(vt1, actor="analyst-b")
         assert again["record_id"] == rid

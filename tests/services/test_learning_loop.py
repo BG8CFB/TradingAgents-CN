@@ -171,7 +171,9 @@ class TestLearningLoop:
         assert record["as_of_date"] == "2024-05-01"
         assert record["horizon"] == "short"
         assert "方向判断偏离" in record["why_wrong"]
-        assert "人工审核意见" in record["why_wrong"]
+        for fact in ("人工审核意见", "方向误判，数据缺失且规则未拦截", "标的涨跌 -3.20%"):
+            assert record["summary"].count(fact) == 1
+            assert fact not in record["why_right"] + record["why_wrong"]
         assert "判定 inaccurate" in record["summary"]
         # 验证任务因素 → 复盘因素枚举映射
         assert record["controllable_factors"] == ["data", "rule"]

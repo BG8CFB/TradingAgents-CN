@@ -15,6 +15,7 @@
 import hashlib
 import json
 import logging
+import math
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -147,12 +148,12 @@ def _dedupe(values: List[str]) -> List[str]:
     return out
 
 
-def _fmt_num(value: Any) -> str:
-    if value is None:
-        return "—"
-    if isinstance(value, (int, float)):
-        return f"{round(float(value), 2)}"
-    return str(value)
+def _format_change(value: Any, unit: str = "%") -> str:
+    """结算数据已经是百分制，超额为百分点。缺值不展示单位，零涨跌保留。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+        return "暂无"
+    change = round(value, 2)
+    return f"{change:+.2f}{unit}" if change else f"0.00{unit}"
 
 
 def _confirmed_revision(doc: Dict[str, Any]) -> str:
@@ -199,82 +200,63 @@ def _build_draft_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
     review_reason = str(review.get("reason") or "").strip()
     analysis_summary = str(decision.get("summary") or "").strip()
 
+    # 标的涨跌不能直接解释决策得失。只引用评分器已有的逐项判定，空值保留为未判定。
     why_right_parts: List[str] = []
+    why_wrong_parts: List[str] = []
     if direction_hit is True:
         why_right_parts.append(f"方向判断命中（信号 {signal or '—'}，实际走势 {actual or '—'}）")
+    elif direction_hit is False:
+        why_wrong_parts.append(f"方向判断偏离（信号 {signal or '—'}，实际走势 {actual or '—'}）")
     if range_hit is True:
         why_right_parts.append("价格区间/目标价命中")
-    if calibrated is True:
-        why_right_parts.append("置信度校准良好")
-    if isinstance(ret, (int, float)) and ret > 0:
-        why_right_parts.append(f"持有期收益 {_fmt_num(ret)}%")
-    if isinstance(alpha, (int, float)) and alpha > 0:
-        why_right_parts.append(f"超额收益 {_fmt_num(alpha)}%")
-    if analysis_summary and verdict in ("accurate", "partial"):
-        why_right_parts.append(f"当时结论：{analysis_summary[:200]}")
-    if review_reason and verdict == "accurate":
-        why_right_parts.append(f"人工审核意见：{review_reason[:200]}")
-
-    why_wrong_parts: List[str] = []
-    if direction_hit is False:
-        why_wrong_parts.append(f"方向判断偏离（信号 {signal or '—'}，实际走势 {actual or '—'}）")
-    if range_hit is False:
+    elif range_hit is False:
         why_wrong_parts.append("价格区间/目标价未命中")
-    if calibrated is False:
-        why_wrong_parts.append("置信度校准偏差")
-    if isinstance(ret, (int, float)) and ret < 0:
-        why_wrong_parts.append(f"持有期收益 {_fmt_num(ret)}%")
-    if failure_reason:
-        why_wrong_parts.append(f"结算失败原因：{str(failure_reason)[:200]}")
-    if analysis_summary and verdict in ("inaccurate", "partial"):
-        why_wrong_parts.append(f"当时结论：{analysis_summary[:200]}")
-    if review_reason and verdict in ("inaccurate", "partial"):
-        why_wrong_parts.append(f"人工审核意见：{review_reason[:200]}")
+    if calibrated is True:
+        why_right_parts.append("本次置信度高低与方向命中结果一致")
+    elif calibrated is False:
+        why_wrong_parts.append("本次置信度高低与方向命中结果不一致")
 
     why_right = "；".join(part.rstrip("。；") for part in why_right_parts) + ("。" if why_right_parts else "")
     why_wrong = "；".join(part.rstrip("。；") for part in why_wrong_parts) + ("。" if why_wrong_parts else "")
 
-    # 可控/不可控因素初稿
+    # 仅映射审核者填写的因素，单次评分不能判定误差成因。
     ctrl: List[str] = []
     unctrl: List[str] = []
-    raw_ctrl = list(review.get("controllable_factors") or [])
-    raw_unctrl = list(review.get("uncontrollable_factors") or [])
-    if raw_ctrl or raw_unctrl:
-        for item in raw_ctrl:
-            key = str(item).strip()
-            if key == "external_event":
-                unctrl.append("external_event")
-                continue
-            mapped = _map_controllable_factor(item)
-            if mapped:
-                ctrl.append(mapped)
-        for item in raw_unctrl:
-            mapped = _map_uncontrollable_factor(item)
-            if mapped:
-                unctrl.append(mapped)
-    else:
-        if direction_hit is True and range_hit is False:
-            ctrl.append("rule")
-        if calibrated is False:
-            ctrl.append("prompt")
-        if verdict == "inaccurate" and not ctrl:
-            ctrl.append("other")
-        if verdict in ("inaccurate", "partial") and outcome.get("settlement_status") == "settled":
-            unctrl.append("market_regime")
+    for item in review.get("controllable_factors") or []:
+        if str(item).strip() in ("external_event", "外部事件"):
+            unctrl.append("external_event")
+            continue
+        mapped = _map_controllable_factor(item)
+        if mapped:
+            ctrl.append(mapped)
+    for item in review.get("uncontrollable_factors") or []:
+        mapped = _map_uncontrollable_factor(item)
+        if mapped:
+            unctrl.append(mapped)
     ctrl = _dedupe(ctrl)
     unctrl = _dedupe(unctrl)
 
-    direction_text = {True: "命中", False: "偏离"}.get(direction_hit, "未判定")
-    summary = (
-        f"{doc.get('symbol') or ''}（{doc.get('market') or ''}）"
-        f"{doc.get('as_of_date') or ''} {doc.get('horizon') or ''} 期限验证复盘："
-        f"判定 {verdict}；方向{direction_text}；"
-        f"收益 {_fmt_num(ret)}%；基准 {_fmt_num(outcome.get('benchmark_return_pct'))}%；"
-        f"alpha {_fmt_num(alpha)}%。"
-    )
+    direction_text = "命中" if direction_hit is True else "偏离" if direction_hit is False else "未判定"
+    range_text = "命中" if range_hit is True else "未命中" if range_hit is False else "未判定"
+    verdict_text = {"accurate": "准确", "partial": "部分准确", "inaccurate": "不准确"}[verdict]
+    horizon = {"short": "短期", "mid": "中期", "long": "长期"}.get(doc.get("horizon"), "")
+    signal_text = {"Buy": "买入", "Sell": "卖出", "Hold": "观望"}.get(signal, "未提供")
+    facts = [
+        f"{doc.get('symbol') or ''}（{doc.get('market') or ''}）{doc.get('as_of_date') or ''} {horizon}验证复盘",
+        f"信号 {signal_text}，人工判定 {verdict}（{verdict_text}）",
+        f"方向{direction_text}，区间{range_text}",
+        f"标的涨跌 {_format_change(ret)}，基准涨跌 {_format_change(outcome.get('benchmark_return_pct'))}，"
+        f"超额 {_format_change(alpha, ' 个百分点')}",
+    ]
+    if outcome.get("settlement_status") == "unfillable":
+        facts.append("不可成交" + (f"，{str(failure_reason)[:200]}" if failure_reason else ""))
+    elif failure_reason:
+        facts.append(f"结算说明：{str(failure_reason)[:200]}")
+    if analysis_summary:
+        facts.append(f"当时结论：{analysis_summary[:200]}")
     if review_reason:
-        summary += f"审核意见：{review_reason[:200]}"
-    summary = summary[:600]
+        facts.append(f"人工审核意见：{review_reason[:200]}")
+    summary = "。".join(fact.rstrip("。") for fact in facts) + "。"
 
     return {
         "verdict": verdict,

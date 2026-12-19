@@ -24,3 +24,18 @@
 [第十四份分析](../research/2026-12-19-analysis-quality.md#第十四份复核)经过评分、保存、确认三个真实请求，均为 HTTP 200。11 月 11 日入场参考 11.83，19 日收 12.04，标的 +1.78%，基准 −1.60%，相差 +3.38 个百分点，最大回撤 −2.11%。Hold 不判方向、超额方向和区间命中。本次由验收脚本显式选“部分准确”并说明证据缺口，不作为独立真人评价。桌面与手机重复生成均打开 `rr-v-750266f4b090…`，数据库只查到一份草稿，完整版本号一致且来源确认时间与原审核相同，未批准知识。两种视口均无横向溢出和浏览器错误。截图留存了初稿将观望后的标的上涨列为优点的问题，需单独纠正归因，历史内容不回写。
 
 主控在独立测试库运行 `python -m pytest tests/services/test_review_source_revision.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py tests/routers/test_review_api.py -q`，13 通过。前端 125 项通过，类型、ESLint、构建和四项后端架构约束通过。
+
+## 复盘归因 v1.1
+
+[平安银行初稿实测](../research/screenshots/verify-source-generate-desktop.png)中，观望后的标的涨幅、相对基准涨幅被写为优点。部分准确时，原结论同时进入优点和不足。若没有人工因素，旧代码还会自动把误差归为市场环境。这会把观测值误当作原因。
+
+冻结以下规则，仅对新建草稿生效。标的涨跌、基准、超额（百分点）、结算失败、当时结论和审核理由在中性摘要中各保留一次。优点与不足仅使用可判定的方向、区间、校准结果，保持已有明确判定含义。没有可判证据时允许空，审核者可以补录。不可成交和 Hold 的未判定项不得由涨跌推断，卖出后标的下跌不能自动记为错误。缺值不加单位，不展示伪造数值。人工已选因素照录，无人填写时不得擅自指派市场、提示词或规则等成因。保持原有版本绑定、幂等与人工编辑，回退不改已保存记录。
+
+界面保持可编辑。对没有可判证据的草稿，两栏显示简短提示，说明可填写对应依据或保留空白。提示只写入占位属性，不保存为审核内容。
+
+| 归因约束 | 代码与测试 | 实测 |
+|---|---|---|
+| 标的收益与预测质量分离，单个样本不推断总体校准，审核因素按选择保存 | `app/services/review_service.py` 的 `_build_draft_fields`、`_format_change`，`tests/services/test_review_source_revision.py` 与两份学习闭环回归 | 新增用例首次 4 项失败。主控重跑上节四个文件，共 18 通过，静态检查及四项导入契约通过 |
+| 空项保留可编辑，编辑后重新确认生成新版本 | `frontend/src/components/Knowledge/ReviewTab.vue` 的复盘详情 | [1440 像素](../research/screenshots/verify-source-generate-attribution-desktop.png)、[375 像素](../research/screenshots/verify-source-generate-attribution-mobile.png)，前端 132 项通过，类型、ESLint、构建通过 |
+
+沿用本页平安银行样本，在桌面重新编辑，补充收盘与量比证据，保存待复核时未提供生成入口。手机确认后，两端生成与重开均得到 `6bffccf0c6ae…`。数据库内 `750266f4b090…` 和新版共两份独立草稿。新记录的两栏均为空，数据缺失归类保留，审核意见只在摘要出现一次。原记录两栏仍各 144、255 个字符，两份均未晋升。此记录来自隔离环境的显式验收操作。

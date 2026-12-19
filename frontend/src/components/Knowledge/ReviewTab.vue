@@ -136,10 +136,10 @@
             </el-radio-group>
           </el-form-item>
           <el-form-item label="做对的地方">
-            <el-input v-model="form.why_right" type="textarea" :rows="3" />
+            <el-input v-model="form.why_right" type="textarea" :rows="3" placeholder="哪些判断得到了验证？没有可核对的依据时可留空。" />
           </el-form-item>
           <el-form-item label="做错的地方">
-            <el-input v-model="form.why_wrong" type="textarea" :rows="3" />
+            <el-input v-model="form.why_wrong" type="textarea" :rows="3" placeholder="哪些判断与实际结果不符？原因不明时可留空。" />
           </el-form-item>
           <el-row :gutter="12">
             <el-col :xs="24" :sm="12">
