@@ -5,14 +5,18 @@ import logging
 import os
 import threading
 import time
-from typing import Dict, Optional
+from typing import TYPE_CHECKING, Dict, Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
+from app.data.core.market import is_market_sync_enabled
 from app.data.scheduler.job_registry import JobRegistry
 from app.data.scheduler.checkpoint import CheckpointManager
 from app.data.scheduler.dependencies import DependencyGraph
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +59,7 @@ class SchedulerEngine:
             self._load_all_schedules()
             self._scheduler.start()
             logger.info(
-                "调度引擎已启动，共注册 %d 个任务", len(self._registry.list_jobs())
+                "调度引擎已启动，共加载 %d 个定时同步任务", len(self._job_configs)
             )
 
     def shutdown(self, wait: bool = True) -> None:
@@ -75,24 +79,29 @@ class SchedulerEngine:
         register_us_jobs(self._registry)
         self._jobs_registered = True
 
-    def _load_all_schedules(self) -> None:
+    def _load_all_schedules(self, *, config: Optional["Settings"] = None) -> None:
         base = os.path.dirname(__file__)
         for market_code, folder in [("CN", "cn"), ("HK", "hk"), ("US", "us")]:
             yaml_path = os.path.join(base, "jobs", folder, "schedule.yaml")
-            self.load_schedule(market_code, yaml_path)
+            self.load_schedule(market_code, yaml_path, config=config)
 
-    def load_schedule(self, market: str, yaml_path: str) -> None:
-        """加载市场调度配置并注册任务。"""
+    def load_schedule(
+        self, market: str, yaml_path: str, *, config: Optional["Settings"] = None
+    ) -> None:
+        """仅加载已启用市场的时间表。配置快照只决定登记清单，执行时再检查运行开关。"""
         import yaml
 
+        market = market.strip().upper()
+        if not is_market_sync_enabled(market, config=config):
+            return
         if not os.path.exists(yaml_path):
             logger.warning("调度配置不存在: %s", yaml_path)
             return
 
         with open(yaml_path, "r", encoding="utf-8") as f:
-            config = yaml.safe_load(f) or {}
+            schedule = yaml.safe_load(f) or {}
 
-        for domain, job_conf in config.items():
+        for domain, job_conf in schedule.items():
             if not isinstance(job_conf, dict):
                 continue
 
@@ -153,6 +162,9 @@ class SchedulerEngine:
         mode: Optional[str] = None,
         source: Optional[str] = None,
     ) -> None:
+        # 已排队的定时或手动任务也须在遍历依赖前检查当前开关。
+        if not is_market_sync_enabled(market):
+            return
         node_key = f"{market}:{domain}"
         if node_key in visited:
             return
@@ -174,6 +186,8 @@ class SchedulerEngine:
             # 避免手动触发时依赖域跳过非交易日检查。
             # mode/source 同理：依赖域回落 schedule.yaml 默认，不被手动触发覆盖。
             await self._run_job_with_dependencies(market, dep, visited, force=False)
+            if not is_market_sync_enabled(market):
+                return
 
         logger.debug("执行调度: %s/%s", market, domain)
         job_entry = self._registry.get_job(domain, market)
@@ -260,8 +274,10 @@ class SchedulerEngine:
         mode: Optional[str] = None,
         source: Optional[str] = None,
     ) -> str:
-        """手动触发任务（阻塞等待执行完成；HTTP 端点请用 run_job_now）。"""
-        market = market.upper()
+        """阻塞触发，返回任务 ID、未启用标记 market_disabled 或触发失败时的空串。"""
+        market = market.strip().upper()
+        if not is_market_sync_enabled(market):
+            return "market_disabled"
         job_id = f"{market.lower()}_{domain}"
         if self._registry.get_job(domain, market):
             try:
@@ -286,15 +302,23 @@ class SchedulerEngine:
         HTTP 请求生命周期，执行交给 TaskRegistry 后台任务
         （critical=False，进程 shutdown 时 cancel）。
 
+        市场关闭时返回 market_disabled，不登记后台任务。
         目标域已在运行时返回 already_running（幂等，不重复执行），
         避免异步化后重复触发导致同域并发同步。检查与注册之间存在
         非原子窗口，手动触发场景可接受，不引入分布式锁。
         """
         from app.core.task_registry import task_registry
 
-        market = market.upper()
+        market = market.strip().upper()
         task_id = f"{market}:{domain}"
         job_id = f"{market.lower()}_{domain}"
+        if not is_market_sync_enabled(market):
+            return {
+                "task_id": task_id,
+                "job_id": job_id,
+                "status": "market_disabled",
+                "reason": "market_disabled",
+            }
         if not self._registry.get_job(domain, market):
             logger.warning("手动触发未注册任务: %s", task_id)
             return {"task_id": task_id, "job_id": job_id, "status": "failed"}

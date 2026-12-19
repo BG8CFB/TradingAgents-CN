@@ -14,6 +14,7 @@ from app.data.processor.rate_limiter import RateLimiter
 from app.data.processor.retry_policy import RetryPolicy
 from app.data.processor.normalizer import Normalizer
 from app.data.processor.validator import Validator
+from app.data.core.market import is_market_sync_enabled
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.monitoring.source_health import SourceHealthMonitor
@@ -237,6 +238,9 @@ class FallbackRouter:
     ) -> FetchResult:
         """从最优数据源获取并处理数据。"""
         result = FetchResult()
+        if not is_market_sync_enabled(market):
+            result.error = "market_disabled"
+            return result
         start = time.time()
 
         # None 与「__」开头的伪代码（如基础信息同步用 "__calendar__" 取交易日历）

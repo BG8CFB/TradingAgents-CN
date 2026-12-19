@@ -12,7 +12,7 @@ from app.core.config import settings
 from app.data.config.update_strategy import is_trading_day_only
 from app.data.core.as_of import normalize_day
 from app.data.core.domain import DataDomain, MARKET_DATA_DOMAINS
-from app.data.core.market import get_market_timezone
+from app.data.core.market import get_market_timezone, is_market_sync_enabled
 from app.data.scheduler.checkpoint import CheckpointManager, checkpoint_field, latest_stored_day
 from app.data.storage.mongo.repositories.key_spec import build_filter
 from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
@@ -84,6 +84,8 @@ class BaseSyncJob(ABC):
         """执行同步任务（跨进程分布式互斥，避免 Web/Worker 多实例重复同步）。"""
         from app.data.storage.redis.locks import DistributedLock
 
+        if not is_market_sync_enabled(self.market):
+            return {"status": "skipped", "reason": "market_disabled"}
         lock = DistributedLock(
             f"lock:sync:{self.market}:{self.domain}",
             ttl=self.lock_ttl_seconds,

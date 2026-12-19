@@ -21,6 +21,7 @@ from app.data.core.as_of import (
 )
 from app.data.core.financial_history import financial_history_stages
 from app.data.core.index_universe import index_quote_window
+from app.data.core.market import is_market_sync_enabled
 from app.data.schema.base.enums import FreshnessState
 
 logger = logging.getLogger(__name__)
@@ -224,6 +225,8 @@ class Reader:
         start_date: Optional[str] = None, end_date: Optional[str] = None,
         filters: Optional[Dict] = None,
         as_of: Optional[str] = None,
+        *,
+        notify_stale: bool = True,
     ) -> Tuple[Optional[Any], str]:
         """读取数据并返回 (data, freshness_state)。
 
@@ -234,6 +237,7 @@ class Reader:
             start_date: 起始日期
             end_date: 结束日期
             filters: 额外过滤条件
+            notify_stale: 只读诊断传 False，禁止发送后台刷新通知。
             as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时只返回该时点
                 已公开/已产生的数据：业务日期字段 <= as_of 日期（end_date
                 超过 as_of 时被截断）；financial_data 按 announce_date 过滤
@@ -660,7 +664,7 @@ class Reader:
         freshness = await self.check_freshness(market, symbol or "", domain, data)
 
         # 异步通知刷新（stale 时且有 symbol）；as_of 历史读取不触发实时刷新通知
-        if freshness == FreshnessState.STALE and symbol and not as_of_norm:
+        if notify_stale and freshness == FreshnessState.STALE and symbol and not as_of_norm:
             await self.notify_refresh_async(market, symbol, domain)
 
         return _strip_nan(data), freshness
@@ -1054,7 +1058,9 @@ class Reader:
         return FreshnessState.UNKNOWN
 
     async def notify_refresh_async(self, market: str, symbol: str, domain: str) -> None:
-        """异步通知刷新服务（非阻塞）。"""
+        """仅为已启用采集的市场发送异步刷新通知。"""
+        if not is_market_sync_enabled(market):
+            return
         try:
             if self._refresh_queue is None:
                 from app.data.storage.redis.pubsub import RefreshQueue

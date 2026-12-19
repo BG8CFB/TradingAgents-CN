@@ -2,8 +2,7 @@
 
 - evaluate_domain：独立的真实 MongoDB 库，写入日历、检查点和行情
 - _expected_trading_date：真实日历数据驱动（周末/收盘前/节假日三态）
-- run_patrol：真实 SchedulerEngine（未启动调度器，仅注册表），
-  验证落后域被发现并经 run_job_now 触发补偿
+- run_patrol：真实 SchedulerEngine，验证落后域范围及未注册任务的补偿失败状态
 """
 
 import pytest
@@ -58,12 +57,9 @@ class TestExpectedTradingDate:
 
     @pytest.mark.asyncio
     async def test_no_calendar_returns_none(self, patrol_db):
-        """日历为空（查不到任何开市日）时返回 None。"""
+        """日历里查不到任何开市日时返回 None。"""
         from app.data.scheduler.freshness_patrol import _expected_trading_date
 
-        await _seed_calendar(patrol_db, "CN", "SSE")
-        # 直接全部删除再重种为休市（SimulatedCursor 不可同步迭代）
-        await patrol_db["trade_calendar"].delete_many({})
         today = date.today()
         docs = [{
             "exchange": "SSE",
@@ -146,6 +142,17 @@ class TestEvaluateDomain:
         assert verdict["behind"] is True
 
     @pytest.mark.asyncio
+    async def test_disabled_market_ignores_old_checkpoint(self, patrol_db):
+        from app.data.scheduler.freshness_patrol import evaluate_domain
+
+        for market in ("HK", "US"):
+            await _seed_checkpoint(patrol_db, market, "daily_quotes", "2024-01-02")
+            verdict = await evaluate_domain(market.lower(), "daily_quotes")
+            assert verdict == {
+                "behind": False, "expected": None, "checkpoint": None, "reason": "market_disabled"
+            }
+
+    @pytest.mark.asyncio
     async def test_trade_calendar_7day_tolerance(self, patrol_db):
         """trade_calendar 容忍 7 天：3 天前同步 → 不落后。"""
         from app.data.scheduler.freshness_patrol import evaluate_domain
@@ -161,33 +168,25 @@ class TestRunPatrol:
 
     @pytest.mark.asyncio
     async def test_patrol_reports_and_compensates(self, patrol_db, scheduler_engine):
-        """落后域被发现并经 run_job_now 触发（status=triggered/already_running）。
-
-        scheduler_engine fixture 构造真实引擎（未 start，仅注册表），
-        run_job_now 走 TaskRegistry 后台执行——为避免真实外呼，本测试
-        聚焦巡检报告的正确性；补偿动作的状态值断言为集合。
-        """
+        """空注册表不会发起采集，未触发的补偿必须报告失败。"""
         from app.data.scheduler import freshness_patrol
-        from app.data.scheduler.freshness_patrol import run_patrol
-
-        await _seed_calendar(patrol_db, "CN", "SSE")
-        # 不种任何 CN 检查点 → daily_quotes 判落后
-        # 换掉全局引擎单例为 fixture 引擎（未注册任务 → trigger_job 返回空串）
         from app.data.scheduler.engine import SchedulerEngine
 
-        original_engine = SchedulerEngine._instance
-        SchedulerEngine._instance = scheduler_engine
-        try:
-            report = await run_patrol(trigger="test")
-        finally:
-            SchedulerEngine._instance = original_engine
+        await _seed_calendar(patrol_db, "CN", "SSE")
+        assert SchedulerEngine.get_instance() is scheduler_engine
+        report = await freshness_patrol.run_patrol(trigger="test")
 
-        assert report["checked"] > 0
+        expected = {f"CN:{domain}" for domain in freshness_patrol._PATROL_MARKET_DOMAINS["CN"]}
+        assert set(report["results"]) == expected
+        assert report["checked"] == len(expected) > 0
+        assert set(report["behind"]) <= expected
+        assert all(item["domain"] in expected for item in report["compensated"])
         assert "CN:daily_quotes" in report["behind"]
         results = report["results"]
         assert results["CN:daily_quotes"]["behind"] is True
         # 未注册任务时补偿失败但巡检不崩
         assert len(report["compensated"]) >= 1
+        assert all(item["status"] == "failed" for item in report["compensated"])
         # 巡检结果可读取
         assert freshness_patrol.get_last_patrol_result()["trigger"] == "test"
 

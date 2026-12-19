@@ -1,10 +1,27 @@
 """市场相关工具函数。"""
 
 from datetime import datetime, date
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 from zoneinfo import ZoneInfo
 
 from app.data.schema.base.markets import MarketType, MARKET_META
+
+if TYPE_CHECKING:
+    from app.core.config import Settings
+
+
+def is_market_sync_enabled(market: str, *, config: Optional["Settings"] = None) -> bool:
+    """判断是否允许发起市场同步，默认读取运行配置，不限制已有数据的读取。"""
+    code = market.strip().upper() if isinstance(market, str) else ""
+    if code == "CN":
+        return True
+    if code not in ("HK", "US"):
+        return False
+    if config is None:
+        from app.core.config import settings
+
+        config = settings
+    return config.HK_UNIFIED_ENABLED if code == "HK" else config.US_UNIFIED_ENABLED
 
 
 def get_market_timezone(market: str):

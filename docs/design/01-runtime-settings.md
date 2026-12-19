@@ -39,3 +39,15 @@
 | 表单与提交 | `frontend/src/utils/runtimeSettings.ts`、`SystemConfigTab.vue`、`frontend/tests/runtimeSettings.test.ts` | 在专属库，1440 单改租约 300→301，[375 单改心跳](../research/screenshots/process-rt-mobile.png) 30→31。每次 PUT 只含一个字段，二者均 200，重开读回且保存按钮禁用，控制台错误 0 |
 
 主控重复两轮 `python -m pytest tests/services/test_runtime_settings.py tests/services/test_system_config_save.py tests/services/test_config_service.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_batch_manifest.py tests/services/test_insight_service.py tests/services/chat/test_chat_service.py tests/routers/test_chat_api.py tests/services/test_verification_default_models.py tests/lint/test_env_access_conventions.py tests/security/test_review_fixes_v3.py tests/models/test_models_analysis.py -m "not ai"`，每轮 131 项通过。前端首次并行改动期间出现模块尚未生成和解包类型错误，修正后 160 项通过，类型、ESLint、生产构建通过。恢复本提交前的代码会重新暴露退役项，不需修改用户数据库。
+
+### 三市场入口与触发验收
+
+原先港美两个目录的 data.py 及 sync.py 各只有 7 行差异，A 股还独立维护同构的同步、配置和质量接口。保留三市场注册文件及原有 URL，通用逻辑归入 `app/routers/market_data.py`、`market_sync.py`，CN 专用库存、补缺和强刷参数保留。旧调度器无实例时写开始事件的反例已先复现。三市场域触发共用同一个数据门面。确认运行中时返回 already_running，既未启动也没有排队时记录原因，绝不捏造任务标识。旧上层回调没有生产注册方，移除。默认关闭市场的强刷与管理接口返回业务码 400，已有资料仍可读取。单域质量检查覆盖全部历史记录，全域巡检沿用近 30 日范围。应用层日志不展示底层原始错误。
+
+| 边界 | 实现 | 实测 |
+|---|---|---|
+| 开关与调度 | `is_market_sync_enabled`、`SchedulerEngine`、`freshness_patrol`、`refresh_consumer`、`app/services/scheduler_service.py` 和 `app/routers/scheduler.py` | 暂停态 APScheduler 四组合，旧任务恢复与手动触发、已关闭市场消息保留，CN 和维护任务不受影响 |
+| 只读和二次保护 | `Reader.get_data`、`DataRefreshService.refresh`、`FallbackRouter.fetch`、`BaseSyncJob.execute` | 真实过期数据只读不入队，关闭市场缺失、强制补数与直接调度均无上游请求 |
+| 三市场 HTTP | `market_data.register_market_data_routes`、`register_quality_routes`、`market_sync.register_sync_routes`、`MetadataRepo` | 子任务核对 40 条 URL、操作名和鉴权依赖，主控复跑真实权限、失败映射、持锁、运行中防重、优先级、单域全量与全域抽查 |
+
+主控运行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_database_reads_only.py tests/data/test_data_interface.py::TestDataInterfaceSync tests/data/test_scheduler_engine.py tests/data/test_freshness_patrol.py tests/data/test_market_overview_readonly.py tests/routers/test_sync_market_routes.py tests/security/test_router_auth.py tests/lint/test_router_conventions.py tests/data/test_sync_event_pagination.py tests/data/test_quality_check.py tests/routers/test_cn_corporate_actions.py tests/routers/test_cn_sync_history_days.py tests/routers/test_cn_daily_gaps.py -m "not ai"` 共 181 项通过。Ruff 和四条导入约束通过。消息保留测试使用项目原生进程内队列，未消费用户 Redis 中的排队任务。历史优先级顶层 sources 可回显，实际执行时旧格式的优先级兼容另验。

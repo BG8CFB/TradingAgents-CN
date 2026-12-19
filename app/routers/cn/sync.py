@@ -3,12 +3,13 @@
 import logging
 from typing import Optional, List
 
-from fastapi import APIRouter, Query, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 
 from app.core.response import ok, fail
 from app.data.core.interface import HISTORY_DAYS_MAX_DAYS, DataInterface
 from app.routers.auth_db import get_current_user, require_admin
+from app.routers.market_sync import register_sync_routes
 
 logger = logging.getLogger(__name__)
 
@@ -53,12 +54,6 @@ class DailyGapsRequest(BaseModel):
     start_date: str
     end_date: str
     repair: bool = Field(default=False, strict=True)
-
-
-class SyncTriggerRequest(BaseModel):
-    domain: str
-    mode: str = "incremental"
-    source: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -156,109 +151,4 @@ async def get_refresh_status(symbol: str, user: dict = Depends(get_current_user)
     return ok(data={"symbol": symbol, "domains": statuses})
 
 
-# ---------------------------------------------------------------------------
-# 同步管理
-# ---------------------------------------------------------------------------
-
-
-@router.post("/sync/{domain}")
-async def trigger_sync_by_domain(
-    domain: str,
-    request: SyncTriggerRequest,
-    user: dict = Depends(require_admin),
-):
-    """手动触发指定域的同步（需管理员权限，后台执行立即返回）"""
-    from app.data.scheduler.jobs import registered_domains
-
-    if domain not in registered_domains(_MARKET):
-        return fail(message=f"不支持同步的域: {domain}（该域未注册调度任务，仅支持按股按需刷新）", code=400)
-    if request.mode not in ("incremental", "full"):
-        return fail(message=f"不支持的同步模式: {request.mode}", code=400)
-
-    try:
-        from app.worker.scheduler_setup import get_scheduler_engine
-        engine = get_scheduler_engine()
-        if engine:
-            # 后台执行立即返回：分钟~小时级的同步不能占用请求生命周期（axios 60s 必超时）
-            result = engine.run_job_now(
-                _MARKET, domain, mode=request.mode, source=request.source
-            )
-            return ok(data={
-                "market": _MARKET,
-                "domain": domain,
-                "task_id": result["task_id"],
-                "job_id": result["job_id"],
-                "mode": request.mode,
-                "status": result["status"],
-                "triggered": result["status"] != "failed",
-            })
-
-        di = DataInterface.get_instance()
-        task_id = await di.trigger_sync(
-            _MARKET, domain, mode=request.mode, source=request.source
-        )
-        return ok(data={
-            "market": _MARKET,
-            "domain": domain,
-            "task_id": task_id,
-            "mode": request.mode,
-            "status": "triggered",
-            "triggered": True,
-        })
-    except Exception as e:
-        logger.error(f"触发同步失败 {domain}: {e}", exc_info=True)
-        return fail(message=f"同步失败: {e}", code=500)
-
-
-@router.get("/sync/status")
-async def get_cn_sync_status(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
-    domain: Optional[str] = None,
-    trigger: Optional[str] = None,
-    user: dict = Depends(get_current_user),
-):
-    """获取同步任务状态（含调度监控的运行中任务快照）"""
-    try:
-        di = DataInterface.get_instance()
-        status = await di.get_sync_status(_MARKET, domain, trigger=trigger)
-        running = await di.get_running_sync_tasks(_MARKET)
-
-        items = status if isinstance(status, list) else [status] if status else []
-        total = len(items)
-        start = (page - 1) * page_size
-        paginated = items[start:start + page_size]
-
-        return ok(data={
-            "items": paginated,
-            "running": running,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-        })
-    except Exception as e:
-        return fail(message=f"查询失败: {e}", code=500)
-
-
-@router.get("/sync/events")
-async def get_cn_sync_events(
-    page: int = Query(1, ge=1),
-    page_size: int = Query(20, ge=1, le=100),
-    domain: Optional[str] = None,
-    event_type: Optional[str] = None,
-    user: dict = Depends(get_current_user),
-):
-    """获取同步事件流（服务端过滤、排序与分页）"""
-    try:
-        di = DataInterface.get_instance()
-        result = await di.get_sync_events_page(
-            _MARKET,
-            domain=domain,
-            event_type=event_type,
-            page=page,
-            page_size=page_size,
-        )
-        return ok(data=result)
-    except Exception:
-        logger.error(f"查询 {_MARKET} 同步事件失败", exc_info=True)
-        return fail(message="同步失败，请查看服务端日志", code=500)
+register_sync_routes(router, _MARKET)

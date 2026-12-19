@@ -12,6 +12,8 @@ K 线图触发的刷新消息进队列后永远没人执行。
 import asyncio
 import logging
 
+from app.data.core.market import is_market_sync_enabled
+
 logger = logging.getLogger(__name__)
 
 _consumer_started = False
@@ -39,6 +41,9 @@ async def refresh_queue_consumer_loop():
             try:
                 for market in ("CN", "HK", "US"):
                     for _ in range(10):  # 每市场每轮至多 10 条，限速保护
+                        # 单条刷新可能耗时数十秒，每次出队前重新检查，保留关闭市场的请求。
+                        if not is_market_sync_enabled(market):
+                            break
                         msg = await queue.pop_refresh(market)
                         if not msg:
                             break

@@ -19,12 +19,20 @@ from apscheduler.events import (
 )
 
 from app.core.database import get_mongo_db, get_mongo_db_sync
+from app.data.core.market import is_market_sync_enabled
 import logging
 from app.utils.timezone import now_tz
 from app.engine.config.runtime_settings import get_zoneinfo
 from app.utils.time_utils import now_utc
 
 logger = logging.getLogger(__name__)
+
+
+def is_scheduler_job_enabled(job_id: str) -> bool:
+    """港美同步及辅助任务共用 hk_、us_ 前缀，其他任务不受市场开关限制。"""
+    market, separator, _ = job_id.partition("_")
+    return not separator or market.upper() not in ("HK", "US") or is_market_sync_enabled(market)
+
 
 def get_config_zoneinfo():
     """获取配置的时区 ZoneInfo 对象"""
@@ -146,6 +154,9 @@ class SchedulerService:
         Returns:
             是否成功
         """
+        if not is_scheduler_job_enabled(job_id):
+            await self._record_job_action(job_id, "resume", "failed", "market_disabled")
+            return False
         try:
             self.scheduler.resume_job(job_id)
             logger.info(f"▶️ 任务 {job_id} 已恢复")
@@ -171,6 +182,9 @@ class SchedulerService:
         Returns:
             是否成功
         """
+        if not is_scheduler_job_enabled(job_id):
+            await self._record_job_action(job_id, "trigger", "failed", "market_disabled")
+            return False
         try:
             job = self.scheduler.get_job(job_id)
             if not job:

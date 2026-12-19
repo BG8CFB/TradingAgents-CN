@@ -16,6 +16,7 @@ from app.data.core.as_of import (
     normalize_as_of,
 )
 from app.data.core.domain import DataDomain
+from app.data.core.market import is_market_sync_enabled
 from app.data.core.result import RefreshResult, DomainRefreshResult
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
@@ -290,6 +291,14 @@ class DataRefreshService:
 
             symbol = normalize_symbol(symbol, market, domains[0])
         result = RefreshResult(symbol=symbol, market=market)
+        if not is_market_sync_enabled(market):
+            result.status = RefreshStatus.SKIPPED.value
+            result.error = "market_disabled"
+            result.domains = {
+                d: DomainRefreshResult(domain=d, status=result.status, error=result.error)
+                for d in domains
+            }
+            return result
         start_time = time.time()
 
         # 并行刷新各域

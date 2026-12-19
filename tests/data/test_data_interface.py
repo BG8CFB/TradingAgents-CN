@@ -129,50 +129,28 @@ class TestDataInterfaceSync:
         DataInterface.reset_instance()
 
     @pytest.mark.asyncio
-    async def test_trigger_sync_returns_task_id(self, isolated_mongo_db):
+    async def test_trigger_sync_unavailable_reports_skip_without_a_spurious_start(self, isolated_mongo_db):
+        """调度引擎未装配时不能返回伪造任务号；事件可按域回查。"""
+        from app.data.scheduler.engine import SchedulerEngine
+
+        previous = SchedulerEngine.get_instance()
+        SchedulerEngine._instance = None
         di = DataInterface()
-        task_id = await di.trigger_sync("CN", "daily_quotes")
-
-        assert task_id.startswith("sync_CN_daily_quotes_")
-
-    @pytest.mark.asyncio
-    async def test_trigger_sync_writes_event(self, isolated_mongo_db):
-        di = DataInterface()
-        await di.trigger_sync("CN", "daily_quotes")
-
-        events_coll = isolated_mongo_db["sync_events"]
-        events = await events_coll.find({}).to_list(length=None)
-        assert len(events) >= 1
-        event = events[-1]
-        assert event["market"] == "CN"
-        assert event["domain"] == "daily_quotes"
-        assert event["event_type"] == "SYNC_START"
-
-    @pytest.mark.asyncio
-    async def test_get_sync_status(self, isolated_mongo_db):
-        di = DataInterface()
-        await di.trigger_sync("CN", "daily_quotes")
-
-        status = await di.get_sync_status("CN", "daily_quotes")
-        assert isinstance(status, list)
-
-    @pytest.mark.asyncio
-    async def test_get_sync_events(self, isolated_mongo_db):
-        di = DataInterface()
-        await di.trigger_sync("CN", "daily_quotes")
-
-        result = await di.get_sync_events("CN", limit=10)
-        assert isinstance(result, list)
-        assert len(result) >= 1
-
-    @pytest.mark.asyncio
-    async def test_get_sync_events_with_domain_filter(self, isolated_mongo_db):
-        di = DataInterface()
-        await di.trigger_sync("CN", "daily_quotes")
-        await di.trigger_sync("CN", "basic_info")
-
-        result = await di.get_sync_events("CN", domain="daily_quotes", limit=10)
-        assert all(e.get("domain") == "daily_quotes" for e in result)
+        try:
+            with pytest.raises(RuntimeError, match="scheduler_unavailable"):
+                await di.trigger_sync("CN", "daily_quotes")
+            result = await di.trigger_sync("cn", "basic_info", with_status=True)
+        finally:
+            SchedulerEngine._instance = previous
+        assert result == {"status": "failed", "reason": "scheduler_unavailable"}
+        assert isinstance(await di.get_sync_status("CN", "daily_quotes"), list)
+        events = await di.get_sync_events("CN", limit=10)
+        assert sorted(event["domain"] for event in events) == ["basic_info", "daily_quotes"]
+        assert all(event["market"] == "CN" and event["event_type"] == "SYNC_SKIPPED" for event in events)
+        assert all(event["reason"] == "scheduler_unavailable" for event in events)
+        by_domain = await di.get_sync_events("CN", domain="daily_quotes", limit=10)
+        assert [event["domain"] for event in by_domain] == ["daily_quotes"]
+        assert await isolated_mongo_db.sync_events.count_documents({"event_type": "SYNC_START"}) == 0
 
 
 # ---------------------------------------------------------------------------

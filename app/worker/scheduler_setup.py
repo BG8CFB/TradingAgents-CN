@@ -12,7 +12,8 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 from apscheduler.triggers.interval import IntervalTrigger
 
-from app.core.config import settings
+from app.core.config import Settings, settings
+from app.data.core.market import is_market_sync_enabled
 
 logger = logging.getLogger("app.scheduler_setup")
 
@@ -157,7 +158,7 @@ async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_ba
         )
         logger.info("验证到期自动评分已配置: 每日 21:00")
 
-    # ── 港股全量同步（通过 SchedulerEngine 已自动注册，此处仅注册状态检查等辅助任务）──
+    # 港美辅助任务沿用各自的时间表与子开关。
     _register_hk_auxiliary_jobs(scheduler)
     _register_us_auxiliary_jobs(scheduler)
 
@@ -197,77 +198,81 @@ def _handle_basics_sync_task_result(task: asyncio.Task) -> None:
         logger.error(f"启动期基础信息同步任务失败: {exc}", exc_info=True)
 
 
-def _register_hk_auxiliary_jobs(sched: AsyncIOScheduler):
-    """注册港股辅助任务（基础信息同步 + 日线同步 + 状态检查，默认暂停）。"""
+def _register_hk_auxiliary_jobs(sched: AsyncIOScheduler, *, config: Settings = settings):
+    """港股启用后才登记辅助任务，子开关关闭的任务保留为暂停状态。"""
+    if not is_market_sync_enabled("HK", config=config):
+        return
     from app.data.sync.hk_sync_service import (
         run_hk_basic_info_sync, run_hk_daily_quotes_sync, run_hk_status_check,
     )
-    tz = settings.TIMEZONE
+    tz = config.TIMEZONE
 
     add_resilient_job(
         sched, run_hk_basic_info_sync,
-        CronTrigger.from_crontab(settings.HK_BASIC_INFO_SYNC_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.HK_BASIC_INFO_SYNC_CRON, timezone=tz),
         id="hk_basic_info_sync",
         name="港股基础信息同步",
         kwargs={"force_update": False},
     )
-    if not (settings.HK_UNIFIED_ENABLED and settings.HK_BASIC_INFO_SYNC_ENABLED):
+    if not config.HK_BASIC_INFO_SYNC_ENABLED:
         sched.pause_job("hk_basic_info_sync")
 
     add_resilient_job(
         sched, run_hk_daily_quotes_sync,
-        CronTrigger.from_crontab(settings.HK_DAILY_QUOTES_SYNC_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.HK_DAILY_QUOTES_SYNC_CRON, timezone=tz),
         id="hk_daily_quotes_sync",
         name="港股日线行情同步",
         kwargs={"incremental": True},
     )
-    if not (settings.HK_UNIFIED_ENABLED and settings.HK_DAILY_QUOTES_SYNC_ENABLED):
+    if not config.HK_DAILY_QUOTES_SYNC_ENABLED:
         sched.pause_job("hk_daily_quotes_sync")
 
     add_resilient_job(
         sched, run_hk_status_check,
-        CronTrigger.from_crontab(settings.HK_STATUS_CHECK_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.HK_STATUS_CHECK_CRON, timezone=tz),
         id="hk_status_check",
         name="港股数据源状态检查",
     )
-    if not (settings.HK_UNIFIED_ENABLED and settings.HK_STATUS_CHECK_ENABLED):
+    if not config.HK_STATUS_CHECK_ENABLED:
         sched.pause_job("hk_status_check")
 
 
-def _register_us_auxiliary_jobs(sched: AsyncIOScheduler):
-    """注册美股辅助任务（基础信息同步 + 日线同步 + 状态检查，默认暂停）。"""
+def _register_us_auxiliary_jobs(sched: AsyncIOScheduler, *, config: Settings = settings):
+    """美股启用后才登记辅助任务，子开关关闭的任务保留为暂停状态。"""
+    if not is_market_sync_enabled("US", config=config):
+        return
     from app.data.sync.us_sync_service import (
         run_us_basic_info_sync, run_us_daily_quotes_sync, run_us_status_check,
     )
-    tz = settings.TIMEZONE
+    tz = config.TIMEZONE
 
     add_resilient_job(
         sched, run_us_basic_info_sync,
-        CronTrigger.from_crontab(settings.US_BASIC_INFO_SYNC_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.US_BASIC_INFO_SYNC_CRON, timezone=tz),
         id="us_basic_info_sync",
         name="美股基础信息同步",
         kwargs={"force_update": False},
     )
-    if not (settings.US_UNIFIED_ENABLED and settings.US_BASIC_INFO_SYNC_ENABLED):
+    if not config.US_BASIC_INFO_SYNC_ENABLED:
         sched.pause_job("us_basic_info_sync")
 
     add_resilient_job(
         sched, run_us_daily_quotes_sync,
-        CronTrigger.from_crontab(settings.US_DAILY_QUOTES_SYNC_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.US_DAILY_QUOTES_SYNC_CRON, timezone=tz),
         id="us_daily_quotes_sync",
         name="美股日线行情同步",
         kwargs={"incremental": True},
     )
-    if not (settings.US_UNIFIED_ENABLED and settings.US_DAILY_QUOTES_SYNC_ENABLED):
+    if not config.US_DAILY_QUOTES_SYNC_ENABLED:
         sched.pause_job("us_daily_quotes_sync")
 
     add_resilient_job(
         sched, run_us_status_check,
-        CronTrigger.from_crontab(settings.US_STATUS_CHECK_CRON, timezone=tz),
+        CronTrigger.from_crontab(config.US_STATUS_CHECK_CRON, timezone=tz),
         id="us_status_check",
         name="美股数据源状态检查",
     )
-    if not (settings.US_UNIFIED_ENABLED and settings.US_STATUS_CHECK_ENABLED):
+    if not config.US_STATUS_CHECK_ENABLED:
         sched.pause_job("us_status_check")
 
 

@@ -73,3 +73,20 @@ async def test_nested_context_and_exception_restoration(empty_symbol, data_inter
         assert result["auto_refreshed"] is False
         assert result["refresh"] is None
     assert _DATABASE_READS_ONLY.get() is False
+
+
+async def test_stale_read_only_does_not_enqueue_refresh(isolated_mongo_db):
+    """同一条过期数据只在正常读路径触发新鲜度通知。"""
+    from app.data.core.interface import DataInterface
+    from app.data.schema.base.enums import FreshnessState
+
+    symbol = "980033"
+    await isolated_mongo_db[get_collection_name("basic_info", "CN")].insert_one({
+        "symbol": symbol, "name": "只读时点", "market": "CN", "updated_at": "2001-01-01T00:00:00Z",
+    })
+    di = DataInterface()
+    with database_reads_only():
+        result = await di.read("CN", "basic_info", symbol, auto_refresh=True)
+    assert result["data"]["symbol"] == symbol
+    assert result["freshness"] == FreshnessState.STALE
+    assert di.reader._refresh_queue is None

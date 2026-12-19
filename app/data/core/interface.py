@@ -12,6 +12,7 @@ from zoneinfo import ZoneInfo
 from app.data.core.as_of import compute_data_cutoff, normalize_as_of
 from app.data.core.errors import DataUnavailableError
 from app.data.core.index_universe import index_quote_window
+from app.data.core.market import is_market_sync_enabled
 from app.data.core.result import RefreshResult
 from app.data.core.reader import Reader
 from app.data.core.refresh_service import HISTORY_DAYS_MAX_DAYS, DataRefreshService
@@ -34,7 +35,7 @@ _DATABASE_READS_ONLY: ContextVar[bool] = ContextVar(
 
 @contextmanager
 def database_reads_only() -> Iterator[None]:
-    """只读库上下文：作用域内 ``DataInterface.read`` 忽略 auto_refresh 补数。
+    """只读库上下文：作用域内 ``DataInterface.read`` 不补数、不发送异步刷新通知。
 
     用于历史回放与编排测试，避免读库为空或异常时触发外部数据源写入。
     只约束 ``read`` 的按需补采，不禁止手动 ``refresh``、写接口或其他外部访问。
@@ -81,12 +82,11 @@ class DataInterface:
     消费层只通过此类访问数据。
     """
 
-    def __init__(self, sync_trigger_callback=None):
+    def __init__(self):
         self.reader = Reader()
         self._registry = CapabilityRegistry()
         self._priority = PriorityConfig()
         self.refresh_service = DataRefreshService(self._registry, self._priority)
-        self._sync_trigger_callback = sync_trigger_callback
 
         from app.data.storage.mongo.repositories.analysis_tasks_repo import (
             AnalysisTasksRepo,
@@ -199,7 +199,8 @@ class DataInterface:
             DataUnavailableError: 存储故障（auto_refresh 补数后仍失败同样抛出）
         """
         market = _normalize_market(market)
-        if _DATABASE_READS_ONLY.get():
+        read_only = _DATABASE_READS_ONLY.get()
+        if read_only:
             auto_refresh = False
         if not self.reader.supports_domain(domain):
             raise ValueError(f"未注册的数据域: {domain!r}")
@@ -217,7 +218,7 @@ class DataInterface:
 
         read_kwargs: Dict[str, Any] = dict(
             start_date=start_date, end_date=end_date, filters=filters,
-            as_of=as_of_norm,
+            as_of=as_of_norm, notify_stale=not read_only,
         )
 
         refreshed_summary: Optional[Dict] = None
@@ -552,60 +553,38 @@ class DataInterface:
         domain: str,
         mode: Optional[str] = None,
         source: Optional[str] = None,
-    ) -> str:
-        """手动触发同步任务。优先走注入的回调，降级走调度引擎，最终降级走记录事件。
+        *,
+        with_status: bool = False,
+    ) -> str | Dict[str, Any]:
+        """向调度器提交域同步。成功或已在运行时返回任务标识。
 
-        mode/source 为调用方指定的覆盖值（incremental/full），
-        仅在调度引擎分支生效；回调分支由回调方自行决定是否接收。
+        市场关闭时抛 ValueError。派发失败写跳过事件并抛 RuntimeError。
+        管理 API 指定 with_status 时返回实际调度结果或失败原因，供前端区分重复与失败。
         """
-        from datetime import datetime, timezone
+        from app.data.scheduler.engine import SchedulerEngine
 
-        task_id = (
-            f"sync_{market}_{domain}_{int(datetime.now(timezone.utc).timestamp())}"
-        )
+        market = _normalize_market(market)
+        if not is_market_sync_enabled(market):
+            raise ValueError("market_disabled")
 
-        # 优先使用注入的回调（由上层 worker 模块注册）
-        if self._sync_trigger_callback:
+        engine = SchedulerEngine.get_instance()
+        reason = "scheduler_unavailable"
+        if engine is not None:
+            reason = "dispatch_failed"
             try:
-                import inspect
-
-                result = self._sync_trigger_callback(market, domain)
-                # 回调可能是协程：需 await 才能真正执行
-                if inspect.iscoroutine(result):
-                    result = await result
-                if result:
-                    logger.info(f"通过回调触发同步: {result}")
-                    return result
-            except Exception as e:
-                logger.warning(f"回调触发失败: {e}")
-
-        # 降级：尝试调度引擎（后台执行，立即返回标识）。
-        # SchedulerEngine 本就是数据模块组件（app/data/scheduler/engine），
-        # 直接取其单例，不再绕道 app.worker（保持 data 不依赖上层）
-        try:
-            from app.data.scheduler.engine import SchedulerEngine
-
-            engine = SchedulerEngine.get_instance()
-            if engine:
                 result = engine.run_job_now(market, domain, mode=mode, source=source)
-                if result.get("status") in ("triggered", "already_running"):
-                    logger.info(f"通过调度引擎触发同步: {result['task_id']}")
-                    return result["task_id"]
-        except Exception as e:
-            logger.warning(f"调度引擎触发失败，降级到直接同步: {e}")
+                if result["status"] in ("triggered", "already_running"):
+                    return result if with_status else result["task_id"]
+            except Exception:
+                logger.error("调度派发失败 %s/%s", market, domain, exc_info=True)
 
-        # 降级：只记录事件（实际执行需等调度引擎可用）
-        repo = self._metadata_repo
-        await repo.insert_event(
-            {
-                "market": market,
-                "event_type": "SYNC_START",
-                "domain": domain,
-                "task_id": task_id,
-            }
-        )
-        logger.info(f"记录同步事件（降级模式）: {task_id}")
-        return task_id
+        # 事件表记录事实，不负责投递。没有实际任务时不能生成开始事件或任务号。
+        await self._metadata_repo.insert_event({
+            "market": market, "domain": domain, "event_type": "SYNC_SKIPPED", "reason": reason,
+        })
+        if with_status:
+            return {"status": "failed", "reason": reason}
+        raise RuntimeError(reason)
 
     async def get_running_sync_tasks(self, market: str) -> List[Dict]:
         """查询调度监控中当前运行中的同步任务（内存快照，进程重启后为空）。

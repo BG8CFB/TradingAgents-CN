@@ -26,6 +26,8 @@ _EMPTY_SOURCE = {"$in": [None, ""]}
 
 _EVENT_FAILURE_FALLBACK = "同步失败，请查看服务端日志"
 _EVENT_REASON_PATTERNS = (
+    (re.compile(r"^scheduler_unavailable$"), "调度器不可用"),
+    (re.compile(r"^dispatch_failed$"), "调度失败"),
     (re.compile(r"超时|timeout|timed[\s_-]*out|time[\s_-]*out|deadline", re.IGNORECASE), "同步超时"),
     (re.compile(r"限流|频繁|rate[\s_-]*limit|too many requests|\b429\b", re.IGNORECASE), "请求被限流"),
     (

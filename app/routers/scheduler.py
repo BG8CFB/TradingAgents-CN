@@ -10,7 +10,7 @@ from typing import Dict, Any, Optional
 from pydantic import BaseModel
 
 from app.routers.auth_db import get_current_user, require_admin
-from app.services.scheduler_service import get_scheduler_service, SchedulerService
+from app.services.scheduler_service import get_scheduler_service, is_scheduler_job_enabled, SchedulerService
 from app.core.response import ok, safe_error_message
 
 router = APIRouter(prefix="/api/scheduler", tags=["Scheduler"])
@@ -158,8 +158,9 @@ async def resume_job(
         success = await service.resume_job(job_id)
         if success:
             return ok(message=f"任务 {job_id} 已恢复")
-        else:
-            raise HTTPException(status_code=400, detail=f"恢复任务 {job_id} 失败")
+        if not is_scheduler_job_enabled(job_id):
+            raise HTTPException(status_code=400, detail=f"市场同步未启用，无法恢复任务 {job_id}")
+        raise HTTPException(status_code=400, detail=f"恢复任务 {job_id} 失败")
     except HTTPException:
         raise
     except Exception as e:
@@ -195,8 +196,9 @@ async def trigger_job(
             if force:
                 message += "（强制模式）"
             return ok(message=message)
-        else:
-            raise HTTPException(status_code=400, detail=f"触发任务 {job_id} 失败")
+        if not is_scheduler_job_enabled(job_id):
+            raise HTTPException(status_code=400, detail=f"市场同步未启用，无法触发任务 {job_id}")
+        raise HTTPException(status_code=400, detail=f"触发任务 {job_id} 失败")
     except HTTPException:
         raise
     except Exception as e:

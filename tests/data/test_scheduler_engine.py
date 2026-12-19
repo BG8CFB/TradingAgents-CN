@@ -14,6 +14,7 @@
 import pytest
 import asyncio
 
+from apscheduler.schedulers.base import STATE_PAUSED
 from apscheduler.triggers.cron import CronTrigger
 
 
@@ -205,10 +206,7 @@ class TestMakeJobFunc:
 # 手动触发测试
 # ---------------------------------------------------------------------------
 class TestTriggerJob:
-    """测试手动触发任务（使用真实 JobRegistry + FakeJob）。
-
-    trigger_job 内部使用 asyncio.create_task，需要在异步上下文中运行。
-    """
+    """测试手动阻塞触发任务。"""
 
     @pytest.mark.asyncio
     async def test_trigger_job_returns_job_id(self, scheduler_engine):
@@ -235,14 +233,19 @@ class TestTriggerJob:
         assert await scheduler_engine.trigger_job("cn", "daily_quotes") == "cn_daily_quotes"
 
     @pytest.mark.asyncio
-    async def test_trigger_job_multiple_markets(self, scheduler_engine):
-        scheduler_engine._registry.register("daily_quotes", "CN", FakeJob)
-        scheduler_engine._registry.register("daily_quotes", "HK", FakeJob)
-        scheduler_engine._registry.register("daily_quotes", "US", FakeJob)
-
-        assert await scheduler_engine.trigger_job("CN", "daily_quotes") == "cn_daily_quotes"
-        assert await scheduler_engine.trigger_job("HK", "daily_quotes") == "hk_daily_quotes"
-        assert await scheduler_engine.trigger_job("US", "daily_quotes") == "us_daily_quotes"
+    async def test_disabled_markets_skip_manual_and_dependency_execution(self, scheduler_engine):
+        for market in ("HK", "US"):
+            for force in (False, True):
+                visited = set()
+                await scheduler_engine._run_job_with_dependencies(
+                    market, "daily_quotes", visited, force=force
+                )
+                assert not visited
+            assert await scheduler_engine.trigger_job(market.lower(), "daily_quotes") == "market_disabled"
+            result = scheduler_engine.run_job_now(market, "daily_quotes", mode="full")
+            assert result["status"] == result["reason"] == "market_disabled"
+            assert result["task_id"] == f"{market}:daily_quotes"
+            assert result["job_id"] == f"{market.lower()}_daily_quotes"
 
 
 # ---------------------------------------------------------------------------
@@ -392,7 +395,41 @@ class TestGetJobStatus:
 class TestLoadAllSchedules:
     """测试全市场调度加载。"""
 
-    def test_load_all_schedules_loads_three_markets(self, scheduler_engine):
-        scheduler_engine._load_all_schedules()
-        job_ids = [j.id for j in scheduler_engine._scheduler.get_jobs()]
-        assert len(job_ids) > 0
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("hk", "us", "enabled"),
+        [
+            (False, False, {"CN"}),
+            (True, False, {"CN", "HK"}),
+            (False, True, {"CN", "US"}),
+            (True, True, {"CN", "HK", "US"}),
+        ],
+    )
+    async def test_disabled_markets_keep_definitions_without_sync_jobs(
+        self, scheduler_engine, hk, us, enabled
+    ):
+        from app.core.config import settings
+        from app.data.core.market import is_market_sync_enabled
+        from app.data.schema.base.markets import MarketType
+
+        config = settings.model_copy(update={"HK_UNIFIED_ENABLED": hk, "US_UNIFIED_ENABLED": us})
+        scheduler_engine._register_all_jobs()
+        scheduler = scheduler_engine.get_scheduler()
+        scheduler.start(paused=True)
+        try:
+            if hk or us:
+                scheduler_engine._load_all_schedules(config=config)
+            else:
+                scheduler_engine._load_all_schedules()
+            assert scheduler.state == STATE_PAUSED
+            job_ids = {job.id for job in scheduler.get_jobs()}
+            for market in ("CN", "HK", "US"):
+                assert scheduler_engine._registry.get_job("daily_quotes", market)
+                assert is_market_sync_enabled(MarketType(market), config=config) == (market in enabled)
+                assert (f"{market.lower()}_daily_quotes" in job_ids) == (market in enabled)
+            assert not is_market_sync_enabled("unknown", config=config)
+            assert {job.split("_", 1)[0].upper() for job in job_ids} == enabled
+            assert {market for market, _ in scheduler_engine._job_configs} == enabled
+        finally:
+            scheduler.shutdown(wait=False)
+            await asyncio.sleep(0)

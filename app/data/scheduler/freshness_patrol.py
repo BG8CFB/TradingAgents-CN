@@ -9,7 +9,7 @@
 
 触发路径（三道防线）：
 1. 启动后延迟巡检：lifespan 注册 startup 任务，避开启动高峰；
-2. 周期巡检：每 30 分钟对三市场做一次新鲜度评估（cron 之外的兜底网）；
+2. 周期巡检：每 30 分钟对已启用市场做一次新鲜度评估（cron 之外的兜底网）；
 3. 判定标准：域检查点日期落后于「收盘后应有的最新交易日」→ 落后即补。
 
 与 cron 的分工：cron 管常规节奏（收盘后 N 分钟拉当日）；本模块只处理
@@ -22,6 +22,7 @@ from datetime import date, datetime, timedelta
 from typing import Dict, Optional, Tuple
 
 from app.core.config import settings
+from app.data.core.market import is_market_sync_enabled
 from app.data.scheduler.checkpoint import checkpoint_field, latest_stored_day
 
 logger = logging.getLogger(__name__)
@@ -182,6 +183,9 @@ async def evaluate_domain(market: str, domain: str) -> Dict:
     - 自然日域：检查点距今天超过容忍天数 → 落后。
     - 无检查点：落后（从未同步，交给首次全量补齐）。
     """
+    market = market.strip().upper()
+    if not is_market_sync_enabled(market):
+        return {"behind": False, "expected": None, "checkpoint": None, "reason": "market_disabled"}
     checkpoint = await _checkpoint_date(market, domain)
 
     if _is_calendar_domain(domain):
@@ -254,11 +258,10 @@ async def evaluate_domain(market: str, domain: str) -> Dict:
 
 
 async def run_patrol(trigger: str = "interval") -> Dict:
-    """执行一次全市场新鲜度巡检；发现落后域则通过调度引擎补数。
+    """巡检已启用市场的新鲜度，发现落后域则通过调度引擎补数。
 
     幂等：补数复用 BaseSyncJob 增量语义，重复触发无副作用。
-    并发保护：engine.run_job_now 自带 already_running 幂等；巡检自身
-    加锁防止重叠（APScheduler misfire 重放场景）。
+    并发保护：巡检自身加锁防止重叠，按域串行等待补数。
     """
     if _patrol_lock.locked():
         logger.info("新鲜度巡检已在执行，跳过本次触发 (%s)", trigger)
@@ -282,6 +285,8 @@ async def run_patrol(trigger: str = "interval") -> Dict:
         # catchup 逐 run 串行回放的通行做法）
         pending: list = []
         for market, domains in _PATROL_MARKET_DOMAINS.items():
+            if not is_market_sync_enabled(market):
+                continue
             for domain in domains:
                 try:
                     verdict = await evaluate_domain(market, domain)
@@ -304,19 +309,16 @@ async def run_patrol(trigger: str = "interval") -> Dict:
 
         for market, domain in pending:
             try:
-                # trigger_job 阻塞等待该域补完（增量幂等，可与 cron 共存：
-                # engine 侧 already_running 幂等防止同域并发）
-                await engine.trigger_job(market, domain)
-                report["compensated"].append(
-                    {"task_id": f"{market}:{domain}", "domain": f"{market}:{domain}",
-                     "status": "triggered"}
-                )
+                job_id = await engine.trigger_job(market, domain)
+                if job_id == "market_disabled":
+                    continue
             except Exception as e:
                 logger.warning("巡检补数触发失败 %s/%s: %s", market, domain, e)
-                report["compensated"].append(
-                    {"task_id": f"{market}:{domain}", "domain": f"{market}:{domain}",
-                     "status": "failed"}
-                )
+                job_id = ""
+            task_id = f"{market}:{domain}"
+            report["compensated"].append({
+                "task_id": task_id, "domain": task_id, "status": "triggered" if job_id else "failed"
+            })
 
         report["summary"] = (
             f"checked={report['checked']} behind={len(report['behind'])} "
