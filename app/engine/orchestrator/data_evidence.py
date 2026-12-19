@@ -17,6 +17,7 @@ from typing import Any, Optional
 from app.data.core.index_universe import index_quote_window, resolve_index_target
 from app.engine.orchestrator.block_trade_review import build_block_facts
 from app.engine.tools.common.index_snapshot import index_daily_row, index_row
+from app.engine.tools.common.momentum import MACD_SAMPLES, daily_macd
 from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text as _is_unsafe, rsi14_value
 
 ALLOWED_TOOL_IDS = frozenset(
@@ -33,7 +34,7 @@ ALLOWED_TOOL_IDS = frozenset(
 DAILY_STATS_WINDOWS = (3, 5, 10, 20, 60)
 RSI_PERIODS = 14
 RSI_TAIL_ROWS = RSI_PERIODS + 1
-DAILY_BARS_LIMIT = max(DAILY_STATS_WINDOWS[-1] + 1, RSI_TAIL_ROWS)
+DAILY_BARS_LIMIT = max(DAILY_STATS_WINDOWS[-1] + 1, RSI_TAIL_ROWS, MACD_SAMPLES)
 
 _CITATION_RE = re.compile(r"\[(D[0-9a-f]{8})\](?!\()")
 _SENSITIVE_KEY_RE = re.compile(
@@ -676,7 +677,7 @@ def build_data_evidence(
         "excerpt": excerpt,
     }
     if tool_id == "daily_quotes":
-        # 同一份载荷只解析一次，均值与 RSI 共享完全相同的有效尾部。
+        # 同一份载荷只解析一次，均值、RSI 与 MACD 共享完全相同的有效尾部。
         tail = _valid_daily_tail(
             envelope.get("data"), tool_id=tool_id, as_of=day, limit=DAILY_BARS_LIMIT,
         )
@@ -686,6 +687,8 @@ def build_data_evidence(
             entry["rsi14"] = rsi14
         if daily_bars := _daily_bars_from_tail(tail, envelope.get("data"), symbol=sym):
             entry["_daily_bars"] = daily_bars
+            if macd := daily_macd(tail):
+                entry["macd"] = macd
     if tool_id == "block_trade":
         # 必须从生成此编号的原始结果核验，不能以截断后的摘录计算逐笔合计。
         facts = build_block_facts(envelope, symbol=sym, as_of=day)

@@ -90,6 +90,51 @@
                 <div><dt>RSI 结果</dt><dd>{{ row.rsi.value.toFixed(4) }}</dd></div>
               </dl>
             </div>
+            <div v-if="row.macd" class="stats">
+              <strong>MACD(12, 26, 9) 复核</strong>
+              <p class="hint">
+                从 {{ row.macd.start_date }} 至 {{ row.macd.latest.date }}，取 {{ row.macd.samples }} 根收盘价。
+                各 EMA 均用首段均值初始化，计算中不舍入。
+              </p>
+              <dl class="stat-window macd-row macd-periods">
+                <div>
+                  <dt>DIF = EMA12 − EMA26</dt>
+                  <dd>{{ row.macd.dif_start_date }} 起，共 35 个值</dd>
+                </div>
+                <div>
+                  <dt>DEA = DIF 的 EMA9</dt>
+                  <dd>{{ row.macd.signal_start_date }} 起</dd>
+                </div>
+              </dl>
+              <dl
+                v-for="(point, index) in [row.macd.previous, row.macd.latest]"
+                :key="point.date"
+                class="stat-window macd-row"
+              >
+                <div class="stat-days">
+                  <dt>{{ index === 0 ? '前一交易日' : '末个交易日' }}</dt>
+                  <dd>{{ point.date }}</dd>
+                </div>
+                <div><dt>DIF</dt><dd>{{ point.dif.toFixed(4) }}</dd></div>
+                <div><dt>DEA</dt><dd>{{ point.dea.toFixed(4) }}</dd></div>
+                <div><dt>双倍柱</dt><dd>{{ point.histogram.toFixed(4) }}</dd></div>
+              </dl>
+              <p class="hint macd-formula">双倍柱 = 2 × (DIF − DEA)。各值使用价格单位，保留 4 位小数。</p>
+              <dl v-if="row.macd.last_cross" class="stat-window macd-row macd-periods">
+                <div class="stat-days">
+                  <dt>最近一次{{ row.macd.last_cross.direction === 'up' ? '上穿' : '下穿' }}</dt>
+                  <dd>{{ row.macd.last_cross.previous_date }} 至 {{ row.macd.last_cross.date }}</dd>
+                </div>
+                <div>
+                  <dt>交叉前后柱值</dt>
+                  <dd>
+                    {{ row.macd.last_cross.previous_histogram.toFixed(4) }} →
+                    {{ row.macd.last_cross.histogram.toFixed(4) }}
+                  </dd>
+                </div>
+              </dl>
+              <p v-else class="hint">窗口内未记录可核实的交叉。</p>
+            </div>
             <div v-if="row.item.index_stats?.length" class="stats">
               <strong>指数窗口涨跌复核</strong>
               <p class="hint">
@@ -189,6 +234,7 @@ const rows = computed(() =>
     item,
     usage: formatEvidenceUsage(item, props.reportTitles),
     rsi: item.rsi14,
+    macd: item.macd,
     indexRows: parseIndexEvidenceRows(item),
     lines: item.excerpt ? item.excerpt.split(/\r?\n/) : [],
   })),
@@ -334,6 +380,23 @@ dd {
 @container (max-width: 750px) {
   .stat-window { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat-days { grid-column: 1 / -1; }
+}
+
+.macd-row { grid-template-columns: minmax(110px, 1.3fr) repeat(3, minmax(0, 1fr)); }
+.macd-row > div { min-width: 0; }
+.macd-row .stat-days { grid-column: auto; }
+.macd-periods { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.macd-formula { margin: 6px 0; }
+@container (max-width: 480px) {
+  .macd-row { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  .macd-row .stat-days { grid-column: 1 / -1; }
+  .macd-periods { grid-template-columns: minmax(0, 1fr); }
+  .macd-row .stat-days,
+  .macd-periods > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
+}
+@container (max-width: 235px) {
+  .macd-row { grid-template-columns: minmax(0, 1fr); }
+  .macd-row > div { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 8px; }
 }
 
 .index-evidence-row {

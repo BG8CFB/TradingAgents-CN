@@ -21,7 +21,7 @@ from typing import Any, Dict, List, Optional
 from app.llm.core.types import Message, Role, ToolDef
 from app.llm.message_queue import AgentMessageInbox
 from app.llm.runner import run_conversation
-from app.utils.report_evidence import parse_rsi14
+from app.utils.report_evidence import parse_macd, parse_rsi14
 from app.engine.orchestrator.block_trade_review import format_block_review
 from app.engine.orchestrator.data_evidence import build_data_evidence, validate_data_citations
 from app.engine.orchestrator.invoker import empty_response_reason
@@ -162,7 +162,7 @@ def _get_real_fn(fn):
 
 
 def _format_daily_review_table(entries: List[dict]) -> str:
-    """把日线与指数证据转成复核表，附经复算的个股 RSI 区间与数值。"""
+    """把日线与指数证据转成复核表，附个股 RSI 与 MACD 的计算窗口和数值。"""
     lines = [
         "【日线量价复核表】仅对通过校验的标准日线按原始 close/volume 复算；"
         "「相对N日均量」= 末日成交量 ÷ 含当日在内的 N 日均量（均量为 0 时为空），"
@@ -200,9 +200,26 @@ def _format_daily_review_table(entries: List[dict]) -> str:
                 f"{metrics} | {change_text} | {symbol_text} |"
             )
     rsi_lines = []
+    macd_lines = []
     for entry in entries:
         if entry.get("tool_id") != "daily_quotes":
             continue
+        if macd := parse_macd(entry.get("macd"), entry.get("as_of")):
+            macd_lines.append(
+                f"- [{entry['ref']}] {entry['symbol']} 原始收盘始于 {macd['start_date']}，"
+                f"DIF 始于 {macd['dif_start_date']}，DEA 始于 {macd['signal_start_date']}。"
+            )
+            for point in (macd["previous"], macd["latest"]):
+                macd_lines.append(
+                    f"  {point['date']} DIF {point['dif']:.4f}，DEA {point['dea']:.4f}，"
+                    f"双倍柱 {point['histogram']:.4f}。"
+                )
+            if cross := macd.get("last_cross"):
+                direction = "上穿" if cross["direction"] == "up" else "下穿"
+                macd_lines.append(
+                    f"  最近一次 DIF {direction} DEA，{cross['previous_date']} 至 {cross['date']}，"
+                    f"双倍柱 {cross['previous_histogram']:.4f} 至 {cross['histogram']:.4f}。"
+                )
         rsi = parse_rsi14(entry.get("rsi14"), entry.get("as_of"))
         if rsi is None:
             continue
@@ -220,6 +237,15 @@ def _format_daily_review_table(entries: List[dict]) -> str:
             "数值 = 100 × 上涨合计 ÷（上涨合计 + 下跌绝对额合计）。"
             "引用时区分基日与首个变动日，不用自然日倒推。与平滑或复权算法分开标注。",
             *rsi_lines,
+        ])
+    if macd_lines:
+        lines.extend([
+            "",
+            "【MACD(12,26,9)】最近 60 根，EMA 初值取首段均值，DIF = EMA12 − EMA26，"
+            "用全部 35 个 DIF 算 DEA = EMA9(DIF)，双倍柱 = 2 × (DIF − DEA)。"
+            "中间不舍入。直接按表引用并注明起点与双倍柱，禁止另截短序列或重复分步计算。"
+            "未列交叉时不能推断交叉日期。交叉本身不足以确认走势。",
+            *macd_lines,
         ])
     return "\n" + "\n".join(lines) + "\n"
 

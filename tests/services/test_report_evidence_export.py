@@ -1,11 +1,16 @@
 """Markdown 导出中真实数据证据附录的验收测试。"""
-import inspect
+import io
 import json
 import re
+import zipfile
 from datetime import date, timedelta
+from xml.etree import ElementTree as ET
+
+import pytest
 
 from app.engine.orchestrator.data_evidence import build_data_evidence
 from app.engine.tools.common.tool_result import format_tool_result, success_result
+from app.utils.report_evidence import parse_macd
 from app.utils.report_exporter import report_exporter
 
 _ROWS = [
@@ -386,12 +391,10 @@ def test_export_rsi14_shows_raw_close_sma_dates_sums_and_value():
     assert re.search(r"^### \[D[0-9a-f]{8}\]", md, re.MULTILINE)
 
 
-def test_all_three_file_exports_share_markdown_generation():
+def test_rsi_html_preserves_the_markdown_evidence():
     md = _rsi_markdown([{**_rsi_evidence(), "report_key": "market_report", "cited": True}])
     html = report_exporter._markdown_to_html(md)
     assert "RSI(14)" in html and "52.6316" in html and "原始收盘" in html
-    for method in (report_exporter.generate_docx_report, report_exporter.generate_pdf_report):
-        assert "self.generate_markdown_report(report_doc)" in inspect.getsource(method)
 
 
 def test_export_rsi14_remains_optional_for_old_and_missing_evidence():
@@ -481,3 +484,183 @@ def test_rsi_midpoint_cannot_be_rounded_down_or_given_extra_precision():
     for changes in ({"value": 0.7812}, {"value": 0.78125}, {"gain_sum": 1.000000001}):
         damaged = {**ev, "rsi14": {**ev["rsi14"], **changes}}
         assert "RSI(14)" not in _rsi_markdown([damaged])
+
+
+_MACD_AS_OF = "2026-11-09"
+_MACD_SYMBOL = "300750"
+_MACD = {
+    "method": "ema_sma_seed_12_26_9_double",
+    "samples": 60,
+    "start_date": "2026-08-10",
+    "dif_start_date": "2026-09-14",
+    "signal_start_date": "2026-09-24",
+    "previous": {"date": "2026-11-06", "dif": -15.1070, "dea": -20.7772, "histogram": 11.3404},
+    "latest": {"date": "2026-11-09", "dif": -14.0755, "dea": -19.4369, "histogram": 10.7227},
+    "last_cross": {
+        "direction": "up", "previous_date": "2026-10-30", "date": "2026-11-02",
+        "previous_histogram": -0.3762, "histogram": 2.1388,
+    },
+}
+# 300750 截至 2026-11-09 的已发布日线快照，复算口径见 docs/design/03-macd-evidence.md。
+_MACD_EVIDENCE = {
+    "ref": "D62390bf9", "tool_id": "daily_quotes", "label": "日线行情",
+    "sha256": "ceb9033ba381f174e76d19a1aabc941f971d07680c6270c08e96a8f38c9038f0",
+    "symbol": _MACD_SYMBOL, "as_of": _MACD_AS_OF,
+    "report_key": "market_report", "cited": True,
+}
+_MACD_TOKENS = (
+    "MACD 指标", "2026-08-10", "60 根原始日线收盘价", "EMA 12/26/9", "首段均值",
+    "DIF 自 2026-09-14 起共 35 个", "DEA 自 2026-09-24 起", "双倍柱 = 2 × (DIF − DEA)",
+    "前一交易日 2026-11-06，DIF -15.1070，DEA -20.7772，双倍柱 11.3404",
+    "末日 2026-11-09，DIF -14.0755，DEA -19.4369，双倍柱 10.7227",
+    "最近一次 DIF 上穿 DEA，2026-10-30（柱 -0.3762） → 2026-11-02（柱 2.1388）",
+)
+
+
+def _macd_doc(*entries):
+    return {
+        **_doc(
+            list(entries) or [{
+                **_MACD_EVIDENCE,
+                "macd": _MACD,
+                "rsi14": {
+                    "method": "sma", "periods": 14, "base_date": "2026-10-20",
+                    "start_date": "2026-10-21", "end_date": "2026-11-09",
+                    "gain_sum": 52.58, "loss_sum": 63.02, "value": 45.4844,
+                },
+            }],
+            analysis_date=_MACD_AS_OF,
+        ),
+        "stock_symbol": _MACD_SYMBOL,
+    }
+
+
+def test_macd_whitelists_snapshot_and_formats_four_decimals_in_markdown_and_html():
+    raw = {
+        **_MACD, "raw_note": "不得透传",
+        "previous": {**_MACD["previous"], "note": "不得透传"},
+        "last_cross": {**_MACD["last_cross"], "note": "不得透传"},
+    }
+    assert parse_macd(raw, _MACD_AS_OF) == _MACD
+    md = report_exporter.generate_markdown_report(_macd_doc({**_MACD_EVIDENCE, "macd": raw}))
+    html = report_exporter._markdown_to_html(md)
+    for text in (md, html):
+        for token in (*_MACD_TOKENS, _MACD_EVIDENCE["ref"], _MACD_EVIDENCE["sha256"], "market_report"):
+            assert token in text
+        assert "不得透传" not in text and _MACD["method"] not in text
+
+
+@pytest.mark.parametrize("bad", [
+    None, "bad", 7, [], {},
+    {**_MACD, "method": "ema_sma_seed_12_26_9"},
+    *[{**_MACD, "samples": value} for value in (59, 60.5, "60", True)],
+    {**_MACD, "start_date": "0000-08-10"},
+    {**_MACD, "start_date": " 2026-08-10"},
+    {**_MACD, "start_date": "2026-09-14"},
+    {**_MACD, "dif_start_date": "2026-09-14T00:00:00"},
+    {**_MACD, "dif_start_date": "2026-09-25"},
+    {**_MACD, "signal_start_date": "2026-11-06"},
+    {**_MACD, "previous": {**_MACD["previous"], "date": "2026-11-09"}},
+    {**_MACD, "latest": {**_MACD["latest"], "date": "2026-11-10"}},
+    {**_MACD, "latest": {**_MACD["latest"], "date": "2026-02-30"}},
+    {**_MACD, "previous": {**_MACD["previous"], "histogram": 11.3407}},
+    {**_MACD, "latest": {**_MACD["latest"], "histogram": 10.7231}},
+    {**_MACD, "latest": {k: v for k, v in _MACD["latest"].items() if k != "histogram"}},
+    *[
+        {**_MACD, "latest": {**_MACD["latest"], "dif": value}}
+        for value in (-14.07551, True, "1", float("nan"), float("inf"), 10**400)
+    ],
+    {**_MACD, "last_cross": None},
+    *[
+        {**_MACD, "last_cross": {**_MACD["last_cross"], **changes}}
+        for changes in (
+            {"direction": "sideways"}, {"direction": "down"}, {"previous_date": "2026-09-23"},
+            {"date": "2026-11-10"}, {"date": "2026-10-30"}, {"previous_histogram": 0.5},
+            {"histogram": -2.1388}, {"histogram": 2.13881}, {"previous_histogram": False},
+            {"date": "2026-11-06"}, {"date": "2026-11-07"},
+            {"date": "2026-11-09", "histogram": 10.7227},
+            {"direction": "down", "previous_histogram": 0.2965, "histogram": -4.2559},
+        )
+    ],
+])
+def test_damaged_macd_hides_only_this_indicator(bad):
+    assert parse_macd(bad, _MACD_AS_OF) is None
+    ev = _rsi_evidence()
+    md = _rsi_markdown([{**ev, "macd": bad, "report_key": "market_report", "cited": True}])
+    assert "MACD 指标" not in md and "RSI(14)" in md and ev["ref"] in md
+
+
+def test_macd_distinguishes_price_rounding_zero_and_missing_cross():
+    plain = {k: v for k, v in _MACD.items() if k != "last_cross"}
+    flat = {**plain, "previous": {"date": "2026-11-06", "dif": -0.0, "dea": 0, "histogram": -0.0}}
+    assert parse_macd(flat, _MACD_AS_OF) == flat
+    md = report_exporter.generate_markdown_report(_macd_doc({**_MACD_EVIDENCE, "macd": flat}))
+    assert "DIF 0.0000，DEA 0.0000，双倍柱 0.0000" in md and "最近一次" not in md
+    # 末日按显示值复算为 10.7228，允许第 4 位差两格。
+    boundary = {**plain, "latest": {**plain["latest"], "histogram": 10.7230}}
+    assert parse_macd(boundary, _MACD_AS_OF) == boundary
+
+    crossed = {
+        **plain,
+        "previous": {"date": "2026-10-30", "dif": -25.6332, "dea": -25.4451, "histogram": -0.3762},
+        "latest": {"date": "2026-11-02", "dif": -24.1083, "dea": -25.1777, "histogram": 2.1388},
+    }
+    assert parse_macd(crossed, _MACD_AS_OF) is None
+    for changes in ({"previous_histogram": -0.3761}, {"histogram": 2.1387}, {"previous_date": "2026-10-29"}):
+        damaged = {**crossed, "last_cross": {**_MACD["last_cross"], **changes}}
+        assert parse_macd(damaged, _MACD_AS_OF) is None
+    complete = {**crossed, "last_cross": _MACD["last_cross"]}
+    assert parse_macd(complete, _MACD_AS_OF) == complete
+    down = {
+        **flat,
+        "latest": {"date": "2026-11-09", "dif": -1, "dea": 0, "histogram": -2},
+        "last_cross": {
+            "direction": "down", "previous_date": "2026-11-06", "date": "2026-11-09",
+            "previous_histogram": 0, "histogram": -2,
+        },
+    }
+    assert parse_macd(down, _MACD_AS_OF) == down
+    md = report_exporter.generate_markdown_report(_macd_doc({**_MACD_EVIDENCE, "macd": down}))
+    assert "DIF 下穿 DEA" in md and "柱 -2.0000" in md
+
+
+def test_macd_merges_only_matching_daily_evidence_with_own_symbol_and_cutoff():
+    first = _MACD_EVIDENCE
+    second = {**first, "macd": _MACD, "report_key": "capital_report", "cited": False}
+    merged = report_exporter.generate_markdown_report(_macd_doc(first, second))
+    assert merged.count(first["ref"]) == 1 and merged.count("MACD 指标") == 1
+    assert "market_report" in merged and "capital_report" in merged
+    for changes in ({"tool_id": "market_quotes"}, {"symbol": ""}, {"as_of": ""}, {"as_of": "2026-11-08"}):
+        damaged = {**second, **changes}
+        md = report_exporter.generate_markdown_report(_macd_doc(damaged))
+        assert "MACD 指标" not in md and first["ref"] in md
+        md = report_exporter.generate_markdown_report(_macd_doc(first, damaged))
+        assert "MACD 指标" not in md and "market_report" in md
+        # 缺字段的旧条目仍可记录归属，元信息冲突的条目直接忽略。
+        assert ("capital_report" in md) == ("" in changes.values())
+
+
+def test_word_document_contains_macd_values_and_dates():
+    if not report_exporter.pandoc_available:
+        pytest.skip("未安装 pandoc，无法检查 Word 正文")
+    content = report_exporter.generate_docx_report(_macd_doc())
+    with zipfile.ZipFile(io.BytesIO(content)) as archive:
+        assert archive.testzip() is None
+        root = ET.fromstring(archive.read("word/document.xml"))
+    text = "".join(node.text or "" for node in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"))
+    for token in (*_MACD_TOKENS, "RSI(14)", "45.4844", "2026-10-21", "52.58", "63.02"):
+        assert token in text
+
+
+def test_pdf_contains_macd_values_and_dates():
+    if not report_exporter.pdfkit_available:
+        pytest.skip("未安装 wkhtmltopdf 或其 Python 依赖，无法检查 PDF 正文")
+    pypdf = pytest.importorskip("pypdf", reason="PDF 文本回读需要 pypdf")
+    content = report_exporter.generate_pdf_report(_macd_doc())
+    reader = pypdf.PdfReader(io.BytesIO(content))
+    text = "".join("".join(page.extract_text().split()) for page in reader.pages)
+    for token in (
+        "MACD", "2026-09-14", "2026-09-24", "-15.1070", "10.7227", "2026-10-30", "2.1388",
+        "RSI(14)", "45.4844", "2026-10-21", "52.58", "63.02",
+    ):
+        assert token in text

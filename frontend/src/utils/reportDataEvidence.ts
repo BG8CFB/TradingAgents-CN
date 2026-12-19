@@ -10,7 +10,9 @@
  * - 非数组、非对象与畸形项安全忽略，excerpt 超过 1000 字截断；
  * - `market_quotes` 的 index_stats 只保留通过日期、正有限点位与涨跌幅关系校验的窗口；
  * - `daily_quotes` 的可选 rsi14 只保留简单平均法 14 期、日期跨度与涨跌额复算均通过的条目，
- *   旧证据缺少该字段时正常展示。
+ *   旧证据缺少该字段时正常展示；
+ * - `daily_quotes` 的可选 macd 只保留 60 样本、首段均值种子 12/26/9 双倍柱，日期、数值、
+ *   柱差与交叉一致性全部通过的条目，损坏时仅隐藏该指标。
  *
  * 本文件不依赖任何运行时模块或路径别名，可由 node --test 直接加载 TypeScript。
  */
@@ -56,6 +58,35 @@ export interface Rsi14Stats {
   value: number
 }
 
+/** 单根日线的快慢线差、信号线与双倍柱，均以价格为单位。 */
+export interface MacdPoint {
+  date: string
+  dif: number
+  dea: number
+  histogram: number
+}
+
+/** 最近一次可核实的交叉，两端为连续交易日的柱值。 */
+export interface MacdCross {
+  direction: 'up' | 'down'
+  previous_date: string
+  date: string
+  previous_histogram: number
+  histogram: number
+}
+
+/** 最近 60 根收盘价计算的 MACD(12,26,9)，各 EMA 从首段均值起算。 */
+export interface MacdStats {
+  method: 'ema_sma_seed_12_26_9_double'
+  samples: 60
+  start_date: string
+  dif_start_date: string
+  signal_start_date: string
+  previous: MacdPoint
+  latest: MacdPoint
+  last_cross?: MacdCross
+}
+
 export interface ReportDataEvidenceItem {
   ref: string
   tool_id: string
@@ -67,6 +98,7 @@ export interface ReportDataEvidenceItem {
   daily_stats?: DailyWindowStats[]
   index_stats?: IndexWindowStats[]
   rsi14?: Rsi14Stats
+  macd?: MacdStats
   uses: ReportDataEvidenceUse[]
 }
 
@@ -164,6 +196,83 @@ export function parseRsi14(raw: unknown, asOf: string): Rsi14Stats | null {
     loss_sum,
     value,
   }
+}
+
+const MACD_METHOD = 'ema_sma_seed_12_26_9_double'
+const MACD_SAMPLES = 60
+const MACD_HISTOGRAM_TOLERANCE = 0.00025 + 1e-9
+
+// 字段来自历史快照，必须与导出的公历日期和四位小数约定一致。
+function isMacdDay(value: unknown): value is string {
+  return typeof value === 'string' && !value.startsWith('0000-') && validDay(value)
+}
+
+function isMacdValue(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && Number(value.toFixed(4)) === value
+}
+
+function parseMacdPoint(raw: unknown): MacdPoint | null {
+  const point = asRecord(raw)
+  if (!point) return null
+  const { date, dif, dea, histogram } = point
+  if (!isMacdDay(date) || !isMacdValue(dif) || !isMacdValue(dea) || !isMacdValue(histogram)) return null
+  if (Math.abs(histogram - 2 * (dif - dea)) > MACD_HISTOGRAM_TOLERANCE) return null
+  return { date, dif, dea, histogram }
+}
+
+function parseMacdCross(
+  raw: unknown,
+  signalStart: string,
+  previous: MacdPoint,
+  latest: MacdPoint,
+): MacdCross | null {
+  const cross = asRecord(raw)
+  if (!cross) return null
+  const { direction, previous_date, date, previous_histogram, histogram } = cross
+  if (direction !== 'up' && direction !== 'down') return null
+  if (!isMacdDay(previous_date) || !isMacdDay(date)) return null
+  if (!(signalStart <= previous_date && previous_date < date && date <= latest.date)) return null
+  if (!isMacdValue(previous_histogram) || !isMacdValue(histogram)) return null
+  const sign = direction === 'up' ? 1 : -1
+  if (sign * previous_histogram > 0 || sign * histogram <= 0) return null
+
+  // 最新两根日线相邻，交叉若落在末日，其前一根必须就是报告中的前日。
+  if (date === latest.date) {
+    if (previous_date !== previous.date || previous_histogram !== previous.histogram) return null
+    if (histogram !== latest.histogram) return null
+  } else {
+    if (date > previous.date || (date === previous.date && histogram !== previous.histogram)) return null
+    // 早于末日的“最近交叉”不可能与后面的非零柱方向相反。
+    if (sign * previous.histogram < 0 || sign * latest.histogram < 0) return null
+  }
+  return { direction, previous_date, date, previous_histogram, histogram }
+}
+
+/**
+ * 解析截止日内的 60 根日线 MACD。仅保留日期、数值、双倍柱和交叉均能核对的白名单字段。
+ * 旧报告或损坏指标返回 null，同条证据的其他统计量独立保留。
+ */
+export function parseMacd(raw: unknown, asOf: unknown): MacdStats | null {
+  const obj = asRecord(raw)
+  if (!obj || !isMacdDay(asOf)) return null
+  const { method, samples, start_date, dif_start_date, signal_start_date } = obj
+  if (method !== MACD_METHOD || samples !== MACD_SAMPLES) return null
+  if (!isMacdDay(start_date) || !isMacdDay(dif_start_date) || !isMacdDay(signal_start_date)) return null
+  const previous = parseMacdPoint(obj.previous)
+  const latest = parseMacdPoint(obj.latest)
+  if (!previous || !latest || latest.date > asOf) return null
+  if (start_date >= dif_start_date || dif_start_date >= signal_start_date) return null
+  if (signal_start_date >= previous.date || previous.date >= latest.date) return null
+  const stats: MacdStats = { method, samples, start_date, dif_start_date, signal_start_date, previous, latest }
+  if (obj.last_cross !== undefined) {
+    const cross = parseMacdCross(obj.last_cross, signal_start_date, previous, latest)
+    if (!cross) return null
+    stats.last_cross = cross
+  } else if (previous.histogram * latest.histogram < 0) {
+    // 严格异号能确定发生交叉。单个零可能来自四位舍入，不能由此推测方向。
+    return null
+  }
+  return stats
 }
 
 function parseDailyStats(raw: unknown, asOf: string): DailyWindowStats[] {
@@ -293,6 +402,10 @@ export function parseReportDataEvidence(raw: unknown): ReportDataEvidenceItem[] 
     if (symbol && toolId === 'daily_quotes' && !item.rsi14) {
       const rsi = parseRsi14(obj.rsi14, asOf)
       if (rsi) item.rsi14 = rsi
+    }
+    if (symbol && toolId === 'daily_quotes' && !item.macd) {
+      const macd = parseMacd(obj.macd, obj.as_of)
+      if (macd) item.macd = macd
     }
     if (reportKey) {
       const existing = item.uses.find((use) => use.report_key === reportKey)

@@ -19,7 +19,12 @@ import tempfile
 from datetime import date
 from typing import Any, Dict, List, Optional
 
-from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text, parse_rsi14
+from app.utils.report_evidence import (
+    MAX_EXCERPT_CHARS,
+    is_unsafe_evidence_text,
+    parse_macd,
+    parse_rsi14,
+)
 from app.utils.report_prefetch import normalize_prefetch_status
 from app.utils.tool_markup import has_tool_markup
 
@@ -225,6 +230,31 @@ def _format_evidence_rsi14(item: Dict[str, Any]) -> List[str]:
     ]
 
 
+def _format_evidence_macd(item: Dict[str, Any]) -> List[str]:
+    """输出已通过 parse_macd 校验的日期和价格单位数值，每个交易日独占一行。"""
+    macd = item.get("macd")
+    if not macd:
+        return []
+    lines = [
+        f"- 窗口自 {macd['start_date']} 起，取 {macd['samples']} 根原始日线收盘价。"
+        "EMA 12/26/9 以首段均值初始化。",
+        f"- DIF 自 {macd['dif_start_date']} 起共 35 个，DEA 自 {macd['signal_start_date']} 起。"
+        "双倍柱 = 2 × (DIF − DEA)。",
+    ]
+    for label, point in (("前一交易日", macd["previous"]), ("末日", macd["latest"])):
+        lines.append(
+            f"- {label} {point['date']}，DIF {point['dif']:.4f}，DEA {point['dea']:.4f}，"
+            f"双倍柱 {point['histogram']:.4f}"
+        )
+    if cross := macd.get("last_cross"):
+        direction = "上穿" if cross["direction"] == "up" else "下穿"
+        lines.append(
+            f"- 最近一次 DIF {direction} DEA，{cross['previous_date']}（柱 {cross['previous_histogram']:.4f}）"
+            f" → {cross['date']}（柱 {cross['histogram']:.4f}）"
+        )
+    return lines
+
+
 def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
     """按编号与完整指纹聚合快照，保留独立摘录与各报告是否实际引用的记录。"""
     if not isinstance(raw, list):
@@ -257,11 +287,11 @@ def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
                 stats = _parse_evidence_windows(entry.get(field), entry.get("as_of"), index=index)
                 if stats:
                     item[field] = stats
-        # RSI 只来自单股日线记录，使用该记录自己的截止日核对，不跨记录补日期。
-        if tool == "daily_quotes" and item["symbol"] and metadata["symbol"] and not item.get("rsi14"):
-            rsi14 = parse_rsi14(entry.get("rsi14"), entry.get("as_of"))
-            if rsi14:
-                item["rsi14"] = rsi14
+        # 指标只接受当前日线记录自己的标的和截止日，不跨记录补元信息。
+        if tool == "daily_quotes" and item["symbol"] and metadata["symbol"]:
+            for field, parse in (("rsi14", parse_rsi14), ("macd", parse_macd)):
+                if field not in item and (value := parse(entry.get(field), entry.get("as_of"))):
+                    item[field] = value
 
         # 旧报告可能早于生成端过滤规则，不能靠 Markdown 围栏隐藏原始异常。
         excerpt = entry.get("excerpt")
@@ -393,6 +423,9 @@ def _build_evidence_appendix(report_doc: Dict[str, Any]) -> List[str]:
         rsi_lines = _format_evidence_rsi14(item)
         if rsi_lines:
             lines.extend(["", "**RSI(14) 指标（仅展示已通过校验的字段）**：", *rsi_lines])
+        macd_lines = _format_evidence_macd(item)
+        if macd_lines:
+            lines.extend(["", "**MACD 指标**", "", *macd_lines])
         lines.append("")
 
         excerpts = item["excerpts"]

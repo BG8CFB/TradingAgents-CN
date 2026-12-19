@@ -18,6 +18,7 @@ import re
 from decimal import Decimal, ROUND_HALF_UP, getcontext
 from typing import List
 
+from app.engine.tools.common.momentum import ema_series
 from app.llm.core.types import ToolDef
 from app.llm.tools.wrappers import func_to_tooldef
 
@@ -344,9 +345,7 @@ def ema(prices: str, window: int) -> str:
     if len(series) < window:
         return f"错误：样本不足（{len(series)} 个 < window={window}）"
     alpha = Decimal(2) / (Decimal(window) + Decimal(1))
-    value = sum(series[:window]) / Decimal(window)
-    for price in series[window:]:
-        value = alpha * price + (Decimal(1) - alpha) * value
+    value = ema_series(series, window)[-1]
     return f"EMA({window}) = {_q4(value)}（alpha = 2/({window}+1) = {_q4(alpha)}）"
 
 

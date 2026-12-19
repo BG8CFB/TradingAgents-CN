@@ -6,6 +6,7 @@ import {
   isTableExcerptLine,
   labelForReportKey,
   parseIndexEvidenceRows,
+  parseMacd,
   parseReportDataEvidence,
   parseRsi14,
   resolveReportDataEvidence,
@@ -627,4 +628,261 @@ test('RSI 只接受按已披露合计四舍五入的四位结果，拒绝中点�
   }
   const tiny = rsiSample({ gain_sum: 1e-8, loss_sum: 1.27e-6, value: 0.7813 })
   assert.equal(parseRsi14(tiny, RSI_AS_OF)?.value, 0.7813)
+})
+
+const MACD_AS_OF = '2026-11-09'
+const macdSample = (overrides: Record<string, unknown> = {}) => ({
+  method: 'ema_sma_seed_12_26_9_double',
+  samples: 60,
+  start_date: '2026-08-10',
+  dif_start_date: '2026-09-14',
+  signal_start_date: '2026-09-24',
+  previous: { date: '2026-11-06', dif: -15.1070, dea: -20.7772, histogram: 11.3404 },
+  latest: { date: '2026-11-09', dif: -14.0755, dea: -19.4369, histogram: 10.7227 },
+  last_cross: {
+    direction: 'up',
+    previous_date: '2026-10-30',
+    date: '2026-11-02',
+    previous_histogram: -0.3762,
+    histogram: 2.1388,
+  },
+  ...overrides,
+})
+const macdEntry = (overrides: Record<string, unknown> = {}) => entry({
+  ref: 'D62390bf9',
+  sha256: 'ceb9033ba381f174e76d19a1aabc941f971d07680c6270c08e96a8f38c9038f0',
+  symbol: '300750',
+  as_of: MACD_AS_OF,
+  excerpt: '| trade_date | open | high | low | close | pre_close | volume | amount | pct_chg | turnover_rate |',
+  ...overrides,
+})
+const parseMacdItem = (macd: unknown, overrides: Record<string, unknown> = {}) =>
+  parseReportDataEvidence([macdEntry({ macd, ...overrides })])[0].macd
+
+test('MACD 按 300750 的 60 日样本解析，嵌套字段只保留约定内容', () => {
+  const expected = macdSample()
+  const raw = {
+    ...expected,
+    extra: 'x',
+    previous: { ...expected.previous, extra: 'y' },
+    last_cross: { ...expected.last_cross, label: '<b>未经核验</b>' },
+  }
+  assert.deepEqual(parseMacdItem(raw), expected)
+  assert.deepEqual(parseMacd(raw, MACD_AS_OF), expected)
+  for (const invalid of [undefined, null, 'bad', []]) {
+    assert.equal(parseMacdItem(invalid), undefined)
+  }
+})
+
+test('MACD 允许负数、零值和两个方向，识别由零上穿、下穿与可能被舍入的零柱', () => {
+  const { previous, latest, last_cross } = macdSample()
+  const flat = { dif: 0, dea: 0, histogram: 0 }
+  const zero = macdSample({ latest: { ...latest, ...flat } })
+  assert.deepEqual(parseMacdItem(zero)?.latest, zero.latest)
+  const down = macdSample({
+    previous: { ...previous, dif: 0.25, dea: 0, histogram: 0.5 },
+    latest: { ...latest, dif: -0.15, dea: 0, histogram: -0.3 },
+    last_cross: {
+      direction: 'down', previous_date: previous.date, date: latest.date,
+      previous_histogram: 0.5, histogram: -0.3,
+    },
+  })
+  assert.deepEqual(parseMacdItem(down), down)
+  for (const sample of [macdSample(), down]) {
+    const fromZero = {
+      ...sample,
+      previous: { ...previous, ...flat },
+      last_cross: {
+        direction: sample.last_cross.direction, previous_date: previous.date, date: latest.date,
+        previous_histogram: 0, histogram: sample.latest.histogram,
+      },
+    }
+    assert.deepEqual(parseMacdItem(fromZero), fromZero)
+    const omitted: Record<string, unknown> = { ...fromZero }
+    delete omitted.last_cross
+    assert.deepEqual(parseMacdItem(omitted), omitted)
+  }
+  // 原样本最近两根都为正，不能把更早的下穿称为末次交叉。
+  assert.equal(parseMacdItem(macdSample({
+    last_cross: { ...last_cross, direction: 'down', previous_histogram: 0.5, histogram: -0.3 },
+  })), undefined)
+  const withoutCross: Record<string, unknown> = { ...macdSample() }
+  delete withoutCross.last_cross
+  assert.deepEqual(parseMacdItem(withoutCross), withoutCross)
+  assert.equal(parseMacdItem({ ...withoutCross, last_cross: null }), undefined)
+})
+
+test('MACD 拒绝非 daily_quotes、缺标的、无效截止日与晚于截止日的快照', () => {
+  const macd = macdSample()
+  assert.equal(parseMacdItem(macd, { tool_id: 'daily_indicators' }), undefined)
+  assert.equal(parseMacdItem(macd, { tool_id: 'money_flow' }), undefined)
+  assert.equal(parseMacdItem(macd, { symbol: '' }), undefined)
+  assert.equal(parseMacdItem(macd, { as_of: '2026-11-08' }), undefined)
+  assert.equal(parseMacdItem(macd, { as_of: '' }), undefined)
+  assert.equal(parseMacdItem(macd, { as_of: '2026-11-09 ' }), undefined)
+  assert.equal(parseMacdItem(macd, { as_of: null }), undefined)
+  assert.equal(parseMacd(macd, '2026-11-08'), null)
+  assert.equal(parseMacd(macd, '2026-13-01'), null)
+  assert.equal(parseMacd(macd, '20261109'), null)
+  assert.ok(parseMacd(macd, MACD_AS_OF))
+})
+
+test('MACD 拒绝方法、样本数、日期格式与非严格升序', () => {
+  const bad: Record<string, unknown>[] = [
+    macdSample({ method: 'ema_sma_seed_12_26_9_single' }),
+    macdSample({ method: '' }),
+    macdSample({ samples: 59 }),
+    macdSample({ samples: 61 }),
+    macdSample({ samples: '60' }),
+    macdSample({ start_date: '2026-02-30' }),
+    macdSample({ start_date: '0000-01-01' }),
+    macdSample({ start_date: ' 2026-08-10' }),
+    macdSample({ previous: { ...macdSample().previous, date: '2026-11-06 ' } }),
+    macdSample({ dif_start_date: '2026-08-10' }),
+    macdSample({ signal_start_date: '2026-09-14' }),
+    macdSample({ signal_start_date: '2026-11-06' }),
+    macdSample({ previous: { ...macdSample().previous, date: '2026-11-09' } }),
+    macdSample({ latest: { ...macdSample().latest, date: '2026-11-06' } }),
+    macdSample({ latest: { ...macdSample().latest, date: '2026-11-11' } }),
+  ]
+  for (const macd of bad) {
+    assert.equal(parseMacdItem(macd), undefined)
+  }
+})
+
+test('MACD 拒绝缺失、非有限、超四位精度与柱差不符的数值', () => {
+  const base = macdSample()
+  const bad: Record<string, unknown>[] = [
+    macdSample({ previous: { date: '2026-11-06', dif: -15.1070, dea: -20.7772 } }),
+    macdSample({ latest: { ...base.latest, histogram: null } }),
+    macdSample({ latest: { ...base.latest, dif: '0' } }),
+    macdSample({ latest: { ...base.latest, dea: Number.NaN } }),
+    macdSample({ previous: { ...base.previous, histogram: Number.POSITIVE_INFINITY } }),
+    macdSample({ previous: { ...base.previous, dif: Number.NEGATIVE_INFINITY } }),
+    macdSample({ latest: { ...base.latest, dif: -14.07555 } }),
+    macdSample({ latest: { ...base.latest, histogram: 10.72275 } }),
+    macdSample({ previous: null }),
+    macdSample({ latest: [] }),
+    // 2 × (-14.0755 - (-19.4369)) = 10.7228；展示柱偏差超过 0.00025 即拒绝。
+    macdSample({ latest: { ...base.latest, histogram: 10.7225 } }),
+  ]
+  for (const macd of bad) {
+    assert.equal(parseMacdItem(macd), undefined)
+  }
+  assert.equal(parseMacdItem(macdSample({ latest: { ...base.latest, histogram: 10.7226 } }))?.latest.histogram, 10.7226)
+  assert.equal(parseMacdItem(macdSample({ latest: { ...base.latest, histogram: 10.7228 } }))?.latest.histogram, 10.7228)
+})
+
+test('MACD 交叉拒绝错误方向、越界日期、符号不符与损坏柱值', () => {
+  const cross = macdSample().last_cross
+  const bad: Record<string, unknown>[] = [
+    macdSample({ last_cross: { ...cross, direction: 'flat' } }),
+    macdSample({ last_cross: { ...cross, previous_date: '2026-09-23' } }),
+    macdSample({ last_cross: { ...cross, previous_date: '2026-11-02' } }),
+    macdSample({ last_cross: { ...cross, date: '2026-11-10' } }),
+    macdSample({ last_cross: { ...cross, date: '2026-11-31' } }),
+    macdSample({ last_cross: { ...cross, previous_histogram: 0.2 } }),
+    macdSample({ last_cross: { ...cross, histogram: 0 } }),
+    macdSample({ last_cross: { ...cross, direction: 'down', previous_histogram: -0.4, histogram: 0.3 } }),
+    macdSample({ last_cross: { ...cross, direction: 'down', histogram: 0 } }),
+    macdSample({ last_cross: { ...cross, previous_histogram: -0.37625 } }),
+    macdSample({ last_cross: { ...cross, histogram: Number.NaN } }),
+    macdSample({ last_cross: { ...cross, histogram: '2.1388' } }),
+    macdSample({ last_cross: [] }),
+  ]
+  for (const macd of bad) {
+    assert.equal(parseMacdItem(macd), undefined)
+  }
+  // 交叉首日可与 DEA 起始日相同。
+  const atSignalStart = macdSample({
+    last_cross: { ...cross, previous_date: '2026-09-24', date: '2026-09-25' },
+  })
+  assert.ok(parseMacdItem(atSignalStart)?.last_cross)
+})
+
+test('MACD 交叉与最近两日重合时柱值须一致，且不得与最近两日交叉矛盾', () => {
+  const recentCross = {
+    direction: 'up',
+    previous_date: '2026-11-06',
+    date: '2026-11-09',
+    previous_histogram: -0.5,
+    histogram: 0.8,
+  }
+  const recent = macdSample({
+    previous: { date: '2026-11-06', dif: -0.25, dea: 0, histogram: -0.5 },
+    latest: { date: '2026-11-09', dif: 0.4, dea: 0, histogram: 0.8 },
+    last_cross: recentCross,
+  })
+  assert.equal(parseMacdItem(recent)?.last_cross?.direction, 'up')
+  const omitted: Record<string, unknown> = { ...recent }
+  delete omitted.last_cross
+  assert.equal(parseMacdItem(omitted), undefined)
+  for (const last_cross of [
+    { ...recentCross, previous_histogram: -0.4 },
+    { ...recentCross, histogram: 0.7 },
+    { ...recentCross, direction: 'down' },
+    {
+      ...recentCross,
+      previous_date: '2026-10-30',
+      date: '2026-11-02',
+    },
+  ]) {
+    assert.equal(parseMacdItem({ ...recent, last_cross }), undefined)
+  }
+})
+
+test('MACD 交叉两端不得在最后两根日线间插入日期，前一日的柱必须与记录相同', () => {
+  const { previous, latest, last_cross } = macdSample()
+  const onPrevious = { ...last_cross, date: previous.date, histogram: previous.histogram }
+  assert.deepEqual(parseMacdItem(macdSample({ last_cross: onPrevious }))?.last_cross, onPrevious)
+  for (const invalid of [
+    { ...onPrevious, histogram: 0.7 },
+    { ...onPrevious, date: latest.date, histogram: latest.histogram },
+    { ...last_cross, date: '2026-11-07' },
+    { ...last_cross, previous_date: previous.date, date: '2026-11-07', previous_histogram: 0 },
+    { ...last_cross, previous_date: '2026-11-07', date: latest.date, histogram: latest.histogram },
+  ]) {
+    assert.equal(parseMacdItem(macdSample({ last_cross: invalid })), undefined)
+  }
+})
+
+test('MACD 只用记录自身截止日，不借用后续快照的标的和截止日', () => {
+  const macd = macdSample()
+  const borrowed = parseReportDataEvidence([
+    macdEntry({ as_of: '', excerpt: '', macd }),
+    macdEntry({ symbol: '', macd }),
+    macdEntry(),
+  ])[0]
+  assert.equal(borrowed.macd, undefined)
+  const filled = parseReportDataEvidence([
+    macdEntry({ as_of: '', excerpt: '' }),
+    macdEntry({ macd }),
+  ])[0]
+  assert.deepEqual(filled.macd, macd)
+  const items = parseReportDataEvidence([
+    macdEntry(),
+    macdEntry({ symbol: '600000.SH', macd, report_key: 'capital_report' }),
+  ])
+  assert.equal(items.length, 1)
+  assert.equal(items[0].macd, undefined)
+})
+
+test('MACD 损坏时仅隐藏该指标，同条证据的 RSI 与其他字段仍保留', () => {
+  const rsi = rsiSample({
+    base_date: '2026-10-20', start_date: '2026-10-21', end_date: MACD_AS_OF,
+    gain_sum: 52.58, loss_sum: 63.02, value: 45.4844,
+  })
+  const item = parseReportDataEvidence([
+    macdEntry({
+      rsi14: rsi,
+      macd: macdSample({ samples: 59 }),
+      daily_stats: [{
+        days: 5, start_date: '2026-11-03', end_date: '2026-11-09', mean_close: 10,
+        mean_volume: 100, latest_volume: 100, latest_volume_ratio: 1,
+      }],
+    }),
+  ])[0]
+  assert.equal(item.macd, undefined)
+  assert.deepEqual(item.rsi14, rsi)
+  assert.equal(item.daily_stats?.length, 1)
 })
