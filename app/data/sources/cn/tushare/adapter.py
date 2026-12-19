@@ -13,6 +13,7 @@ from typing import Any, List
 
 import pandas as pd
 
+from app.data.core.as_of import financial_day
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.schema.base.types import _safe_float, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
@@ -31,6 +32,15 @@ from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
 
 logger = logging.getLogger(__name__)
+
+
+def _financial_value(row: dict, *names: str) -> Any:
+    """逐股与批量表字段按优先级取首个非空标量，零值同样有效。"""
+    for key in names:
+        value = row.get(key)
+        if pd.notna(value) and str(value).strip():
+            return value
+    return None
 
 
 def _parse_symbol_from_ts_code(ts_code: str) -> str:
@@ -307,50 +317,37 @@ class TushareCNAdapter(BaseAdapter):
     # ── financial_data ──
 
     def adapt_financial_data(self, raw: Any) -> List[FinancialDataSchema]:
+        """保留报告期与实际可用日的区别，合并字段缺失时不补造日期。"""
+        from .api.financial import effective_announcement
+
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
-        if df.empty:
-            return []
         results = []
-        for _, row in df.iterrows():
-            get = row.get
-            symbol = _parse_symbol_from_ts_code(
-                str(get("ts_code", "") or get("symbol", ""))
-            )
-            report_period = _parse_date(
-                get("report_period") or get("end_date") or get("ann_date")
-            )
-
-            # 判断报表类型
-            stmt_type = get("statement_type") or self._detect_stmt_type(row)
-
+        for row in df.to_dict("records"):
+            code = _financial_value(row, "ts_code", "symbol")
+            period = _financial_value(row, "report_period", "end_date")
+            stmt_type = _financial_value(row, "statement_type") or self._detect_stmt_type(row)
             results.append(
                 FinancialDataSchema(
-                    symbol=symbol,
+                    symbol=_parse_symbol_from_ts_code(str(code)) if code is not None else "",
                     market="CN",
                     data_source="tushare",
-                    report_period=report_period,
+                    report_period=financial_day(period),
                     statement_type=stmt_type,
-                    announce_date=_parse_date(get("ann_date")),
-                    revenue=_safe_float(get("total_revenue") or get("revenue")),
-                    # 归母口径（n_income_attr_p，不含少数股东损益）优先：
-                    # 与逐股路径 net_profit 及 A 股净利润同比惯例一致；
-                    # n_income（含少数股东损益）仅作最后回退
-                    net_profit=_safe_float(
-                        get("net_profit") or get("n_income_attr_p") or get("n_income")
-                    ),
-                    total_assets=_safe_float(get("total_assets")),
-                    total_equity=_safe_float(
-                        get("total_hldr_eqy_exc_min_int") or get("total_equity")
-                    ),
-                    roe=_safe_float(get("roe")),
-                    roa=_safe_float(get("roa")),
-                    gross_margin=_safe_float(get("grossprofit_margin")),
-                    net_margin=_safe_float(get("netprofit_margin")),
-                    debt_ratio=_safe_float(get("debt_to_assets")),
-                    current_ratio=_safe_float(get("current_ratio")),
-                    eps=_safe_float(get("eps")),
-                    bps=_safe_float(get("bps")),
-                    operating_cashflow=_safe_float(get("n_cashflow_act")),
+                    announce_date=financial_day(effective_announcement(row)),
+                    revenue=_safe_float(_financial_value(row, "revenue", "total_revenue")),
+                    # 归母口径优先，n_income（含少数股东损益）仅作最后回退。
+                    net_profit=_safe_float(_financial_value(row, "net_profit", "n_income_attr_p", "n_income")),
+                    total_assets=_safe_float(row.get("total_assets")),
+                    total_equity=_safe_float(_financial_value(row, "total_hldr_eqy_exc_min_int", "total_equity")),
+                    roe=_safe_float(row.get("roe")),
+                    roa=_safe_float(row.get("roa")),
+                    gross_margin=_safe_float(_financial_value(row, "grossprofit_margin", "gross_margin")),
+                    net_margin=_safe_float(row.get("netprofit_margin")),
+                    debt_ratio=_safe_float(row.get("debt_to_assets")),
+                    current_ratio=_safe_float(row.get("current_ratio")),
+                    eps=_safe_float(row.get("eps")),
+                    bps=_safe_float(row.get("bps")),
+                    operating_cashflow=_safe_float(row.get("n_cashflow_act")),
                 )
             )
         return results

@@ -19,6 +19,7 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
+from app.data.core.as_of import as_of_day, financial_day, normalize_day
 from app.data.factors.scoring import compute_style_scores, rank_factors_by_industry
 from app.data.factors.strategy_config import get_factor_groups, get_style_weights
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
@@ -73,6 +74,22 @@ def _macd_golden_days(close: np.ndarray) -> float:
     return float(days) if above else -float(days)
 
 
+def _normalize_days(series: pd.Series) -> pd.Series:
+    """把日期列归一为 YYYY-MM-DD（无法解析为 None）。
+
+    全库多行共享相同日期值（如统一报告期 / 批量公告日），按原始值缓存解析
+    结果，避免逐行重复解析。
+    """
+    cache: Dict[str, Optional[str]] = {}
+    out: List[Optional[str]] = []
+    for raw in series:
+        key = "" if raw is None else str(raw)
+        if key not in cache:
+            cache[key] = financial_day(raw)
+        out.append(cache[key])
+    return pd.Series(out, index=series.index, dtype="object")
+
+
 def _consecutive_up_days(vol: np.ndarray) -> int:
     """末位起连续放量天数（vol[i] > vol[i-1] 计一天；首日缩量即 0）。"""
     days = 0
@@ -96,7 +113,7 @@ class FactorScoreEngine:
         if df.empty:
             return {"status": "skipped", "reason": "no_data", "rows": 0}
         trade_date = str(df["trade_date"].iloc[0])
-        if as_of and trade_date != str(as_of):
+        if as_of and normalize_day(trade_date) != as_of_day(as_of):
             # 该交易日没有行情数据（as_of 不在 daily_quotes 里）→ 不落库，
             # 避免把「上一日的结果」当成 as_of 写进去（曾因此产生错位数据）
             return {"status": "skipped", "reason": "as_of_not_available",
@@ -171,7 +188,11 @@ class FactorScoreEngine:
         dates = sorted([d for d in distinct if d], reverse=True)
         if as_of:
             # 指定「算到哪一天」时，只取不晚于该日的交易日（补算历史缺口用）
-            dates = [d for d in dates if str(d) <= str(as_of)]
+            cutoff = as_of_day(as_of)
+            dates = [
+                d for d in dates
+                if (day := normalize_day(d)) is not None and day <= cutoff
+            ]
         if dates and coll_name == get_collection_name("daily_indicators", market):
             # 估值窗口先排除标准日历明示休市日，再截取 n 日；
             # 窗口与末值共用同一组日期，避免休市行改变样本权重或成为末日。
@@ -442,12 +463,12 @@ class FactorScoreEngine:
 
     async def _compute_quality(self, market: str,
                                as_of: Optional[str] = None) -> pd.DataFrame:
-        """质量财务因子 — 每 symbol 取「截至 as_of 已公告的最新报告期」。
+        """质量财务因子 — 每 symbol 取「截至 as_of 已公告且报告期不晚于 as_of」的最新一期。
 
-        时点正确性：as_of 给定时按「公告日期 ≤ as_of」过滤（读到未来公告的
-        报告期 = 提前知道未来，回测失真）。无 announce_date 的行保留——存量
-        数据多数没有该字段，全滤掉会让质量因子整列为空；ST / 行业取自
-        basic_info 当前快照（非时点数据），见 factor_scores schema 说明。
+        时点正确性：上界为 as_of 归一化日期（未指定时取实际计算日）。公告日与
+        报告期都须可解析且不晚于上界；缺失/空/非法/晚公告/未来报告期均排除，
+        不得把缺失公告日视为已可见。最新期与上年同期比较只使用合格行。
+        ST / 行业取自 basic_info 当前快照（非时点数据），见 factor_scores schema 说明。
         """
         fin = await self._stream_find(market, "financial_data", {}, {
             "symbol": 1, "report_period": 1, "statement_type": 1,
@@ -456,37 +477,36 @@ class FactorScoreEngine:
             ensure_cols=["symbol", "report_period", "statement_type",
                          "announce_date",
                          "net_profit", "roe", "gross_margin", "debt_ratio"])
+        columns = ["roe", "gross_margin", "net_profit_yoy", "debt_ratio"]
         if fin.empty:
-            return pd.DataFrame(columns=["roe", "gross_margin", "net_profit_yoy",
-                                         "debt_ratio"])
-        if as_of:
-            ann = fin["announce_date"]
-            announced = ann.astype(str).str[:10]
-            fin = fin[ann.isna() | (announced <= str(as_of))]
-            if fin.empty:
-                return pd.DataFrame(columns=["roe", "gross_margin", "net_profit_yoy",
-                                             "debt_ratio"])
+            return pd.DataFrame(columns=columns)
+        cutoff = as_of_day(as_of) if as_of else now_tz().strftime("%Y-%m-%d")
+        ann_day = _normalize_days(fin["announce_date"])
+        rpt_day = _normalize_days(fin["report_period"])
+        # None 不能直接与字符串比较：用恒大于任何合法 cutoff 的哨兵占位
+        sentinel = "9999-12-31"
+        valid = (ann_day.notna() & rpt_day.notna()
+                 & (ann_day.fillna(sentinel) <= cutoff)
+                 & (rpt_day.fillna(sentinel) <= cutoff))
+        fin = fin[valid].copy()
+        if fin.empty:
+            return pd.DataFrame(columns=columns)
+        fin["_rpt_day"] = rpt_day[valid]
         rows = []
         for sym, grp in fin.groupby("symbol"):
             # 同报告期可能存有多形态记录（存量逐股 income 行 + 批量 indicator
             # 合并行）；statement_type 升序使 "indicator" 排最后（字典序
             # income < indicator），iloc[-1] 恒取信息最全的合并行
-            g = grp.sort_values(["report_period", "statement_type"],
+            g = grp.sort_values(["_rpt_day", "statement_type"],
                                 na_position="first")
             cur = g.iloc[-1]
-            # 上年同期：report_period（YYYY-MM-DD）去掉年份后相同的上一年报告期
-            rp = str(cur["report_period"])
-            same_period_prev = None
-            try:
-                mmdd = rp[4:]
-                prev_year = int(rp[:4]) - 1
-                cand = g[g["report_period"].astype(str).str.endswith(mmdd)
-                         & (g["report_period"].astype(str).str[:4].astype(int)
-                            == prev_year)]
-                if not cand.empty:
-                    same_period_prev = cand.iloc[-1]
-            except (ValueError, IndexError):
-                pass
+            # 上年同期：归一后的 report_period 去掉年份后相同的上一年报告期
+            rpt = str(cur["_rpt_day"])
+            mmdd = rpt[5:]
+            prev_year = int(rpt[:4]) - 1
+            cand = g[g["_rpt_day"].str[5:] == mmdd]
+            cand = cand[cand["_rpt_day"].str[:4].astype(int) == prev_year]
+            same_period_prev = None if cand.empty else cand.iloc[-1]
             yoy = np.nan
             if same_period_prev is not None:
                 np_prev = same_period_prev.get("net_profit")

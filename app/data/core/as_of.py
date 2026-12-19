@@ -158,6 +158,22 @@ def as_of_epoch(as_of: Optional[str]) -> Optional[float]:
     return timestamp_to_epoch(as_of_timestamp(as_of))
 
 
+def financial_day(value: Any) -> Optional[str]:
+    """严格解析报告期与公告日，返回北京时间日历日，非法值不可作为可见依据。
+
+    部分行情日期允许截取前缀，财报时点必须能验证完整输入，尤其是实际公告日。
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if len(text) == 10 and text[4] == text[7] == "/":
+        text = text.replace("/", "-")
+    try:
+        return as_of_day(text)
+    except (ValueError, OverflowError):
+        return None
+
+
 def normalize_day(value: Any) -> Optional[str]:
     """把日期值归一为 YYYY-MM-DD；无法解析返回 None。
 
