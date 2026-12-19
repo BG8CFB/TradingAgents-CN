@@ -381,6 +381,8 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 12px;
   margin-bottom: 20px;
 }
 
@@ -388,15 +390,18 @@ onMounted(() => {
   display: flex;
   align-items: center;
   gap: 8px;
+  min-width: 0;
 }
 
 .page-title {
   font-size: 22px;
   margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .header-right {
   display: flex;
+  flex-wrap: wrap;
   gap: 8px;
 }
 
@@ -448,13 +453,18 @@ onMounted(() => {
 .config-summary {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   font-size: 13px;
 }
 
+.config-summary span {
+  overflow-wrap: anywhere;
+}
+
 .skills-list {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(400px, 1fr));
+  grid-template-columns: repeat(auto-fill, minmax(min(400px, 100%), 1fr));
   gap: 16px;
 }
 
@@ -467,6 +477,7 @@ onMounted(() => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 8px;
   margin-bottom: 8px;
 }
 
@@ -475,11 +486,13 @@ onMounted(() => {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 
 .skill-name {
   font-weight: 600;
   font-size: 15px;
+  overflow-wrap: anywhere;
 }
 
 .skill-description {
@@ -521,6 +534,9 @@ onMounted(() => {
 
 .empty-text {
   font-size: 14px;
+  margin: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 
 .detail-content {
@@ -582,5 +598,27 @@ onMounted(() => {
   color: var(--el-color-danger);
   font-size: 12px;
   cursor: help;
+}
+
+@media (max-width: 768px) {
+  .skills-page {
+    padding: 12px;
+  }
+
+  .page-header {
+    margin-bottom: 12px;
+  }
+
+  .page-title {
+    font-size: 20px;
+  }
+
+  .stats-row {
+    grid-template-columns: repeat(2, 1fr);
+  }
+
+  .stat-value {
+    font-size: 24px;
+  }
 }
 </style>

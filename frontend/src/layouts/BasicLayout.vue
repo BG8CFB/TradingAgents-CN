@@ -40,6 +40,7 @@
             link
             @click.stop="appStore.toggleSidebar()"
             class="sidebar-toggle"
+            :aria-label="appStore.sidebarCollapsed ? '展开导航菜单' : '收起导航菜单'"
           >
             <el-icon><Expand v-if="appStore.sidebarCollapsed" /><Fold v-else /></el-icon>
           </el-button>
@@ -279,7 +280,17 @@ watch(() => route.fullPath, () => {
     padding: 0 12px;
 
     .header-left {
+      flex: 1;
+      min-width: 0;
       gap: 8px;
+
+      .sidebar-toggle {
+        flex-shrink: 0;
+      }
+    }
+
+    .header-right {
+      flex-shrink: 0;
     }
   }
 

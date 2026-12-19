@@ -7,7 +7,7 @@
         <span class="subtitle">提示词与工具契约库；执行属性（类型/记忆槽）在工作流编辑器维护</span>
       </div>
       <div class="page-actions">
-        <el-select v-model="filterPhase" size="small" style="width: 200px" @change="fetchList">
+        <el-select v-model="filterPhase" size="small" class="phase-select" @change="fetchList">
           <el-option :value="0" label="全部阶段" />
           <el-option :value="1" label="第一阶段 · 分析师" />
           <el-option :value="2" label="第二阶段 · 多空辩论" />
@@ -285,7 +285,7 @@
     </el-container>
 
     <!-- fork 对话框 -->
-    <el-dialog v-model="forkDialogVisible" title="复制为自定义副本" width="460px" :close-on-click-modal="false">
+    <el-dialog v-model="forkDialogVisible" title="复制为自定义副本" width="min(460px, 92vw)" :close-on-click-modal="false">
       <el-form label-width="80px" label-position="left">
         <el-form-item label="新 slug" required>
           <el-input v-model="forkForm.new_slug" placeholder="唯一标识" />
@@ -683,22 +683,30 @@ onMounted(() => {
   margin: 0;
   font-size: 18px;
   font-weight: 600;
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .subtitle {
   color: var(--el-text-color-secondary);
   font-size: 12px;
+  overflow-wrap: anywhere;
 }
 
 .page-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
 
   .el-button {
     height: 32px;
     margin: 0;
   }
+}
+
+.phase-select {
+  width: 200px;
 }
 
 .page-alert {
@@ -801,6 +809,8 @@ onMounted(() => {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 4px;
 }
 
 .card-title {
@@ -851,6 +861,7 @@ onMounted(() => {
 .edit-actions {
   display: flex;
   justify-content: flex-end;
+  flex-wrap: wrap;
   gap: 8px;
   padding: 4px 0 12px;
 }
@@ -862,6 +873,20 @@ onMounted(() => {
 }
 
 @media (max-width: 768px) {
+  .agent-page {
+    padding: 12px;
+  }
+
+  .page-title {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .page-actions {
+    width: 100%;
+  }
+
   .page-body {
     flex-direction: column;
   }
@@ -873,6 +898,17 @@ onMounted(() => {
 
   .agent-main {
     padding-left: 0;
+  }
+
+  :deep(.edit-card .el-row > .el-col) {
+    flex: 0 0 100%;
+    max-width: 100%;
+  }
+}
+
+@media (max-width: 480px) {
+  .phase-select {
+    width: 100%;
   }
 }
 </style>

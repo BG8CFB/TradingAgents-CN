@@ -2,7 +2,7 @@
   <div class="header-actions">
     <!-- 主题切换 -->
     <el-tooltip content="切换主题" placement="bottom">
-      <el-button link @click="toggleTheme" class="action-btn">
+      <el-button link @click="toggleTheme" class="action-btn" aria-label="切换主题">
         <el-icon>
           <Sunny v-if="appStore.isDarkTheme" />
           <Moon v-else />
@@ -12,7 +12,7 @@
 
     <!-- 全屏切换 -->
     <el-tooltip content="全屏" placement="bottom">
-      <el-button link @click="toggleFullscreen" class="action-btn">
+      <el-button link @click="toggleFullscreen" class="action-btn" aria-label="全屏">
         <el-icon><FullScreen /></el-icon>
       </el-button>
     </el-tooltip>
@@ -20,7 +20,12 @@
     <!-- 通知 -->
     <el-tooltip content="通知" placement="bottom">
       <el-badge :value="unreadCount" :hidden="unreadCount === 0">
-        <el-button link @click="openDrawer" class="action-btn">
+        <el-button
+          link
+          @click="openDrawer"
+          class="action-btn"
+          :aria-label="unreadCount > 0 ? `通知，${unreadCount} 条未读` : '通知'"
+        >
           <el-icon><Bell /></el-icon>
         </el-button>
       </el-badge>
@@ -28,13 +33,13 @@
 
     <!-- 帮助 -->
     <el-tooltip content="帮助" placement="bottom">
-      <el-button link @click="showHelp" class="action-btn">
+      <el-button link @click="showHelp" class="action-btn" aria-label="帮助">
         <el-icon><QuestionFilled /></el-icon>
       </el-button>
     </el-tooltip>
 
     <!-- 通知抽屉（方案B） -->
-    <el-drawer v-model="drawerVisible" direction="rtl" size="360px" :with-header="true" title="消息中心">
+    <el-drawer v-model="drawerVisible" append-to-body direction="rtl" size="min(360px, 100%)" :with-header="true" title="消息中心">
       <div class="notif-toolbar">
         <el-segmented v-model="filter" :options="[{label: '全部', value: 'all'}, {label: '未读', value: 'unread'}]" size="small" />
         <el-button size="small" text type="primary" @click="onMarkAllRead" :disabled="unreadCount===0">全部已读</el-button>
@@ -168,6 +173,24 @@ function showHelp() {
     justify-content: center;
 
     .el-icon { font-size: 18px; }
+  }
+}
+
+@media (max-width: 768px) {
+  // 全局 mobile.scss 对 .header-actions 强制换行；此处以作用域选择器更高优先级覆盖，保证四个图标同排
+  .header-actions {
+    flex-wrap: nowrap !important;
+    flex-shrink: 0;
+    gap: 4px;
+
+    .action-btn {
+      width: 36px;
+      height: 36px;
+      min-height: 36px;
+      padding: 0;
+
+      .el-icon { font-size: 18px; }
+    }
   }
 }
 
