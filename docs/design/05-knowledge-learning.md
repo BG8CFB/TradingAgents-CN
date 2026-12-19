@@ -44,7 +44,7 @@
 - **as-of 防前视**：检索时只返回 `created_at <= as_of`（且来源任务 `as_of_date <= 当前分析 as_of`）的条目；条目生效日 `valid_from <= analysis_date`。
 - 注入控制：`top_k`（默认 3，可配）+ 每域最大字符数（默认 1500）+ 相似度阈值（默认 0.35）；拼装进分析师提示词为"历史经验参考"区块，只读；命中记录写入 `knowledge_injection_logs`/分析结果字段 `{entry_ids, scores, injected_chars}`。
 - 报告展示：分析师报告与最终摘要必须列出「引用的历史经验/规则」章节（区别于新闻语料 `[n]` 引用）；报告数据契约中新增 `experience_refs`。
-- 最小化当前 `FinancialSituationMemory` 重复：新条目库为权威，现有 `trader_memory` 反思写入同时生成 `knowledge_entries` 草稿（`SettlementService._create_reflection_knowledge_draft`：`origin=auto_draft`、`review_status=pending_review`、`attribution.category=other/sub_category=settlement_reflection`、`tags=["settlement-reflection"]`，按 `source.task_id` 幂等，待人工审核后才可被检索），避免双轨割裂。
+- 结算反思只写 `knowledge_entries` 待审草稿（`origin=auto_draft`、`review_status=pending_review`、`attribution.sub_category=settlement_reflection`）。按来源任务与股票复用，不允许写旧交易员记忆。审核通过的版本由统一入口按可见时间召回。
 - 报告 `experience_refs` 服务端回填：`app/services/analysis/reports.py::_backfill_experience_refs` 在保存报告时按 `task_id` 读取 `knowledge_injection_logs`（`app/data/knowledge/entries.py::{list_injections,build_experience_refs}`），把实际注入过的条目按 `{entry_id, summary}` 合并进 `structured_summary.experience_refs`，不依赖模型自填。
 
 ## 5. 学习闭环
@@ -169,3 +169,14 @@
 | 完整对照 | [真实后续分析的知识对照](../research/2026-12-19-verification-learning.md#真实后续分析的知识对照) | 两份独立报告、两种浏览器宽度、时间与市场负对照和七维评审。保留结果限制 |
 
 主控在独立测试库运行 `python -m pytest tests/services/test_knowledge_symbol_recall.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_historical_search.py tests/services/test_knowledge_injection_versions.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_eval_cutoff.py tests/engine/test_knowledge_injection.py tests/services/test_learning_loop_e2e.py tests/routers/test_knowledge_api.py tests/services/test_experience_refs_backfill.py -q`，76 项通过。前端运行 `node --test tests/*.test.ts`，49 项通过，类型、ESLint 与构建均通过。初版将无有效版本的旧引用并入了台账，原测试失败。保留该断言后修正版本条件并新增同文多版本测试。此改动不修改历史条目或报告。
+
+### 结算反思的审核边界
+
+旧路径先写 `trader_memory`，即使创建草稿失败也会计为反思成功。仅用退出日过滤会让未审批、后来失效或迟结算的原文绕过审核。以本地真实模型重现两个失败，一项查到未审核原文，另一项来源日期无效却返回成功。
+
+| 操作 | 路径与结果 |
+|---|---|
+| 生成与记账 | `app/services/settlement_service.py` 异步解析辩论模型，`app/engine/agents/postprocess/reflector.py` 携带任务、用户记录用量，拒收空白和未执行工具标记。未配置模型不消耗单条重试次数。 |
+| 入库与再处理 | `_create_reflection_knowledge_draft` 保存后才更新 `reflection_entry_id`、`reflected_at` 与完成状态。并发复用条目，保留人工修订及审批版本。模型调用或草稿入库失败计一次，最多三次。原有结算收益和命中结果不被改动，已完成记录不自动重新入库。 |
+| 兼容与回放 | `app/services/analysis/providers.py` 关闭 Web 任务的手工记忆通道，审核检索保持开启。`app/engine/agents/utils/memory.py` 隔离带信号的旧结算行，保留本地存档和脚本的手工记忆能力。通过日之前不注入，批准后可检索，失效后当前检索为空。 |
+| 复验 | 独立数据库运行 `python -m pytest tests/services/test_settlement_service.py tests/services/test_settlement_rules.py tests/services/test_settlement_reflection_knowledge.py tests/services/test_settlement_reflection.py tests/services/test_settlement_benchmark.py tests/engine/test_outcome_reflector.py tests/engine/test_memory_asof.py tests/engine/test_memory_brief.py tests/engine/test_knowledge_injection.py tests/engine/workflow/test_p4b_terminal_contract.py tests/analysis/test_analysis_service.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_symbol_recall.py tests/services/test_knowledge_injection_versions.py tests/services/test_knowledge_historical_search.py tests/services/test_knowledge_eval_cutoff.py tests/routers/test_knowledge_api.py -m 'not ai' -q`，240 通过。以本机模型运行 `python -m pytest tests/services/test_settlement_reflection_knowledge.py -m ai -q`，两项修前失败、修后通过。Buy 与 Sell 两位用户分开记账，分别生成待审条目。批准与失效由隔离用例调用真实服务，未代替真人评价预测。 |

@@ -1,27 +1,29 @@
-import chromadb
-from chromadb.config import Settings
+"""供显式使用组件记忆的分析脚本存取手工经验。结算反思由知识库审核。"""
+
+import logging
 import threading
 import uuid
 from typing import Any, Dict, List, Optional
 
+import chromadb
+from chromadb.config import Settings
+
 from app.core.env import get_env
-# 导入统一日志系统
-import logging
-logger = logging.getLogger("agents.utils.memory")
+
+logger = logging.getLogger(__name__)
 
 
-def _filter_visible_asof(memories: list, as_of: str, n: int) -> list:
-    """按"结果可知日"过滤记忆（防前视，纯函数便于单测）。
-
-    - 无 resolution_date metadata 的文档（存量/P4-b 组件反思写入）→ 可见
-    - 有且 <= as_of（ISO 日期字典序比较）→ 可见（结算结果在该分析日已揭晓）
-    - 有且 > as_of → 不可见（历史日期分析不得看到当时尚未揭晓的教训）
-    最后截断到 n 条。
-    """
-    visible = [
-        m for m in memories
-        if not m.get("resolution_date") or str(m["resolution_date"])[:10] <= as_of
-    ]
+def _filter_visible_asof(memories: list, as_of: Optional[str], n: int) -> list:
+    """保留已知日期不晚于分析日的手工记忆，隔离没有审核记录的旧结算原文。"""
+    visible = []
+    for record in memories:
+        # 旧结算写入携带交易信号，但没有审核版本。仅凭平仓日不能确定能否引用。
+        if record.get("signal") and ("resolution_date" in record or "user_id" in record):
+            continue
+        resolved = record.get("resolution_date")
+        if as_of and resolved and str(resolved)[:10] > as_of:
+            continue
+        visible.append(record)
     return visible[:n]
 
 
@@ -390,11 +392,8 @@ class FinancialSituationMemory:
         actual_n_matches = min(n_matches, collection_count)
         
         try:
-            # 执行相似度查询（as_of 防前视：over-fetch 后按 resolution_date 过滤，
-            # 无日期的存量文档默认可见，见模块级 _filter_visible_asof）
-            fetch_n = actual_n_matches
-            if as_of:
-                fetch_n = min(collection_count, actual_n_matches * 3 + 10)
+            # 审核隔离同样适用于未指定日期的检索，预取候选避免旧结算挤掉手工经验。
+            fetch_n = min(collection_count, actual_n_matches * 3 + 10)
             results = self.situation_collection.query(
                 query_embeddings=[query_embedding],
                 n_results=fetch_n
@@ -408,7 +407,7 @@ class FinancialSituationMemory:
                 distances = results.get('distances', [[]])[0]
                 
                 for i, doc in enumerate(documents):
-                    metadata = metadatas[i] if i < len(metadatas) else {}
+                    metadata = (metadatas[i] or {}) if i < len(metadatas) else {}
                     distance = distances[i] if i < len(distances) else 1.0
                     
                     memory_item = {
@@ -417,11 +416,13 @@ class FinancialSituationMemory:
                         'similarity': 1.0 - distance,  # 转换为相似度分数
                         'distance': distance,
                         'resolution_date': metadata.get('resolution_date'),
+                        'signal': metadata.get('signal'),
                     }
                     memories.append(memory_item)
 
-                if as_of:
-                    memories = _filter_visible_asof(memories, as_of, actual_n_matches)
+                memories = _filter_visible_asof(memories, as_of, actual_n_matches)
+                for item in memories:
+                    item.pop("signal", None)
 
                 # 记录查询信息
                 if hasattr(self, '_last_text_info') and self._last_text_info.get('was_truncated'):
@@ -462,7 +463,7 @@ async def fetch_memory_brief(memory, situation: str, n: int = 2, as_of: Optional
     - ChromaDB 检索是同步阻塞调用，放线程池执行
     - memory 为 None → 返回空串（调用方决定是否注入/占位）
     - 检索失败 / 记忆库为空 → 占位文案（不阻断节点）
-    - as_of（分析基准日）：过滤掉当时尚未揭晓的结算教训（resolution_date > as_of）
+    - as_of（分析基准日）：按手工记忆的可见日期过滤，旧结算反思始终不进入检索
     """
     import asyncio
 

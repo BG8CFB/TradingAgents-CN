@@ -731,7 +731,7 @@ class SettlementService:
         logger.info(f"基准回填完成: {updated} 条")
         return updated
 
-    # ── 结算反思（记忆闭环写路径）──
+    # ── 结算反思与知识审核 ──
 
     async def _create_reflection_knowledge_draft(
         self, rec: Dict[str, Any], lesson: str
@@ -740,7 +740,7 @@ class SettlementService:
 
         幂等：同一结算记录（source.task_id 精确匹配 + settlement-reflection 标签）已有
         auto_draft 条目时复用其 entry_id，不重复创建。草稿状态不进入检索注入，
-        须经人工审核通过（approved）后才生效。失败向上抛出，由调用方降级处理。
+        须经人工审核通过（approved）后才生效。失败向上抛出，由调用方记录重试。
         """
         from app.core.horizons import HORIZON_DAYS
         from app.services.knowledge_entry_service import KnowledgeEntryService
@@ -753,6 +753,7 @@ class SettlementService:
         horizon = days_to_horizon.get(horizon_days, f"{horizon_days}d")
 
         svc = KnowledgeEntryService()
+        # 早期草稿使用随机 entry_id，仍按原任务追溯，避免覆盖人工修订。
         existing = await svc.list_entries(
             task_id=source_task_id,
             symbol=str(symbol) if symbol else None,
@@ -813,34 +814,18 @@ class SettlementService:
             actor="settlement_reflector",
             review_status="pending_review",
             origin="auto_draft",
+            idempotency_key=f"settlement-reflection:{source_task_id}:{symbol}",
         )
         return entry.get("entry_id")
 
-    async def reflect_on_settlements(
-        self, limit: int = 100, reflector_factory=None
-    ) -> Dict[str, int]:
-        """对已结算未反思的记录批量生成教训并写入 trader_memory。
+    async def reflect_on_settlements(self, limit: int = 100) -> Dict[str, int]:
+        """按结算时间依次为至多 limit 条 Buy/Sell 记录生成待审知识，返回成功和失败数。
 
-        settle_due 之后的独立 pass（不内联进 _settle_record：结算保持纯数据
-        路径可测，反思的 LLM 时延与失败不污染结算统计）。
-
-        - 只反思 Buy/Sell（Hold 无对错可总结）
-        - reflection_status: None/failed → 待处理（$ne "done" 兼容存量记录），
-          done → 跳过；retry_count >= 3 不再重试（防 failed 死循环刷 LLM 调用）
-        - 教训写入带 metadata（decision_date / resolution_date=exit_date / symbol /
-          signal / user_id），读侧 fetch_memory_brief(as_of) 按 resolution_date
-          防前视（历史日期分析看不到当时未揭晓的教训）
-        - 同步生成 knowledge_entries 草稿（origin=auto_draft，review_status=pending_review，
-          待人工审核后才可被检索注入）；同一结算记录幂等复用，草稿创建失败只记日志
-        - 反思失败不回滚结算，只置 failed
-
-        Args:
-            limit: 单批上限（每条一次廉价 LLM 调用，夜间 job 分钟级）
-            reflector_factory: 返回 Reflector 的零参工厂（测试注入用；
-                默认 debate 档客户端）
+        只在草稿持久化后标记完成。模型配置错误中止批次，单条生成或入库
+        失败最多处理三次。反思与结算独立，不能回滚收益或绕过知识审核。
         """
-        from app.engine.agents.utils.memory import FinancialSituationMemory
-        from app.engine.default_config import DEFAULT_CONFIG
+        from app.engine.agents.postprocess.reflector import Reflector
+        from app.services.model_capability_service import resolve_role_bundle
 
         db = get_mongo_db()
         stats = {"reflected": 0, "failed": 0}
@@ -863,17 +848,18 @@ class SettlementService:
         if not docs:
             return stats
 
-        factory = reflector_factory or _default_reflector_factory()
-        reflector = factory()
-        # trader_memory 槽与运行时注入点对称（stage_2/trader.py 等六处检索消费）；
-        # ChromaDBManager 单例防并发冲突，构造廉价
-        memory = FinancialSituationMemory("trader_memory", dict(DEFAULT_CONFIG))
+        # 仅解析辩论档。invoker 通过完整 bundle 读取该模型的重试上限与备选客户端。
+        bundle = await resolve_role_bundle("debate")
 
         for rec in docs:
-            # situation 文本含自然语域摘要：纯数字模板在 embedding 空间检索失灵
+            task_id = str(rec.get("task_id") or rec["_id"])
+            user_id = str(rec.get("user_id") or "")
+            reflector = Reflector(bundle, task_id=task_id, user_id=user_id)
+            score = rec.get("stated_confidence")
+            confidence = f"·置信度{score}" if score is not None else ""
             brief = (
                 f"[{rec.get('decision_date')}] {rec.get('stock_name') or ''}({rec.get('symbol')})"
-                f"【{rec.get('signal')}·置信度{rec.get('stated_confidence')}】 "
+                f"【{rec.get('signal')}{confidence}】 "
                 f"{(rec.get('decision_summary') or '')[:400]}"
             )
             outcome = {
@@ -883,57 +869,30 @@ class SettlementService:
                 "alpha_pct": rec.get("alpha_pct"),
                 "horizon_days": rec.get("horizon_days") or DEFAULT_HORIZON_DAYS,
             }
+            lesson = await reflector.reflect_on_outcome(brief, outcome)
             try:
-                lesson = await reflector.reflect_on_outcome(brief, outcome)
-            except Exception:
-                logger.warning(f"结果反思异常 task={rec.get('task_id')}", exc_info=True)
-                lesson = None
+                draft_id = await self._create_reflection_knowledge_draft(rec, lesson) if lesson else None
+            except Exception as exc:
+                logger.warning("反思知识草稿创建失败 task=%s error=%s", task_id, type(exc).__name__)
+                draft_id = None
 
-            if not lesson:
-                await db[self.collection].update_one(
-                    {"_id": rec["_id"]},
+            # 并发扫描可复用同一草稿，只有仍处于待处理状态的记录才计入本批次。
+            pending = {**query, "_id": rec["_id"]}
+            if not draft_id:
+                updated = await db[self.collection].update_one(
+                    pending,
                     {"$set": {"reflection_status": "failed"}, "$inc": {"reflection_retry_count": 1}},
                 )
-                stats["failed"] += 1
+                stats["failed"] += updated.modified_count
                 continue
 
-            try:
-                memory.add_situations(
-                    [(brief, lesson)],
-                    metadata_list=[
-                        {
-                            "decision_date": rec.get("decision_date"),
-                            "resolution_date": rec.get("exit_date"),
-                            "symbol": rec.get("symbol"),
-                            "signal": rec.get("signal"),
-                            "user_id": rec.get("user_id"),
-                        }
-                    ],
-                )
-            except Exception:
-                logger.warning(f"教训写入记忆失败 task={rec.get('task_id')}", exc_info=True)
-                await db[self.collection].update_one(
-                    {"_id": rec["_id"]},
-                    {"$set": {"reflection_status": "failed"}, "$inc": {"reflection_retry_count": 1}},
-                )
-                stats["failed"] += 1
-                continue
-
-            # 同步生成知识草稿（avoid 双轨割裂）：草稿失败不影响记忆写入与反思状态
-            try:
-                draft_id = await self._create_reflection_knowledge_draft(rec, lesson)
-                if draft_id:
-                    stats["knowledge_drafts"] = stats.get("knowledge_drafts", 0) + 1
-            except Exception:
-                logger.warning(
-                    f"反思知识草稿创建失败(忽略) task={rec.get('task_id')}", exc_info=True
-                )
-
-            await db[self.collection].update_one(
-                {"_id": rec["_id"]},
-                {"$set": {"reflection_status": "done", "reflected_at": now_tz()}},
+            updated = await db[self.collection].update_one(
+                pending,
+                {"$set": {"reflection_status": "done", "reflected_at": now_tz(), "reflection_entry_id": draft_id}},
             )
-            stats["reflected"] += 1
+            stats["reflected"] += updated.modified_count
+            if updated.modified_count:
+                stats["knowledge_drafts"] = stats["reflected"]
 
         logger.info(f"结算反思批次完成: {stats}")
         return stats
@@ -1255,22 +1214,6 @@ def get_settlement_service() -> SettlementService:
     if _settlement_service is None:
         _settlement_service = SettlementService()
     return _settlement_service
-
-
-def _default_reflector_factory():
-    """默认反思器：debate 档客户端（后处理惯例，与 Summarizer/SignalProcessor 同档）。"""
-
-    def _build():
-        from app.engine.agents.postprocess.reflector import Reflector
-        from app.llm.providers import get_engine_clients
-
-        clients = get_engine_clients()
-        client = clients.get("debate")
-        if client is None:
-            raise RuntimeError("无可用 debate 档 LLM 客户端，跳过结算反思")
-        return Reflector(client)
-
-    return _build
 
 
 async def run_settlement_job() -> None:

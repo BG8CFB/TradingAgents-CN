@@ -1,9 +1,4 @@
-"""记忆 as_of 防前视过滤测试（纯函数 + 真实 ChromaDB 临时集合，无 mock）。
-
-_filter_visible_asof：结算教训带 resolution_date（结果可知日），历史日期
-分析（as_of 早于 resolution_date）不得看到当时尚未揭晓的教训；无日期的
-存量文档（P4-b 组件反思写入）默认可见。
-"""
+"""手工记忆按可见日期截断。旧结算原文不具备审核凭据，任何时点都不可检索。"""
 
 import uuid
 
@@ -73,6 +68,10 @@ class TestChromaMetadataRoundtrip:
             assert meta["resolution_date"] == "2026-10-12"
             assert meta["symbol"] == "000001"
             assert meta["signal"] == "Buy"
+            # 用实际落库的元数据验证过滤，避免无向量服务时空查询导致假阳性。
+            for cutoff in (None, "2099-12-31"):
+                assert _filter_visible_asof([meta], cutoff, 1) == []
+                assert mem.get_memories("平安银行 Buy 复盘", as_of=cutoff) == []
         finally:
             try:
                 mem.chroma_manager._client.delete_collection(coll_name)
@@ -88,6 +87,7 @@ class TestChromaMetadataRoundtrip:
             got = mem.situation_collection.get(include=["metadatas"])
             assert got["metadatas"][0]["recommendation"] == "建议文本"
             assert "resolution_date" not in got["metadatas"][0]
+            assert _filter_visible_asof(got["metadatas"], None, 1) == got["metadatas"]
         finally:
             try:
                 mem.chroma_manager._client.delete_collection(coll_name)

@@ -287,7 +287,8 @@ def create_analysis_config(
     # 轮次由阶段配置决定
     config["max_debate_rounds"] = 1
     config["max_risk_discuss_rounds"] = 1
-    config["memory_enabled"] = True
+    # Web 分析统一从按版本、审核状态和时点过滤的知识条目检索，隔离脚本私有记忆。
+    config["memory_enabled"] = False
     config["online_tools"] = True
 
     if role_providers is not None:
