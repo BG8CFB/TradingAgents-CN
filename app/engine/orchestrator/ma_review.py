@@ -1,7 +1,8 @@
 """价格与均线比较的分母核验（纯函数；输入不可信不抛异常）。
 
-核对 MA5/10/20/60 与收盘价带百分比的明确比较：以参照项为分母为正确口径，
-只对足以辨认方向和分母的比较作判断。价格取自 daily_stats，不从摘录猜数。
+核对 MA3/5/10/20/60（含“N日均线”写法）与收盘价带百分比的明确比较：以参照项
+为分母为正确口径，只对足以辨认方向和分母的比较作判断。支持明示价格插入、
+当前窗口日期括注与“差/共”连接；价格取自 daily_stats，不从摘录猜数。
 """
 
 from __future__ import annotations
@@ -12,13 +13,18 @@ from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, Optional
 
-_ALLOWED_DAYS = frozenset({5, 10, 20, 60})
+_ALLOWED_DAYS = frozenset({3, 5, 10, 20, 60})
 _MAX_SEGMENT_CHARS, _MAX_EVIDENCE_ITEMS = 500, 500
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 _REF_RE = re.compile(r"D[0-9a-fA-F]{8}")
 _SENTENCE_SPLIT_RE = re.compile(r"[。！？!?；;\n]+")
 _CODE_RE = re.compile(r"(?<![\d.])\d{6}(?!\d)")
-_CLAUSE_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}|\d{4}年|\d{1,2}月\d{1,2}日|(?<![\d-])\d{2}-\d{2}(?![\d-])")
+_SCOPE_DATE_RE = re.compile(
+    r"(?P<iso>\d{4}-\d{2}-\d{2})"
+    r"|(?P<cn_year>\d{4})年(?:(?P<cn_month>\d{1,2})月(?P<cn_day>\d{1,2})日)?"
+    r"|(?P<month>\d{1,2})月(?P<day>\d{1,2})日"
+    r"|(?<![\d-])(?P<short_month>\d{2})-(?P<short_day>\d{2})(?![\d-])"
+)
 _INTERFERENCE_RE = re.compile(
     r"指数|创业板指|上证|深证|沪深|恒生|纳斯达克|标普|道琼斯|中证|大盘"
     r"|周线|月线|季线|年线|周K|月K|分钟|分时|小时|复权"
@@ -28,11 +34,31 @@ _INTERFERENCE_RE = re.compile(
 _RANGE_AFTER_RE = re.compile(r"^\s*(?:(?:[-~～—–]|至|到)\s*\d|以上|以下|以内|以外|为限)")
 
 _S = r"[\s*]{0,4}"
-# 主语后只容许原值与排版标记，避免跨过否定、其他均线或者另一比较对象。
-_GAP = r"[\s*（(=:：]{0,8}(?:\d{1,8}(?:\.\d{1,8})?元?[\s*）)]{0,8})?"
-_TAIL, _CLOSE = r"[\s*（(：:约近达为是≈~]{0,8}?", r"(?:收盘价|收盘)"
-_MA = r"(?<![A-Za-z0-9])MA\s*(?:5|10|20|60)(?![0-9])"
+_CLOSE = r"(?:收盘价|收盘)"
 _PCT = r"(?P<pct>[+-]?\d{1,4}\.\d{2,6})(?!\d)\s*%"
+_PRICE = r"\d{1,8}(?:\.\d{1,8})?"
+_MA_DAYS = r"(?:3|5|10|20|60)"
+_MA = rf"(?:(?<![A-Za-z0-9])MA\s*{_MA_DAYS}(?![0-9])|(?<![\dA-Za-z]){_MA_DAYS}\s*日均线)"
+
+
+def _gap(name: str) -> str:
+    """主语后只容许原值与排版标记，避免跨过否定、其他均线或者另一比较对象。"""
+    return rf"[\s*（(=:：]{{0,8}}(?:(?P<{name}_value>{_PRICE})(?!\d)(?!\.\d)(?!\s*%)元?[\s*）)]{{0,8}})?"
+
+
+def _window(name: str) -> str:
+    """可选的当前窗口日期括注；起止日期分别捕获以便与证据窗口比对。"""
+    return (
+        rf"(?:[\s*]{{0,4}}(?P<{name}_window>[（(]\s*"
+        rf"(?P<{name}_start>\d{{4}}-\d{{2}}-\d{{2}})\s*[~～—–\-至]\s*"
+        rf"(?P<{name}_end>\d{{4}}-\d{{2}}-\d{{2}})\s*[）)]))?"
+    )
+
+
+_CONNECTOR = (
+    r"(?:[\s*，,]{0,4}(?:差(?:值|额)?|共|合计|总计)[\s*：:为是=≈~]{0,6}"
+    r"|[\s*（(：:约近达为是≈~=]{0,8})"
+)
 _MA_UP = (
     rf"(?:(?:高悬|高企)\s*于{_S}{_CLOSE}{_S}上方|(?:高于|高出|超出|高过){_S}{_CLOSE}"
     rf"|(?:在|位于){_S}{_CLOSE}{_S}上方|(?:较|比){_S}{_CLOSE}{_S}高(?:出)?)"
@@ -51,12 +77,44 @@ _CLOSE_UP = (
 )
 # (正则, 声称 MA 高于收盘, 以收盘价为自然分母)
 _PATTERNS = (
-    (re.compile(rf"{_MA}{_GAP}{_MA_UP}{_TAIL}{_PCT}", re.I), True, True),
-    (re.compile(rf"{_MA}{_GAP}{_MA_DOWN}{_TAIL}{_PCT}", re.I), False, True),
-    (re.compile(rf"{_CLOSE}{_GAP}{_CLOSE_DOWN}{_TAIL}{_PCT}", re.I), True, False),
-    (re.compile(rf"{_CLOSE}{_GAP}{_CLOSE_UP}{_TAIL}{_PCT}", re.I), False, False),
+    (
+        re.compile(
+            rf"{_MA}{_gap('ma')}{_window('ma')}{_MA_UP}{_gap('close')}{_window('close')}{_CONNECTOR}{_PCT}",
+            re.I,
+        ),
+        True,
+        True,
+    ),
+    (
+        re.compile(
+            rf"{_MA}{_gap('ma')}{_window('ma')}{_MA_DOWN}{_gap('close')}{_window('close')}{_CONNECTOR}{_PCT}",
+            re.I,
+        ),
+        False,
+        True,
+    ),
+    (
+        re.compile(
+            rf"{_CLOSE}{_gap('close')}{_window('close')}{_CLOSE_DOWN}{_gap('ma')}{_window('ma')}{_CONNECTOR}{_PCT}",
+            re.I,
+        ),
+        True,
+        False,
+    ),
+    (
+        re.compile(
+            rf"{_CLOSE}{_gap('close')}{_window('close')}{_CLOSE_UP}{_gap('ma')}{_window('ma')}{_CONNECTOR}{_PCT}",
+            re.I,
+        ),
+        False,
+        False,
+    ),
 )
-_DAYS_RE = re.compile(r"MA\s*(5|10|20|60)", re.I)
+_DAYS_RE = re.compile(
+    r"(?:(?<![A-Za-z0-9])MA\s*|(?<![\dA-Za-z])(?=\d{1,2}\s*日均线))"
+    r"(?P<days>3|5|10|20|60)(?![0-9])",
+    re.I,
+)
 
 
 def _day(value: Any) -> Optional[date]:
@@ -77,6 +135,38 @@ def _number(value: Any) -> Optional[Decimal]:
 
 def _quantize(value: Decimal, places: int) -> Decimal:
     return value.quantize(Decimal(1).scaleb(-places), rounding=ROUND_HALF_UP)
+
+
+def _scope_date_value(match: "re.Match[str]", reference: date) -> Optional[date]:
+    """解析历史作用域日期；仅年份等无法定位到日的写法返回 None。"""
+    if match.group("iso"):
+        return _day(match.group("iso"))
+    if match.group("cn_year"):
+        if match.group("cn_month") is None:
+            return None
+        try:
+            return date(
+                int(match.group("cn_year")),
+                int(match.group("cn_month")),
+                int(match.group("cn_day")),
+            )
+        except ValueError:
+            return None
+    month = match.group("month") or match.group("short_month")
+    day = match.group("day") or match.group("short_day")
+    try:
+        return date(reference.year, int(month), int(day))
+    except ValueError:
+        return None
+
+
+def _scope_dates_match_current(text: str, as_of: date, window_end: date) -> bool:
+    """作用域中出现的日期须与证据当前窗口一致才继续核对；无日期视为当前。"""
+    current = {as_of, window_end}
+    for match in _SCOPE_DATE_RE.finditer(text):
+        if _scope_date_value(match, as_of) not in current:
+            return False
+    return True
 
 
 def _parse_daily(item: dict) -> Optional[tuple[str, str, str, dict]]:
@@ -100,6 +190,8 @@ def _parse_daily(item: dict) -> Optional[tuple[str, str, str, dict]]:
             return None
         days, end = stat.get("days"), _day(stat.get("end_date"))
         mean = _number(stat.get("mean_close"))
+        start_raw = stat.get("start_date")
+        start = _day(start_raw) if start_raw is not None else None
         if (
             isinstance(days, bool)
             or not isinstance(days, int)
@@ -107,6 +199,8 @@ def _parse_daily(item: dict) -> Optional[tuple[str, str, str, dict]]:
             or end is None
             or end > cutoff
             or mean is None
+            or (start_raw is not None and start is None)
+            or (start is not None and start > end)
         ):
             return None
         change = stat.get("price_change")
@@ -116,11 +210,11 @@ def _parse_daily(item: dict) -> Optional[tuple[str, str, str, dict]]:
         if close is None or (days in _ALLOWED_DAYS and days in parsed):
             return None
         if days in _ALLOWED_DAYS:
-            parsed[days] = (mean, close, end)
+            parsed[days] = (mean, close, end, start)
     return (ref, symbol.strip(), as_of, parsed) if parsed else None
 
 
-def _daily_evidence(evidence: Any) -> Optional[tuple[str, str, dict]]:
+def _daily_evidence(evidence: Any) -> Optional[tuple[str, str, date, dict]]:
     """收集唯一有效 daily_quotes 结构化证据；冲突、损坏或多份歧义返回 None。"""
     if not isinstance(evidence, (list, tuple)) or len(evidence) > _MAX_EVIDENCE_ITEMS:
         return None
@@ -132,25 +226,67 @@ def _daily_evidence(evidence: Any) -> Optional[tuple[str, str, dict]]:
     first = daily[0]
     if any(item != first for item in daily):  # 仅允许完全相同的重复证据
         return None
-    ref, symbol, _, stats = first
-    return ref, symbol, stats
+    ref, symbol, as_of, stats = first
+    cutoff = _day(as_of)
+    if cutoff is None:
+        return None
+    return ref, symbol, cutoff, stats
 
 
-def _issue_for(seg, match, ref, stat, stated_above, denom_close, days):
+def _price_matches(text: Optional[str], value: Decimal) -> bool:
+    """明示价格按展示精度与证据值一致；未写价格视为无约束。"""
+    if text is None:
+        return True
+    shown = Decimal(text)
+    places = -shown.as_tuple().exponent
+    return 0 <= places <= 8 and _quantize(value, places) == shown
+
+
+def _window_matches(match, start: Optional[date], end: date) -> bool:
+    """文本中的窗口日期括注须与证据的起止日一致；缺开始日则无法确认。"""
+    for name in ("ma", "close"):
+        if match.group(f"{name}_window") is None:
+            continue
+        if (
+            start is None
+            or match.group(f"{name}_start") != start.isoformat()
+            or match.group(f"{name}_end") != end.isoformat()
+        ):
+            return False
+    return True
+
+
+def _issue_for(seg, match, ref, stat, stated_above, denom_close, days, as_of: date):
     text = match.group("pct")
     places = -Decimal(text).as_tuple().exponent
-    start, end = match.start(), match.end()
-    left = max(seg.rfind("，", 0, start), seg.rfind(",", 0, start)) + 1
-    rights = [i for i in (seg.find("，", end), seg.find(",", end)) if i != -1]
+    start_pos, end_pos = match.start(), match.end()
+    left = max(seg.rfind("，", 0, start_pos), seg.rfind(",", 0, start_pos)) + 1
+    rights = [i for i in (seg.find("，", end_pos), seg.find(",", end_pos)) if i != -1]
+    right = min(rights) if rights else len(seg)
+    ma, close, end, start = stat
     if (
-        places < 2
-        or places > 6
-        or _RANGE_AFTER_RE.match(seg[end:])
-        or _CLAUSE_DATE_RE.search(seg[left : min(rights) if rights else len(seg)])
+        not _price_matches(match.groupdict().get("ma_value"), ma)
+        or not _price_matches(match.groupdict().get("close_value"), close)
+        or not _window_matches(match, start, end)
     ):
         return ""
-    ma, close, _ = stat
-    ratio_close, ratio_ma = abs((ma - close) / close * 100), abs((ma - close) / ma * 100)
+    clause = seg[left:right]
+    for name in ("ma", "close"):
+        if match.group(f"{name}_window") is not None:
+            a = max(match.start(f"{name}_window") - left, 0)
+            b = min(match.end(f"{name}_window") - left, len(clause))
+            if a < b:
+                clause = clause[:a] + " " * (b - a) + clause[b:]
+    if places < 2 or places > 6 or _RANGE_AFTER_RE.match(seg[end_pos:]):
+        return ""
+    preceding = ""
+    if left > 0:
+        prev_left = max(seg.rfind("，", 0, left - 1), seg.rfind(",", 0, left - 1)) + 1
+        preceding = seg[prev_left:left - 1]
+    if not _scope_dates_match_current(preceding + clause, as_of, end):
+        return ""
+    ratio_close = abs((ma - close) / close * 100)
+    ratio_ma = abs((ma - close) / ma * 100)
     rc, rm = _quantize(ratio_close, places), _quantize(ratio_ma, places)
     if rc == rm:
         return ""
@@ -171,12 +307,13 @@ def _issue_for(seg, match, ref, stat, stated_above, denom_close, days):
 
 
 def ma_comparison_issue(content: Any, evidence: Any = ()) -> str:
-    """核验内容中 MA5/10/20/60 与收盘价的明确百分比比较，返回空串或中文纠错提示。
+    """核验内容中 MA3/5/10/20/60 与收盘价的明确百分比比较，返回空串或中文纠错提示。
 
     仅当 evidence 中存在唯一有效的 daily_quotes 结构化证据（完全相同副本可重复；
     冲突、缺值或损坏不判断），且句子无异源引用、其他标的、指数、非日线、预测、
-    条件与历史日期干扰时核对。百分比须至少两位小数；命中错误分母且与正确口径
-    在所示精度下可区分，或方向颠倒且命中任一比例时返回提示；其余返回空串。
+    条件与历史日期干扰时核对。支持明示价格、当前窗口日期括注与“差/共”连接；
+    明示价格或窗口与证据不一致时不判断。百分比须至少两位小数；命中错误分母且
+    与正确口径在所示精度下可区分，或方向颠倒且命中任一比例时返回提示；其余返回空串。
     """
     if not isinstance(content, str) or "收盘" not in content or not _DAYS_RE.search(content):
         return ""
@@ -184,7 +321,7 @@ def ma_comparison_issue(content: Any, evidence: Any = ()) -> str:
         found = _daily_evidence(evidence)
         if found is None:
             return ""
-        ref, symbol, stats = found
+        ref, symbol, as_of, stats = found
         for seg in _SENTENCE_SPLIT_RE.split(content):
             seg = seg.strip()
             if (
@@ -200,10 +337,12 @@ def ma_comparison_issue(content: Any, evidence: Any = ()) -> str:
                     day_match = _DAYS_RE.search(match.group(0))
                     if day_match is None:
                         continue
-                    days = int(day_match.group(1))
+                    days = int(day_match.group("days"))
                     stat = stats.get(days)
                     if stat is not None and (
-                        issue := _issue_for(seg, match, ref, stat, stated_above, denom_close, days)
+                        issue := _issue_for(
+                            seg, match, ref, stat, stated_above, denom_close, days, as_of
+                        )
                     ):
                         return issue
         return ""

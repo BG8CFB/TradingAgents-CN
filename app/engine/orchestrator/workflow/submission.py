@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from app.engine.orchestrator.block_trade_review import block_amount_issue
 from app.engine.orchestrator.ma_review import ma_comparison_issue
+from app.engine.orchestrator.price_review import index_cutoff_issue, price_move_issue
 from app.engine.orchestrator.window_review import window_issue
 from app.llm.core.types import ToolDef
 from app.utils.tool_markup import has_tool_markup
@@ -57,7 +58,12 @@ WINDOW_FAILURE = (
     "❌ 分析失败：指标区间或观察日序号与日线证据不符，"
     "请核对计算基日、变化次数和预测起算日后重试。"
 )
-SUBMISSION_FAILURES = (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE, TOOL_MARKUP_FAILURE, WINDOW_FAILURE)
+PRICE_MOVE_FAILURE = "❌ 分析失败：报告中的价格变动与同源日线不符，请核对起止日、价格和涨跌幅。"
+INDEX_CUTOFF_FAILURE = "❌ 分析失败：报告中的指数行情截止日与引用不符，请核对末个交易日。"
+SUBMISSION_FAILURES = (
+    BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE, TOOL_MARKUP_FAILURE, WINDOW_FAILURE,
+    PRICE_MOVE_FAILURE, INDEX_CUTOFF_FAILURE,
+)
 
 # trader/terminal 的 action 规范值（SignalProcessor 消费的中文枚举为 canonical）
 _ACTION_CANONICAL = ("买入", "持有", "卖出")
@@ -490,7 +496,11 @@ def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
         if isinstance(entry, dict)
         and (
             entry.get("tool_id") == "block_trade"
-            or (entry.get("tool_id") == "daily_quotes" and (entry.get("daily_stats") or entry.get("rsi14")))
+            or (entry.get("tool_id") == "market_quotes" and entry.get("index_stats"))
+            or (
+                entry.get("tool_id") == "daily_quotes"
+                and (entry.get("daily_stats") or entry.get("rsi14") or entry.get("_daily_bars"))
+            )
         )
     )
 
@@ -513,6 +523,10 @@ def _submission_conflict(
             return issue, MA_COMPARISON_FAILURE
         if issue := window_issue(text, evidence):
             return issue, WINDOW_FAILURE
+        if issue := price_move_issue(text, evidence):
+            return issue, PRICE_MOVE_FAILURE
+        if issue := index_cutoff_issue(text, evidence):
+            return issue, INDEX_CUTOFF_FAILURE
     return None
 
 

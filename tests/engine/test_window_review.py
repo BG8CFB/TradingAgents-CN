@@ -244,6 +244,48 @@ def test_unrelated_or_reachable_observation_day_is_not_flagged(content):
     assert window_issue(content, [_evidence()]) == ""
 
 
+def test_unreachable_ordinal_range_observation_day_is_rejected():
+    issue = window_issue(
+        "观察窗口 2026-11-13（第 1–7 个交易日）：确认 243.34 支撑。",
+        [_evidence()],
+    )
+    assert issue
+    assert REF in issue
+    assert "2026-11-09" in issue
+    assert "2026-11-13" in issue
+    assert "4 个自然日" in issue
+    assert "第 7 个交易日" in issue
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            "观察窗口 2026-11-18（第 1–7 个交易日）：确认 243.34 支撑。",
+            id="range_end_reachable",
+        ),
+        pytest.param(
+            "首日 2026-11-10（第 1–7 个交易日）：确认 243.34 支撑。",
+            id="range_start_endpoint_not_misjudged",
+        ),
+        pytest.param(
+            "第 1 个交易日 2026-11-10（第 1–7 个交易日）：确认 243.34 支撑。",
+            id="first_ordinal_marks_range_start",
+        ),
+        pytest.param(
+            "第 1–7 个交易日（2026-11-10 至 2026-11-18）：确认 243.34 支撑。",
+            id="date_range_endpoints_not_single_day",
+        ),
+        pytest.param(
+            "自 2026-11-10 起第 1–7 个交易日：确认 243.34 支撑。",
+            id="anchor_start_range",
+        ),
+    ],
+)
+def test_reachable_or_range_start_observation_window_is_not_flagged(content):
+    assert window_issue(content, [_evidence()]) == ""
+
+
 def test_cross_year_rsi_window_errors_and_valid_starts():
     evidence = [_cross_year_evidence()]
     issue = window_issue("RSI(14) 52.6316，2023-12-28~01-08", evidence)
@@ -363,3 +405,146 @@ def test_december_prediction_resolves_january_to_next_year(content):
 )
 def test_december_observation_day_negatives(content):
     assert window_issue(content, [_dec_evidence()]) == ""
+
+
+@pytest.mark.parametrize(
+    "content, as_of, expected",
+    [
+        pytest.param(
+            "7 个交易日窗口关键时间点（自 2026-11-10 起第 1–7 个交易日，"
+            "未核实开市日，仅标序号）",
+            "2026-11-09",
+            ("2026-11-10",),
+            id="real_window_sample",
+        ),
+        pytest.param(
+            "7 个交易日窗口关键时间点（自 2026-12-01 起第 1–7 个交易日，"
+            "未来开市日未核实，仅标交易日序号）",
+            "2026-11-28",
+            ("2026-12-01",),
+            id="different_date_december",
+        ),
+        pytest.param(
+            "7 个交易日窗口关键时间点（自 2027-01-05 起第 1–7 个交易日，"
+            "未核实开市日，仅标序号）",
+            "2026-12-31",
+            ("2027-01-05",),
+            id="different_date_next_year",
+        ),
+        pytest.param(
+            "投资期限：7 个交易日，自 2026-08-04 起计第 1 个至第 7 个交易日"
+            "（未来开市日未核实，仅标交易日序号）。",
+            "2026-08-03",
+            ("2026-08-04",),
+            id="real_horizon_sample",
+        ),
+        pytest.param(
+            "第 1 个交易日按常规日历为 2026-08-04，第 7 个交易日约 2026-08-12，"
+            "此为推断，以交易所日历为准。",
+            "2026-08-03",
+            ("2026-08-04", "2026-08-12"),
+            id="inferred_calendar_dates",
+        ),
+        pytest.param(
+            "第 1 个交易日按常规日历为 2026-12-02，第 5 个交易日约 2026-12-06，"
+            "此为推断，以交易所日历为准。",
+            "2026-12-01",
+            ("2026-12-02", "2026-12-06"),
+            id="inferred_calendar_different_dates",
+        ),
+    ],
+)
+def test_marked_future_dates_in_outlook_are_rejected(content, as_of, expected):
+    issue = window_issue(content, [_evidence(as_of=as_of, rsi14=None)])
+    assert issue
+    assert REF in issue
+    assert "相对交易日序号" in issue
+    assert "已查" not in issue
+    for day in expected:
+        assert day in issue
+
+
+def test_same_line_marker_conflicts_with_reachable_date():
+    content = "观察窗口 2026-11-16（第 5 个交易日）。未核实开市日，仅标序号。"
+    issue = window_issue(content, [_evidence()])
+    assert issue
+    assert REF in issue
+    assert "2026-11-16" in issue
+
+
+def test_marker_on_separate_line_does_not_conflict():
+    content = "观察窗口 2026-11-16（第 5 个交易日）。\n未核实开市日，仅标序号。"
+    assert window_issue(content, [_evidence()]) == ""
+
+
+@pytest.mark.parametrize(
+    "content, as_of",
+    [
+        pytest.param("观察窗口 2026-11-16（第 5 个交易日）", "2026-11-09", id="reachable"),
+        pytest.param("观察窗口 2026-12-07（第 5 个交易日）", "2026-12-01", id="reachable_december"),
+        pytest.param("观察窗口 2027-01-08（第 5 个交易日）", "2027-01-01", id="reachable_next_year"),
+        pytest.param("自 2026-11-10 起第 1–7 个交易日", "2026-11-09", id="range_without_marker"),
+        pytest.param(
+            "投资期限：7 个交易日，自 2026-08-04 起计第 1 个至第 7 个交易日"
+            "（以交易所日历为准）。",
+            "2026-08-03",
+            id="horizon_without_marker",
+        ),
+        pytest.param(
+            "第 1 个交易日按交易日历约为 2026-08-04",
+            "2026-08-03",
+            id="calendar_estimate_without_marker",
+        ),
+    ],
+)
+def test_reachable_dates_without_conflict_markers_keep_old_behavior(content, as_of):
+    assert window_issue(content, [_evidence(as_of=as_of, rsi14=None)]) == ""
+
+
+@pytest.mark.parametrize(
+    "content, as_of",
+    [
+        pytest.param(
+            "回顾：观察窗口 2026-11-16（第 5 个交易日，未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="historical_review",
+        ),
+        pytest.param(
+            "若 2026-11-16（第 5 个交易日，未核实开市日，仅标序号）突破",
+            "2026-11-09",
+            id="conditional",
+        ),
+        pytest.param(
+            "自 2026-11-01 起第 5 个交易日为 2026-11-16，未核实开市日，仅标序号",
+            "2026-11-09",
+            id="other_past_anchor",
+        ),
+        pytest.param(
+            "财报后第 5 个交易日（2026-11-16，未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="event_anchor",
+        ),
+        pytest.param(
+            "通知日期为 2026-11-16（第 5 个交易日，未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="notification_date",
+        ),
+        pytest.param(
+            "财报预计日 2026-11-16（第 5 个交易日，未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="earnings_forecast_date",
+        ),
+        pytest.param(
+            "观察窗口 2026-11-05（第 5 个交易日，未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="past_individual_date",
+        ),
+        pytest.param(
+            "自 2026-11-05 起第 1–7 个交易日（未核实开市日，仅标序号）",
+            "2026-11-09",
+            id="past_start_anchor",
+        ),
+    ],
+)
+def test_non_outlook_or_past_marked_dates_keep_old_behavior(content, as_of):
+    assert window_issue(content, [_evidence(as_of=as_of, rsi14=None)]) == ""

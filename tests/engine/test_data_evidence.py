@@ -630,3 +630,265 @@ class TestChinaMarketIndexEvidence:
         assert "china_market" not in ALLOWED_TOOL_IDS
         assert len(ALLOWED_TOOL_IDS) == 6
         assert _build(tool_id="china_market", payload=_quotes_payload()) is None
+
+
+def _daily_rows(closes, *, start=date(2024, 1, 1), symbol="000001.SZ"):
+    rows = []
+    for idx, close in enumerate(closes):
+        value = float(close)
+        rows.append(
+            {
+                "symbol": symbol,
+                "trade_date": (start + timedelta(days=idx)).isoformat(),
+                "close": value,
+                "volume": 100.0 + idx,
+                "open": round(value - 0.1, 4),
+                "high": round(value + 0.2, 4),
+                "low": round(value - 0.2, 4),
+            }
+        )
+    return rows
+
+
+class TestDailyBarsEvidence:
+    def test_attaches_tail_without_changing_legacy_fingerprint_or_ref(self):
+        ev = _build(payload=_quotes_payload())
+        assert ev is not None
+        assert ev["_daily_bars"] == [
+            {
+                "trade_date": "2024-12-30",
+                "close": 10.2,
+                "open": 10.0,
+                "high": 10.5,
+                "low": 9.8,
+            },
+            {
+                "trade_date": "2024-12-31",
+                "close": 10.8,
+                "open": 10.2,
+                "high": 11.0,
+                "low": 10.1,
+            },
+        ]
+        lines = [
+            "| trade_date | open | high | low | close | volume |",
+            "| --- | --- | --- | --- | --- | --- |",
+            "| 2024-12-30 | 10.0 | 10.5 | 9.8 | 10.2 | 100000 |",
+            "| 2024-12-31 | 10.2 | 11.0 | 10.1 | 10.8 | 120000 |",
+        ]
+        digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+        binding = "\x00".join(("daily_quotes", "000001.SZ", "2024-12-31", digest)).encode("utf-8")
+        assert ev["sha256"] == digest
+        assert ev["ref"] == "D" + hashlib.sha256(binding).hexdigest()[:8]
+        assert ev["excerpt"] == "\n".join(lines[:2] + lines[2:])
+
+    def test_caps_at_61_ascending_bars_and_keeps_old_stats_and_rsi(self):
+        from app.engine.orchestrator.data_evidence import compute_daily_stats, compute_rsi14
+
+        rows = _daily_rows([10.0 + idx * 0.1 for idx in range(70)])
+        as_of = rows[-1]["trade_date"]
+        ev = _build(as_of=as_of, payload=_quotes_payload(rows))
+        assert ev is not None
+        bars = ev["_daily_bars"]
+        assert len(bars) == 61
+        assert [bar["trade_date"] for bar in bars] == [row["trade_date"] for row in rows[-61:]]
+        assert all(a["trade_date"] < b["trade_date"] for a, b in zip(bars, bars[1:]))
+        assert all(bar["trade_date"] <= as_of for bar in bars)
+        data = json.dumps(rows)
+        assert ev["daily_stats"] == compute_daily_stats(data, tool_id="daily_quotes", as_of=as_of)
+        assert ev["rsi14"] == compute_rsi14(data, tool_id="daily_quotes", as_of=as_of)
+
+    def test_descending_payload_is_normalized_to_ascending_bars(self):
+        rows = _daily_rows([10.0 + idx % 4 for idx in range(16)])
+        as_of = rows[-1]["trade_date"]
+        asc = _build(as_of=as_of, payload=_quotes_payload(rows))
+        desc = _build(as_of=as_of, payload=_quotes_payload(list(reversed(rows))))
+        assert asc is not None and desc is not None
+        assert desc["_daily_bars"] == asc["_daily_bars"]
+        assert [bar["trade_date"] for bar in desc["_daily_bars"]] == [
+            row["trade_date"] for row in rows
+        ]
+        assert asc["daily_stats"] == desc["daily_stats"]
+        assert asc["rsi14"] == desc["rsi14"]
+
+    def test_rejects_future_duplicate_unordered_and_multi_symbol_records(self):
+        base = _daily_rows([10.0, 11.0, 12.0, 13.0], start=date(2024, 12, 28))
+        as_of = base[-1]["trade_date"]
+        future = [*base, {"trade_date": "2025-01-05", "close": 14.0, "volume": 100.0}]
+        duplicate = [*base, {**base[-1], "close": 13.5}]
+        unordered = [base[0], base[2], base[1], base[3]]
+        multi = [dict(row) for row in base]
+        multi[1]["symbol"] = "600000.SH"
+        for rows in (future, duplicate, unordered, multi):
+            ev = _build(as_of=as_of, payload=_quotes_payload(rows))
+            assert ev is not None
+            assert "_daily_bars" not in ev
+            assert "daily_stats" not in ev
+        future_ev = _build(as_of=as_of, payload=_quotes_payload(future))
+        assert "2025-01-05" not in future_ev["excerpt"]
+        multi_ev = _build(as_of=as_of, payload=_quotes_payload(multi))
+        assert "_daily_bars" not in multi_ev and "daily_stats" not in multi_ev
+
+    def test_explicit_symbol_mismatch_only_drops_bars(self):
+        closes = [10.0 + (idx % 4) * 0.5 for idx in range(16)]
+        matched = _daily_rows(closes, symbol="000001.SZ")
+        as_of = matched[-1]["trade_date"]
+        matched_ev = _build(as_of=as_of, payload=_quotes_payload(matched))
+        mismatch = [{**row, "symbol": "600000.SH"} for row in matched]
+        suffix_conflict = [{**row, "symbol": "000001.SH"} for row in matched]
+        code_only = [{**row, "symbol": "000001"} for row in matched]
+        mismatch_ev = _build(as_of=as_of, payload=_quotes_payload(mismatch))
+        suffix_ev = _build(as_of=as_of, payload=_quotes_payload(suffix_conflict))
+        code_ev = _build(as_of=as_of, payload=_quotes_payload(code_only))
+        assert matched_ev is not None and "_daily_bars" in matched_ev
+        assert mismatch_ev is not None and suffix_ev is not None and code_ev is not None
+        assert "_daily_bars" not in mismatch_ev and "_daily_bars" not in suffix_ev
+        assert mismatch_ev["daily_stats"] == matched_ev["daily_stats"]
+        assert mismatch_ev["rsi14"] == matched_ev["rsi14"]
+        assert code_ev["_daily_bars"] == matched_ev["_daily_bars"]
+
+    def test_missing_ohlc_does_not_change_stats_or_rsi_and_conflicts_drop_only_bad_ohlc(self):
+        from app.engine.orchestrator.price_review import _parse_bars
+
+        closes = [10.0 + (idx % 3) for idx in range(15)]
+        full_rows = _daily_rows(closes)
+        bare_rows = [
+            {key: row[key] for key in ("trade_date", "close", "volume")} for row in full_rows
+        ]
+        full = _build(as_of=full_rows[-1]["trade_date"], payload=_quotes_payload(full_rows))
+        bare = _build(as_of=bare_rows[-1]["trade_date"], payload=_quotes_payload(bare_rows))
+        assert full is not None and bare is not None
+        assert full["daily_stats"] == bare["daily_stats"]
+        assert full["rsi14"] == bare["rsi14"]
+        assert all(set(bar) == {"trade_date", "close"} for bar in bare["_daily_bars"])
+        assert all(
+            {"trade_date", "close", "open", "high", "low"} <= set(bar)
+            for bar in full["_daily_bars"]
+        )
+
+        conflict_rows = [
+            {"trade_date": "2024-12-20", "close": 10.0, "volume": 100, "open": 9.8,
+             "high": 9.5, "low": 9.5},
+            {"trade_date": "2024-12-23", "close": 10.0, "volume": 100, "open": 11.0,
+             "high": 10.5, "low": 10.2},
+            {"trade_date": "2024-12-24", "close": 10.0, "volume": 100, "open": 9.2,
+             "high": 10.5, "low": 9.5},
+            {"trade_date": "2024-12-25", "close": 10.0, "volume": 100, "open": 10.5,
+             "high": 10.2, "low": 9.8},
+            {"trade_date": "2024-12-26", "close": 10.0, "volume": 100, "open": 0,
+             "high": -1, "low": float("nan")},
+            {"trade_date": "2024-12-27", "close": 10.0, "volume": 100, "open": True,
+             "high": "10.5", "low": None},
+            {"trade_date": "2024-12-30", "close": 10.0, "volume": 100,
+             "high": 9.0, "low": 11.0},
+        ]
+        ev = _build(as_of="2024-12-30", payload=_quotes_payload(conflict_rows))
+        assert ev is not None
+        by_date = {bar["trade_date"]: bar for bar in ev["_daily_bars"]}
+        assert set(by_date["2024-12-20"]) == {"trade_date", "close", "open", "low"}
+        assert by_date["2024-12-20"]["open"] == 9.8
+        assert by_date["2024-12-20"]["low"] == 9.5
+        assert set(by_date["2024-12-23"]) == {"trade_date", "close", "high"}
+        assert set(by_date["2024-12-24"]) == {"trade_date", "close", "high", "low"}
+        assert set(by_date["2024-12-25"]) == {"trade_date", "close", "high", "low"}
+        assert set(by_date["2024-12-26"]) == {"trade_date", "close"}
+        assert set(by_date["2024-12-27"]) == {"trade_date", "close"}
+        assert set(by_date["2024-12-30"]) == {"trade_date", "close"}
+        parsed = _parse_bars(date(2024, 12, 30), ev["_daily_bars"])
+        assert parsed is not None and len(parsed) == len(conflict_rows)
+        for bar in ev["_daily_bars"]:
+            assert bar["close"] == 10.0
+            if "high" in bar:
+                assert bar["high"] >= bar["close"]
+            if "low" in bar:
+                assert bar["low"] <= bar["close"]
+            if "open" in bar and "high" in bar:
+                assert bar["open"] <= bar["high"]
+            if "open" in bar and "low" in bar:
+                assert bar["open"] >= bar["low"]
+
+    def test_real_sample_compatible_with_price_move_issue(self):
+        from app.engine.orchestrator.price_review import price_move_issue
+
+        samples = [
+            ("2026-10-22", 220.41, 221.80, 218.45),
+            ("2026-10-23", 219.20, 221.10, 216.51),
+            ("2026-11-05", 264.06, 272.19, 260.10),
+            ("2026-11-06", 258.50, 266.00, 256.00),
+            ("2026-11-09", 255.10, 259.80, 253.70),
+        ]
+        rows = [
+            {
+                "symbol": "300750.SZ",
+                "trade_date": day,
+                "close": close,
+                "high": high,
+                "low": low,
+                "volume": 100000,
+            }
+            for day, close, high, low in samples
+        ]
+        ev = _build(symbol="300750.SZ", as_of="2026-11-09", payload=_quotes_payload(rows))
+        assert ev is not None
+        assert [bar["trade_date"] for bar in ev["_daily_bars"]] == [
+            day for day, *_ in samples
+        ]
+        wrong = "10-23 最低 216.51 至 11-05 最高 272.19 上涨 24.6006%。"
+        right = "10-23 最低 216.51 至 11-05 最高 272.19 上涨 25.7171%。"
+        issue = price_move_issue(wrong, [ev])
+        assert "25.7171" in issue
+        assert price_move_issue(right, [ev]) == ""
+
+    def test_finalize_strips_daily_bars_without_mutating_runtime_evidence(self):
+        from app.engine.orchestrator.data_evidence import finalize_data_evidence
+        from app.engine.orchestrator.pipeline import _merge_state_update
+
+        rows = _daily_rows([10.0 + idx % 4 for idx in range(16)])
+        entry = _build(as_of=rows[-1]["trade_date"], payload=_quotes_payload(rows))
+        assert entry is not None
+        original_bars = json.loads(json.dumps(entry["_daily_bars"]))
+        runtime_entry = {**entry, "report_key": "market_report", "cited": True}
+        before_runtime = json.loads(json.dumps(runtime_entry))
+        state = {
+            "structured_summary": {
+                "data_evidence": [
+                    {"ref": "Ddeadbeef", "_daily_bars": original_bars}
+                ],
+                "analysis_summary": f"行情 [{entry['ref']}] [Ddeadbeef]",
+            }
+        }
+        _merge_state_update(
+            state,
+            {
+                "reports": {"market_report": f"收盘 [{entry['ref']}]"},
+                "_data_evidence": [runtime_entry],
+            },
+        )
+        finalize_data_evidence(state)
+        summary = state["structured_summary"]
+        assert "_data_evidence" not in state
+        persisted = summary["data_evidence"][0]
+        assert "_daily_bars" not in persisted
+        assert "_daily_bars" not in json.dumps(summary, ensure_ascii=False)
+        assert persisted["ref"] == entry["ref"]
+        assert persisted["sha256"] == entry["sha256"]
+        assert persisted["excerpt"] == entry["excerpt"]
+        assert persisted["daily_stats"] == entry["daily_stats"]
+        assert persisted["rsi14"] == entry["rsi14"]
+        assert persisted["report_key"] == "market_report" and persisted["cited"] is True
+        assert "Ddeadbeef" not in str(summary)
+        assert f"[{entry['ref']}]" in summary["analysis_summary"]
+        assert runtime_entry == before_runtime
+        assert entry["_daily_bars"] == original_bars
+
+        no_summary = {"_data_evidence": {"market_report": [runtime_entry]}}
+        finalize_data_evidence(no_summary)
+        assert "_daily_bars" not in json.dumps(no_summary, ensure_ascii=False)
+        assert runtime_entry["_daily_bars"] == original_bars
+        model_only = {
+            "structured_summary": {
+                "data_evidence": [{"ref": "Ddeadbeef", "_daily_bars": original_bars}]
+            }
+        }
+        finalize_data_evidence(model_only)
+        assert model_only["structured_summary"] == {}

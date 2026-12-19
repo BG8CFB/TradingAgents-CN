@@ -209,3 +209,164 @@ def test_different_symbol_is_not_judged(content, evidence_symbol):
 def test_interference_and_out_of_scope_phrases_are_not_judged(content, with_index):
     evidence = [_evidence()] + ([_index_evidence()] if with_index else [])
     assert ma_comparison_issue(content, evidence) == ""
+
+
+REAL_REF = "Dcc68dac0"
+REAL_CLOSE = 394.4
+REAL_3D = (
+    "收盘 394.4 低于3日均线 397.1933（2026-07-30~2026-08-03），差 -0.7082%，"
+    "公式=(394.4-397.1933)/394.4×100（计算自[Dcc68dac0]）"
+)
+REAL_5D = (
+    "收盘低于5日均线 395.856（2026-07-28~2026-08-03），差 -0.3692%，"
+    "公式=(394.4-395.856)/394.4×100"
+)
+REAL_60D = "收盘低于60日均线 396.3572 共 -0.4962%（计算自[Dcc68dac0]）"
+
+
+def _real_evidence():
+    """真实 300750 Dcc68dac0 样本的三个均线窗口。"""
+    return {
+        "ref": REAL_REF,
+        "tool_id": "daily_quotes",
+        "symbol": SYMBOL,
+        "as_of": "2026-08-03",
+        "daily_stats": [
+            {
+                "days": 3,
+                "start_date": "2026-07-30",
+                "end_date": "2026-08-03",
+                "mean_close": 397.1933,
+                "price_change": {"end_close": REAL_CLOSE},
+            },
+            {
+                "days": 5,
+                "start_date": "2026-07-28",
+                "end_date": "2026-08-03",
+                "mean_close": 395.856,
+                "price_change": {"end_close": REAL_CLOSE},
+            },
+            {
+                "days": 60,
+                "end_date": "2026-08-03",
+                "mean_close": 396.3572,
+                "price_change": {"end_close": REAL_CLOSE},
+            },
+        ],
+    }
+
+
+@pytest.mark.parametrize(
+    ("content", "days", "wrong", "correct"),
+    [
+        pytest.param(REAL_3D, 3, "0.7082", "0.7033", id="three_day_close_denominator"),
+        pytest.param(REAL_5D, 5, "0.3692", "0.3678", id="five_day_close_denominator"),
+        pytest.param(REAL_60D, 60, "0.4962", "0.4938", id="sixty_day_close_denominator"),
+    ],
+)
+def test_real_dcc68dac0_wrong_denominator_is_rejected(content, days, wrong, correct):
+    issue = ma_comparison_issue(content, [_real_evidence()])
+    assert issue
+    assert REAL_REF in issue
+    assert f"MA{days}" in issue
+    assert wrong in issue
+    assert correct in issue
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(REAL_3D.replace("-0.7082%", "-0.7033%"), id="three_day_correct"),
+        pytest.param(REAL_5D.replace("-0.3692%", "-0.3678%"), id="five_day_correct"),
+        pytest.param(REAL_60D.replace("-0.4962%", "-0.4938%"), id="sixty_day_correct"),
+    ],
+)
+def test_real_dcc68dac0_correct_denominator_is_not_flagged(content):
+    assert ma_comparison_issue(content, [_real_evidence()]) == ""
+
+
+@pytest.mark.parametrize(
+    ("content", "correct"),
+    [
+        pytest.param(
+            "3日均线 397.1933 高于收盘 394.4（2026-07-30~2026-08-03），差 0.7033%",
+            "0.7082",
+            id="ma_first_wrong_ma_denominator",
+        ),
+        pytest.param("MA3 397.1933 高于收盘 394.4，差 0.7033%", "0.7082", id="ma3_alias"),
+        pytest.param(
+            "收盘 394.4 低于3日均线 397.1933（2026-07-30~2026-08-03），差 -0.7082%；"
+            "收盘低于5日均线 395.856（2026-07-28~2026-08-03），差 -0.3678%",
+            "0.7033",
+            id="independent_windows_first_bad",
+        ),
+    ],
+)
+def test_new_syntax_bidirectional_and_independent_windows(content, correct):
+    issue = ma_comparison_issue(content, [_real_evidence()])
+    assert issue
+    assert correct in issue
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            REAL_3D.replace("2026-07-30~2026-08-03", "2026-07-29~2026-08-03"),
+            id="wrong_window_dates",
+        ),
+        pytest.param(REAL_3D.replace("394.4 低于", "394.5 低于"), id="close_price_mismatch"),
+        pytest.param(REAL_3D.replace("397.1933", "397.2000", 1), id="ma_price_mismatch"),
+        pytest.param("2026-08-07 收盘 394.4 低于3日均线 397.1933，差 -0.7082%", id="historical_date"),
+    ],
+)
+def test_real_sample_ambiguity_is_not_judged(content):
+    assert ma_comparison_issue(content, [_real_evidence()]) == ""
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            "2026-08-07，收盘 394.4 低于3日均线 397.1933，差 -0.7082%",
+            id="comma_separated_historical_date",
+        ),
+        pytest.param(
+            "截至 2026-08-07，收盘 394.4 低于3日均线 397.1933，差 -0.7082%",
+            id="historical_scope_prefix",
+        ),
+        pytest.param(
+            "8月7日，收盘 394.4 低于3日均线 397.1933，差 -0.7082%",
+            id="historical_month_day_scope",
+        ),
+    ],
+)
+def test_historical_date_before_comma_is_not_judged(content):
+    assert ma_comparison_issue(content, [_real_evidence()]) == ""
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(
+            "2026-08-03，收盘 394.4 低于3日均线 397.1933，差 -0.7082%",
+            id="evidence_date_before_comma_still_judged",
+        ),
+        pytest.param(
+            REAL_3D + "，2026-08-07 复核",
+            id="later_unrelated_date_does_not_suppress_current",
+        ),
+    ],
+)
+def test_current_evidence_date_keeps_judging(content):
+    issue = ma_comparison_issue(content, [_real_evidence()])
+    assert issue
+    assert REAL_REF in issue
+    assert "0.7082" in issue
+    assert "0.7033" in issue
+
+
+def test_window_annotation_requires_start_date_in_evidence():
+    evidence = _real_evidence()
+    evidence["daily_stats"][0].pop("start_date")
+    assert ma_comparison_issue(REAL_3D, [evidence]) == ""

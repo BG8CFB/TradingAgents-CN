@@ -33,6 +33,7 @@ ALLOWED_TOOL_IDS = frozenset(
 DAILY_STATS_WINDOWS = (3, 5, 10, 20, 60)
 RSI_PERIODS = 14
 RSI_TAIL_ROWS = RSI_PERIODS + 1
+DAILY_BARS_LIMIT = max(DAILY_STATS_WINDOWS[-1] + 1, RSI_TAIL_ROWS)
 
 _CITATION_RE = re.compile(r"\[(D[0-9a-f]{8})\](?!\()")
 _SENSITIVE_KEY_RE = re.compile(
@@ -330,6 +331,94 @@ def _valid_daily_tail(
     return tail
 
 
+_SYMBOL_SUFFIX_ALIASES = {"SS": "SH", "XSHE": "SZ", "XSHG": "SH"}
+
+
+def _symbol_identity(value: Any) -> Optional[tuple[str, Optional[str]]]:
+    """标的写法归一为（代码, 交易所后缀）；无法识别的文本按原样比较。"""
+    if not isinstance(value, str):
+        return None
+    text = value.strip().upper()
+    if not text:
+        return None
+    prefixed = re.fullmatch(r"(SH|SZ|BJ)(\d{6})", text)
+    if prefixed:
+        return prefixed.group(2), prefixed.group(1)
+    coded = re.fullmatch(r"(\d{6})(?:\.([A-Z]+))?", text)
+    if coded:
+        suffix = coded.group(2)
+        return coded.group(1), _SYMBOL_SUFFIX_ALIASES.get(suffix, suffix) if suffix else None
+    if "." in text:
+        base, suffix = text.rsplit(".", 1)
+        if base:
+            return base, _SYMBOL_SUFFIX_ALIASES.get(suffix, suffix) if suffix else None
+    return text, None
+
+
+def _same_symbol(left: str, right: str) -> bool:
+    first, second = _symbol_identity(left), _symbol_identity(right)
+    if first is None or second is None or first[0] != second[0]:
+        return False
+    return not (first[1] and second[1] and first[1] != second[1])
+
+
+def _explicit_symbol_mismatch(records: list, symbol: str) -> bool:
+    for row in records:
+        raw = row.get("symbol")
+        if raw is None:
+            continue
+        text = str(raw).strip()
+        if text and (not symbol or not _same_symbol(text, symbol)):
+            return True
+    return False
+
+
+def _daily_bars_from_tail(
+    tail: Optional[list[tuple[date, float, float]]],
+    data: Any,
+    *,
+    symbol: str,
+) -> Optional[list[dict]]:
+    """把已校验日线尾部转为 price_review 可解析的 _daily_bars，异常 OHLC 不附。"""
+    if not tail:
+        return None
+    records = _daily_records(data)
+    if not records or _explicit_symbol_mismatch(records, symbol):
+        return None
+    by_day: dict[date, dict] = {}
+    for row in records:
+        day = _parse_trade_date(row.get("trade_date"))
+        if day is not None:
+            by_day[day] = row
+    bars: list[dict] = []
+    for day, close, _volume in tail:
+        row = by_day.get(day)
+        if row is None:
+            return None
+        bar: dict[str, Any] = {"trade_date": day.isoformat(), "close": close}
+        open_price = _parse_number(row.get("open"))
+        high = _parse_number(row.get("high"))
+        low = _parse_number(row.get("low"))
+        if open_price is not None and open_price <= 0:
+            open_price = None
+        if high is not None and (high <= 0 or high < close):
+            high = None
+        if low is not None and (low <= 0 or low > close):
+            low = None
+        if open_price is not None and (
+            (high is not None and open_price > high) or (low is not None and open_price < low)
+        ):
+            open_price = None
+        if open_price is not None:
+            bar["open"] = open_price
+        if high is not None:
+            bar["high"] = high
+        if low is not None:
+            bar["low"] = low
+        bars.append(bar)
+    return bars
+
+
 def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list[dict]]:
     """仅对单股、有序且截至基准日有效的标准日线计算完整窗口的可复算统计。
 
@@ -589,13 +678,14 @@ def build_data_evidence(
     if tool_id == "daily_quotes":
         # 同一份载荷只解析一次，均值与 RSI 共享完全相同的有效尾部。
         tail = _valid_daily_tail(
-            envelope.get("data"), tool_id=tool_id, as_of=day,
-            limit=max(DAILY_STATS_WINDOWS[-1] + 1, RSI_TAIL_ROWS),
+            envelope.get("data"), tool_id=tool_id, as_of=day, limit=DAILY_BARS_LIMIT,
         )
         if daily_stats := _stats_from_tail(tail):
             entry["daily_stats"] = daily_stats
         if rsi14 := _rsi14_from_tail(tail):
             entry["rsi14"] = rsi14
+        if daily_bars := _daily_bars_from_tail(tail, envelope.get("data"), symbol=sym):
+            entry["_daily_bars"] = daily_bars
     if tool_id == "block_trade":
         # 必须从生成此编号的原始结果核验，不能以截断后的摘录计算逐笔合计。
         facts = build_block_facts(envelope, symbol=sym, as_of=day)
@@ -636,11 +726,19 @@ def validate_data_citations(text: str, evidence: list[dict]) -> tuple[str, list[
     return cleaned, cited
 
 
+def _strip_internal_evidence_fields(entry: Any) -> Any:
+    """持久化前剥离仅本次运行使用的内部字段，不修改调用方持有的原条目。"""
+    if not isinstance(entry, dict):
+        return entry
+    return {key: value for key, value in entry.items() if key != "_daily_bars"}
+
+
 def finalize_data_evidence(state: dict) -> None:
     """将本次预加载的证据附在报告上，不接受模型自报的快照或引用状态。
 
     各分析师仅能引用自己收到的记录。编号由工具、标的、截止日和内容共同决定，
     同一行情可在多个报告中分别出现。没有汇总节点的工作流也保留原始来源。
+    运行时内部字段（_daily_bars）不进入持久化摘要，且不改写原证据条目。
     """
     grouped = state.pop("_data_evidence", {})
     summary = state.get("structured_summary")
@@ -651,7 +749,12 @@ def finalize_data_evidence(state: dict) -> None:
     else:
         summary = dict(summary)
     summary.pop("data_evidence", None)
-    evidence = [item for entries in grouped.values() for item in entries]
+    summary.pop("_daily_bars", None)
+    evidence = [
+        _strip_internal_evidence_fields(item)
+        for entries in grouped.values()
+        for item in entries
+    ]
     if evidence:
         summary["data_evidence"] = evidence
     for field in ("analysis_summary", "investment_recommendation", "uncertainty"):

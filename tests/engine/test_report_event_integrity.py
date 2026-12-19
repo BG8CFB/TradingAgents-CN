@@ -15,11 +15,13 @@ import pytest
 
 from app.engine.agents.stage_4.summary_agent import _process_summary_result
 from app.engine.orchestrator.block_trade_review import build_block_facts
-from app.engine.orchestrator.data_evidence import build_data_evidence
+from app.engine.orchestrator.data_evidence import build_data_evidence, finalize_data_evidence
 from app.engine.orchestrator.pipeline import _emit_report_ready
 from app.engine.orchestrator.registry import report_title
 from app.engine.orchestrator.workflow.submission import (
     BLOCK_AMOUNT_FAILURE,
+    INDEX_CUTOFF_FAILURE,
+    PRICE_MOVE_FAILURE,
     MA_COMPARISON_FAILURE,
     WINDOW_FAILURE,
     SUBMISSION_FALLBACK,
@@ -572,3 +574,73 @@ async def test_window_evidence_checks_analyst_and_nested_summary_before_publish(
     assert result["degraded"] and result["analysis_summary"] == WINDOW_FAILURE
     assert "2026-11-13" not in str(result)
     assert [row["event_type"] for row in await load_events(event_task_id)] == ["report_ready"]
+
+
+@pytest.mark.requires_db
+async def test_price_and_index_rejection_precede_report_events_and_summary(event_task_id):
+    """复现同一报告的两个错句。拒交不能先发事件，下游也不能直接发布错误原文。"""
+    rows = [
+        ("2026-10-22", 222.11, 225.19, 218.45, 220.41, 91935721),
+        ("2026-10-23", 220, 238, 216.51, 237.6, 111479879),
+        ("2026-10-26", 234.95, 241.6, 229.6, 238, 61920704),
+        ("2026-10-27", 238.8, 238.8, 232.67, 233, 37504953),
+        ("2026-10-28", 233.34, 234, 228.6, 229.14, 44387920),
+        ("2026-10-29", 226.86, 232.11, 225.45, 229.07, 37482175),
+        ("2026-10-30", 230.85, 237.57, 228.02, 232.92, 44152616),
+        ("2026-11-02", 235, 244.4, 233.39, 240.19, 52279321),
+        ("2026-11-03", 240.95, 253.8, 240.2, 249.32, 62350283),
+        ("2026-11-04", 249.32, 255, 245.5, 252.88, 56244087),
+        ("2026-11-05", 257.4, 272.19, 255.93, 264.06, 69351191),
+        ("2026-11-06", 258.78, 269.89, 251.88, 254.22, 57164793),
+        ("2026-11-09", 258.79, 258.79, 247.68, 248.64, 43512749),
+    ]
+    keys = ("trade_date", "open", "high", "low", "close", "volume")
+    daily = build_data_evidence(
+        tool_id="daily_quotes", display_name="日线", symbol=SYMBOL, as_of=AS_OF,
+        payload=json.dumps({"status": "success", "data": [dict(zip(keys, row, strict=True)) for row in rows]}),
+    )
+    assert daily and len(daily["_daily_bars"]) == len(rows)
+    benchmark = {
+        "ref": "Dd6e8cac6", "tool_id": "market_quotes", "symbol": "399006.SZ", "as_of": AS_OF,
+        "index_stats": [
+            {"days": 3, "start_date": "2026-11-05", "end_date": AS_OF},
+            {"days": 5, "start_date": "2026-11-03", "end_date": AS_OF},
+        ],
+    }
+    evidence = [daily, benchmark]
+    state = {"reports": {}, "_data_evidence": {"market": evidence}, "trade_date": AS_OF}
+    box = SubmissionBox(evidence=tuple(evidence))
+    submit = make_submit_report_tool(
+        box, node_type="analyst", report_key="market_report", state=state,
+        event_sink=_make_sink(event_task_id), agent_key="market", phase="analysts",
+    )
+    wrong = "10-23 最低 216.51 至 11-05 最高 272.19 为 +24.6006%。"
+    mismatch = "[Dd6e8cac6] 基准指数 399006.SZ 日线（截止 2026-09-09 收盘，即 2026-11-09 收盘）"
+    with pytest.raises(SubmissionError, match="25.7171"):
+        await submit.handler(content=wrong)
+    assert box.value is None and not state["reports"]
+    assert await load_events(event_task_id) == []
+    corrected = wrong.replace("24.6006", "25.7171")
+    await submit.handler(content=corrected)
+    assert state["reports"]["market_report"] == corrected
+    for sentence, message, failure in (
+        (wrong, "25.7171", PRICE_MOVE_FAILURE),
+        (mismatch, "2026-09-09", INDEX_CUTOFF_FAILURE),
+    ):
+        downstream = SubmissionBox()
+        summarize = make_submit_report_tool(downstream, node_type="summarizer", state=state)
+        bad = _summary_long_json(sentence)
+        with pytest.raises(SubmissionError, match=message):
+            await summarize.handler(content=bad)
+        assert downstream.value is None
+        fallback = finalize_submission(downstream, final_text=bad)
+        assert fallback.content == failure and not fallback.fields
+        result = await _process_summary_result(fallback, state)
+        assert result["degraded"] and result["analysis_summary"] == failure
+        assert sentence not in str(result)
+
+    finalize_data_evidence(state)
+    events = await load_events(event_task_id)
+    assert [event["event_type"] for event in events] == ["report_ready"]
+    assert "_daily_bars" not in str(events) and "_daily_bars" not in str(state)
+    assert state["structured_summary"]["data_evidence"][0]["ref"] == daily["ref"]
