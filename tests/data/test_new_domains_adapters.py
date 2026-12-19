@@ -15,7 +15,7 @@ from datetime import date
 import pandas as pd
 import pytest
 
-from app.data.core.as_of import is_record_visible
+from app.data.core.as_of import is_record_visible, mongo_as_of_filter
 from app.data.core.domain import (
     DOMAIN_SEMANTIC_TYPE,
     MARKET_DATA_DOMAINS,
@@ -54,19 +54,13 @@ def _drop_counts(caplog) -> str:
     return " | ".join(r.getMessage() for r in caplog.records)
 
 
-async def _purge(db) -> None:
-    for domain in DOMAINS:
-        await db[get_collection_name(domain, "CN")].delete_many(
-            {"symbol": {"$in": TEST_SYMBOLS}}
-        )
-
-
 @pytest.fixture
-async def clean_domains(real_mongo_db):
-    """真实 Mongo + 四个新集合测试数据前后清理。"""
-    await _purge(real_mongo_db)
-    yield real_mongo_db
-    await _purge(real_mongo_db)
+async def clean_domains(isolated_mongo_db):
+    """使用每例独立的真实库，并按业务唯一键校验各域的幂等写入。"""
+    for domain in DOMAINS:
+        coll = isolated_mongo_db[get_collection_name(domain, "CN")]
+        await coll.create_index([(key, 1) for key in get_unique_key(domain)], unique=True)
+    return isolated_mongo_db
 
 
 # ============================================================
@@ -212,6 +206,8 @@ class TestShareholderAdapter:
         assert r.hold_ratio == 3.25
         assert r.change_amount is None
         assert r.change_ratio == 0.0
+        assert r.announce_date is None
+        assert not is_record_visible("shareholder", r.to_db_doc(), "2025-10-01")
 
     def test_zero_values_and_unchanged_preserved(self):
         df = pd.DataFrame([
@@ -429,6 +425,15 @@ class TestAnnouncementsAdapter:
 
 
 class TestNewDomainsStaticRegistration:
+    @pytest.mark.parametrize("announcement", [None, "", "2025-02-29", "2025-09-30junk", "2025-10-02"])
+    def test_shareholder_refresh_requires_disclosure(self, announcement):
+        unknown = {"report_period": "2025-09-30", "announce_date": announcement}
+        published = {"report_period": "2025-09-30", "announce_date": "2025-10-01"}
+        assert not is_record_visible("shareholder", unknown, "2025-10-01")
+        assert is_record_visible("shareholder", published, "2025-10-01")
+        assert filter_records_for_as_of("shareholder", [unknown, published], "2025-10-01") == ([published], 1)
+        assert filter_records_for_as_of("shareholder", [unknown, published], None) == ([unknown, published], 0)
+
     def test_domain_collection_unique_key_and_registries(self):
         expected_collections = {
             "dividend": "stock_dividend",
@@ -490,7 +495,7 @@ class TestNewDomainsStaticRegistration:
         assert not is_record_visible(
             "dividend", {"ex_date": "2026-01-20"}, "2026-01-15"
         )
-        assert is_record_visible(
+        assert not is_record_visible(
             "shareholder", {"report_period": "2025-09-30"}, "2026-01-15"
         )
         assert not is_record_visible(
@@ -636,6 +641,56 @@ class TestNewDomainsRealMongo:
         assert env2["data_cutoff"] == "2026-02-01"
         latest = await di.read_latest("CN", "dividend", "910001")
         assert latest["plan_id"] == "plan-b"
+
+    @pytest.mark.parametrize("symbol", ["910001", None], ids=["single", "market"])
+    async def test_shareholder_only_published_rows_before_limit(self, clean_domains, symbol):
+        """报告期独立于公告日。不可见的前排行不能挤掉已披露的行。"""
+        coll = clean_domains[get_collection_name("shareholder", "CN")]
+        missing = _sh_doc(holder_name="a")
+        missing.pop("announce_date")
+        rows = [
+            missing,
+            _sh_doc(holder_name="b", announce_date=None),
+            _sh_doc(holder_name="c", announce_date=""),
+            _sh_doc(holder_name="d", announce_date="2025-02-29"),
+            _sh_doc(holder_name="e", announce_date="2025-09-30junk"),
+            _sh_doc(holder_name="f", announce_date="2025-10-02"),
+            _sh_doc(holder_name="g", announce_date="2025-10-01"),
+            _sh_doc(holder_name="h", report_period="2025-06-30", announce_date="2025-08-20"),
+        ]
+        await coll.insert_many(rows)
+        di = DataInterface()
+        current = await di.read("CN", "shareholder", symbol=symbol)
+        assert [d["holder_name"] for d in current["data"]] == list("abcdefgh")
+        historical = await di.read(
+            "CN", "shareholder", symbol=symbol, as_of="2025-10-01", filters={"limit": 1},
+        )
+        assert [d["holder_name"] for d in historical["data"]] == ["g"]
+        assert "_id" not in historical["data"][0]
+        assert historical["data_cutoff"] == "2025-10-01"
+        previous = await di.read("CN", "shareholder", symbol=symbol, as_of="2025-09-30")
+        assert [d["holder_name"] for d in previous["data"]] == ["h"]
+        quarter = await di.read(
+            "CN", "shareholder", symbol=symbol, as_of="2025-10-02",
+            start_date="2025-09-30", end_date="2025-09-30",
+        )
+        assert [d["holder_name"] for d in quarter["data"]] == ["f", "g"]
+        query = mongo_as_of_filter("shareholder", "2025-10-01")
+        assert sorted(await coll.distinct("holder_name", query)) == ["g", "h"]
+        assert await coll.count_documents({}) == len(rows)
+
+    async def test_shareholder_latest_filters_before_projection(self, clean_domains):
+        await ShareholderRepo().upsert_many([
+            _sh_doc(holder_name="later", announce_date="2025-10-25"),
+            _sh_doc(holder_name="known", report_period="2025-06-30", announce_date="2025-08-20"),
+        ], "CN")
+        di = DataInterface()
+        assert (await di.read_latest("CN", "shareholder", "910001"))["holder_name"] == "later"
+        visible = await di.read_latest(
+            "CN", "shareholder", "910001", projection={"holder_name": 1}, as_of_date="2025-10-01",
+        )
+        assert visible == {"holder_name": "known"}
+        assert await di.read_latest("CN", "shareholder", "910001", as_of_date="2025-08-19") is None
 
     async def test_shareholder_repo_upsert_and_as_of(self, clean_domains):
         repo = ShareholderRepo()

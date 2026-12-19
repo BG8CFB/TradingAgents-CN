@@ -13,6 +13,7 @@ from app.data.core.as_of import (
     as_of_epoch,
     as_of_timestamp,
     is_record_visible,
+    mongo_as_of_filter,
     normalize_as_of,
     normalize_day,
     normalize_timestamp,
@@ -750,7 +751,7 @@ class Reader:
         排序键按域推导（trade_date/report_period/updated_at 等），
         追加 updated_at 作为次级排序键以稳定同键记录的顺序。
         as_of_date 给定时只在排序键不晚于它的记录里取最新一条（as-of 读取）：
-        常规域走 (symbol, 排序键) 索引。财报须校验当时已披露，再做排序和投影。
+        常规域走 (symbol, 排序键) 索引。财报与股东数据须校验当时已披露，再做排序和投影。
         """
         sort_field = self._latest_sort_field(domain)
         query: Dict[str, Any] = {"symbol": symbol}
@@ -777,6 +778,9 @@ class Reader:
             ).to_list(length=1)
             return _strip_nan(docs[0]) if docs else None
         if as_of_date is not None:
+            if domain == "shareholder":
+                # 排序键是报告期。公告日校验须先于 find_one 及可能省略公告日的投影。
+                query.update(mongo_as_of_filter(domain, as_of_date) or {})
             window = index_quote_window(market, symbol, as_of_date) if domain == "index_quotes" else None
             if window:
                 start, end = window

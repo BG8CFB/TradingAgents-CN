@@ -10,6 +10,7 @@ from typing import Dict, List, Optional
 
 from pymongo import UpdateOne
 
+from app.data.core.as_of import is_record_visible, mongo_as_of_filter
 from app.data.storage.mongo.bulk_utils import batched_bulk_write
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
@@ -42,6 +43,29 @@ class MongoBaseRepo:
     def _coll(self, market: str):
         """按 domain + market 解析集合（A 股基础名，HK/US 加后缀）。"""
         return get_motor_db()[get_collection_name(self.domain, market)]
+
+    async def _find_visible(
+        self, market: str, query: Dict, sort, limit: int, as_of: Optional[str]
+    ) -> List[Dict]:
+        """按调用方的排序返回可见记录。部分域无法完整下推时点条件，须在复核后截取。"""
+        visibility = mongo_as_of_filter(self.domain, as_of)
+        if visibility:
+            query = {"$and": [query, visibility]} if query else visibility
+        cursor = self._coll(market).find(query, {"_id": 0}).sort(sort)
+        if not as_of:
+            if limit:
+                cursor = cursor.limit(limit)
+            return await cursor.to_list(length=None)
+        rows = []
+        try:
+            async for row in cursor:
+                if is_record_visible(self.domain, row, as_of):
+                    rows.append(row)
+                    if limit and len(rows) == limit:
+                        break
+        finally:
+            await cursor.close()
+        return rows
 
     async def upsert_many(self, records: List[Dict], market: str) -> int:
         """按域唯一键幂等覆盖写入（$set + upsert）；缺少唯一键字段的记录跳过。"""

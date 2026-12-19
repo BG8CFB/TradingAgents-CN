@@ -10,6 +10,7 @@
       业务日期字段）<= as_of 日期。
     - ``financial_data``：``announce_date`` <= as_of；缺失/空公告日的记录
       在 as_of 模式下无法证明当时已披露，一律排除。
+    - ``shareholder``：只有有效的标准公告日不晚于截止日才可见，报告期仅作区间筛选。
     - ``news``：``publish_time`` <= as_of 时刻；兼容 ``publish_ts``
       （epoch 秒，缺失 publish_time 时用作兜底）。
     - ``corporate_actions``：已知 market=CN（或记录 market=CN）时，
@@ -79,7 +80,6 @@ _FALLBACK_FIELDS: Dict[str, List[str]] = {
     "intraday_quotes": ["trade_date", "updated_at"],
     "corporate_actions": ["announce_date", "trade_date", "record_date"],
     "dividend": ["ex_date", "record_date"],
-    "shareholder": ["report_period"],
     "macro": ["period"],
 }
 
@@ -201,8 +201,8 @@ def _normalize_market(market: Any) -> Optional[str]:
     return normalized or None
 
 
-def corporate_action_day(value: Any) -> Optional[str]:
-    """严格解析 A 股公司行动的日期字段，返回 YYYY-MM-DD；非法值返回 None。
+def _strict_iso_day(value: Any) -> Optional[str]:
+    """严格解析公司行动和股东披露的标准日期，返回 YYYY-MM-DD；非法值返回 None。
 
     历史可见性只认有效 ISO ``YYYY-MM-DD`` 实际日历日期；空串、不可解析文本、
     非法日历日、紧凑日、斜杠写法与非字符串均不可作为可见依据。
@@ -299,8 +299,6 @@ def normalize_timestamp(value: Any) -> Optional[str]:
         return None
     if isinstance(value, datetime):
         dt = value
-        if isinstance(value, date) and not isinstance(value, datetime):
-            return f"{value.strftime('%Y-%m-%d')} 00:00:00"
         if dt.tzinfo is not None:
             dt = dt.astimezone(_SHANGHAI).replace(tzinfo=None)
         return dt.strftime("%Y-%m-%d %H:%M:%S")
@@ -392,6 +390,8 @@ def mongo_as_of_filter(
     if domain == "financial_data":
         # 日期混有紧凑日和 BSON 日期。精确范围比较由历史聚合或可见性判定完成。
         return {"announce_date": {"$exists": True, "$nin": [None, ""]}}
+    if domain == "shareholder":
+        return {"$expr": _mongo_iso_day_lte("$announce_date", datetime.strptime(day, "%Y-%m-%d"))}
     if domain == "corporate_actions":
         cutoff = datetime.strptime(day, "%Y-%m-%d")
         cn_expr = {
@@ -460,6 +460,10 @@ def is_record_visible(
     day = as_of_day(as_of)
     cutoff_ts = as_of_timestamp(as_of)
 
+    if domain == "shareholder":
+        announced = _strict_iso_day(record.get("announce_date"))
+        return announced is not None and announced <= day
+
     if domain == "financial_data":
         announced = financial_day(record.get("announce_date"))
         if not announced or announced > day:
@@ -483,8 +487,8 @@ def is_record_visible(
         if effective_market is None:
             effective_market = _normalize_market(record.get("market"))
         if effective_market == "CN":
-            ex_day = corporate_action_day(record.get("ex_date"))
-            announce_day = corporate_action_day(record.get("announce_date"))
+            ex_day = _strict_iso_day(record.get("ex_date"))
+            announce_day = _strict_iso_day(record.get("announce_date"))
             if ex_day is None or announce_day is None:
                 return False
             return ex_day <= day and announce_day <= day
@@ -496,7 +500,7 @@ def is_record_visible(
                     break
         if raw in (None, ""):
             return False
-        rec_day = corporate_action_day(raw)
+        rec_day = _strict_iso_day(raw)
         return rec_day is not None and rec_day <= day
 
     if domain == "news":
@@ -552,6 +556,9 @@ def _cutoff_value(domain: str, doc: Dict) -> Optional[str]:
 
     if domain == "financial_data":
         return financial_day(doc.get("announce_date"))
+
+    if domain == "shareholder":
+        return _strict_iso_day(doc.get("announce_date"))
 
     if domain == "macro":
         pub = normalize_day(doc.get("publish_date"))
