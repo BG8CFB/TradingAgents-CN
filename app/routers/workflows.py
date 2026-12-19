@@ -24,9 +24,11 @@ from app.engine.orchestrator.workflow.loader import (
     default_workflow_slug,
     load_analysis_workflow,
 )
+from app.engine.orchestrator.workflow.seeds import agent_spec_hash
 from app.engine.orchestrator.workflow.spec import StageOverride, WorkflowSpec
 from app.engine.orchestrator.workflow.validator import WorkflowValidationError, validate
 from app.routers.auth_db import get_current_user, require_admin
+from app.services.workflow_run_service import workflow_timestamp
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +107,7 @@ class DryRunPayload(BaseModel):
 class ServiceRunPayload(BaseModel):
     """service 节点工作流运行入参：节点处理函数参数与上下文标的。"""
 
+    expected_spec_hash: Optional[str] = Field(None, min_length=1, max_length=128)
     service_params: Dict[str, Any] = Field(default_factory=dict)
     ticker: str = ""
     trade_date: str = ""
@@ -180,7 +183,7 @@ async def list_workflows(user: dict = Depends(get_current_user)):
                 "description": spec_raw.get("description", ""),
                 "enabled": spec_raw.get("enabled", True),
                 "builtin": bool(doc.get("builtin")),
-                "updated_at": doc.get("updated_at"),
+                "updated_at": workflow_timestamp(doc.get("updated_at")),
                 "stages": _stage_summary(spec) if spec is not None else [],
                 "valid": not errors,
                 "validation_errors": errors,
@@ -222,9 +225,10 @@ async def get_workflow(
         "success": True,
         "data": {
             "workflow": doc.get("spec") or {},
+            "spec_hash": agent_spec_hash(doc.get("spec") or {}),
             "builtin": bool(doc.get("builtin")),
-            "updated_at": doc.get("updated_at"),
-            "created_at": doc.get("created_at"),
+            "updated_at": workflow_timestamp(doc.get("updated_at")),
+            "created_at": workflow_timestamp(doc.get("created_at")),
         },
     }
 
@@ -339,7 +343,10 @@ async def list_workflow_revisions(
     """工作流修订历史（revision 倒序，含完整 spec 快照）。"""
     _require_doc(slug)
     try:
-        revisions = store.list_workflow_revisions(slug)
+        revisions = [
+            {**item, "created_at": workflow_timestamp(item.get("created_at"))}
+            for item in store.list_workflow_revisions(slug)
+        ]
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "读取修订历史失败"))
     return {"success": True, "data": {"slug": slug, "revisions": revisions}}
@@ -551,6 +558,21 @@ async def dry_run_workflow(
     return {"success": True, "data": data}
 
 
+def _viewer_identity(user: Optional[dict]) -> Dict[str, str]:
+    """从登录上下文派生运行归属与审计身份（不采用客户端提交的身份字段）。"""
+    data = user if isinstance(user, dict) else {}
+    raw_id = data.get("id") or data.get("user_id")
+    username = data.get("username")
+    user_id = str(raw_id) if raw_id not in (None, "") else str(username or "")
+    actor = str(username) if username not in (None, "") else user_id
+    return {
+        "user_id": user_id,
+        "actor": actor,
+        "owner_id": user_id,
+        "reviewer": actor,
+    }
+
+
 @router.post("/{slug}/run")
 async def run_service_workflow_endpoint(
     payload: Optional[ServiceRunPayload] = None,
@@ -559,25 +581,57 @@ async def run_service_workflow_endpoint(
 ):
     """执行纯 service 节点工作流（筛选/验证评分审核/复盘沉淀），返回报告与结构化结果。"""
     from app.engine.orchestrator.workflow.compiler import CompileError
+    from app.models.screening_dsl import ScreeningDSLError
+    from app.services.review_service import ReviewNotFoundError, ReviewStateError, ReviewValidationError
+    from app.services.screening.strategy_service import StrategyNotFoundError
+    from app.services.workflow_service_nodes import ServiceNodeInputError
     from app.services.workflow_runner_service import (
         ServiceWorkflowError,
+        WorkflowRevisionConflict,
         run_service_workflow,
+    )
+    from app.services.verification_service import (
+        VerificationNotFoundError,
+        VerificationPermissionError,
+        VerificationStateError,
+        VerificationValidationError,
     )
 
     _require_doc(slug)
+    identity = _viewer_identity(user)
     try:
         data = await run_service_workflow(
             slug,
             payload.service_params if payload else {},
             ticker=payload.ticker if payload else "",
             trade_date=payload.trade_date if payload else "",
+            expected_spec_hash=payload.expected_spec_hash if payload else None,
+            is_admin=bool(user.get("is_admin")),
+            **identity,
         )
+    except WorkflowRevisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except VerificationStateError as exc:
+        raise HTTPException(status_code=409, detail="验证任务状态已变化，请重新查询") from exc
+    except VerificationPermissionError as exc:
+        raise HTTPException(status_code=403, detail="无权访问此验证任务") from exc
+    except VerificationNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="未找到验证任务") from exc
+    except VerificationValidationError as exc:
+        raise HTTPException(status_code=422, detail="验证参数无效，请核对后重试") from exc
+    except ReviewStateError as exc:
+        raise HTTPException(status_code=409, detail="复盘记录状态已变化，请重新查询") from exc
+    except (ReviewNotFoundError, StrategyNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="所选记录或策略不存在，请重新查询") from exc
+    except (ServiceNodeInputError, ScreeningDSLError, ValidationError, ReviewValidationError) as exc:
+        raise HTTPException(status_code=422, detail="业务参数不符合要求，请核对输入后重试") from exc
     except WorkflowLoadError as exc:
         raise HTTPException(status_code=404, detail=safe_error_message(exc, "工作流不存在"))
     except (ServiceWorkflowError, WorkflowValidationError, CompileError) as exc:
         raise HTTPException(status_code=422, detail=safe_error_message(exc, "工作流执行参数非法"))
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=500, detail=safe_error_message(exc, "工作流执行失败"))
+    except Exception:  # noqa: BLE001
+        logger.exception("❌ [workflows] 业务工作流执行失败: %s", slug)
+        raise HTTPException(status_code=500, detail="工作流执行失败")
     return {"success": True, "data": data}
 
 
@@ -592,12 +646,21 @@ async def list_workflow_runs(
     page_size: int = Query(default=20, ge=1, le=100),
     user: dict = Depends(get_current_user),
 ):
-    """某工作流的分析任务运行记录（分页 + 状态过滤 + 汇总计数）。"""
+    """某工作流的分析任务 + 服务运行记录（分页 + 状态过滤 + 汇总计数；普通用户仅本人）。"""
     from app.services.workflow_run_service import list_workflow_runs as _list_runs
 
     _require_doc(slug)
+    viewer = _viewer_identity(user)
+    is_admin = bool(isinstance(user, dict) and user.get("is_admin"))
     try:
-        data = await _list_runs(slug, status=status, page=page, page_size=page_size)
+        data = await _list_runs(
+            slug,
+            status=status,
+            page=page,
+            page_size=page_size,
+            user_id=viewer["user_id"],
+            is_admin=is_admin,
+        )
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "读取工作流运行记录失败"))
     return {"success": True, "data": data}

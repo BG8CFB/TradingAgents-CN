@@ -3,7 +3,7 @@
     :model-value="modelValue"
     :title="`运行记录 · ${workflowName || slug}`"
     direction="rtl"
-    size="820px"
+    size="min(820px, 100vw)"
     destroy-on-close
     @update:model-value="(v: boolean) => emit('update:modelValue', v)"
     @open="onOpen"
@@ -33,25 +33,57 @@
       </div>
 
       <div class="toolbar">
-        <el-select v-model="statusFilter" size="small" style="width: 150px" @change="onFilterChange">
+        <el-select v-model="statusFilter" placeholder="全部状态" size="small" style="width: 150px" @change="onFilterChange">
           <el-option v-for="opt in STATUS_OPTIONS" :key="opt.value" :value="opt.value" :label="opt.label" />
         </el-select>
         <span class="toolbar-spacer" />
-        <span class="hint">按工作流统计，筛选仅影响列表与分页</span>
+        <span class="hint">上方统计包含所有状态，筛选只影响下方记录</span>
         <el-button size="small" :loading="loading" @click="fetchRuns">刷新</el-button>
       </div>
 
       <div v-loading="loading" class="body">
+        <el-alert v-if="errorMsg" type="error" :closable="false" show-icon :title="errorMsg">
+          <el-button size="small" @click="fetchRuns">重试</el-button>
+        </el-alert>
         <el-empty
-          v-if="!loading && !runs.length"
+          v-else-if="!loading && !runs.length"
           :description="statusFilter ? '该状态下暂无运行记录' : '暂无运行记录'"
           :image-size="70"
         />
-        <template v-else>
-          <el-table :data="runs" size="small" style="width: 100%">
-            <el-table-column label="任务 ID" min-width="150">
+        <template v-else-if="runs.length">
+          <div v-if="compact" class="run-list">
+            <article v-for="row in runs" :key="row.kind + ':' + row.task_id" class="run-entry">
+              <header>
+                <strong>{{ row.kind === 'service' ? '业务流程' : '分析任务' }} {{ row.symbol || row.stock_code || '' }}</strong>
+                <el-tag size="small" :type="runStatusTagType(row.status)" effect="plain">
+                  {{ runStatusLabel(row.status) }}
+                </el-tag>
+              </header>
+              <p>{{ formatTime(row.created_at) }} · 耗时 {{ formatDuration(row.duration_ms) }}</p>
+              <div>运行编号 <code>{{ row.task_id }}</code></div>
+              <details v-if="row.spec_hash">
+                <summary>规格指纹</summary>
+                <code>{{ row.spec_hash }}</code>
+              </details>
+              <p v-if="row.error" class="error-text">{{ row.error }}</p>
+            </article>
+          </div>
+          <el-table v-else :data="runs" size="small" style="width: 100%">
+            <el-table-column label="类型" width="88">
               <template #default="{ row }">
-                <span class="mono-text" :title="row.task_id">{{ row.task_id || '—' }}</span>
+                <el-tag size="small" :type="row.kind === 'service' ? 'primary' : 'info'" effect="plain">
+                  {{ row.kind === 'service' ? '业务流程' : '分析任务' }}
+                </el-tag>
+              </template>
+            </el-table-column>
+            <el-table-column label="运行 ID / 任务 ID" min-width="176">
+              <template #default="{ row }">
+                <span class="mono-text task-id" :title="row.task_id">{{ row.task_id || '—' }}</span>
+              </template>
+            </el-table-column>
+            <el-table-column label="规格哈希" min-width="120" show-overflow-tooltip>
+              <template #default="{ row }">
+                <span class="mono-text" :title="row.spec_hash || ''">{{ row.spec_hash || '—' }}</span>
               </template>
             </el-table-column>
             <el-table-column label="股票" width="90">
@@ -88,7 +120,7 @@
               v-model:current-page="page"
               :page-size="pageSize"
               :total="pagination.total"
-              layout="total, prev, pager, next"
+              :layout="compact ? 'total, prev, next' : 'total, prev, pager, next'"
               :disabled="loading"
               small
               @current-change="fetchRuns"
@@ -101,7 +133,8 @@
 </template>
 
 <script setup lang="ts">
-import { reactive, ref } from 'vue'
+import { computed, reactive, ref } from 'vue'
+import { useWindowSize } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
 import { workflowApi, type WorkflowRunItem, type WorkflowRunsSummary } from '@/api/workflows'
 import {
@@ -111,6 +144,9 @@ import {
   runStatusLabel,
   runStatusTagType,
 } from './workflowFeedback'
+
+const { width } = useWindowSize()
+const compact = computed(() => width.value < 768)
 
 const STATUS_OPTIONS = [
   { value: '', label: '全部状态' },
@@ -132,6 +168,7 @@ const emit = defineEmits<{
 }>()
 
 const loading = ref(false)
+const errorMsg = ref('')
 const statusFilter = ref('')
 const page = ref(1)
 const pageSize = ref(20)
@@ -142,6 +179,7 @@ const pagination = reactive({ page: 1, page_size: 20, total: 0, total_pages: 0 }
 const fetchRuns = async () => {
   if (!props.slug) return
   loading.value = true
+  errorMsg.value = ''
   try {
     const res = await workflowApi.listRuns(props.slug, {
       status: statusFilter.value || undefined,
@@ -163,8 +201,9 @@ const fetchRuns = async () => {
     pagination.total_pages = pag?.total_pages ?? 0
   } catch (error) {
     console.error('获取运行记录失败', error)
+    errorMsg.value = extractApiError(error, '获取运行记录失败')
     runs.value = []
-    ElMessage.error(extractApiError(error, '获取运行记录失败'))
+    ElMessage.error(errorMsg.value)
   } finally {
     loading.value = false
   }
@@ -173,6 +212,7 @@ const fetchRuns = async () => {
 const onOpen = () => {
   statusFilter.value = ''
   page.value = 1
+  errorMsg.value = ''
   Object.assign(summary, { total: 0, running: 0, completed: 0, failed: 0, cancelled: 0 })
   runs.value = []
   fetchRuns()
@@ -280,5 +320,29 @@ const onFilterChange = () => {
   display: flex;
   justify-content: flex-end;
   margin-top: 10px;
+}
+
+.mono-text.task-id {
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.run-entry {
+  padding: 12px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  line-height: 1.6;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+
+  header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  p { margin: 4px 0; }
+  code { user-select: all; font-size: 12px; }
+  summary { color: var(--el-color-primary); cursor: pointer; }
+}
+
+@media (max-width: 767px) {
+  .summary-row {
+    grid-template-columns: repeat(2, 1fr);
+  }
 }
 </style>

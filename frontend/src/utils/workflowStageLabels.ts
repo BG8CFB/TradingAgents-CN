@@ -7,6 +7,11 @@ export const STAGE_LABELS: Record<string, string> = {
   trader: '交易员决策',
   risk_debate: '风险管理辩论',
   summary: '总结报告',
+  screening: '股票筛选',
+  'verification-score': '结果对照',
+  'verification-review': '保存复核意见',
+  'review-create': '生成复盘记录',
+  'review-promote': '提交知识审核',
 }
 
 export const STAGE_MODE_LABELS: Record<string, string> = {

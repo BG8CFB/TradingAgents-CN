@@ -53,6 +53,7 @@ class NodeTypeSpec:
     enforce_execution: True 时 NodeSpec.execution 必须与 execution 一致（内置 6 类型技能锚点）
     allow_no_terminal: 该类型节点是否允许出现在未声明 terminal 契约的工作流中
     agent_free: 是否可由通用智能体工厂从任意 agent_specs 条目物化
+    retry_on_failure: 关键节点异常时可否重试一次。会触发业务写入的类型应关闭。
     """
 
     type: str
@@ -62,6 +63,7 @@ class NodeTypeSpec:
     enforce_execution: bool = False
     allow_no_terminal: bool = True
     agent_free: bool = True
+    retry_on_failure: bool = True
 
 
 @dataclass
@@ -112,6 +114,7 @@ def register_node_type(
     enforce_execution: bool = False,
     allow_no_terminal: bool = True,
     agent_free: bool = True,
+    retry_on_failure: bool = True,
 ) -> NodeTypeSpec:
     """登记（或覆盖）一个节点类型。
 
@@ -140,6 +143,7 @@ def register_node_type(
             enforce_execution=enforce_execution,
             allow_no_terminal=allow_no_terminal,
             agent_free=agent_free,
+            retry_on_failure=retry_on_failure,
         )
     else:
         raise TypeError(f"register_node_type 需要 NodeTypeSpec 或类型名字符串，收到 {type(spec_or_type).__name__}")

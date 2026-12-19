@@ -97,6 +97,8 @@ class ScreeningService:
     def run(self, conditions: Dict[str, Any], params: ScreeningParams) -> Dict[str, Any]:
         tree = dsl.normalize_tree(conditions)
         dsl.validate_screening_date(params.date)
+        if params.market.upper() != "CN":
+            raise dsl.ScreeningDSLError("技术指标路径仅支持 CN 市场")
         universe_docs = self._get_universe_docs(params.universe, as_of=params.date)
         codes = [d.get("symbol") for d in universe_docs if d.get("symbol")]
 
@@ -291,6 +293,10 @@ class ScreeningService:
                     item["industry"] = doc.get("industry")
                 if last is not None:
                     item["trade_date"] = dsl.normalize_date(last.get("trade_date"))
+                    # 来源随实际使用的日线走，避免将最新基础资料的来源当作历史行情来源。
+                    quote_source = last.get("data_source")
+                    if isinstance(quote_source, str) and quote_source.strip():
+                        item["data_source"] = quote_source.strip()
                     item.update({
                         "close": self._safe_float(last.get("close")),
                         "pct_chg": self._safe_float(last.get("pct_chg")),

@@ -344,9 +344,21 @@ async def create_database_indexes(db):
             await tasks.create_index([("status", 1), ("created_at", -1)])
             # result 瘦身为引用后，result.analysis_id 成为报告关联查询键
             await tasks.create_index([("result.analysis_id", 1)])
+            for slug_path in (
+                "workflow_snapshot.workflow_slug",
+                "result.workflow_snapshot.workflow_slug",
+                "parameters.workflow_slug",
+            ):
+                await tasks.create_index([(slug_path, 1), ("user_id", 1)])
             logger.info("✅ analysis_tasks 集合索引创建完成")
         except Exception as e:
             logger.warning(f"⚠️ 创建 analysis_tasks 索引失败: {e}")
+
+        # 运行历史按工作流过滤，普通用户进一步按归属收窄；task_id 已作为 _id 存储。
+        try:
+            await db["workflow_service_runs"].create_index([("workflow_slug", 1), ("user_id", 1)])
+        except Exception as exc:
+            logger.warning("创建工作流运行索引失败: %s", exc)
 
         # === 分析事件集合索引（事件回放按 task_id + seq 排序查询） ===
         try:

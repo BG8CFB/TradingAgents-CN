@@ -4,21 +4,25 @@
     <div class="page-header">
       <div class="page-title">
         <h2 class="title">工作流管理</h2>
-        <span class="subtitle">任务缺省使用默认工作流；内置工作流只读，定制从复制开始</span>
+        <span class="subtitle">内置工作流只读。可克隆后编辑，也可新建空白流程。</span>
       </div>
       <div class="page-actions">
         <el-button size="small" :loading="loading" @click="fetchList">
           <el-icon><Refresh /></el-icon>&nbsp;刷新
         </el-button>
-        <el-button size="small" type="primary" :disabled="!builtinSlugs.length" @click="dialogVisible = true">
+        <el-button size="small" type="primary" :disabled="loading" @click="openCreate">
           <el-icon><Plus /></el-icon>&nbsp;新建工作流
         </el-button>
       </div>
     </div>
 
+    <el-alert v-if="listError" class="list-error" type="error" :closable="false" show-icon :title="listError">
+      <el-button size="small" @click="fetchList">重试</el-button>
+    </el-alert>
+
     <!-- 列表 -->
     <div v-loading="loading" class="workflow-grid">
-      <el-empty v-if="!loading && !items.length" description="暂无工作流" class="page-empty" />
+      <el-empty v-if="!loading && !listError && !items.length" description="暂无工作流" class="page-empty" />
       <el-card
         v-for="item in items"
         :key="item.slug"
@@ -46,8 +50,7 @@
 
         <div class="card-stages">
           <span v-for="(stage, idx) in item.stages" :key="stage.id" class="stage-chip">
-            <span class="stage-idx">{{ idx + 1 }}</span>{{ stage.id }}
-            <span class="stage-mode">{{ MODE_LABEL[stage.mode] || stage.mode }}</span>
+            <span class="stage-idx">{{ idx + 1 }}</span>{{ stageDisplayLabel(stage) }}
           </span>
         </div>
 
@@ -72,6 +75,24 @@
             </el-button>
             <el-button v-else size="small" text type="primary" @click="goView(item.slug)">查看</el-button>
             <el-button
+              v-if="item.service_only && item.valid && item.enabled"
+              size="small"
+              text
+              type="primary"
+              @click="openServiceRun(item)"
+            >
+              业务执行
+            </el-button>
+            <el-button
+              v-else-if="!item.service_only && item.valid && item.enabled"
+              size="small"
+              text
+              type="primary"
+              @click="goAnalysis(item.slug)"
+            >
+              去分析
+            </el-button>
+            <el-button
               v-if="!item.service_only && !item.is_default && item.valid && item.enabled"
               size="small"
               text
@@ -94,7 +115,6 @@
             <el-button size="small" text @click="openHistory(item)">版本历史</el-button>
             <el-button size="small" text @click="openDryRun(item)">试运行</el-button>
             <el-button size="small" text @click="openRuns(item)">运行记录</el-button>
-            <el-button size="small" text @click="openCopy(item)">复制</el-button>
             <el-button
               v-if="!item.builtin"
               size="small"
@@ -111,11 +131,11 @@
     </div>
 
     <!-- 新建对话框：从内置复制（默认，可跑示例）或空白画布（自由搭建） -->
-    <el-dialog v-model="dialogVisible" title="新建工作流" width="520px" :close-on-click-modal="false">
+    <el-dialog v-model="dialogVisible" title="新建工作流" width="min(520px, 94vw)" :close-on-click-modal="false">
       <el-form label-width="90px" label-position="left">
         <el-form-item label="来源">
           <el-radio-group v-model="createForm.source">
-            <el-radio value="copy">复制现有工作流</el-radio>
+            <el-radio value="copy" :disabled="!copyableItems.length">复制现有工作流</el-radio>
             <el-radio value="blank">空白画布</el-radio>
           </el-radio-group>
           <div v-if="createForm.source === 'blank'" class="blank-hint">
@@ -146,7 +166,7 @@
     </el-dialog>
 
     <!-- 克隆对话框 -->
-    <el-dialog v-model="cloneVisible" title="克隆工作流" width="480px" :close-on-click-modal="false">
+    <el-dialog v-model="cloneVisible" title="克隆工作流" width="min(480px, 94vw)" :close-on-click-modal="false">
       <el-form label-width="90px" label-position="left">
         <el-form-item label="源工作流">
           <span class="clone-source">{{ cloneForm.sourceName }}（{{ cloneForm.sourceSlug }}）</span>
@@ -173,6 +193,12 @@
       @rolled-back="onRolledBack"
     />
     <DryRunDialog v-model="dryRunVisible" :slug="dryRunSlug" :workflow-name="dryRunName" />
+    <ServiceRunDialog
+      v-model="serviceVisible"
+      :slug="serviceSlug"
+      :workflow-name="serviceName"
+      @view-runs="onServiceViewRuns"
+    />
     <RunsDrawer v-model="runsVisible" :slug="runsSlug" :workflow-name="runsName" />
   </div>
 </template>
@@ -185,17 +211,15 @@ import { Refresh, Plus } from '@element-plus/icons-vue'
 import { workflowApi, type WorkflowListItem, type WorkflowSpecDto } from '@/api/workflows'
 import RevisionDrawer from '@/components/Workflow/RevisionDrawer.vue'
 import DryRunDialog from '@/components/Workflow/DryRunDialog.vue'
+import ServiceRunDialog from '@/components/Workflow/ServiceRunDialog.vue'
 import RunsDrawer from '@/components/Workflow/RunsDrawer.vue'
-import { extractApiError } from '@/components/Workflow/workflowFeedback'
+import { extractApiError, formatTime } from '@/components/Workflow/workflowFeedback'
 
-const MODE_LABEL: Record<string, string> = {
-  parallel_batch: '并行批',
-  debate: '辩论',
-  single: '单智能体',
-}
+import { stageDisplayLabel } from '@/utils/workflowStageLabels'
 
 const router = useRouter()
 const loading = ref(false)
+const listError = ref('')
 const items = ref<WorkflowListItem[]>([])
 const defaultPending = ref('')
 const deletePending = ref('')
@@ -219,21 +243,19 @@ const dryRunVisible = ref(false)
 const dryRunSlug = ref('')
 const dryRunName = ref('')
 
+const serviceVisible = ref(false)
+const serviceSlug = ref('')
+const serviceName = ref('')
+
 const runsVisible = ref(false)
 const runsSlug = ref('')
 const runsName = ref('')
 
-const builtinSlugs = computed(() => items.value.filter((i) => i.valid).map((i) => i.slug))
 const copyableItems = computed(() => items.value.filter((i) => i.valid))
-
-const formatTime = (t?: string) => {
-  if (!t) return '—'
-  const d = new Date(t)
-  return Number.isNaN(d.getTime()) ? t : d.toLocaleString('zh-CN', { hour12: false })
-}
 
 const fetchList = async () => {
   loading.value = true
+  listError.value = ''
   try {
     const res = await workflowApi.list()
     items.value = res.data?.workflows || []
@@ -242,7 +264,8 @@ const fetchList = async () => {
     }
   } catch (error) {
     console.error('获取工作流列表失败', error)
-    ElMessage.error('获取工作流列表失败')
+    listError.value = extractApiError(error, '获取工作流列表失败')
+    ElMessage.error(listError.value)
   } finally {
     loading.value = false
   }
@@ -250,6 +273,8 @@ const fetchList = async () => {
 
 const goEdit = (slug: string) => router.push(`/settings/workflows/${slug}/edit`)
 const goView = (slug: string) => router.push(`/settings/workflows/${slug}/edit`)
+/** 分析流程引导到单股分析页，通过 query 的 workflow_slug 预选工作流 */
+const goAnalysis = (slug: string) => router.push({ path: '/analysis/single', query: { workflow_slug: slug } })
 
 const setDefault = async (slug: string) => {
   defaultPending.value = slug
@@ -338,6 +363,19 @@ const openDryRun = (item: WorkflowListItem) => {
   dryRunVisible.value = true
 }
 
+const openServiceRun = (item: WorkflowListItem) => {
+  serviceSlug.value = item.slug
+  serviceName.value = item.name || item.slug
+  serviceVisible.value = true
+}
+
+const onServiceViewRuns = () => {
+  serviceVisible.value = false
+  runsSlug.value = serviceSlug.value
+  runsName.value = serviceName.value
+  runsVisible.value = true
+}
+
 const openRuns = (item: WorkflowListItem) => {
   runsSlug.value = item.slug
   runsName.value = item.name || item.slug
@@ -367,11 +405,11 @@ const removeWorkflow = async (item: WorkflowListItem) => {
   }
 }
 
-const openCopy = (item: WorkflowListItem) => {
-  createForm.source = 'copy'
-  createForm.fromSlug = item.slug
-  createForm.slug = `${item.slug}-copy`
-  createForm.name = `${item.name || item.slug}（副本）`
+const openCreate = () => {
+  createForm.source = copyableItems.value.length ? 'copy' : 'blank'
+  createForm.fromSlug = copyableItems.value[0]?.slug || ''
+  createForm.slug = ''
+  createForm.name = ''
   dialogVisible.value = true
 }
 
@@ -428,8 +466,8 @@ const blankSpec = (slug: string, name: string): WorkflowSpecDto => ({
 
 const createWorkflow = async () => {
   const slug = createForm.slug.trim()
-  if (!slug || !createForm.name.trim()) {
-    ElMessage.warning('slug 与名称为必填')
+  if (!CLONE_SLUG_PATTERN.test(slug) || !createForm.name.trim()) {
+    ElMessage.warning('请填写名称和有效标识。标识限 64 位，以小写字母或数字开头，可包含连字符和下划线')
     return
   }
   creating.value = true
@@ -448,7 +486,7 @@ const createWorkflow = async () => {
     createForm.name = ''
     goEdit(slug)
   } catch (error) {
-    console.error('创建工作流失败', error)
+    ElMessage.error(extractApiError(error, '创建工作流失败，请核对输入后重试'))
   } finally {
     creating.value = false
   }
@@ -508,12 +546,15 @@ onMounted(fetchList)
   gap: 8px;
 }
 
+.list-error {
+  margin-top: 12px;
+}
+
 .workflow-grid {
   margin-top: 12px;
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(360px, 1fr));
-  gap: 12px;
-  align-items: start;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 352px), 1fr));
+  gap: 16px;
 }
 
 .page-empty {
@@ -521,6 +562,9 @@ onMounted(fetchList)
 }
 
 .workflow-card {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
   &.is-invalid {
     border-color: var(--el-color-danger-light-5);
   }
@@ -530,6 +574,9 @@ onMounted(fetchList)
   }
 
   :deep(.el-card__body) {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
     padding: 12px 14px;
   }
 }
@@ -548,7 +595,7 @@ onMounted(fetchList)
 }
 
 .card-title {
-  font-size: 14px;
+  font-size: 16px;
   font-weight: 600;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -570,8 +617,9 @@ onMounted(fetchList)
 }
 
 .card-desc {
-  margin: 0 0 8px;
-  font-size: 12px;
+  margin: 0 0 12px;
+  font-size: 14px;
+  line-height: 1.6;
   color: var(--el-text-color-regular);
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -601,10 +649,6 @@ onMounted(fetchList)
   color: var(--el-text-color-secondary);
 }
 
-.stage-mode {
-  color: var(--el-color-primary);
-  font-size: 11px;
-}
 
 .card-errors {
   margin-bottom: 10px;
@@ -628,8 +672,11 @@ onMounted(fetchList)
 
 .card-footer {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: auto;
+  border-top: 1px solid var(--el-border-color-lighter);
+  padding-top: 8px;
   gap: 8px;
 }
 
@@ -642,17 +689,22 @@ onMounted(fetchList)
 .card-ops {
   display: flex;
   flex-wrap: wrap;
-  justify-content: flex-end;
+  align-items: center;
+  gap: 2px;
 
   .el-button {
-    margin: 0 0 0 4px;
-    padding: 4px 6px;
+    margin: 0;
+    padding: 6px 8px;
+    height: auto;
+    min-height: 32px;
+    font-size: 13px;
   }
 }
 
 @media (max-width: 768px) {
-  .workflow-grid {
-    grid-template-columns: 1fr;
-  }
+  .workflow-grid { grid-template-columns: minmax(0, 1fr); }
+  .card-title-wrap, .card-badges { flex-wrap: wrap; }
+  .card-title { white-space: normal; overflow-wrap: anywhere; }
+  .card-ops .el-button { min-height: 40px; font-size: 14px; }
 }
 </style>

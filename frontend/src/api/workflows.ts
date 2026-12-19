@@ -78,10 +78,12 @@ export interface WorkflowSpecDto {
   revision?: number
   nodes: NodeSpecDto[]
   stages: StageSpecDto[]
-  terminal: { decision_field: string; signal_fallback?: string[]; summary_node: string }
+  /** 仅显式声明最终决策写入者的工作流需要终端契约。 */
+  terminal?: { decision_field: string; signal_fallback?: string[]; summary_node: string } | null
 }
 
 export interface WorkflowDetail {
+  spec_hash: string
   workflow: WorkflowSpecDto
   builtin: boolean
   updated_at?: string
@@ -155,6 +157,10 @@ export interface WorkflowRunItem {
   symbol?: string | null
   stock_code?: string | null
   status: string
+  /** 记录来源：service=管理页业务运行，analysis=股票分析任务 */
+  kind: 'service' | 'analysis'
+  /** 运行时的规格哈希（旧数据可能为空） */
+  spec_hash?: string | null
   created_at?: string | null
   started_at?: string | null
   completed_at?: string | null
@@ -189,7 +195,36 @@ export interface WorkflowRunsResult {
   }
 }
 
+/** 纯 service 流程执行入参：身份字段由服务端登录上下文派生，前端不提交。 */
+export interface ServiceRunPayload {
+  expected_spec_hash?: string
+  service_params: Record<string, unknown>
+  ticker?: string
+  trade_date?: string
+}
+
+export interface ServiceRunResult {
+  workflow_slug: string
+  spec_hash: string
+  /** 对应运行记录主键 task_id */
+  run_id: string
+  reports: Record<string, string>
+  service_results: Record<string, unknown>
+}
+
+export interface ScreeningStrategyOption {
+  id: string
+  name: string
+  description?: string
+  style?: string
+}
+
 const WF_BASE = '/api/workflows'
+
+/** 业务执行表单用：筛选策略模板选项（只读）。 */
+export function listScreeningStrategies(): Promise<ApiResponse<{ strategies: ScreeningStrategyOption[] }>> {
+  return request.get('/api/screening/strategies')
+}
 
 export const workflowApi = {
   list(): Promise<ApiResponse<{ workflows: WorkflowListItem[]; default_slug: string }>> {
@@ -233,6 +268,10 @@ export const workflowApi = {
   },
   dryRun(slug: string, payload?: DryRunPayload): Promise<ApiResponse<DryRunResult>> {
     return request.post(`${WF_BASE}/${slug}/dry-run`, payload ?? {})
+  },
+  /** 显式执行业务（纯 service）工作流；分析流程应跳转单股分析入口。 */
+  run(slug: string, payload: ServiceRunPayload): Promise<ApiResponse<ServiceRunResult>> {
+    return request.post(`${WF_BASE}/${slug}/run`, payload)
   },
   listRuns(slug: string, query: WorkflowRunsQuery = {}): Promise<ApiResponse<WorkflowRunsResult>> {
     return request.get(`${WF_BASE}/${slug}/runs`, {

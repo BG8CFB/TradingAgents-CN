@@ -28,7 +28,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { workflowApi, type WorkflowListItem } from '@/api/workflows'
 
@@ -36,6 +36,8 @@ import { workflowApi, type WorkflowListItem } from '@/api/workflows'
 
 const props = defineProps<{
   modelValue: string
+  /** 管理页指向的分析工作流，只在可选列表中解析。 */
+  preferredSlug?: string
 }>()
 
 const emit = defineEmits<{
@@ -56,18 +58,30 @@ const onSelect = (slug: string) => {
   emit('update:modelValue', slug)
 }
 
+const applySelection = () => {
+  if (props.preferredSlug) {
+    const preferred = selectable.value.find(i => i.slug === props.preferredSlug)
+    if (preferred) {
+      if (props.modelValue !== preferred.slug) onSelect(preferred.slug)
+      return
+    }
+    ElMessage.warning('指定工作流当前不可选，请核对下方可用工作流')
+  }
+  if (selectable.value.some(i => i.slug === props.modelValue)) return
+  const fallback = selectable.value.find(i => i.is_default) || selectable.value[0]
+  onSelect(fallback?.slug || '')
+}
+
+watch(() => props.preferredSlug, () => {
+  if (!loading.value && items.value.length) applySelection()
+})
+
 onMounted(async () => {
   loading.value = true
   try {
     const res = await workflowApi.list()
     items.value = res.data?.workflows || []
-    // 未选中时回落默认工作流；默认缺失（异常配置）时取第一个可选项
-    if (!props.modelValue) {
-      const fallback =
-        selectable.value.find((i) => i.is_default) ||
-        selectable.value[0]
-      if (fallback) emit('update:modelValue', fallback.slug)
-    }
+    applySelection()
   } catch (error) {
     console.error('获取工作流列表失败', error)
     ElMessage.error('获取工作流列表失败')

@@ -159,3 +159,21 @@
 `date` 是请求的上界，`as_of` 是策略的实际因子日，两者可能不同，个股仍以 `trade_date`、`factor_date` 为准。无记录用空值，不能推测成今天。旧记录的 `adj` 仅反映请求参数，页面历史行情使用原价，当前两种历史入口显式发送 `none`。本次回放用实际行情验证价格与时间边界，股票池只含三只，不代表全市场历史成分。已退市样本、历史 ST 和行业变更无法从现有库完整复原。无协议破坏或旧数据回填。
 
 服务端在独立测试库执行 `python -m pytest tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/services/test_screening_dsl.py tests/services/test_strategy_service.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/services/test_screening_status.py tests/engine/workflow/test_service_workflow_nodes.py tests/routers/test_screening_knowledge_api.py tests/data/test_screening_repos.py tests/models/test_models_screening.py tests/services/test_insight_service.py -m "not ai" -q`，116 项通过。前端目录执行 `node --test tests/*.test.ts`，32 项通过，另通过类型检查、只读 ESLint 和生产构建。浏览器两种视口各运行自定义和模板两条路径，均无脚本或 API 报错。
+
+#### 工作流复用同一筛选请求 v1.2
+
+第一次管理页执行与筛选页得到同样的股票，但返回的截止日为空。原处理器还单独转换布尔值、自定义排序，未保存排除开关，自定义打分也没有接入全榜排序。共用 `ScreeningRequest` 校验和 `execute_screening`，统一规范化条件、历史日期、股票池、排序、排除、股价和数据状态，在用户上下文中持久化同一格式记录。保持 HTTP 的 `success/data` 封装和服务节点的 `report/data` 封装，服务节点的条件结果沿用 `kind=conditions`，存储沿用筛选页的 `kind=screen`。无登录上下文的引擎直调只计算，管理页须由登录用户发起。历史筛选显示实际口径，不接受前端将未支持的市场和复权选项包装为可用功能。
+
+#### 结果标注补充
+
+真实业务工作流执行技术条件时，结果能显示行情日期和价格，缺少日线自带的来源。计算指标时从使用的最后一根标准日线取 `data_source`，缺失时保持未知。行情数据提供方与查询路径分开展示。条件筛选无因子日时不展示空因子日。当前预设策略和 A 股样本计算只支持 CN，禁止将其他市场请求解释为 CN。
+
+#### v1.2 文档—代码对应表
+
+| 约定 | 实现 | 验证 |
+|---|---|---|
+| 同一请求校验、打分排序、归属和保存格式 | `app/services/screening/execution.py::ScreeningRequest` 与 `execute_screening`，`app/routers/screening.py` 与 `app/services/workflow_service_nodes.py::screening_run_handler` 共用 | `tests/routers/test_screening_api.py`、`tests/engine/workflow/test_service_workflow_nodes.py` |
+| 条件筛选保留末根日线来源、范围限定 CN | `app/services/screening_service.py::ScreeningService.run` 与 `execution.py` | `tests/data/test_screening_as_of.py` |
+| 实际行情日、条件来源、可选因子日期 | `frontend/src/components/Workflow/ServiceRunResults.vue` | [三只股票的浏览器结果与回归命令](../research/2026-12-19-workflow-run.md) |
+
+沿用原筛选记录结构，不回写过去未保存的来源。旧结果未记录来源时仍显示未知。

@@ -137,6 +137,12 @@ def _materialize_node(node: PlannedNode, deps: PipelineDeps, context: NodeMateri
     return _default_materializer(node, deps, context)
 
 
+def _allows_retry(node: PlannedNode) -> bool:
+    """仅已注册且声明可重试的节点允许在异常时重复调用。"""
+    spec = get_node_type(node.kind)
+    return bool(spec and spec.retry_on_failure)
+
+
 async def run_compiled(
     plan: CompiledPlan,
     deps: PipelineDeps,
@@ -196,6 +202,7 @@ async def run_compiled(
         event_key: str = "",
         display_name: str = "",
         critical: bool = False,
+        retry_on_failure: bool = True,
         limit_key: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> Dict[str, Any]:
@@ -218,8 +225,10 @@ async def run_compiled(
                     update = await node_fn(st)
             except Exception as e:  # noqa: BLE001 - 节点异常：先记录再决定重试/上抛
                 logger.error(f"❌ [orchestrator] 节点 {node_name} 异常: {e}", exc_info=True)
-                if not critical:
+                if not critical or not retry_on_failure:
                     _record_error(st, node_name, str(e), start, retried=False)
+                    if critical:
+                        raise
                     update = {}
                 else:
                     logger.warning(f"🔁 [orchestrator] 关键节点 {node_name} 失败，重试 1 次")
@@ -247,6 +256,7 @@ async def run_compiled(
         event_key: str = "",
         display_name: str = "",
         critical: bool = False,
+        retry_on_failure: bool = True,
         limit_key: Optional[str] = None,
         limit: Optional[int] = None,
     ) -> None:
@@ -259,6 +269,7 @@ async def run_compiled(
             event_key=event_key,
             display_name=display_name,
             critical=critical,
+            retry_on_failure=retry_on_failure,
             limit_key=limit_key,
             limit=limit,
         )
@@ -535,12 +546,13 @@ async def run_compiled(
             state,
             event_key=stage.judge.event_key,
             critical=True,
+            retry_on_failure=_allows_retry(stage.judge),
             limit_key=deps.debate_limit_key,
             limit=deps.debate_limit,
         )
 
     async def _run_single_stage(stage: PlannedSingle) -> None:
-        """单节点阶段（trader / summary / 任意注册类型；critical 节点重试后仍失败则上抛）"""
+        """执行关键单节点，是否允许失败重试由类型注册项决定。"""
         terminal_field = (
             plan.terminal.decision_field if (stage.node.terminal and plan.terminal is not None) else ""
         )
@@ -556,6 +568,7 @@ async def run_compiled(
             state,
             event_key=stage.node.event_key,
             critical=True,
+            retry_on_failure=_allows_retry(stage.node),
             limit_key=deps.debate_limit_key,
             limit=deps.debate_limit,
         )

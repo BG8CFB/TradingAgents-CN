@@ -877,13 +877,32 @@ class VerificationService:
             "task": out.model_dump(),
         }
 
-    async def score_task(self, task_id: str, owner_id: Optional[str] = None) -> Dict[str, Any]:
+    def _check_review_version(self, doc: Dict[str, Any], expected_updated_at: str) -> None:
+        """管理页依据已展示的结果复核，版本改变时要求重读，禁止覆盖确认结论。"""
+        current = self._to_out(doc).model_dump()
+        if (
+            not expected_updated_at
+            or current.get("updated_at") != expected_updated_at
+            or current.get("status") != "scored"
+            or not current.get("outcome")
+            or not current.get("prelim_score")
+            or (current.get("review") or {}).get("review_status") == "reviewed"
+        ):
+            raise VerificationStateError("验证任务的评分或审核状态已变更，请重新查询")
+
+    async def score_task(
+        self, task_id: str, owner_id: Optional[str] = None, *, expected_updated_at: Optional[str] = None
+    ) -> Dict[str, Any]:
         """到期后对照真实结果与区间事件并做初步评分；未到期不结算。
 
         已有人工判定（含 pending）或已审核（reviewed）的任务只返回已存结果，
-        不改 outcome/scored_at，也不重写结算记录；已评分但无人审核时允许重试。
+        不改 outcome/scored_at，也不重写结算记录。已评分但无人审核时允许重试。
+        传入 expected_updated_at 则只校验并返回预览时已展示的评分，过期时拒绝。
         """
         doc = await self._load_task(task_id, owner_id)
+        if expected_updated_at is not None:
+            self._check_review_version(doc, expected_updated_at)
+            return self._score_stored_result(doc, reason="previewed_score")
         status = doc.get("status")
         if status not in ("analyzed", "scored", "reviewed"):
             raise VerificationStateError(
@@ -1102,9 +1121,13 @@ class VerificationService:
         review: Any,
         reviewer: str = "",
         owner_id: Optional[str] = None,
+        *,
+        expected_updated_at: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """提交/更新人工审核（verdict 枚举校验 + review_status 流转 pending/reviewed）。"""
+        """保存人工判定。带预览版本的请求只接受已展示且没有变化的评分。"""
         doc = await self._load_task(task_id, owner_id)
+        if expected_updated_at is not None:
+            self._check_review_version(doc, expected_updated_at)
         if isinstance(review, ReviewRequest):
             req = review
         elif isinstance(review, dict):
@@ -1140,6 +1163,7 @@ class VerificationService:
                 "status": status,
                 "review": doc.get("review"),
                 "scored_at": doc.get("scored_at"),
+                "updated_at": doc.get("updated_at"),
             },
             {"$set": {"review": review_doc, "status": new_status, "updated_at": now}},
         )

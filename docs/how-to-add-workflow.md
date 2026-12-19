@@ -1,6 +1,8 @@
 # 新增工作流开发指南（规格 / 注册表扩展）
 
-本文说明如何**只通过规格与注册表**新增一个完整工作流，不改核心编排代码（`spec.py` / `compiler.py` / `executor.py` / `validator.py`）。对应设计契约见 `docs/design/06-workflow-engine.md` §3–§4。
+本文说明如何**只通过规格与注册表**新增一个完整工作流，不改核心编排代码（`spec.py` / `compiler.py` / `executor.py` / `validator.py`）。对应设计契约见 `docs/design/06-workflow-engine.md` §3–§5 与 §7 的 v1.2–v1.6.1 条目。
+
+**先区分两类流程**：`WorkflowSpec.service_only` 由节点类型派生，列表接口原样返回；纯 `service` 流程不能设为分析默认项或进入分析任务队列，只能通过业务运行入口执行；含 LLM 节点的分析流程走分析任务入口。两类流程的模型与运行记录见 §5–§7。
 
 ## 1. 权威载体
 
@@ -8,9 +10,9 @@
 |---|---|---|---|
 | 工作流规格 | MongoDB `workflow_specs`（`_id` = slug，`spec` = WorkflowSpec dump） | `config/seeds/workflows.json` | 内置工作流 `builtin=true` 只读；种子 hash 变化升级，用户修改不覆盖 |
 | 智能体定义 | MongoDB `agent_specs`（`_id` = slug，`spec` = `{slug, name, roleDefinition, template_inputs, ...}`） | `config/seeds/agents.json` | 任意节点类型（含自定义辩手 / judge / 单节点 / 分析师）都从这里读取 |
-| 节点类型 | 进程内注册表 `app/engine/orchestrator/workflow/node_types.py` | 内置 6 类型自动注册 | 新增类型用 `register_node_type(...)` 登记（进程启动时执行） |
+| 节点类型 | 进程内注册表 `app/engine/orchestrator/workflow/node_types.py` | 内置 6 类型自动注册；`service` 由 `service_nodes.py` 注册 | 新增类型用 `register_node_type(...)` 登记（进程启动时执行） |
 
-新增工作流的最短路径：写一份 WorkflowSpec JSON →（如需新智能体）在 `agent_specs` 入库 → 调 `POST /api/workflows` 或代码里 `store.save_workflow_spec(...)`；运行时在任务配置里传 `workflow_slug`。
+新增工作流的最短路径：写一份 WorkflowSpec JSON →（如需新智能体）在 `agent_specs` 入库 → 调 `POST /api/workflows` 或代码里 `store.save_workflow_spec(...)`；分析流程在任务配置里传 `workflow_slug`，纯 service 流程调 `POST /api/workflows/{slug}/run`（§5）。写接口需管理员并有 `slug` 格式约束：`^[a-z0-9][a-z0-9_-]{0,63}$`。
 
 ## 2. WorkflowSpec JSON 字段
 
@@ -261,58 +263,150 @@ store.save_workflow_spec(spec_dict)          # 或 POST /api/workflows
 
 ### 示例三：确定性服务流程（`service` 节点，不调用 LLM）
 
-`service` 是内置注册的节点类型（`app/engine/orchestrator/workflow/service_nodes.py`），
-处理函数按节点 `slug` 注册（`register_service_handler(slug, async_handler)`），
-handler 接收 `{params, ticker, trade_date, state, service_results}`，返回
-`{"report": str, "data": Any}`；执行更新写 `reports[report_keys]` 与
-`service_results[slug]`（可供下游节点经 `payload["service_results"]` 读取）。
-`service_params` 从执行参数 `PipelineDeps.config["service_params"]` 传入。
+`service` 由 `app/engine/orchestrator/workflow/service_nodes.py` 注册，`execution=single_turn`、`allow_no_terminal=True`、`retry_on_failure=False`（业务写入失败即结束本次运行，不自动重试，也不回滚已完成的上游写入）。处理函数按节点 `slug` 注册（`register_service_handler(slug, async_handler)`）；物化时入参为 `{"params", "ticker", "trade_date", "state", "service_results"}`，其中 `params` 来自 `PipelineDeps.config["service_params"]`，`service_results` 是此前节点的结构化结果（下游读取用 `request["service_results"]`）。handler 返回 `{"report": str, "data": Any}`；执行器写 `reports[report_keys]` 与 `service_results[slug]`。未登记 handler 时运行期抛 `RuntimeError`。
 
 内置种子（`config/seeds/workflows.json`，`builtin=true`，DB 由 seeder 作为预置只读管理；校验时纯 service 流程跳过 9 节点锚点，内置分析流仅对自身声明的节点做子集锚点）：
 
 | slug | 节点序列 | 处理函数 | 用途 |
 |---|---|---|---|
 | `flow-screening` | `screening-run` | `screening_run_handler` | 策略模板 / 条件 DSL 筛选（`service_params` 传 `strategy_id` 或 `conditions`） |
-| `flow-verification` | `verification-score` → `verification-review` | `verification_score_handler` / `verification_review_handler` | 验证任务评分与人工审核（`task_id` 等） |
+| `flow-verification` | `verification-score` → `verification-review` | `verification_score_handler` / `verification_review_handler` | 验证任务评分与人工复核 |
 | `flow-review-learning` | `review-create` → `review-promote` | `review_create_handler` / `review_promote_handler` | 复盘记录生成 → 晋升知识条目（下游自动取上游 `record_id`） |
 
-运行方式：
+**运行接口**：`POST /api/workflows/{slug}/run`，需登录，只接受已启用且纯 service 的流程（否则 422，不建运行记录）。请求体：
 
-```bash
-curl -X POST http://localhost:8000/api/workflows/flow-screening/run \
-  -H "Authorization: Bearer <token>" -H "Content-Type: application/json" \
-  -d '{"service_params": {"conditions": {"logic":"AND","children":[{"field":"pe_ttm","operator":"<=","value":20}]}, "limit": 20}}'
+```jsonc
+{
+  "expected_spec_hash": "GET /api/workflows/{slug} 返回的 spec_hash", // 可选；管理页必传，不一致 409
+  "service_params": { /* 见下表，按流程模式填写 */ },
+  "ticker": "000001",     // 可选，写入运行记录
+  "trade_date": "2026-12-19" // 可选
+}
 ```
 
-或代码内 `app.services.workflow_runner_service.run_service_workflow(slug, service_params)`。
-自定义处理函数只需 `register_service_handler("my-node", handler)` 并在规格中写
-`"type": "service", "slug": "my-node"`，无需改核心编排代码；无法解析的 handler 名会在
-执行时抛 `RuntimeError`。验收见 `tests/engine/workflow/test_service_workflow_nodes.py`。
+`service_params` 按节点模式区分（管理页按节点集合自动判定，顺序为筛选 → 验证 → 复盘 → 通用）：
+
+| 模式 | 参数结构 |
+|---|---|
+| 筛选（含 `screening-run`） | `strategy_id`、`conditions`（DSL 对象）、`date`（`YYYY-MM-DD`，≤今天）、`market`（固定 `CN`）、`adj`（指定 `date` 时 `none`，否则 `qfq`）、`limit` 1–500、`offset` ≥0、`exclude_st`、`exclude_suspended`、`exclude_new_days` 0–1000、`score_style`（`short_term`/`balanced`/`value`）、`use_database_optimization`、`universe`、`order_by`（数组）；策略模板与条件 DSL 可同时填 |
+| 验证（含 `verification-score` / `verification-review`） | `task_id` 必填；含 `verification-review` 时另传 `verdict`（`accurate`/`partial`/`inaccurate`）、`reason`（≤4000）、`controllable_factors`、`uncontrollable_factors`（≤20 条、每条 ≤100 字符），强制 `review_status="pending"`，并从查询到的任务带 `expected_task_updated_at`。仅评分时 `task_id` 即可 |
+| 复盘（含 `review-create` / `review-promote`） | 创建参数在 `service_params.payload`（`verification_id`，或手动模式 `symbol`/`task_id`/`market`/`as_of_date`/`horizon`/`verdict`/`why_right`/`why_wrong`/`summary`/因素）；晋升参数在 `service_params.promotion`（`lesson` ≤20000、`category`、`sub_category`、`detail`、`tags`、`valid_from`/`valid_until`、`confidence` 0–1）。组合流程不传 `record_id`，自动取上游 `review-create` 的 `record_id`；仅晋升时传 `record_id` |
+| 通用（其它 service 节点） | 原样作为 `service_params` JSON 对象提交；不得含身份字段 |
+
+**身份与写入边界**：
+
+- 操作身份 `user_id/actor/owner_id/reviewer` 由服务端登录上下文派生（用户名优先，回退用户 id；管理员查询/操作可见范围内记录，归属仍取当前登录人）。请求中的同名键会被覆盖，`is_admin` 被移除；管理页预览阶段直接拒绝身份字段 `user_id/actor/owner_id/reviewer/created_by/reviewed_by`。
+- 返回 `{workflow_slug, spec_hash, run_id, reports, service_results}`。`run_id` 即 `workflow_service_runs.task_id`（UUID）；运行记录只存状态、归属、耗时、`spec_hash` 等元数据，**不存原始参数、报告正文或异常详情**。
+- 运行创建即写 `running`，终态 `completed/failed/cancelled` 只允许从 `running` 转入一次；失败/取消只落固定文案，迟到取消不覆盖已有终态。
+- **禁止重复写**：已有 `record_id` 的复盘按幂等规则返回既有记录（不覆盖他人记录）；创建复盘只生成 `draft`，晋升只生成 `pending_review`，均不自动批准；验证复核只保存待复核判定，状态为 `reviewed` 的任务禁止由业务执行覆盖，需到验证页显式编辑；服务节点失败不做自动重试。
+
+以下 TypeScript 示例供已登录的前端模块使用。沿用项目请求封装处理身份和 CSRF。运行成功会创建一条筛选记录和一条业务运行记录。
+
+```ts
+import { workflowApi } from '@/api/workflows'
+
+const slug = 'flow-screening'
+const detail = await workflowApi.get(slug)
+const version = detail.data?.spec_hash
+if (!version) throw new Error('无法取得工作流版本')
+const result = await workflowApi.run(slug, {
+  expected_spec_hash: version,
+  service_params: {
+    conditions: { logic: 'AND', children: [{ field: 'pe_ttm', operator: '<=', value: 20 }] },
+    market: 'CN',
+    limit: 20,
+  },
+})
+```
+
+或代码内调用 `app.services.workflow_runner_service.run_service_workflow(slug, service_params, *, ticker="", trade_date="", user_id=None, actor=None, owner_id=None, reviewer=None, is_admin=False, expected_spec_hash=None)`（显式传身份参数会覆盖 `service_params` 同名键，供服务端调用；HTTP 入口由路由派生）。自定义处理函数只需 `register_service_handler("my-node", handler)` 并在规格中写 `"type": "service", "slug": "my-node"`，无需改核心编排代码。服务节点实现见 `tests/engine/workflow/test_service_workflow_nodes.py`，HTTP 行为见 `tests/routers/test_workflows_api.py`。
 
 ### 示例四：内置快速分析流 `quick-2stage`
 
 `config/seeds/workflows.json` 的 `quick-2stage` 声明「市场技术 + 短线资金」双分析师并行 → `trader` → `summary`（无多空/风险辩论），展示同一套节点类型/阶段 DSL 可组合出不同深度的工作流。种子校验、锚点、编译计划与 dry-run 见 `tests/engine/workflow/test_quick_workflow_seed.py`；`default-4stage` 保持完整 9 节点锚点不变。
 
-## 6. 测试与验证命令
+## 6. 管理台、校验、试运行、克隆与历史查询
+
+### 6.1 页面路径
+
+| 路径 | 组件 | 入口与行为 |
+|---|---|---|
+| `/settings/workflows` | `WorkflowManagement.vue` | 左侧「设置 → 工作流管理」。卡片展示校验状态、`service_only` 标记；按钮：**业务执行**（仅 `service_only && valid && enabled`）、**去分析**（非 service 流程）、**设为默认**（仅分析流程）、**克隆**、**版本历史**、**试运行**、**运行记录**、**删除/停用/启用**（仅自定义）；新建支持复制现有流或空白画布 |
+| `/settings/workflows/:slug/edit` | `WorkflowEditor.vue` | 编辑和查看已保存的流程。保存前调 `POST /api/workflows/validate`（管理员，合法请求体的规格校验返回 200，返回 `{valid, errors}`，按 `valid` 拦截）；画布「试运行」打开 `DryRunDialog` 调 `POST /{slug}/dry-run` |
+| 版本历史抽屉 | `RevisionDrawer.vue` | `GET /{slug}/revisions`（revision 倒序）；自定义流可 `POST /{slug}/rollback/{revision}`，生成新修订、历史不可变；内置流只读 |
+| 业务执行对话框 | `ServiceRunDialog.vue` | 打开时 `GET /{slug}` 取 `spec_hash` 与节点清单；缺 `spec_hash` 禁用预览与执行。**生成预览**由 `serviceRunParams.ts::buildServiceRunPayload` 在浏览器构造请求体与 warnings，不调用执行接口、不写业务数据；**确认执行**要求预览仍为最新（表单、已查询任务或 `spec_hash` 变化即失效），仅在此时 `POST /{slug}/run` |
+| 运行记录抽屉 | `RunsDrawer.vue` | `GET /{slug}/runs?status&page&page_size` 聚合 `analysis_tasks` 与 `workflow_service_runs`；字段含 `kind`（`service`/`analysis`）、`status`、`duration_ms`、`spec_hash`、`error`/`status_message`；`summary` 按可见范围全量统计，`pagination.total` 为 `status` 过滤后结果；默认按 `created_at` 降序、`task_id` 升序 |
+
+### 6.2 试运行（`POST /api/workflows/{slug}/dry-run`）
+
+登录用户可调；不执行 LLM、不建分析任务、不写正式结果。请求体可省略（`selected_nodes` 留空时取 `default_selected=true` 的 phase1 分析师，未声明则取全部 phase1）：
+
+```jsonc
+{
+  "selected_nodes": ["market-analyst"],
+  "stage_overrides": { "analysts": {"concurrency": 2}, "research_debate": {"enabled": false} },
+  "params": { "phase2_enabled": false, "analyst_concurrency": 3 } // legacy 配置映射，随后叠加 stage_overrides
+}
+```
+
+分析页参数和预填规则见 [工作流设计](design/06-workflow-engine.md) v1.6 与 v1.6.1。试运行返回的 `data` 包含以下字段 `{valid, errors, plan}`。`plan` 含 `workflow_slug`、`spec_hash`、`revision`、`total_units` 与 `stages[]`（`stage_id`、`kind`、`nodes`，`batch` 附 `concurrency`，`debate` 附 `rounds`）。工作流不存在 404；规格损坏仍 200 且 `valid=false`。`POST /api/workflows/validate-run` 供分析页裁剪校验，使用 `load_analysis_workflow`，服务流程会被拒绝；`dry-run` 使用 `load_workflow_by_slug`，管理页可对业务流试运行。
+
+### 6.3 克隆与版本
+
+管理员可在已登录的前端模块中执行下例。新 slug 须匹配 `^[a-z0-9][a-z0-9_-]{0,63}$`，同名返回 409。试运行只校验并编译副本。
+
+```ts
+import { workflowApi } from '@/api/workflows'
+
+await workflowApi.clone('flow-screening', { slug: 'my-screening', name: '我的筛选流程' })
+const trial = await workflowApi.dryRun('my-screening')
+if (!trial.data?.valid) throw new Error('请核对试运行结果')
+```
+
+克隆复制源 spec，置 `builtin=false`、`revision=1`，重新做 schema 与结构校验；新建、更新、回滚、启停、克隆都会生成修订记录。内置工作流（含三种服务流）对 PUT/DELETE/rollback/enable/disable 返回 403。
+
+### 6.4 权限、版本与冲突
+
+| 场景 | 状态码 | 行为 |
+|---|---|---|
+| 未登录 | 鉴权拦截 | 所有 `/api/workflows*` 需登录 |
+| 写操作非管理员 | 403 | `POST /api/workflows`、PUT/DELETE、default、validate、rollback、clone、enable/disable 走 `require_admin` |
+| 修改/删除/启停/回滚内置流 | 403 | 克隆为自定义流程后编辑 |
+| 新建/克隆重名 slug | 409 | 先换 slug；已软删除同名记录不阻断 |
+| 预览后流定义被修改，仍提交旧 `expected_spec_hash` | 409 | 不创建运行记录；重新打开流程、生成预览后再执行（旧客户端不传该字段时按当前版本执行） |
+| 验证任务已变更、非 `scored`（复核）或已有 `reviewed` | 409 / 前端预检阻止 | 重新查询任务再复核；`reviewed` 任务到验证页显式编辑 |
+| 业务参数非法、流程停用或含非 service 节点 | 422 | 响应只给固定提示，不回显输入值与异常详情；流程停用/非 service 不建运行记录 |
+| 引用的验证任务、复盘记录或策略不存在 | 404 | 重新查询后重试 |
+| 无权限访问验证任务 | 403 | 管理员按可见范围操作，运行归属仍取登录人 |
+| 执行中异常 | 500 | 返回固定文案；`workflow_service_runs` 记 `failed` 与固定说明 |
+| 查看运行记录 | 按身份过滤 | 普通用户仅本人（`user_id` 兼容字符串与 ObjectId）；管理员可见全部 |
+
+## 7. 测试与验证命令
 
 ```bash
-# 容器内运行工作流与相关路由测试（真实 Mongo，无 mock）
-docker exec -e MONGODB_DATABASE=tradingagents_test -e REDIS_DB=15 -e AGENT_CONFIG_DIR=/app/config_clean/_ \
-  tradingagents-dev-backend sh -c 'cd /app && python -m pytest tests/engine/workflow \
-  tests/routers/test_workflows_api.py tests/routers/test_agents_api.py \
-  tests/engine/test_registry.py tests/engine/test_legacy_state_contract.py \
-  -q -p no:cacheprovider --timeout=180'
+# 宿主机 Miniconda（先启动 docker compose -f docker-compose.dev.yml up -d mongodb redis；真实 Mongo，无 mock）
+conda activate tradingagents
+python -m pytest tests/engine/workflow tests/routers/test_workflows_api.py \
+  tests/routers/test_agents_api.py -q --timeout=120
+python -m pytest tests/engine/workflow/test_service_workflow_nodes.py \
+  tests/routers/test_workflows_api.py -q --timeout=120
 
-# 静态检查
-~/.local/bin/ruff check app/engine/orchestrator app/engine/agents tests/engine/workflow
-docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
-docker exec tradingagents-dev-backend sh -c 'cd /app && python -m pytest tests/lint -q'
+# 静态检查与架构契约
+ruff check app/engine/orchestrator app/services/workflow_runner_service.py \
+  app/services/workflow_run_service.py app/services/workflow_service_nodes.py \
+  app/routers/workflows.py tests/engine/workflow tests/routers/test_workflows_api.py
+lint-imports
+python -m pytest tests/lint -q
+
+# 前端参数构造与类型检查
+cd frontend && node --test tests/serviceRunParams.test.ts && npm run type-check
 ```
 
 - 扩展性验收测试：`tests/engine/workflow/test_new_workflow_by_spec_only.py`（仅 JSON 规格 + 注册执行新工作流、注册自定义节点类型、batch 依赖拓扑、分析师进辩论组、无 terminal / 无 summary、自定义摘要槽、禁用节点）。
+- 服务节点与业务运行：`tests/engine/workflow/test_service_workflow_nodes.py`、`tests/routers/test_workflows_api.py`（试运行、版本、克隆、启停、运行记录、身份、失败脱敏、过期预览 409、终态唯一）。
 - golden 等价基线：`tests/engine/workflow/test_golden_equivalence.py` 必须保持通过，**不要重生成**基线（除非契约变更并评审）。
 
-## 7. 常见错误
+## 8. 常见错误
 
 | 报错 | 原因与处理 |
 |---|---|
@@ -324,8 +418,26 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && python -m pytest tests/l
 | `judge 'x' type=... 不是 judge/terminal` | 裁决位节点类型必须为 `judge`/`terminal`（或自定义注册类型中 `terminal` 标记仍仅允许这两类）。 |
 | `terminal: 工作流内无 terminal: true 节点` | 声明了 `terminal` 却无节点标记 `terminal: true`；或直接省略 `terminal` 字段。 |
 | `terminal.summary_node: 'x' 未命中 nodes 库` | `summary_node` 非空时必须指向 `spec.nodes` 中的节点。 |
-| `stages: 至少需要一个阶段` | 空 `stages` 列表被拒绝。 |
+| `stages: 至少需要一个阶段` | 空 `stages` 列表被拒绝（至少启用一个阶段）。 |
 | 节点执行时 `未找到 xxx 智能体配置` | 该 slug 在 `agent_specs` 无条目（或 tombstone）；先入库智能体条目。 |
 | `节点 'xxx' 的必需输入 'yyy' 未由计划内上游产出` | `template_inputs.required_sources` 编译期 fail-fast；补上产出该键的上游节点/阶段。 |
 | 自定义类型调用 `submit_report` 报字段缺失 | `schema_builder` 的 `required` 与 `validator` 校验规则不一致；保持两者一致。 |
 | 无 terminal 工作流 `CompiledPlan.snapshot()["terminal"]` 为 `null` | 预期行为：`terminal_mode == "none"` 且导出状态含 `terminal_mode: "none"`。 |
+| 业务运行返回 `422` / `409` | 422 为参数或流程类型/启用状态问题；409 为 `expected_spec_hash` 或验证任务版本冲突（重新预览或重新查询任务）。响应不回显输入原文。 |
+| 业务运行 500 或运行记录 `failed` | 节点执行异常已落固定失败文案，详情查服务日志；服务节点不自动重试，已完成的业务写入不自动回滚。 |
+| 服务流程设默认或分析预览被拒 | 纯 service 流程不是分析流程；用 `/settings/workflows` 的「业务执行」或 `POST /{slug}/run`。 |
+| 前端「确认执行」不可用 | 未生成预览或预览已过期（表单/任务/`spec_hash` 变化）；缺 `spec_hash` 时关闭后重新打开。 |
+
+## 9. 文档—代码对应表
+
+| 文档条目 | 代码位置 | 验证入口 |
+|---|---|---|
+| 规格 / 注册表 / 种子 | `app/engine/orchestrator/workflow/{spec,node_types,validator,compiler,executor,store,seeder,seeds}.py`、`config/seeds/{workflows,agents}.json` | `tests/engine/workflow/` |
+| 节点类型与服务节点 | `node_types.py`、`service_nodes.py`、`app/services/workflow_service_nodes.py` | `tests/engine/workflow/test_service_workflow_nodes.py`、`test_new_workflow_by_spec_only.py` |
+| CRUD / 校验 / 版本 / 克隆 / 启停 / 试运行 | `app/routers/workflows.py`（`validate_workflow`、`clone_workflow`、`dry_run_workflow`、`list_workflow_revisions`、`rollback_workflow`、`enable_workflow`、`disable_workflow`） | `tests/routers/test_workflows_api.py` |
+| 业务运行入口与执行器 | `routers/workflows.py::run_service_workflow_endpoint`、`services/workflow_runner_service.py::run_service_workflow` | `test_workflows_api.py::test_run_service_workflow_endpoint`、`test_service_run_*` |
+| 业务运行记录与聚合查询 | `services/workflow_run_service.py::{create_service_run,mark_service_run_finished,list_workflow_runs}` | `test_service_run_records_identity_and_merges_into_runs`、`test_service_run_state_is_final_and_personal_history_is_scoped` |
+| 管理台与业务执行对话框 | `frontend/src/views/Settings/{WorkflowManagement,WorkflowEditor}.vue`、`components/Workflow/{ServiceRunDialog,ServiceRunResults,RunsDrawer,DryRunDialog,RevisionDrawer}.vue`、`frontend/src/api/workflows.ts`、路由 `frontend/src/router/index.ts`（`/settings/workflows`、`/settings/workflows/:slug/edit`） | `frontend/tests/serviceRunParams.test.ts`、`npm run type-check` |
+| 参数校验与请求体构造 | `frontend/src/components/Workflow/serviceRunParams.ts::{buildServiceRunPayload,resolveWorkflowMode,extractServiceNodeSlugs,evaluateVerificationTask}` | `node --test frontend/tests/serviceRunParams.test.ts` |
+| 筛选参数与服务共用 | `app/services/screening/execution.py::ScreeningRequest`、`app/services/workflow_service_nodes.py::screening_run_handler` | `tests/data/test_screening_as_of.py`、`test_service_workflow_nodes.py` |
+| 设计依据 | `docs/design/06-workflow-engine.md` §3.4–§3.5、§7 v1.2–v1.6.1；`docs/design/07-screening.md` | 对应设计文档验收项 |

@@ -107,4 +107,5 @@ register_node_type(
     materializer=_materialize_service,
     allow_no_terminal=True,
     agent_free=False,
+    retry_on_failure=False,
 )

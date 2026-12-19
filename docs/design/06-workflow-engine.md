@@ -139,3 +139,54 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 管理和选择页面分流 | `frontend/src/api/workflows.ts`、`components/Workflow/{WorkflowSelector,NodeSelectGrid}.vue`、`views/Settings/WorkflowManagement.vue`（均相对前端 src） | 预置列表在管理页可区分，历史验证选择器实测从 5 项收敛为 2 项 |
 
 联合验收在 Miniconda 运行 `python -m pytest tests/models/test_models_analysis.py tests/routers/test_workflows_api.py tests/routers/test_verification_api.py tests/services/test_verification_service.py tests/engine/workflow`，418 项通过。前端实测见[预测验证设计](04-prediction-validation.md)的工作流预览一节。
+
+### 管理页业务执行和记录 v1.2（2026-12-19）
+
+筛选、验证复核、复盘业务流由已登录用户通过 `POST /api/workflows/{slug}/run` 触发。分析流程引导到对应单股应用。保留旧请求的 `service_params`，操作身份由服务端登录上下文给出。业务运行自创建起记录在独立集合 `workflow_service_runs`，不写入分析任务队列。返回值在原有 `reports/service_results/workflow_slug/spec_hash` 上增加 `run_id`，与运行记录的 `task_id` 对应。成功、失败及取消均可追踪，不持久化原始参数、正文或异常详情。业务运行记录沿用 `GET /api/workflows/{slug}/runs` 的分页、过滤和统计，普通用户只看本人，管理员可检查全部。列表项增加 `kind`（service 或 analysis）和 `spec_hash`。版本类型变化时保留同一 slug 的历史。
+
+#### 运行一致性补充 v1.3
+
+服务节点可能创建筛选记录、送审复盘或保存人工判定，执行异常时不能沿用模型节点的自动重试。注册项增加 `retry_on_failure`，保留原有默认值，服务节点显式关闭。执行中失败就结束该次运行，不保证回滚已经完成的上游写入，结果页和运行记录须能识别失败。为按工作流和用户查询历史建立非唯一索引。预览不写业务数据，页面在实际提交时携带详情返回的 `expected_spec_hash`，已变更时返回 409，要求重新打开流程。旧客户端未传版本号时仍按当前可用版本执行。
+
+复核对照必须对应审核人在表单看到的证据。管理页先读取已评分任务，再以 `expected_task_updated_at` 绑定其版本。组合流程复用已显示的评分，过期或已有确认的记录不能由这次提交覆盖。只保存待复核判定，已有最终结论可在验证页显式编辑。管理员可操作可见范围内的验证任务，运行记录归属仍取当前登录人。复盘创建与晋升分别用 `payload`、`promotion` 传参，组合流程优先采用上游新生成的记录号。晋升只生成待审核知识，发布另行审核。
+
+#### 编辑契约 v1.4
+
+快速分析和三种业务种子均省略终端契约，页面从画布切换到表单时实际抛出空值读取异常。前端允许 `terminal` 缺省或为空，只为确有终端声明的规格显示终端编辑和缺失写入者提示。有效标记仍只属于裁决或终端类型。业务节点保持已注册的类型和执行方式。校验、保存与重开均以服务端规格为依据，不为旧工作流自动添加终端。
+
+小屏画布沿用只读预览，编辑可在表单完成。375 像素实测浮动工具条遮住约一半工作区，缩略图与提示叠加，视图按钮被裁。窄屏将操作条放在画布外，隐藏只限桌面的编辑和小地图，保证缩放、平移和适应视图可用。桌面保留完整编辑，工作流的只读属性始终优先。验收时以真实浏览器复测 375 / 1440 宽及切换尺寸。
+
+#### 执行异常和终态 v1.5
+
+业务参数校验失败返回 422，已删除的引用返回 404，状态或版本冲突返回 409，执行异常返回 500。响应与记录不回显内部请求及详细异常。运行只允许从 running 转入一次终态，迟到的取消消息不得抹去先前的完成或失败时间。普通调用必须有用户归属才能列出个人记录和汇总。
+
+工作流同步存储客户端按 UTC 写入，返回值可能没有时区。浏览器实测修订时间与同期运行的本地时间相差八小时。列表、详情、历史与运行记录输出有时区的 ISO 时间，无时区的工作流存储时间补 UTC，已有时区的时间保持原有偏移。前端同一函数转本地时区。无需改写数据库。
+
+在 375 像素上，快速流程的 7 个画布元素和完整流程的 20 个元素都可缩放至无裁切，但全景图缩小后难以阅读。窄屏画布同时提供按实际规格生成的可展开阶段清单，默认展示每组成员。成员取自画布既有成员解析逻辑，保留自动池、辩论裁决和单节点的含义。清单只读，无额外请求和写入。
+
+### v1.6 分析表单与异步校验的一致性
+
+批量预览与请求正文必须读取同一份规范代码列表。旧表单删除标签时只更新预览，提交路径仍引用第二份数组。改为共用 `stockCodes`，请求中的 `symbols` 和兼容字段 `stock_codes` 来自同一个提交快照。异步预览在参数变化后立即失效，旧错误、旧计划和旧警告不能决定新参数的提交。接口短时不可用仍交由服务端提交校验。单股与批量页的用户偏好仅作为初始化默认值，优先于默认全选，不能覆盖本人在等待期间的手工选择，且须与当前工作流允许的节点取交集。保留手工清空、自动池、旧分析师标识兼容性与阶段记忆。无接口变更。
+
+#### v1.6.1 标的规范与向导预填
+
+实测静态路径中，`600519` 和 `600519.SH` 在去重后才做规范化，导致同股出现两次。旧验证器剔除任意非数字字符后把错误输入也变成标的。现在要求代码与市场标识整体匹配，接受原有六位代码、sh/sz/bj 前缀和交易所后缀，允许现有港美股格式校验但不新增其数据采集；有明确市场提示或交易所标识时不混用。批量输入单独保留原始文本，按首次出现的规范代码去重，校验和请求都从当前文本推导。保留无效行供改正，存在无效输入时不提交。新路由到达时预填一次，异步初始化结束不重复覆盖。确认时展示实际股票数量，确认期间若列表变化要求重新核对。
+
+#### v1.6.2 分析记录的真实存储位置
+
+真实界面提交的单股快照位于 `analysis_tasks.result.workflow_snapshot`。直接查 `workflow_snapshot.workflow_slug` 时漏掉了已完成任务。处理中、早期失败或取消的任务可能只存 `parameters.workflow_slug`。在隔离环境以 `check-rapid-1219` 查询，一条已完成、两条执行中的任务都未计入。
+
+按顶层快照、结果中的快照、任务参数的顺序取第一个非空的流程标识。参数只能证明提交时选择的流程，不能当作实际编译版本。只有快照携带的规格指纹可以展示。缺失三者的存量任务不猜测归属。查询沿用原用户范围和分页，兼容旧状态 `processing/running` 和 `queued/pending`。在实际存储位置分别增加按流程和用户检索的非唯一索引，沿用已有顶层索引，无数据迁移。
+
+#### v1.2 至 v1.6.2 文档—代码对应表
+
+| 契约 | 实现 | 复验入口 |
+|---|---|---|
+| 预览、规格版本、身份 | `app/routers/workflows.py::_viewer_identity`、`run_service_workflow_endpoint`、`app/services/workflow_runner_service.py::run_service_workflow` | `tests/routers/test_workflows_api.py` 测旧版本、停用、异常和归属 |
+| 服务节点不重试、复盘输入独立 | `app/engine/orchestrator/workflow/{node_types,service_nodes,executor}.py` 的 `retry_on_failure` 与 `_allows_retry`，`app/services/workflow_service_nodes.py` | `tests/engine/workflow/test_service_workflow_nodes.py` |
+| 已显示评分与待复核状态 | `app/services/verification_service.py::_check_review_version`、`score_task`、`review_task` | `tests/services/test_verification_service.py` |
+| 历史、终态、时间与索引 | `app/services/workflow_run_service.py::workflow_timestamp`、`mark_service_run_finished`、`list_workflow_runs`，`app/core/database.py` | `test_analysis_runs_include_persisted_result_and_precompile_requests`，`test_service_run_state_is_final_and_personal_history_is_scoped` |
+| 新增、编辑与业务执行 | `frontend/src/views/Settings/{WorkflowManagement,WorkflowEditor}.vue`，`frontend/src/components/Workflow/` 下 `Canvas/CanvasStage.vue`、`ServiceRunDialog.vue`、`ServiceRunResults.vue`、`serviceRunParams.ts` 和 `RunsDrawer.vue` | `frontend/tests/serviceRunParams.test.ts` 和[操作记录](../research/2026-12-19-workflow-run.md) |
+| 单股与批量的分析师、阶段和表单一致性 | `frontend/src/composables/useAnalysisWorkflow.ts`、`components/Workflow/WorkflowSelector.vue`、`views/Analysis/{SingleAnalysis,BatchAnalysis}.vue`、`utils/stockValidator.ts` | `frontend/tests/stockValidator.test.ts`，浏览器核对确认页和实际请求 |
+
+验证命令与截图见[联合回归](../research/2026-12-19-workflow-run.md)。撤回时还原相应代码即可。已有 `workflow_service_runs` 和新增只读查询索引可以保留，旧程序不会使用它们。

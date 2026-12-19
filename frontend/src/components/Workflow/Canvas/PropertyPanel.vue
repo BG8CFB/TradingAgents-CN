@@ -36,15 +36,15 @@
             自动纳入的分析师成员不可单独删除；可切换为指定成员模式后调整
           </div>
 
-          <div class="ppanel-field-label ppanel-terminal-label">终点（最终决策写入者）</div>
+          <div v-if="spec.terminal" class="ppanel-field-label ppanel-terminal-label">终点（最终决策写入者）</div>
           <el-switch
-            v-if="canBeTerminal"
+            v-if="spec.terminal && canBeTerminal"
             :model-value="isTerminalNode"
             :disabled="readonly"
             aria-label="设为终点节点"
             @update:model-value="(v: string | number | boolean) => onTerminalSwitch(v === true)"
           />
-          <span v-else class="ppanel-muted">仅裁决（judge）/ 终端（terminal）类型可设为终点</span>
+          <span v-else-if="spec.terminal" class="ppanel-muted">仅裁决（judge）/ 终端（terminal）类型可设为终点</span>
         </div>
 
         <div class="ppanel-section">
@@ -312,7 +312,7 @@ function onTerminalSwitch(on: boolean) {
     def.terminal = true
   } else {
     def.terminal = false
-    if (!hasActiveTerminal(props.spec)) {
+    if (props.spec.terminal && !hasActiveTerminal(props.spec)) {
       ElMessage.warning('当前没有终点节点（🏁）——保存校验将拒绝，请至少保留一个')
     }
   }

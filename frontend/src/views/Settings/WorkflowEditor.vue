@@ -99,17 +99,17 @@
           <template #header><span class="card-title">基本信息</span></template>
           <el-form label-width="100px" label-position="left" :disabled="readonly">
             <el-row :gutter="16">
-              <el-col :span="8">
+              <el-col :xs="24" :span="8">
                 <el-form-item label="名称" required>
                   <el-input v-model="spec.name" placeholder="显示名称" @input="markDirty" />
                 </el-form-item>
               </el-col>
-              <el-col :span="12">
+              <el-col :xs="24" :span="12">
                 <el-form-item label="描述">
                   <el-input v-model="spec.description" placeholder="工作流用途说明" @input="markDirty" />
                 </el-form-item>
               </el-col>
-              <el-col :span="4">
+              <el-col :xs="24" :span="4">
                 <el-form-item label="启用">
                   <el-switch v-model="spec.enabled" @change="markDirty" />
                 </el-form-item>
@@ -202,7 +202,7 @@
               <!-- 辩论阶段 -->
               <template v-else-if="stage.mode === 'debate'">
                 <el-row :gutter="16">
-                  <el-col :span="12">
+                  <el-col :xs="24" :span="12">
                     <el-form-item label="辩手" required>
                       <el-select
                         :model-value="stage.sides || []"
@@ -216,7 +216,7 @@
                       </el-select>
                     </el-form-item>
                   </el-col>
-                  <el-col :span="12">
+                  <el-col :xs="24" :span="12">
                     <el-form-item label="judge" required>
                       <el-select
                         :model-value="stage.judge || ''"
@@ -231,13 +231,13 @@
                   </el-col>
                 </el-row>
                 <el-row :gutter="16">
-                  <el-col :span="8">
+                  <el-col :xs="24" :span="8">
                     <el-form-item label="附加轮数">
                       <el-input-number v-model="stage.rounds" :min="0" :max="10" @change="markDirty" />
                       <span class="form-hint">总发言轮 = rounds + 1</span>
                     </el-form-item>
                   </el-col>
-                  <el-col :span="8">
+                  <el-col :xs="24" :span="8">
                     <el-form-item label="状态键">
                       <el-input
                         :model-value="stage.state_key"
@@ -246,7 +246,7 @@
                       />
                     </el-form-item>
                   </el-col>
-                  <el-col :span="8">
+                  <el-col :xs="24" :span="8">
                     <el-form-item label="报告视图">
                       <el-select v-model="stage.report_view" @change="markDirty">
                         <el-option value="investment" label="investment（多空投资）" />
@@ -308,11 +308,12 @@
               <el-input v-model="node.slug" class="node-slug" placeholder="slug" :disabled="readonly" @input="markDirty" />
               <el-tag size="small" effect="plain">{{ node.type }}</el-tag>
               <el-checkbox
+                v-if="spec.terminal && (node.type === 'judge' || node.type === 'terminal')"
                 :model-value="node.terminal === true"
                 :disabled="readonly"
                 @update:model-value="(v: string | number | boolean) => { node.terminal = v === true; markDirty() }"
               >
-                terminal
+                最终决策写入者
               </el-checkbox>
               <div class="node-ops">
                 <el-button size="small" text type="danger" :disabled="readonly" @click="removeNode(node)">
@@ -322,26 +323,27 @@
             </div>
             <el-form label-width="90px" label-position="left" class="node-form" :disabled="readonly">
               <el-row :gutter="16">
-                <el-col :span="6">
+                <el-col :xs="24" :span="6">
                   <el-form-item label="类型">
-                    <el-select v-model="node.type" @change="onNodeTypeChange(node)">
+                    <el-tag v-if="node.type && !NODE_TYPES.includes(node.type)" type="info">{{ node.type }} · 已注册</el-tag>
+                    <el-select v-else v-model="node.type" @change="onNodeTypeChange(node)">
                       <el-option v-for="t in NODE_TYPES" :key="t" :value="t" :label="t" />
                     </el-select>
                   </el-form-item>
                 </el-col>
-                <el-col :span="6">
+                <el-col :xs="24" :span="6">
                   <el-form-item label="记忆槽">
                     <el-select v-model="node.memory" clearable placeholder="无" @change="markDirty">
                       <el-option v-for="m in MEMORY_SLOTS" :key="m" :value="m" :label="m" />
                     </el-select>
                   </el-form-item>
                 </el-col>
-                <el-col :span="6">
+                <el-col :xs="24" :span="6">
                   <el-form-item label="node_name">
                     <el-input v-model="node.node_name" placeholder="英文执行节点名" @input="markDirty" />
                   </el-form-item>
                 </el-col>
-                <el-col :span="6">
+                <el-col :xs="24" :span="6">
                   <el-form-item label="event_key">
                     <el-input v-model="node.event_key" placeholder="事件流 agent_key" @input="markDirty" />
                   </el-form-item>
@@ -358,24 +360,24 @@
           </div>
         </el-card>
 
-        <!-- 终端契约 -->
-        <el-card shadow="never" class="edit-card">
+        <!-- 快速分析和业务流程可以省略终端，保存时保持原结构。 -->
+        <el-card v-if="spec.terminal" shadow="never" class="edit-card">
           <template #header><span class="card-title">终端契约</span></template>
           <el-form label-width="110px" label-position="left" :disabled="readonly">
             <el-row :gutter="16">
-              <el-col :span="8">
+              <el-col :xs="24" :span="8">
                 <el-form-item label="决策字段" required>
                   <el-input v-model="spec.terminal.decision_field" placeholder="final_trade_decision" @input="markDirty" />
                 </el-form-item>
               </el-col>
-              <el-col :span="8">
+              <el-col :xs="24" :span="8">
                 <el-form-item label="总结节点" required>
                   <el-select v-model="spec.terminal.summary_node" filterable @change="markDirty">
                     <el-option v-for="opt in allNodeSlugs" :key="opt" :value="opt" :label="opt" />
                   </el-select>
                 </el-form-item>
               </el-col>
-              <el-col :span="8">
+              <el-col :xs="24" :span="8">
                 <el-form-item label="信号回退链">
                   <el-input
                     :model-value="(spec.terminal.signal_fallback || []).join(', ')"
@@ -392,7 +394,7 @@
         <el-dialog
           v-model="addNodeVisible"
           title="从智能体库添加节点（自动派生类型 / 执行锚 / 报告键）"
-          width="560px"
+          width="min(560px, 94vw)"
           append-to-body
         >
           <AgentPalette
@@ -604,7 +606,7 @@ const splitKeys = (v: string): string[] =>
   v.split(',').map((s) => s.trim()).filter(Boolean)
 
 const setSignalFallback = (v: string) => {
-  if (!spec.value) return
+  if (!spec.value?.terminal) return
   spec.value.terminal.signal_fallback = splitKeys(v)
   markDirty()
 }
@@ -777,6 +779,7 @@ const removeNode = async (node: NodeSpecDto) => {
 }
 
 const onNodeTypeChange = (node: NodeSpecDto) => {
+  if (node.type !== 'judge' && node.type !== 'terminal') node.terminal = false
   node.execution = node.type === 'analyst' ? 'tool_loop' : 'single_turn'
   markDirty()
 }
@@ -1067,6 +1070,34 @@ onUnmounted(() => {
 }
 
 @media (max-width: 768px) {
+  .editor-page {
+    padding: 8px;
+  }
+
+  .page-title,
+  .page-actions,
+  .card-head-row,
+  .stage-head,
+  .node-head {
+    flex-wrap: wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .page-actions {
+    .el-button {
+      margin-left: 0;
+    }
+  }
+
+  .stage-id,
+  .node-slug {
+    max-width: 100%;
+  }
+
+  .edit-card :deep(.el-card__body) {
+    padding: 10px;
+  }
+
   .stage-form,
   .node-form {
     padding-left: 0;

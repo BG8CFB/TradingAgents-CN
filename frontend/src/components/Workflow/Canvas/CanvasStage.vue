@@ -1,96 +1,134 @@
 <template>
-  <div class="canvas-stage" :class="{ readonly }" @dragover="onDragOver" @drop="onDrop">
-    <VueFlow
-      :nodes-connectable="!effectiveReadonly"
-      :edges-updatable="false"
-      :delete-key-code="null"
-      :min-zoom="0.2"
-      :max-zoom="1.8"
-      @connect="onConnect"
-      @node-drag-start="onNodeDragStart"
-      @node-drag="onNodeDrag"
-      @node-drag-stop="onNodeDragStop"
-      @node-click="onNodeClick"
-      @edge-click="onEdgeClick"
-      @pane-click="onPaneClick"
-    >
-      <Background :gap="20" pattern-color="#c8c9cc" />
-      <Controls position="bottom-left" />
-      <MiniMap position="bottom-right" pannable zoomable :node-class-name="minimapClass" />
-
-      <Panel position="top-left" class="canvas-toolbar">
-        <el-button
-          size="small"
-          type="primary"
-          plain
-          :disabled="effectiveReadonly"
-          @click="addStrategyGroup('parallel_batch')"
-        >
-          + 并行
-        </el-button>
-        <el-button
-          size="small"
-          type="primary"
-          plain
-          :disabled="effectiveReadonly"
-          @click="addStrategyGroup('debate')"
-        >
-          + 公平辩论
-        </el-button>
-        <el-button size="small" @click="autoLayout">整理布局</el-button>
-        <el-button size="small" @click="fitAll">适应视图</el-button>
-        <span class="canvas-hint">左侧拖入智能体 / 模块；连线从序号小的组连向序号大的组；点选后 Delete 删除；Shift 框选</span>
-      </Panel>
-
-      <template #node-ncard="nodeProps">
-        <NodeCard v-bind="nodeProps" />
-      </template>
-      <template #node-sband="nodeProps">
-        <StageBand v-bind="nodeProps" @resize-end="onBandResizeEnd" @reorder="onBandReorder" />
-      </template>
-      <template #edge-binding="edgeProps">
-        <BindingEdge v-bind="edgeProps" :removable="!effectiveReadonly" @remove="onEdgeRemove" />
-      </template>
-    </VueFlow>
-
-    <!-- 空画布引导（pointer-events 穿透，不影响 drop） -->
-    <div v-if="!spec.stages.length" class="canvas-empty-guide">
-      <div class="guide-icon">🧩</div>
-      <div class="guide-title">空画布</div>
-      <p>从左侧拖出策略模块（并行 / 公平辩论）或直接拖入智能体自动建组；<br />
-        序号 1 的组即执行起点；搭好后保留一个终点节点（🏁）才能产出交易决策</p>
+  <div class="canvas-stage" :class="{ readonly, 'is-mobile': isMobile }" @dragover="onDragOver" @drop="onDrop">
+    <!-- 预览态工具条与说明置于 VueFlow 外，不遮挡画布、不占用操作区 -->
+    <div v-if="isMobile" class="canvas-mobile-bar">
+      <el-button size="small" @click="fitAll">适应视图</el-button>
+      <span class="canvas-mobile-hint">{{ readonly ? '只读预览，可平移和缩放' : '可平移缩放，切换表单编辑' }}</span>
     </div>
 
-    <!-- 终点缺失提示（validator 要求 ≥1 个 terminal:true 的 judge/terminal 节点） -->
-    <el-alert
-      v-if="missingTerminal"
-      type="warning"
-      :closable="false"
-      show-icon
-      class="canvas-terminal-alert"
-      title="没有终点节点（🏁）：拖入裁决 / 终端类型智能体并在属性面板打开「设为终点」，否则保存校验将拒绝"
-    />
+    <!-- 窄屏画布上方只读阶段清单：与 spec/agents 同源，无额外请求与写入 -->
+    <details v-if="isMobile" class="canvas-mobile-outline" open>
+      <summary class="canvas-mobile-outline-summary">阶段清单（{{ outlineStages.length }} 组）</summary>
+      <div class="canvas-mobile-outline-body">
+        <p v-if="!outlineStages.length" class="canvas-mobile-outline-empty">画布暂无分组</p>
+        <ol v-else class="canvas-mobile-outline-list">
+          <li v-for="stage in outlineStages" :key="stage.key" class="canvas-mobile-outline-stage">
+            <div class="canvas-mobile-outline-head">
+              <span class="canvas-mobile-outline-title">{{ stage.title }}</span>
+              <span class="canvas-mobile-outline-detail">{{ stage.detail }}</span>
+            </div>
+            <div class="canvas-mobile-outline-members">
+              <span
+                v-for="(name, i) in stage.members"
+                :key="`${stage.key}-${i}`"
+                class="canvas-mobile-outline-member"
+              >{{ name }}</span>
+            </div>
+          </li>
+        </ol>
+      </div>
+    </details>
 
-    <!-- 选中集悬浮操作条（键盘 Delete 的可发现入口） -->
-    <div v-if="selectedCount > 0 && !effectiveReadonly" class="canvas-selection-bar">
-      <span>已选 {{ selectedCount }} 项</span>
-      <el-button size="small" type="danger" plain @click="deleteSelection">删除</el-button>
-      <el-button size="small" text @click="clearSelection">取消</el-button>
+    <div class="canvas-flow">
+      <VueFlow
+        :nodes-connectable="!effectiveReadonly"
+        :edges-updatable="false"
+        :delete-key-code="null"
+        :min-zoom="0.2"
+        :max-zoom="1.8"
+        @connect="onConnect"
+        @node-drag-start="onNodeDragStart"
+        @node-drag="onNodeDrag"
+        @node-drag-stop="onNodeDragStop"
+        @node-click="onNodeClick"
+        @edge-click="onEdgeClick"
+        @pane-click="onPaneClick"
+      >
+        <Background :gap="20" pattern-color="#c8c9cc" />
+        <Controls position="bottom-left" :show-interactive="!effectiveReadonly" />
+        <MiniMap v-if="isDesktop" position="bottom-right" pannable zoomable :node-class-name="minimapClass" />
+
+        <Panel
+          v-if="isDesktop"
+          position="top-left"
+          class="canvas-toolbar"
+          :class="{ 'is-compact': !showDesktopHint }"
+        >
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :disabled="effectiveReadonly"
+            @click="addStrategyGroup('parallel_batch')"
+          >
+            + 并行
+          </el-button>
+          <el-button
+            size="small"
+            type="primary"
+            plain
+            :disabled="effectiveReadonly"
+            @click="addStrategyGroup('debate')"
+          >
+            + 公平辩论
+          </el-button>
+          <el-button size="small" @click="autoLayout">整理布局</el-button>
+          <el-button size="small" @click="fitAll">适应视图</el-button>
+          <span v-if="showDesktopHint" class="canvas-hint">左侧拖入智能体 / 模块；连线从序号小的组连向序号大的组；点选后 Delete 删除；Shift 框选</span>
+        </Panel>
+
+        <template #node-ncard="nodeProps">
+          <NodeCard v-bind="nodeProps" />
+        </template>
+        <template #node-sband="nodeProps">
+          <StageBand v-bind="nodeProps" @resize-end="onBandResizeEnd" @reorder="onBandReorder" />
+        </template>
+        <template #edge-binding="edgeProps">
+          <BindingEdge v-bind="edgeProps" :removable="!effectiveReadonly" @remove="onEdgeRemove" />
+        </template>
+      </VueFlow>
+
+      <!-- 空画布引导（pointer-events 穿透，不影响 drop） -->
+      <div v-if="!spec.stages.length" class="canvas-empty-guide">
+        <div class="guide-icon">🧩</div>
+        <div class="guide-title">空画布</div>
+        <p>从左侧拖出策略模块（并行 / 公平辩论）或直接拖入智能体自动建组；<br />
+          按序号从第 1 组开始执行。<span v-if="spec.terminal">请保留一个终点节点（🏁）写入最终决策。</span></p>
+      </div>
+
+      <!-- 终点缺失提示（validator 要求 ≥1 个 terminal:true 的 judge/terminal 节点） -->
+      <el-alert
+        v-if="missingTerminal"
+        type="warning"
+        :closable="false"
+        show-icon
+        class="canvas-terminal-alert"
+        :class="{ 'is-mobile': isMobile }"
+        title="没有终点节点（🏁）：拖入裁决 / 终端类型智能体并在属性面板打开「设为终点」，否则保存校验将拒绝"
+      />
+
+      <!-- 选中集悬浮操作条（键盘 Delete 的可发现入口） -->
+      <div v-if="selectedCount > 0 && !effectiveReadonly" class="canvas-selection-bar">
+        <span>已选 {{ selectedCount }} 项</span>
+        <el-button size="small" type="danger" plain @click="deleteSelection">删除</el-button>
+        <el-button size="small" text @click="clearSelection">取消</el-button>
+      </div>
+
+      <PropertyPanel
+        :spec="spec"
+        :selection="selection"
+        :agents="agents"
+        :readonly="effectiveReadonly"
+        @change="onChange"
+        @close="selection = null"
+      />
     </div>
-
-    <PropertyPanel
-      :spec="spec"
-      :selection="selection"
-      :agents="agents"
-      :readonly="readonly"
-      @change="onChange"
-      @close="selection = null"
-    />
   </div>
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { useWindowSize } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
 import { VueFlow, Panel, useVueFlow } from '@vue-flow/core'
 import type { Node, Edge, Connection } from '@vue-flow/core'
@@ -133,6 +171,7 @@ import {
   type GroupModuleMode,
 } from './specMutation'
 import type { StageSpecDto, WorkflowSpecDto } from '@/api/workflows'
+import { stageDisplayLabelWithMode, stageMemberName } from '@/utils/workflowStageLabels'
 
 /**
  * 画布编辑器（§5.3）：策略组自由摆放 + 辩论封闭容器 + 连线 = inputs 声明。
@@ -155,9 +194,78 @@ const emit = defineEmits<{
 
 const agents = computed(() => props.agents)
 
-// §5.3 移动端声明：画布编辑仅桌面（≥1024px + 精确指针）；小屏只读平移缩放查看
-const isDesktop = ref(typeof window !== 'undefined' && window.matchMedia('(min-width: 1024px)').matches)
-const effectiveReadonly = computed(() => props.readonly || !isDesktop.value)
+// 窄屏仅提供平移、缩放和查看属性，编辑由上层表单提供。
+const MOBILE_MAX_WIDTH = 1024
+const DESKTOP_HINT_MIN_WIDTH = 1440
+const { width: windowWidth } = useWindowSize()
+const isMobile = computed(() => windowWidth.value <= MOBILE_MAX_WIDTH)
+const isDesktop = computed(() => !isMobile.value)
+const effectiveReadonly = computed(() => props.readonly || isMobile.value)
+const showDesktopHint = computed(() => windowWidth.value >= DESKTOP_HINT_MIN_WIDTH)
+
+// ── 窄屏只读阶段清单（读 spec 与智能体库，与画布成员同口径）──────────────────
+
+interface OutlineStage {
+  key: string
+  title: string
+  detail: string
+  members: string[]
+}
+
+/** 成员展示名映射：智能体库显示名优先于执行锚点，缺失时由 stageMemberName 回退 slug */
+const outlineNames = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const agent of agents.value) {
+    if (agent.name) map[agent.slug] = agent.name
+  }
+  for (const node of props.spec.nodes) {
+    if (!map[node.slug] && node.node_name) map[node.slug] = node.node_name
+  }
+  return map
+})
+
+const outlineStages = computed<OutlineStage[]>(() => {
+  const names = outlineNames.value
+  const nameOf = (slug: string) => stageMemberName(slug, names)
+
+  return props.spec.stages.map((stage) => {
+    const title = stageDisplayLabelWithMode(stage)
+    if (stage.mode === 'debate') {
+      const sides = (stage.sides || []).map(nameOf)
+      const rounds = (stage.rounds ?? 1) + 1
+      return {
+        key: stage.id,
+        title,
+        detail: stage.judge ? `每方发言 ${rounds} 轮 · 裁决：${nameOf(stage.judge)}` : `每方发言 ${rounds} 轮 · 未设置裁决`,
+        members: sides.length ? sides : ['未配置辩手'],
+      }
+    }
+
+    const members = stageMembers(props.spec, stage, agents.value).map((m) => nameOf(m.slug))
+    if (stage.mode === 'parallel_batch' && stage.pool) {
+      return {
+        key: stage.id,
+        title,
+        detail: '自动池 · 自动纳入全部可用分析师',
+        members: members.length ? members : ['当前智能体库暂无可用分析师'],
+      }
+    }
+    if (stage.mode === 'parallel_batch') {
+      return {
+        key: stage.id,
+        title,
+        detail: `并行批 · ${members.length} 位成员`,
+        members: members.length ? members : ['未配置成员'],
+      }
+    }
+    return {
+      key: stage.id,
+      title,
+      detail: '单智能体',
+      members: members.length ? members : ['未指定智能体'],
+    }
+  })
+})
 
 const {
   setNodes,
@@ -810,7 +918,7 @@ function clearSelection() {
 // ── 终点缺失提示（validator 要求 ≥1 个 terminal:true 的 judge/terminal 节点）──
 
 const missingTerminal = computed(
-  () => props.spec.stages.length > 0 && !hasActiveTerminal(props.spec),
+  () => !!props.spec.terminal && props.spec.stages.length > 0 && !hasActiveTerminal(props.spec),
 )
 
 // ── 组重排（band 头部 ↑↓；预检向前引用失效，确认后自动摘除）────────────────
@@ -842,11 +950,22 @@ function minimapClass(node: Node) {
 function autoLayout() {
   positions.value = {}
   rebuild()
-  fitView({ padding: 0.12, duration: 300 })
+  void fitViewWhenReady(300)
 }
 
 function fitAll() {
-  fitView({ padding: 0.12, duration: 300 })
+  void fitViewWhenReady(300)
+}
+
+/**
+ * 等节点与容器完成测量后再适应视图：fitView 在尺寸未就绪时返回 false，
+ * 用有界 rAF 重试，保证首屏与断点切换后视口正确，不卡住桌面编辑。
+ */
+async function fitViewWhenReady(duration = 0, attempt = 0) {
+  const fitted = await fitView({ padding: 0.12, duration })
+  if (!fitted && attempt < 20) {
+    requestAnimationFrame(() => void fitViewWhenReady(duration, attempt + 1))
+  }
 }
 
 function onChange() {
@@ -866,10 +985,19 @@ watch(
   () => rebuild(),
 )
 
+// 断点切换时重建节点（同步可编辑/可拖拽状态）并重新适配视口
+watch(isMobile, async () => {
+  rebuild()
+  await nextTick()
+  requestAnimationFrame(() => void fitViewWhenReady())
+})
+
 onMounted(() => {
   window.addEventListener('keydown', onKeydown)
   rebuild()
-  requestAnimationFrame(() => fitView({ padding: 0.12 }))
+  void nextTick(() => {
+    requestAnimationFrame(() => void fitViewWhenReady())
+  })
 })
 
 onUnmounted(() => {
@@ -892,6 +1020,8 @@ onUnmounted(() => {
 <style lang="scss" scoped>
 .canvas-stage {
   position: relative;
+  display: flex;
+  flex-direction: column;
   width: 100%;
   height: calc(100vh - 210px);
   min-height: 480px;
@@ -904,15 +1034,140 @@ onUnmounted(() => {
   }
 }
 
-.canvas-toolbar {
+.canvas-flow {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+}
+
+.canvas-mobile-bar {
   display: flex;
   align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  padding: 6px 8px;
+  background: var(--el-bg-color);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+}
+
+.canvas-mobile-hint {
+  flex: 1;
+  min-width: 0;
+  font-size: 11px;
+  line-height: 1.4;
+  color: var(--el-text-color-secondary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.canvas-mobile-outline {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  max-height: 34vh;
+  overflow: hidden;
+  background: var(--el-bg-color);
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  font-size: 12px;
+  color: var(--el-text-color-regular);
+}
+
+.canvas-mobile-outline-summary {
+  flex-shrink: 0;
+  padding: 6px 8px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  cursor: pointer;
+  user-select: none;
+}
+
+.canvas-mobile-outline-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 0 8px 8px;
+}
+
+.canvas-mobile-outline-empty {
+  margin: 0;
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+}
+
+.canvas-mobile-outline-list {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.canvas-mobile-outline-stage {
+  margin-bottom: 6px;
+  min-width: 0;
+
+  &:last-child {
+    margin-bottom: 0;
+  }
+}
+
+.canvas-mobile-outline-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 6px;
+  min-width: 0;
+}
+
+.canvas-mobile-outline-title {
+  font-weight: 600;
+  color: var(--el-text-color-primary);
+  overflow-wrap: anywhere;
+}
+
+.canvas-mobile-outline-detail {
+  font-size: 11px;
+  color: var(--el-text-color-secondary);
+  overflow-wrap: anywhere;
+}
+
+.canvas-mobile-outline-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 3px;
+  min-width: 0;
+}
+
+.canvas-mobile-outline-member {
+  display: inline-block;
+  max-width: 100%;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+  box-sizing: border-box;
+}
+
+.canvas-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 6px;
+  max-width: calc(100% - 24px);
+  box-sizing: border-box;
   background: var(--el-bg-color);
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 8px;
   padding: 4px 8px;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.08);
+
+  :deep(.el-button + .el-button) {
+    margin-left: 0;
+  }
 }
 
 .canvas-hint {
@@ -955,14 +1210,23 @@ onUnmounted(() => {
   fill: var(--el-fill-color-dark);
 }
 
+/* 属性面板在窄屏内收窄，避免 380px 固定宽度溢出；表单保持可编辑 */
+.canvas-flow :deep(.ppanel) {
+  width: min(380px, calc(100% - 24px));
+}
+
 .canvas-terminal-alert {
   position: absolute;
   top: 52px;
   left: 50%;
   transform: translateX(-50%);
-  width: min(640px, 80%);
+  width: min(640px, calc(100% - 24px));
   z-index: 9;
   border-radius: 8px;
+
+  &.is-mobile {
+    top: 12px;
+  }
 }
 
 .canvas-selection-bar {

@@ -957,6 +957,39 @@ async def _insert_task(db, *, symbol, status="scored", user_id="user-review", **
 
 
 class TestReview:
+    async def test_workflow_review_pins_displayed_score_and_refuses_stale_version(self, real_mongo_db):
+        from app.services.workflow_service_nodes import (
+            verification_review_handler,
+            verification_score_handler,
+        )
+
+        task_id = await _insert_task(real_mongo_db, symbol=FAKE_REVIEW)
+        service = VerificationService()
+        displayed = await service.get_task(task_id)
+        params = {
+            "task_id": task_id,
+            "owner_id": "user-review",
+            "reviewer": "test-reviewer",
+            "expected_task_updated_at": displayed["updated_at"],
+            "review": {"verdict": "partial", "reason": "方向符合，区间未验证"},
+        }
+        request = {"params": params}
+        score = (await verification_score_handler(request))["data"]
+        assert score["scored"] is False and score["reason"] == "previewed_score"
+        current = await service.get_task(task_id)
+        assert current["updated_at"] == displayed["updated_at"]
+        assert current["outcome"] == displayed["outcome"]
+        saved = (await verification_review_handler(request))["data"]
+        assert saved["review"]["review_status"] == "pending"
+        assert saved["status"] == "scored"
+        confirmed = await service.confirm_review(task_id, reviewer="approver")
+        assert confirmed["status"] == "reviewed"
+        assert confirmed["review"]["reviewer"] == "test-reviewer"
+        for handler in (verification_score_handler, verification_review_handler):
+            with pytest.raises(VerificationStateError):
+                await handler(request)
+        assert (await service.get_task(task_id))["review"] == confirmed["review"]
+
     async def test_review_submit_update_and_status_transitions(self, real_mongo_db):
         db = real_mongo_db
         task_id = await _insert_task(db, symbol=FAKE_REVIEW)

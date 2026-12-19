@@ -130,7 +130,7 @@
                   </div>
                 </el-form-item>
                 <el-form-item label="工作流">
-                  <WorkflowSelector v-model="workflowSlug" />
+                  <WorkflowSelector v-model="workflowSlug" :preferred-slug="routeWorkflowSlug" />
                 </el-form-item>
               </div>
 
@@ -383,9 +383,9 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, onMounted, computed, watch } from 'vue'
+import { ref, reactive, onMounted, computed, watch, toRef } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
 import {
   Document,
   TrendCharts,
@@ -404,19 +404,14 @@ import { stocksApi } from '@/api/stocks'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { configApi } from '@/api/config'
-import { agentConfigApi } from '@/api/agentConfigs'
-import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
 import { mcpApi } from '@/api/mcp'
 import type { MCPTool } from '@/types/mcp'
 import DeepModelSelector from '@/components/DeepModelSelector.vue'
 import WorkflowSelector from '@/components/Workflow/WorkflowSelector.vue'
 import NodeSelectGrid from '@/components/Workflow/NodeSelectGrid.vue'
-import StageSwitches, { type StageState } from '@/components/Workflow/StageSwitches.vue'
+import StageSwitches from '@/components/Workflow/StageSwitches.vue'
 import RunPlanPreview from '@/components/Workflow/RunPlanPreview.vue'
-import { workflowApi, type ValidateRunResult, type WorkflowSpecDto } from '@/api/workflows'
-import { loadStageToggles, saveStageToggles } from '@/utils/stageToggleMemory'
-import { stageDisplayLabelWithMode } from '@/utils/workflowStageLabels'
-import { summarizeWorkflowWarnings } from '@/utils/workflowWarnings'
+import { useAnalysisWorkflow, HORIZON_OPTIONS } from '@/composables/useAnalysisWorkflow'
 import { formatLocalDate } from '@/utils/datetime'
 import { normalizeAnalystIds } from '@/constants/analysts'
 import { validateStockCode, getStockCodeFormatHelp } from '@/utils/stockValidator'
@@ -424,15 +419,6 @@ import { normalizeMarketForAnalysis, getMarketByStockCode } from '@/utils/market
 
 // 市场类型定义
 type MarketType = 'A股' | '美股' | '港股'
-
-// 分析师接口
-interface Analyst {
-  id: string
-  name: string
-  description: string
-  icon: string
-  slug: string
-}
 
 // 表单类型定义
 interface AnalysisForm {
@@ -484,98 +470,6 @@ const goToRunningTask = () => {
   }
 }
 
-// 动态分析师列表
-const analysts = ref<Analyst[]>([])
-const loadingAnalysts = ref(false)
-
-// 投资期限选项（short=7/mid=20/long=60 交易日，与后端 app/core/horizons.py 对齐）
-const HORIZON_OPTIONS = [
-  { value: 'short', label: '短线·7日', text: '短线' },
-  { value: 'mid', label: '中线·20日', text: '中线' },
-  { value: 'long', label: '长线·60日', text: '长线' },
-] as const
-
-// 各期限档位推荐分析师池（后端 agent-configs phase=1 下发；null=后端未提供，切档不联动）
-const horizonDefaults = ref<Record<string, string[]> | null>(null)
-
-// 分析师图标映射
-const getAnalystIcon = (slug: string) => {
-  const map: Record<string, string> = {
-    'financial-news-analyst': 'Document',
-    'china-market-analyst': 'TrendCharts',
-    'market-analyst': 'Histogram',
-    'social-media-analyst': 'ChatDotRound',
-    'fundamentals-analyst': 'DataAnalysis',
-    'short-term-capital-analyst': 'Wallet',
-    'bull-researcher': 'TrendCharts',
-    'bear-researcher': 'TrendCharts'
-  }
-  // 简单的启发式映射
-  if (slug.includes('news')) return 'Document'
-  if (slug.includes('market')) return 'TrendCharts'
-  if (slug.includes('social')) return 'ChatDotRound'
-  if (slug.includes('fund')) return 'DataAnalysis'
-  if (slug.includes('capital')) return 'Wallet'
-  
-  return map[slug] || 'User'
-}
-
-// 阶段 2-4 报告显示名映射（后端配置统一构建，前端不写死智能体名称）
-const stageAgentNames = ref<Record<string, string>>({})
-
-// 分析师加载失败提示（不静默清空，提供重试）
-const analystLoadError = ref('')
-
-// 获取分析师列表
-const fetchAnalysts = async () => {
-  loadingAnalysts.value = true
-  analystLoadError.value = ''
-  try {
-    // 并行拉取阶段1列表与全阶段显示名映射
-    const [res, names] = await Promise.all([
-      agentConfigApi.getPhase(1),
-      loadAgentDisplayNames(),
-    ])
-    stageAgentNames.value = names
-    if (res.success && res.data && res.data.customModes) {
-      horizonDefaults.value = res.data.horizon_defaults || null
-      analysts.value = res.data.customModes.map(mode => ({
-        id: mode.slug, // 使用 slug 作为唯一标识
-        name: mode.name,
-        description: mode.description || mode.name,
-        icon: getAnalystIcon(mode.slug),
-        slug: mode.slug
-      }))
-      // 默认勾选：取配置中 default_selected 的智能体；配置未声明任何默认值时全选兜底。
-      // 用户已保存的偏好（onMounted 后段回填）优先于此默认值。
-      if (analysisForm.selectedAnalysts.length === 0) {
-        const hasExplicitDefaults = res.data.customModes.some(
-          (mode) => typeof mode.default_selected === 'boolean'
-        )
-        analysisForm.selectedAnalysts = hasExplicitDefaults
-          ? res.data.customModes.filter((mode) => mode.default_selected).map((mode) => mode.slug)
-          : analysts.value.map((a) => a.id)
-      }
-    } else {
-      analysts.value = []
-      analysisForm.selectedAnalysts = []
-      analystLoadError.value = res.message || '分析师配置加载失败'
-    }
-  } catch (error) {
-    console.error('Failed to fetch analysts:', error)
-    analysts.value = []
-    analysisForm.selectedAnalysts = []
-    analystLoadError.value = '分析师配置加载失败，请检查网络或后端服务'
-  } finally {
-    loadingAnalysts.value = false
-    // 竞态兜底：工作流 spec 先于分析师列表到达时，pool 裁剪在此补跑
-    if (workflowSpec.value && analysisForm.selectedAnalysts.length) {
-      const prunable = prunableSlugs(workflowSpec.value)
-      analysisForm.selectedAnalysts = analysisForm.selectedAnalysts.filter((s) => prunable.has(s))
-    }
-  }
-}
-
 // 模型设置（初始为空，由后端设置或第一个启用模型填充）
 const modelsLoading = ref(false)
 const modelLoadError = ref('')
@@ -604,207 +498,36 @@ const analysisForm = reactive<AnalysisForm>({
   prefetchData: true // 分析前先从数据源拉取最新数据到标准库
 })
 
-// ── 工作流通用化状态（P5-e）──
-// 工作流选择 + spec 驱动的阶段开关；旧 phaseN_* 字段由 stageStates 映射兼容发送
-const workflowSlug = ref('')
-const workflowSpec = ref<WorkflowSpecDto | null>(null)
-const stageStates = ref<Record<string, StageState>>({})
-const runErrors = ref<string[]>([])
-const runWarnings = ref<string[]>([])
-const warningSummary = computed(() => summarizeWorkflowWarnings(runWarnings.value, stageAgentNames.value))
-const runPlan = ref<ValidateRunResult['plan'] | undefined>(undefined)
-
-/** 被跳过的阶段（用户显式关闭）：NodeSelectGrid 灰显其成员选择 */
-const skippedStageIds = computed(() =>
-  (workflowSpec.value?.stages || [])
-    .filter((s) => s.mode !== 'parallel_batch' && stageStates.value[s.id]?.enabled === false)
-    .map((s) => s.id),
+const routeWorkflowSlug = computed(() =>
+  typeof route.query.workflow_slug === 'string' ? route.query.workflow_slug.trim() : '',
 )
 
-const enabledStageLabels = computed(() =>
-  (workflowSpec.value?.stages || [])
-    .filter((s) => s.mode === 'parallel_batch' || stageStates.value[s.id]?.enabled !== false)
-    .map((s) => stageDisplayLabelWithMode(s))
-    .join('、'),
-)
-const skippedStageLabels = computed(() =>
-  (workflowSpec.value?.stages || [])
-    .filter((s) => s.mode !== 'parallel_batch' && stageStates.value[s.id]?.enabled === false)
-    .map((s) => stageDisplayLabelWithMode(s))
-    .join('、'),
-)
-
-/** 可裁剪成员 = 各 parallel_batch 阶段的成员（pool → 全体分析师；显式枚举 → refs） */
-const prunableSlugs = (spec: WorkflowSpecDto): Set<string> => {
-  const prunable = new Set<string>()
-  for (const stage of spec.stages) {
-    if (stage.mode !== 'parallel_batch') continue
-    if (stage.pool) {
-      for (const a of analysts.value) prunable.add(a.slug)
-    } else {
-      for (const ref of stage.nodes || []) prunable.add(ref.ref)
-    }
-  }
-  return prunable
-}
-
-/** 加载工作流 spec：重置阶段开关（全部阶段取用户上次记忆，缺省启用；
- * 轮数取记忆 ?? spec 声明），并把已选分析师裁剪到新工作流的可裁剪集合 */
-const applyWorkflowSpec = (spec: WorkflowSpecDto) => {
-  workflowSpec.value = spec
-  const remembered = loadStageToggles(spec.slug)
-  const nextStates: Record<string, StageState> = {}
-  for (const stage of spec.stages) {
-    const memo = remembered[stage.id]
-    nextStates[stage.id] = {
-      enabled: stage.mode === 'parallel_batch' ? true : (memo?.enabled ?? true),
-      rounds: memo?.rounds ?? stage.rounds ?? 1,
-    }
-  }
-  stageStates.value = nextStates
-  saveStageToggles(
-    spec.slug,
-    nextStates,
-    spec.stages.map((s) => s.id),
-  )
-
-  const prunable = prunableSlugs(spec)
-  analysisForm.selectedAnalysts = analysisForm.selectedAnalysts.filter((s) => prunable.has(s))
-  scheduleValidateRun()
-}
-
-const fetchWorkflowSpec = async (slug: string) => {
-  if (!slug) return
-  try {
-    const res = await workflowApi.get(slug)
-    applyWorkflowSpec(res.data.workflow)
-  } catch (error) {
-    console.error('获取工作流详情失败', error)
-    workflowSpec.value = null
-    runErrors.value = ['工作流加载失败，请刷新重试']
-    runWarnings.value = []
-  }
-}
-
-watch(workflowSlug, (slug) => {
-  runErrors.value = []
-  runWarnings.value = []
-  runPlan.value = undefined
-  fetchWorkflowSpec(slug)
-})
-
-// 裁剪可行性校验（轻量编译 validate-run）：勾选变化后防抖触发
-let validateRunTimer: ReturnType<typeof setTimeout> | null = null
-const scheduleValidateRun = () => {
-  if (validateRunTimer) clearTimeout(validateRunTimer)
-  validateRunTimer = setTimeout(validateRun, 400)
-}
-
-const validateRun = async () => {
-  if (!workflowSlug.value || !workflowSpec.value) return
-  try {
-    const res = await workflowApi.validateRun({
-      workflow_slug: workflowSlug.value,
-      selected_nodes: analysisForm.selectedAnalysts,
-      stage_overrides: buildStageOverrides(),
-    })
-    runErrors.value = res.data?.valid ? [] : res.data?.errors || []
-    runWarnings.value = res.data?.valid ? res.data?.warnings || [] : []
-    runPlan.value = res.data?.plan
-  } catch (error) {
-    // 校验接口异常不阻塞提交（后端提交时仍会校验）
-    console.error('裁剪校验失败', error)
-  }
-}
-
-const onSelectedNodesChange = (slugs: string[]) => {
-  analysisForm.selectedAnalysts = slugs
-  scheduleValidateRun()
-}
-
-/** 投资期限切档：推荐池与当前选择不一致时询问是否联动（取消则保留自选，期限本身已生效） */
-const onHorizonChange = async (tier: string | number | boolean | undefined) => {
-  if (typeof tier !== 'string') return
-  const pool = horizonDefaults.value?.[tier]
-  if (!pool || !workflowSpec.value) return
-  // 只改当前工作流可裁剪的成员，非池内/不可裁剪的固定节点不动
-  const prunable = prunableSlugs(workflowSpec.value)
-  const next = pool.filter((slug) => prunable.has(slug))
-  const current = analysisForm.selectedAnalysts
-  if (next.length === current.length && next.every((s) => current.includes(s))) return
-  const nameOf = (slug: string) => analysts.value.find((a) => a.slug === slug)?.name || slug
-  const added = next.filter((s) => !current.includes(s)).map(nameOf)
-  const removed = current.filter((s) => !next.includes(s)).map(nameOf)
-  const diff = [
-    added.length ? `新增 ${added.join('、')}` : '',
-    removed.length ? `移除 ${removed.join('、')}` : '',
-  ].filter(Boolean).join('，')
-  try {
-    await ElMessageBox.confirm(
-      `是否将分析师池同步为${HORIZON_OPTIONS.find((o) => o.value === tier)?.text}期限推荐组合（${diff}）？`,
-      '切换投资期限',
-      { confirmButtonText: '同步推荐池', cancelButtonText: '保留自选', type: 'info' },
-    )
-    analysisForm.selectedAnalysts = next
-    scheduleValidateRun()
-  } catch {
-    // 用户选择保留自选
-  }
-}
-
-const onStageStatesChange = (states: Record<string, StageState>) => {
-  stageStates.value = states
-  if (workflowSpec.value) {
-    saveStageToggles(
-      workflowSpec.value.slug,
-      states,
-      workflowSpec.value.stages.map((s) => s.id),
-    )
-  }
-  scheduleValidateRun()
-}
-
-/** 新参数 stage_overrides：各阶段开关与辩论轮次（优先于旧 phaseN_* 映射） */
-const buildStageOverrides = (): Record<string, { enabled?: boolean; rounds?: number }> => {
-  const overrides: Record<string, { enabled?: boolean; rounds?: number }> = {}
-  for (const [stageId, state] of Object.entries(stageStates.value)) {
-    const stage = workflowSpec.value?.stages.find((s) => s.id === stageId)
-    // 分析师阶段由勾选列表决定，不发送 enabled，避免与 selected_nodes 冲突
-    const entry: { enabled?: boolean; rounds?: number } =
-      stage?.mode === 'parallel_batch' ? {} : { enabled: state.enabled !== false }
-    if (stage?.mode === 'debate') entry.rounds = state.rounds
-    overrides[stageId] = entry
-  }
-  return overrides
-}
-
-/** 旧 API 契约兼容映射：内置 stage id → phaseN_* 字段（自定义 stage 只走 stage_overrides） */
-const buildPhasePayload = () => {
-  const research = stageStates.value['research_debate']
-  const risk = stageStates.value['risk_debate']
-  return {
-    phase2_enabled: research?.enabled === true,
-    phase2_debate_rounds: research?.enabled ? research.rounds : 0,
-    phase3_enabled: risk?.enabled === true,
-    phase3_debate_rounds: risk?.enabled ? risk.rounds : 0,
-    phase4_enabled: true,
-    phase4_debate_rounds: 1,
-  }
-}
-
-// 估算总耗时（分钟）：spec 驱动（批基础 5 + 启用的辩论 3×轮次+1 + 单智能体 2）
-const estimatedTotalTime = computed(() => {
-  const spec = workflowSpec.value
-  if (!spec) return 0
-  let total = 5
-  for (const stage of spec.stages) {
-    const state = stageStates.value[stage.id]
-    const enabled = stage.mode === 'parallel_batch' ? true : state?.enabled !== false
-    if (!enabled) continue
-    if (stage.mode === 'debate') total += 3 * (state?.rounds ?? stage.rounds ?? 1) + 1
-    else if (stage.mode === 'single') total += 2
-  }
-  return total
+// 工作流配置（加载/阶段开关记忆/选择裁剪/预览校验/旧参数映射）与单股页共用
+const {
+  workflowSlug,
+  workflowSpec,
+  stageStates,
+  runErrors,
+  runWarnings,
+  warningSummary,
+  runPlan,
+  skippedStageIds,
+  enabledStageLabels,
+  skippedStageLabels,
+  estimatedTotalTime,
+  analysts,
+  analystLoadError,
+  stageAgentNames,
+  fetchAnalysts,
+  buildStageOverrides,
+  buildPhasePayload,
+  applyPreferenceAnalysts,
+  onSelectedNodesChange,
+  onStageStatesChange,
+  onHorizonChange,
+  ensureWorkflowReady,
+} = useAnalysisWorkflow({
+  selectedAnalysts: toRef(analysisForm, 'selectedAnalysts'),
 })
 
 // 股票代码验证相关
@@ -895,7 +618,6 @@ const applyRouteQuery = () => {
     analysisForm.stockCode = String(q.stock)
     // 🔥 关键修复：如果有新的股票代码，清除旧任务缓存
     clearTaskCache()
-    console.log('🔄 检测到新股票代码，已清除旧任务缓存:', q.stock)
 
     // 🆕 自动识别市场类型（如果URL中没有明确指定market参数）
     if (!q?.market) {
@@ -925,42 +647,18 @@ onMounted(async () => {
       loadingMcpTools.value = false
     }
   }
+  // 在任何异步等待前应用一次默认值，路由的股票与市场优先，后续手工输入始终保留。
+  const prefs = useAuthStore().user?.preferences
+  const market = prefs?.default_market || useAppStore().preferences.defaultMarket
+  if (market) analysisForm.market = market as MarketType
+  if (prefs?.default_analysts?.length) {
+    applyPreferenceAnalysts(normalizeAnalystIds([...prefs.default_analysts]))
+  }
+  const hasNewStock = applyRouteQuery()
   await Promise.all([fetchAnalysts(), initializeModelSettings(), loadMcpTools()])
 
-  // 🆕 从用户偏好加载默认设置
-  const authStore = useAuthStore()
-  const appStore = useAppStore()
-
-  // 优先从 authStore.user.preferences 读取，其次从 appStore.preferences 读取
-  const userPrefs = authStore.user?.preferences
-  if (userPrefs) {
-    // 加载默认市场
-    if (userPrefs.default_market) {
-      analysisForm.market = userPrefs.default_market as MarketType
-    }
-
-    // 加载默认分析师（兼容旧的名称数据，统一规范化）
-    if (userPrefs.default_analysts && userPrefs.default_analysts.length > 0) {
-      analysisForm.selectedAnalysts = normalizeAnalystIds([...userPrefs.default_analysts])
-    }
-  } else {
-    // 降级到 appStore.preferences
-    if (appStore.preferences.defaultMarket) {
-      analysisForm.market = appStore.preferences.defaultMarket as MarketType
-    }
-  }
-
-  // 从用户偏好加载分析师选择 (如果有保存的偏好，且分析师列表已加载)
-  if (authStore.user?.preferences?.default_analysts) {
-    // 这里需要注意：用户偏好可能存的是旧的ID或名称，需要兼容
-    // 简单起见，暂不覆盖 fetchAnalysts 中的默认逻辑，除非有明确映射
-  }
-
-  // 接收一次路由参数（从筛选页带入）- 路由参数优先级最高
-  const hasNewStock = applyRouteQuery()
-
   // 轻量检查：缓存中有进行中任务时仅显示提示条（不再原地恢复）
-  if (!hasNewStock) {
+  if (!hasNewStock && !analysisForm.stockCode.trim()) {
     await checkRunningTaskFromCache()
   }
 })
@@ -998,6 +696,7 @@ const submitAnalysis = async () => {
     ElMessage.error(`当前配置无法执行：${runErrors.value[0]}`)
     return
   }
+  if (!ensureWorkflowReady()) return
 
   submitting.value = true
 

@@ -63,6 +63,18 @@ async def _run_flow(slug: str, params: dict) -> dict:
     return state
 
 
+async def test_critical_service_failure_is_not_retried(db):
+    """验证评分缺任务时只调用一次，失败必须上抛并留下未重试的记录。"""
+    plan = compile_workflow(_seed_spec("flow-verification"), CompileParams())
+    deps = PipelineDeps(analyst_client=None, debate_client=None, toolkit=None, config={})
+    state = create_initial_state("000001", "2026-12-17")
+    with pytest.raises(ValueError, match="task_id"):
+        await run_compiled(plan, deps, state, event_sink=None, mcp_tools=[], node_timings={})
+    assert len(state["errors"]) == 1
+    assert state["errors"][0]["retried"] is False
+    assert not state.get("service_results")
+
+
 def test_service_flow_seeds_validate_and_compile():
     seeds = {w["slug"]: w for w in load_workflow_seeds()}
     for slug in SERVICE_FLOWS:
@@ -135,6 +147,35 @@ async def test_flow_review_learning_runs_two_service_nodes(db):
     # 清理本用例产生的应用层记录
     await db.review_records.delete_many({"record_id": record["record_id"]})
     await db.knowledge_entries.delete_many({"entry_id": entry["entry_id"]})
+
+
+async def test_review_promotion_is_bound_to_new_record_and_distinct_input(db):
+    """同一组合流程只能晋升本次生成的复盘，草稿和经验正文分别取值。"""
+    state = await _run_flow(
+        "flow-review-learning",
+        {
+            "actor": "workflow-test",
+            "record_id": "unrelated-record",
+            "payload": {
+                "symbol": "000001",
+                "market": "CN",
+                "as_of_date": "2026-09-30",
+                "summary": "草稿只描述当时的数据缺口",
+                "verdict": "partial",
+            },
+            "promotion": {"lesson": "判断量能前先列出缺失的行情日", "tags": ["行情"]},
+        },
+    )
+    record = state["service_results"]["review-create"]
+    entry = state["service_results"]["review-promote"]["entry"]
+    try:
+        assert entry["source"]["review_record_id"] == record["record_id"]
+        assert entry["lesson"] == "判断量能前先列出缺失的行情日"
+        assert entry["review_status"] == "pending_review"
+        assert entry["tags"] == ["行情"]
+    finally:
+        await db.review_records.delete_one({"record_id": record["record_id"]})
+        await db.knowledge_entries.delete_one({"entry_id": entry["entry_id"]})
 
 
 async def test_workflow_runner_service_flow_from_db(db):

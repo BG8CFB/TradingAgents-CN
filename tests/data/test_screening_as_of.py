@@ -4,6 +4,7 @@
 停牌与新股边界、嵌套表达式与字段比较、批量补值及无 date 回归。
 """
 
+import asyncio
 import csv
 import io
 from datetime import date, timedelta
@@ -420,6 +421,7 @@ async def test_historical_screen_applies_cutoff_to_ranking_and_provenance(screen
     from app.data.storage.mongo.collections import get_collection_name
     from app.routers.screening import ScreeningRequest, run_screening
     from app.services.screening.run_service import export_run
+    from app.services.workflow_service_nodes import screening_run_handler
 
     db = screening_db
     await db.stock_basic_info.update_one({"symbol": A}, {"$set": {"data_source": "akshare"}})
@@ -479,6 +481,18 @@ async def test_historical_screen_applies_cutoff_to_ranking_and_provenance(screen
                 assert len(rows) == 1
                 assert rows[0]["symbol"] == expected and rows[0]["date"] == day
                 assert rows[0]["as_of"] == (stored["as_of"] or "")
+                run = await screening_run_handler(
+                    {"params": {**req.model_dump(), "user_id": actor["id"]}}
+                )
+                workflow = run["data"]
+                assert workflow["date"] == day
+                assert workflow.get("as_of") == result.get("as_of")
+                assert workflow["total"] == result["total"]
+                assert workflow["items"] == result["items"]
+                assert workflow["score_style"] == result["score_style"]
+                recorded = await export_run(workflow["run_id"], actor["id"])
+                for key in ("items", "market", "date", "as_of", "score_style", "rule_flags", "kind"):
+                    assert recorded[key] == exported[key], key
     finally:
         await runs.delete_many({"user_id": actor["id"]})
 
@@ -513,3 +527,49 @@ async def test_insight_context_uses_selected_snapshot_without_newer_factors(scre
     assert (await service._fetch_factor_rows([A], "2026-01-14"))[0] == []
     with pytest.raises(ValueError, match="同一指定交易日"):
         service._build_prompt([*rows, {"symbol": B, "trade_date": "2026-01-16"}])
+
+
+@pytest.fixture
+async def screening_with_data_loop(screening_db):
+    """将技术指标工作线程桥接到当前测试的 Motor 主循环，结束后还原。"""
+    from app.core.async_utils import get_main_loop, set_main_loop
+
+    previous = get_main_loop()
+    set_main_loop(asyncio.get_running_loop())
+    try:
+        yield screening_db
+    finally:
+        set_main_loop(previous)
+
+
+@pytest.mark.asyncio
+async def test_historical_technical_filter_reports_the_actual_quote_source(screening_with_data_loop):
+    """技术筛选应保留最后一条可用日线来源，不能用更新的价格或基础资料来源。"""
+    from app.services.screening.execution import ScreeningRequest, execute_screening
+
+    await screening_with_data_loop.stock_daily_quotes.update_one(
+        {"symbol": A, "trade_date": "2026-01-15"}, {"$set": {"data_source": "akshare"}}
+    )
+    request = ScreeningRequest(
+        conditions=[{"field": "close", "operator": ">", "value": 0}],
+        date="2026-01-15", universe={"symbols": [A]}, use_database_optimization=False,
+        exclude_st=False, exclude_suspended=False, exclude_new_days=0,
+    )
+    result = await execute_screening(request, user_id=None)
+    assert result["total"] == 1
+    item = result["items"][0]
+    assert (item["close"], item["trade_date"], item["data_source"]) == (10, request.date, "akshare")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("params", [{"strategy_id": "volume_breakout"}, {"use_database_optimization": False}])
+async def test_a_share_only_filters_reject_a_different_market(screening_with_data_loop, params):
+    """不能用 A 股策略或 A 股技术指标响应其他市场的请求。"""
+    from app.services.screening.execution import ScreeningRequest, execute_screening
+
+    request = ScreeningRequest(
+        market="HK", universe={"symbols": [A]}, date="2026-01-15",
+        conditions=[{"field": "close", "operator": ">", "value": 0}], **params,
+    )
+    with pytest.raises(ScreeningDSLError, match="CN"):
+        await execute_screening(request, user_id=None)

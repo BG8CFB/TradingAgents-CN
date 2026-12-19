@@ -65,6 +65,16 @@ async def _create_custom(authed_client, slug: str = "my-custom-flow") -> dict:
     return resp.json()["data"]["workflow"]
 
 
+def _service_spec(slug: str, source: str = "flow-screening") -> dict:
+    """复制内置 service 工作流 spec 为自定义副本（slug/name 换新、builtin 翻 false）。"""
+    seed = next(d["spec"] for d in store._seed_workflow_docs() if d["_id"] == source)
+    spec = copy.deepcopy(seed)
+    spec["slug"] = slug
+    spec["name"] = "服务工作流测试"
+    spec["builtin"] = False
+    return spec
+
+
 # ── 列表与鉴权 ─────────────────────────────────────────────────────────────
 
 
@@ -376,6 +386,13 @@ async def test_revisions_created_on_create_and_update(authed_client, workflow_en
     assert revs[0]["note"] == "create"
     assert revs[0]["spec"]["description"] == created["description"]
     assert revs[0]["created_at"]
+    from datetime import datetime, timedelta
+
+    detail = (await authed_client.get("/api/workflows/my-custom-flow")).json()["data"]
+    listing = (await authed_client.get("/api/workflows")).json()["data"]["workflows"]
+    current = next(item for item in listing if item["slug"] == "my-custom-flow")
+    for stamp in (revs[0]["created_at"], detail["created_at"], detail["updated_at"], current["updated_at"]):
+        assert datetime.fromisoformat(stamp.replace("Z", "+00:00")).utcoffset() == timedelta(0)
 
     payload = _custom_spec("my-custom-flow")
     payload["description"] = "第二版描述"
@@ -861,7 +878,13 @@ async def test_service_workflow_rejected_before_queuing_stock_analysis(workflow_
 
 
 async def test_run_service_workflow_endpoint(workflow_env, authed_client):
-    """POST /api/workflows/{slug}/run 执行纯 service 流程并返回报告/结构化结果。"""
+    """POST /api/workflows/{slug}/run 执行纯 service 流程并返回报告/结构化结果与 run_id。"""
+    from uuid import UUID
+
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    db = workflow_env._db()
+    coll = db[SERVICE_RUNS_COLLECTION]
     resp = await authed_client.post(
         "/api/workflows/flow-screening/run",
         json={
@@ -881,11 +904,345 @@ async def test_run_service_workflow_endpoint(workflow_env, authed_client):
     assert data["workflow_slug"] == "flow-screening"
     assert "筛选完成" in data["reports"]["screening_result"]
     assert "total" in data["service_results"]["screening-run"]
+    run_id = data["run_id"]
+    UUID(run_id)
+    screening_run_id = (data["service_results"].get("screening-run") or {}).get("run_id")
+    try:
+        doc = coll.find_one({"task_id": run_id})
+        assert doc is not None and doc["status"] == "completed"
+    finally:
+        coll.delete_many({"task_id": run_id})
+        if screening_run_id:
+            db["screening_runs"].delete_many({"run_id": screening_run_id})
 
 
 async def test_run_service_workflow_rejects_llm_flow(workflow_env, authed_client):
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    coll = workflow_env._db()[SERVICE_RUNS_COLLECTION]
+    before = coll.count_documents({"workflow_slug": "default-4stage"})
     resp = await authed_client.post("/api/workflows/default-4stage/run", json={"service_params": {}})
     assert resp.status_code == 422
+    assert coll.count_documents({"workflow_slug": "default-4stage"}) == before
+
+
+@pytest.mark.asyncio
+async def test_service_run_records_identity_and_merges_into_runs(workflow_env, authed_client):
+    """成功执行业务流：服务端派生身份、UUID 记录可见、与旧分析任务合并分页过滤。"""
+    from datetime import timedelta
+    from uuid import UUID
+
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "service-runs-merge-flow"
+    resp = await authed_client.post("/api/workflows", json=_service_spec(slug))
+    assert resp.status_code == 200, resp.text
+    db = workflow_env._db()
+    service_coll = db[SERVICE_RUNS_COLLECTION]
+    analysis_coll = db["analysis_tasks"]
+    analysis_id = "wf-svc-merge-analysis-1"
+    marker = "raw-secret-param-should-not-persist"
+    screening_run_id = None
+    try:
+        resp = await authed_client.post(
+            f"/api/workflows/{slug}/run",
+            json={
+                "service_params": {
+                    "conditions": {
+                        "logic": "AND",
+                        "children": [{"field": "pe_ttm", "operator": "<=", "value": 20}],
+                    },
+                    "limit": 1,
+                    "user_id": "client-user",
+                    "actor": "client-actor",
+                    "owner_id": "client-owner",
+                    "reviewer": "client-reviewer",
+                    "memo": marker,
+                },
+                "ticker": "000001",
+            },
+        )
+        assert resp.status_code == 200, resp.text
+        data = resp.json()["data"]
+        run_id = data["run_id"]
+        UUID(run_id)
+        screening_run_id = (data["service_results"].get("screening-run") or {}).get("run_id")
+        doc = service_coll.find_one({"task_id": run_id})
+        assert doc is not None
+        assert doc["workflow_slug"] == slug
+        assert doc["kind"] == "service"
+        assert doc["status"] == "completed"
+        assert doc["spec_hash"] == data["spec_hash"]
+        assert doc["user_id"] == "507f1f77bcf86cd799439011"
+        assert doc["owner_id"] == "507f1f77bcf86cd799439011"
+        assert doc["actor"] == "test_admin"
+        assert doc["reviewer"] == "test_admin"
+        assert doc["created_at"] and doc["completed_at"]
+        assert marker not in str(doc)
+        assert "筛选完成" not in str(doc)
+
+        base = doc["created_at"] - timedelta(minutes=5)
+        analysis_coll.insert_one(
+            {
+                "task_id": analysis_id,
+                "user_id": "other-user",
+                "symbol": "000002",
+                "stock_code": "000002",
+                "status": "failed",
+                "created_at": base,
+                "started_at": base,
+                "completed_at": base + timedelta(seconds=2),
+                "last_error": "分析失败",
+                "workflow_snapshot": {"workflow_slug": slug, "spec_hash": "analysis-spec-hash"},
+            }
+        )
+        listed_resp = await authed_client.get(f"/api/workflows/{slug}/runs")
+        assert listed_resp.status_code == 200, listed_resp.text
+        listed = listed_resp.json()["data"]
+        assert [r["task_id"] for r in listed["runs"][:2]] == [run_id, analysis_id]
+        by_id = {r["task_id"]: r for r in listed["runs"]}
+        assert by_id[run_id]["kind"] == "service"
+        assert by_id[run_id]["spec_hash"] == data["spec_hash"]
+        assert by_id[analysis_id]["kind"] == "analysis"
+        assert by_id[analysis_id]["spec_hash"] == "analysis-spec-hash"
+        assert listed["summary"] == {
+            "total": 2,
+            "running": 0,
+            "completed": 1,
+            "failed": 1,
+            "cancelled": 0,
+        }
+
+        filtered_resp = await authed_client.get(
+            f"/api/workflows/{slug}/runs", params={"status": "completed"}
+        )
+        filtered = filtered_resp.json()["data"]
+        assert [r["task_id"] for r in filtered["runs"]] == [run_id]
+        assert filtered["pagination"]["total"] == 1
+        assert filtered["summary"] == listed["summary"]
+
+        paged_resp = await authed_client.get(
+            f"/api/workflows/{slug}/runs", params={"page": 2, "page_size": 1}
+        )
+        paged = paged_resp.json()["data"]
+        assert [r["task_id"] for r in paged["runs"]] == [analysis_id]
+        assert paged["pagination"] == {
+            "page": 2,
+            "page_size": 1,
+            "total": 2,
+            "total_pages": 2,
+        }
+    finally:
+        service_coll.delete_many({"workflow_slug": slug})
+        analysis_coll.delete_many({"task_id": analysis_id})
+        if screening_run_id:
+            db["screening_runs"].delete_many({"run_id": screening_run_id})
+
+
+@pytest.mark.asyncio
+async def test_service_run_failure_recorded_without_leaking_error(workflow_env, authed_client):
+    """业务节点抛错：重抛且记 failed，不泄露原始参数与异常详情。"""
+    from uuid import UUID
+
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "service-runs-fail-flow"
+    resp = await authed_client.post(
+        "/api/workflows", json=_service_spec(slug, source="flow-verification")
+    )
+    assert resp.status_code == 200, resp.text
+    coll = workflow_env._db()[SERVICE_RUNS_COLLECTION]
+    marker = "secret-param-marker"
+    try:
+        resp = await authed_client.post(
+            f"/api/workflows/{slug}/run",
+            json={"service_params": {"task_id": "", "memo": marker}},
+        )
+        assert resp.status_code == 422
+        assert "缺少 params.task_id" not in resp.text
+        assert marker not in resp.text
+        docs = list(coll.find({"workflow_slug": slug}))
+        assert len(docs) == 1
+        doc = docs[0]
+        UUID(doc["task_id"])
+        assert doc["status"] == "failed"
+        assert doc["completed_at"] is not None
+        assert "缺少 params.task_id" not in str(doc)
+        assert marker not in str(doc)
+
+        listed_resp = await authed_client.get(
+            f"/api/workflows/{slug}/runs", params={"status": "failed"}
+        )
+        data = listed_resp.json()["data"]
+        assert [r["task_id"] for r in data["runs"]] == [doc["task_id"]]
+        assert data["runs"][0]["kind"] == "service"
+        assert data["runs"][0]["spec_hash"]
+        assert data["summary"] == {
+            "total": 1,
+            "running": 0,
+            "completed": 0,
+            "failed": 1,
+            "cancelled": 0,
+        }
+
+        other_resp = await authed_client.get(
+            f"/api/workflows/{slug}/runs", params={"status": "completed"}
+        )
+        other = other_resp.json()["data"]
+        assert other["runs"] == []
+        assert other["pagination"]["total"] == 0
+        assert other["summary"] == data["summary"]
+    finally:
+        coll.delete_many({"workflow_slug": slug})
+
+
+@pytest.mark.asyncio
+async def test_analysis_runs_include_persisted_result_and_precompile_requests(workflow_env):
+    """真实提交先写 parameters，报告完成后快照位于 result。两者均只计一次。"""
+    from uuid import uuid4
+
+    from app.services.workflow_run_service import list_workflow_runs
+
+    slug = "analysis-history-" + uuid4().hex
+    own = "workflow-owner"
+    tasks = workflow_env._db()["analysis_tasks"]
+    actual = {"workflow_slug": slug, "spec_hash": "compiled"}
+    other = {"workflow_slug": "different", "spec_hash": "different-spec"}
+    rows = [
+        {"status": "completed", "result": {"workflow_snapshot": actual}},
+        {"status": "processing"},
+        {"status": "queued"},
+        {"status": "failed"},
+        {"status": "completed", "result": {"workflow_snapshot": other}},
+        {"status": "completed", "workflow_snapshot": other, "result": {"workflow_snapshot": actual}},
+        {"status": "completed", "workflow_snapshot": {"workflow_slug": slug},
+         "result": {"workflow_snapshot": other}},
+        {"status": "completed", "user_id": "another-owner", "result": {"workflow_snapshot": actual}},
+    ]
+    ids = [str(uuid4()) for _ in rows]
+    docs = [
+        {"task_id": tid, "parameters": {"workflow_slug": slug}, "user_id": own, **row}
+        for tid, row in zip(ids, rows, strict=True)
+    ]
+    try:
+        tasks.insert_many(docs)
+        response = await list_workflow_runs(slug, user_id=own)
+        runs = {item["task_id"]: item for item in response["runs"]}
+        assert set(runs) == {*ids[:4], ids[6]}
+        assert response["summary"] == {"total": 5, "running": 2, "completed": 2, "failed": 1, "cancelled": 0}
+        assert runs[ids[0]]["spec_hash"] == "compiled"
+        assert runs[ids[6]]["spec_hash"] is None
+        assert runs[ids[1]]["spec_hash"] is None
+        for label, tid in (("running", ids[1]), ("pending", ids[2])):
+            filtered = await list_workflow_runs(slug, status=label, user_id=own)
+            assert [r["task_id"] for r in filtered["runs"]] == [tid]
+            assert filtered["summary"] == response["summary"]
+        assert (await list_workflow_runs(slug, is_admin=True))["summary"]["total"] == 6
+    finally:
+        tasks.delete_many({"task_id": {"$in": ids}})
+
+
+@pytest.mark.asyncio
+async def test_service_run_state_is_final_and_personal_history_is_scoped(workflow_env):
+    """同一工作流混用两类运行时，汇总和明细均遵守用户范围，终态只能写一次。"""
+    from uuid import uuid4
+
+    from app.services.workflow_run_service import (
+        SERVICE_RUNS_COLLECTION, create_service_run, list_workflow_runs, mark_service_run_finished,
+    )
+
+    slug = "scope-" + uuid4().hex
+    a, b = "history-owner-a", "history-owner-b"
+    db = workflow_env._db()
+    collection = db[SERVICE_RUNS_COLLECTION]
+    try:
+        own = await create_service_run(slug, "v1", user_id=a)
+        other = await create_service_run(slug, "v2", user_id=b)
+        await mark_service_run_finished(own, "cancelled")
+        await mark_service_run_finished(other, "completed")
+        before = collection.find_one({"_id": own})
+        await mark_service_run_finished(own, "completed")
+        assert collection.find_one({"_id": own}) == before
+        assert before["status"] == "cancelled" and before["completed_at"]
+        db["analysis_tasks"].insert_many([
+            {"task_id": f"{slug}-{user}", "user_id": user, "status": "completed",
+             "workflow_snapshot": {"workflow_slug": slug}, "created_at": before["created_at"]}
+            for user in (a, b)
+        ])
+        visible = await list_workflow_runs(slug, user_id=a)
+        assert visible["summary"] == {
+            "total": 2, "running": 0, "completed": 1, "cancelled": 1, "failed": 0,
+        }
+        assert {row["task_id"] for row in visible["runs"]} == {own, f"{slug}-{a}"}
+        assert (await list_workflow_runs(slug, is_admin=True))["summary"]["total"] == 4
+        with pytest.raises(ValueError, match="user_id"):
+            await list_workflow_runs(slug)
+    finally:
+        collection.delete_many({"workflow_slug": slug})
+        db["analysis_tasks"].delete_many({"workflow_snapshot.workflow_slug": slug})
+
+
+@pytest.mark.asyncio
+async def test_service_run_reports_invalid_screening_input(workflow_env, authed_client):
+    """非法业务入参是请求错误，不得包装为服务器故障或把参数回显给客户端。"""
+    from uuid import uuid4
+
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "bad-screen-" + uuid4().hex
+    response = await authed_client.post("/api/workflows", json=_service_spec(slug))
+    assert response.status_code == 200
+    records = workflow_env._db()[SERVICE_RUNS_COLLECTION]
+    try:
+        url = f"/api/workflows/{slug}/run"
+        response = await authed_client.post(url, json={"service_params": {"date": "invalid-cutoff"}})
+        assert response.status_code == 422
+        assert "invalid-cutoff" not in response.text
+        row = records.find_one({"workflow_slug": slug})
+        assert row["status"] == "failed"
+        assert "invalid-cutoff" not in str(row)
+    finally:
+        records.delete_many({"workflow_slug": slug})
+        await authed_client.delete(f"/api/workflows/{slug}")
+
+
+@pytest.mark.asyncio
+async def test_service_run_stale_preview_creates_no_record(workflow_env, authed_client):
+    """预览后工作流被修改，旧规格指纹不能触发新流程。"""
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "service-stale-preview"
+    spec = _service_spec(slug)
+    base = f"/api/workflows/{slug}"
+    assert (await authed_client.post("/api/workflows", json=spec)).status_code == 200
+    current = (await authed_client.get(base)).json()["data"]
+    previous = current["spec_hash"]
+    spec["name"] += "（更新）"
+    assert (await authed_client.put(base, json=spec)).status_code == 200
+    assert (await authed_client.get(base)).json()["data"]["spec_hash"] != previous
+    resp = await authed_client.post(base + "/run", json={"expected_spec_hash": previous})
+    assert resp.status_code == 409, resp.text
+    coll = workflow_env._db()[SERVICE_RUNS_COLLECTION]
+    assert coll.count_documents({"workflow_slug": slug}) == 0
+
+
+@pytest.mark.asyncio
+async def test_service_run_disabled_creates_no_record(workflow_env, authed_client):
+    from app.services.workflow_run_service import SERVICE_RUNS_COLLECTION
+
+    slug = "service-runs-disabled-flow"
+    spec = _service_spec(slug)
+    spec["enabled"] = False
+    resp = await authed_client.post("/api/workflows", json=spec)
+    assert resp.status_code == 200, resp.text
+    coll = workflow_env._db()[SERVICE_RUNS_COLLECTION]
+    try:
+        before = coll.count_documents({"workflow_slug": slug})
+        resp = await authed_client.post(f"/api/workflows/{slug}/run", json={"service_params": {}})
+        assert resp.status_code == 422
+        assert coll.count_documents({"workflow_slug": slug}) == before
+    finally:
+        coll.delete_many({"workflow_slug": slug})
 
 
 # ── 新增内置分析工作流种子 / service 内置只读一致性 ────────────────────────

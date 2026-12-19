@@ -208,6 +208,7 @@ export const analysisApi = {
     title: string
     description?: string
     symbols?: string[]  // 主字段：股票代码列表
+    workflow_slug?: string
     stock_codes?: string[]  // 兼容字段（已废弃）
     parameters?: SingleAnalysisRequest['parameters']
   }): Promise<ApiResponse<{ batch_id: string; total_tasks: number; task_ids: string[]; mapping?: any[]; status: string }>>{
