@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from app.core.database import get_mongo_db
 from app.core.horizons import horizon_days_of, max_wait_days
 from app.data.core.adjusted import read_daily_quotes_adjusted
-from app.data.core.index_universe import resolve_benchmark
+from app.data.core.index_universe import infer_board, resolve_benchmark
 from app.data.core.interface import DataInterface
 from app.data.core.market import get_market_timezone
 from app.models.settlement import (
@@ -77,20 +77,6 @@ def to_confidence(raw: Any) -> Optional[float]:
     if 0 < v <= 1:
         v *= 100
     return max(0.0, min(100.0, v))
-
-
-def infer_board(symbol: str) -> str:
-    """按 symbol 前缀推断板块（与 favorites_service._infer_board 同规则）。"""
-    c = str(symbol).zfill(6)
-    if c.startswith(("60", "00")):
-        return "主板"
-    if c.startswith("30"):
-        return "创业板"
-    if c.startswith("68"):
-        return "科创板"
-    if c.startswith(("4", "8", "92")):
-        return "北交所"
-    return "主板"
 
 
 def board_limit_pct(board: Optional[str], is_st: bool) -> Optional[float]:

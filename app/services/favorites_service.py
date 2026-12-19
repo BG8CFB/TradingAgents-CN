@@ -9,6 +9,7 @@ from datetime import datetime
 from bson import ObjectId
 
 from app.core.database import get_mongo_db
+from app.data.core.index_universe import infer_board
 from app.utils.timezone import now_utc
 
 logger = logging.getLogger(__name__)
@@ -31,20 +32,7 @@ class FavoritesService:
     @staticmethod
     def _infer_board(code: str) -> str:
         """根据股票代码前缀推断板块。"""
-        if not code:
-            return "-"
-        c = str(code).zfill(6)
-        if c.startswith("60"):
-            return "主板"
-        elif c.startswith("00"):
-            return "主板"
-        elif c.startswith("30"):
-            return "创业板"
-        elif c.startswith("68"):
-            return "科创板"
-        elif c.startswith(("4", "8", "92")):
-            return "北交所"
-        return "主板"
+        return infer_board(code) if code else "-"
 
     @classmethod
     def _exchange_display(cls, code: str) -> str:

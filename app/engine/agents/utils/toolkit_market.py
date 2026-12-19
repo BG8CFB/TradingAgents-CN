@@ -1,70 +1,40 @@
 """Toolkit 市场类工具 — get_china_market_overview, get_stock_market_data_unified。"""
 
+import json
+import logging
 from typing import Annotated
 
-
-
-import logging
 from app.utils.tool_logging import log_tool_call
 
-from .toolkit_helpers import _run_async, _get_stock_data_sync
+from .toolkit_helpers import _get_stock_data_sync, _run_async
 
-logger = logging.getLogger("agents")
-
+logger = logging.getLogger(__name__)
 
 
 def get_china_market_overview(
     curr_date: Annotated[str, "当前日期，格式 yyyy-mm-dd"],
 ) -> str:
     """
-    获取中国股市整体概览，包括主要指数的实时行情。
-    涵盖上证指数、深证成指、创业板指、科创50等主要指数。
+    获取中国股市整体概览（主要指数日线快照），复用标准市场概览的三指数展示与日期约束。
     Args:
         curr_date (str): 当前日期，格式 yyyy-mm-dd
     Returns:
-        str: 包含主要指数实时行情的市场概览报告
+        str: 包含主要指数日线行情的市场概览文本
     """
     try:
-        indices_map = {}
-        for idx_code, idx_name in [
-            ("000001", "上证指数"),
-            ("399001", "深证成指"),
-            ("399006", "创业板指"),
-        ]:
-            try:
-                from app.data.core.interface import DataInterface
-
-                di = DataInterface.get_instance()
-                r = _run_async(di.read("CN", "market_quotes", symbol=idx_code))
-                d = r.get("data")
-                if d:
-                    doc = d[0] if isinstance(d, list) and d else d
-                    indices_map[idx_name] = (
-                        f"{doc.get('close', 'N/A')} ({doc.get('pct_chg', 'N/A')}%)"
-                    )
-            except Exception as e:
-                logger.debug(f"获取指数数据失败: {idx_name}: {e}")
-                indices_map[idx_name] = "数据获取中..."
-
-        indices_lines = "\n".join(
-            [f"- {k}: {v}" for k, v in indices_map.items()]
+        from app.engine.tools.datasources.china_market import (
+            get_china_market_overview as get_standard_overview,
         )
 
-        return f"""# 中国股市概览 - {curr_date}
-
-## 📊 主要指数
-{indices_lines}
-
-## 💡 说明
-市场概览数据通过统一数据平台获取。
-
-数据来源: 统一数据平台 (DataInterface)
-更新时间: {curr_date}
-"""
-
-    except Exception as e:
-        return f"中国市场概览获取失败: {str(e)}"
-
+        payload = get_standard_overview(
+            date=curr_date, include_indices=True, include_sectors=False
+        )
+        parsed = json.loads(payload)
+        data = parsed.get("data") if isinstance(parsed, dict) else None
+        return data if isinstance(data, str) else payload
+    except Exception:
+        logger.warning("读取市场概览失败", exc_info=True)
+        return "中国市场概览暂时无法读取"
 
 
 @log_tool_call(tool_name="get_stock_market_data_unified", log_args=True)

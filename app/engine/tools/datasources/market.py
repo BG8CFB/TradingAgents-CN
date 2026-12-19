@@ -7,9 +7,11 @@
 import json
 import logging
 from typing import Optional
-from datetime import datetime, timedelta
+from datetime import date as calendar_date, datetime, timedelta
 
-from app.utils.time_utils import now_utc, get_current_date, get_current_date_compact
+from app.utils.time_utils import now_utc, get_current_date
+from app.core.async_utils import run_async
+from app.data.core.index_universe import index_quote_window, resolve_index_target
 from app.engine.tools.common.tool_result import (
     success_result,
     no_data_result,
@@ -20,6 +22,7 @@ from app.engine.tools.common.tool_result import (
 from app.engine.tools.common.format import format_result
 from app.engine.tools.common.data_access import read_with_refresh
 from app.engine.tools.common.date_window import normalize_day
+from app.engine.tools.common.index_snapshot import index_daily_row
 from app.engine.tools.common.param_validators import MCPToolValidators
 
 logger = logging.getLogger(__name__)
@@ -239,6 +242,16 @@ def get_stock_data_minutes(
         return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))
 
 
+_INDEX_DEFAULT_LOOKBACK_DAYS = 90
+
+
+def _index_param_error(message: str) -> str:
+    """指数工具入参错误载荷。"""
+    return format_tool_result(
+        error_result(ErrorCodes.INVALID_PARAM, message, suggestion="请修正参数后重试")
+    )
+
+
 def get_index_data(
     symbol: str,
     start_date: Optional[str] = None,
@@ -246,65 +259,81 @@ def get_index_data(
     current_date: Optional[str] = None,
 ) -> str:
     """
-    获取指数日线行情。
+    获取已登记指数的日线行情（标准 index_quotes 域）。
+
+    支持指数规范码（如 000001.SH、000300.SH、HSI、SPX）以及按板块映射到
+    基准指数的 A 股股票代码（如 000001 → 000300.SH）。成功载荷的 data 为
+    按 trade_date 升序的白名单字段记录数组，顶层 index_symbol 标明实际指数。
 
     Args:
-        symbol: 指数代码，如 "000001.SH"
-        start_date: 开始日期，格式 YYYYMMDD，默认基准日 3 个月前
-        end_date: 结束日期，格式 YYYYMMDD，默认基准日
+        symbol: 指数代码或可映射到指数的 A 股股票代码
+        start_date: 开始日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认截止日前 90 个自然日
+        end_date: 结束日期，格式 YYYY-MM-DD 或 YYYYMMDD，默认分析基准日或当日
         current_date: 分析基准日（注入 trade_date），窗口截止到该日，防止历史分析前视
 
     Returns:
         JSON 格式的 ToolResult
     """
+    target = resolve_index_target(symbol)
+    if not target:
+        return _index_param_error("未登记或无效的指数代码或股票代码")
+    market, index_symbol = target
+    days = []
+    for label, value in (("分析基准日", current_date), ("开始日期", start_date), ("结束日期", end_date)):
+        day = normalize_day(value)
+        # 通用 normalize_day 兼容带时间的历史字段，工具入参只接受两种完整日期。
+        if value is not None and (not day or len(day) != 10 or str(value).strip() not in (day, day.replace("-", ""))):
+            return _index_param_error(f"{label}无效")
+        days.append(day)
+    anchor, start_day, end = days
+    end = end or anchor or get_current_date()
+    truncated = anchor and end > anchor
+    end_day = anchor if truncated else end
+    note = f"（end_date 晚于分析基准日，已截断至 {end_day}）" if truncated else ""
+    cutoff = calendar_date.fromisoformat(end_day)
+    lookback = min(_INDEX_DEFAULT_LOOKBACK_DAYS, cutoff.toordinal() - 1)
+    start_day = start_day or (cutoff - timedelta(days=lookback)).isoformat()
+    if error := _validate_window(start_day, end_day, anchor):
+        return _index_param_error(error)
+
+    window = index_quote_window(market, index_symbol, end_day, start_day, end_day)
+    query_start, query_end = window or (start_day, end_day)
+    if query_start > query_end:
+        return format_tool_result(no_data_result(
+            message=f"指数 {index_symbol} 截至 {end_day} 尚未发布{note}",
+            suggestion="请将日期调整到该指数发布日之后",
+        ))
+
     try:
-        from app.utils.stock_utils import StockUtils
+        query = dict(symbol=index_symbol, start_date=query_start, end_date=query_end, as_of=end_day)
+        if market == "CN":
+            result = read_with_refresh(market, "index_quotes", **query)
+        else:
+            # 境外市场仅保留读库接口，不因缺少基准触发采集。
+            from app.data.core.interface import DataInterface
 
-        anchor = _d8(current_date).replace("-", "") if current_date else None
-        if not end_date:
-            end_date = anchor or get_current_date_compact()
-        elif anchor and end_date > anchor:
-            end_date = anchor
-        if not start_date:
-            if anchor:
-                start_date = (datetime.strptime(anchor, "%Y%m%d") - timedelta(days=90)).strftime("%Y%m%d")
-            else:
-                start_date = (now_utc() - timedelta(days=90)).strftime("%Y%m%d")
+            result = run_async(DataInterface.get_instance().read(market, "index_quotes", **query))
 
-        err = _validate_window(start_date, end_date, anchor)
-        if err:
-            return format_tool_result(
-                error_result(ErrorCodes.INVALID_PARAM, err, suggestion="请修正日期窗口后重试")
-            )
-
-        # 动态推导市场
-        market_info = StockUtils.get_market_info(symbol)
-        market = "CN"
-        for attr, (mkt, _) in _MARKET_MAP.items():
-            if market_info.get(attr):
-                market = mkt
-                break
-
-        result = read_with_refresh(
-            market, "market_quotes", symbol=symbol, start_date=start_date, end_date=end_date,
-            as_of=normalize_day(current_date) if current_date else None,
-        )
-        index_data = result.get("data") if result else None
-        if index_data:
-            import pandas as pd
-
-            data = pd.DataFrame(index_data) if isinstance(index_data, list) else index_data
-            return format_tool_result(success_result(format_result(data, f"Index: {symbol}")))
-
-        return format_tool_result(
-            no_data_result(
-                message=f"指数 {symbol} 在 {start_date}~{end_date} 无行情数据",
-                suggestion="这是正常状态，不要因无数据重试；请确认指数代码正确（如 000001.SH）",
-            )
-        )
-    except Exception as e:
-        logger.error(f"get_index_data failed: {e}", exc_info=True)
-        return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))
+        rows = []
+        for raw in (result or {}).get("data") or []:
+            row = index_daily_row(raw, cutoff, index_symbol)
+            if row and query_start <= row["trade_date"] <= query_end:
+                rows.append(row)
+        if not rows:
+            return format_tool_result(no_data_result(
+                message=f"指数 {index_symbol} 在 {query_start}~{query_end} 无日线行情记录{note}",
+                suggestion="仅代表该指数和区间，必要时先同步 index_quotes",
+            ))
+        payload = success_result(sorted(rows, key=lambda row: row["trade_date"]))
+        payload["index_symbol"] = index_symbol
+        if note:
+            payload["suggestion"] = note
+        return format_tool_result(payload)
+    except Exception:
+        logger.warning("指数 %s 日线读取失败", index_symbol, exc_info=True)
+        return format_tool_result(error_result(
+            ErrorCodes.DATA_FETCH_ERROR, f"指数 {index_symbol} 在 {query_start}~{query_end} 的取数失败"
+        ))
 
 
 def get_stock_indicators(

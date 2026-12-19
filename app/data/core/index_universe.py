@@ -11,6 +11,8 @@ from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
 from app.data.core.as_of import as_of_day, normalize_day
+from app.data.core.symbols import normalize_symbol
+from app.utils.stock_utils import StockMarket, StockUtils
 
 INDEX_UNIVERSE: Dict[str, Dict[str, Dict[str, Any]]] = {
     "CN": {
@@ -92,3 +94,42 @@ def resolve_benchmark(market: str, board: Optional[str], *, entry_day: Optional[
         if first_open and entry_day < first_open:
             return None
     return selected
+
+
+def infer_board(symbol: str) -> str:
+    """按规范股票码前缀推断 A 股板块，无法细分时兼容原结算的主板回退。"""
+    code = normalize_symbol(symbol, "CN")
+    if code.startswith("30"):
+        return "创业板"
+    if code.startswith("68"):
+        return "科创板"
+    if code.startswith(("4", "8", "92")):
+        return "北交所"
+    return "主板"
+
+
+def resolve_index_target(symbol: str) -> Optional[tuple[str, str]]:
+    """将已登记的指数或给定股票映射到 (市场, 指数规范码)，非法输入返回 None。
+
+    个股 000001 与指数 000001.SH 的含义不同，必须在股票归一前先查完整指数码。
+    这里只确定标的，历史可见性由 index_quote_window 限制。
+    """
+    raw = str(symbol or "").strip().upper()
+    if not raw or not raw.isascii():
+        return None
+    for market, entries in INDEX_UNIVERSE.items():
+        if raw in entries:
+            return market, raw
+    if raw[:2] in ("SH", "SZ", "BJ") and len(raw) == 8 and raw[2:].isdigit():
+        raw = normalize_symbol(raw, "CN")
+    market_type = StockUtils.identify_stock_market(raw)
+    if market_type == StockMarket.CHINA_A:
+        market = "CN"
+    elif market_type == StockMarket.HONG_KONG:
+        market = "HK"
+    elif market_type == StockMarket.US:
+        market = "US"
+    else:
+        return None
+    benchmark = resolve_benchmark(market, infer_board(raw) if market == "CN" else None)
+    return (market, benchmark) if benchmark else None

@@ -13,7 +13,8 @@ import re
 from datetime import date, datetime
 from typing import Any, Optional
 
-from app.engine.tools.common.index_snapshot import index_row
+from app.data.core.index_universe import index_quote_window, resolve_index_target
+from app.engine.tools.common.index_snapshot import index_daily_row, index_row
 
 ALLOWED_TOOL_IDS = frozenset(
     {
@@ -369,6 +370,7 @@ def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list
     return stats or None
 
 
+INDEX_SERIES_TOOL_ID = "market_quotes"
 INDEX_SNAPSHOT_TOOL_ID = "china_market"
 INDEX_SNAPSHOT_LABEL = "市场概览·指数行情"
 
@@ -394,6 +396,28 @@ def _standardize_index_rows(rows: Any, as_of: str) -> Optional[tuple[list[str], 
     return header, [lines[key] for key in sorted(lines)]
 
 
+def _index_series(envelope: dict, symbol: str, as_of: str) -> Optional[list[dict]]:
+    """核对实际查询的基准和序列。快照数据、跨指数、重复日期和越界行不能当作点位证据。"""
+    target = resolve_index_target(symbol)
+    rows = envelope.get("data")
+    cutoff = _parse_trade_date(as_of)
+    if not cutoff or not target or not isinstance(rows, list) or not rows:
+        return None
+    market, index = target
+    if envelope.get("index_symbol") != index:
+        return None
+    window = index_quote_window(market, index, cutoff.isoformat())
+    days = set()
+    validated = []
+    for raw in rows:
+        row = index_daily_row(raw, cutoff, index)
+        if not row or row["trade_date"] in days or (window and row["trade_date"] < window[0]):
+            return None
+        days.add(row["trade_date"])
+        validated.append(row)
+    return validated
+
+
 def build_data_evidence(
     *,
     tool_id: str,
@@ -405,12 +429,15 @@ def build_data_evidence(
     """从真实成功的数值数据工具载荷构建一条结构化证据；不合格载荷返回 None。
 
     只接受白名单工具且 payload 为 status=success 的 ToolResult JSON；china_market
-    走独立的 index_snapshot 白名单分支，不使用 data 正文。ref 与 sha256 均绑定
+    走独立的 index_snapshot 白名单分支，market_quotes 校验真实基准序列。
+    两种指数工具不接受任意行情正文。ref 与 sha256 均绑定
     标准化后的完整数据内容，ref 额外绑定 tool_id/symbol/as_of。
     excerpt 最多 MAX_EXCERPT_CHARS 字，保留列头与最近行，跳过含凭据、外部
     URL 或内部异常的行；表格可识别 trade_date 时按日期取截至基准日的最近行。
     """
-    if not isinstance(payload, str) or (tool_id not in ALLOWED_TOOL_IDS and tool_id != INDEX_SNAPSHOT_TOOL_ID):
+    if not isinstance(payload, str) or (
+        tool_id not in ALLOWED_TOOL_IDS and tool_id not in (INDEX_SNAPSHOT_TOOL_ID, INDEX_SERIES_TOOL_ID)
+    ):
         return None
     try:
         envelope = json.loads(payload)
@@ -422,6 +449,13 @@ def build_data_evidence(
     if tool_id == INDEX_SNAPSHOT_TOOL_ID:
         standardized = _standardize_index_rows(envelope.get("index_snapshot"), as_of)
         display_name = INDEX_SNAPSHOT_LABEL
+    elif tool_id == INDEX_SERIES_TOOL_ID:
+        series = _index_series(envelope, symbol, as_of)
+        if not series:
+            return None
+        symbol = series[0]["symbol"]
+        display_name = "基准指数日线"
+        standardized = _from_records(series, as_of)
     else:
         standardized = _standardize_data(envelope.get("data"), as_of)
     if standardized is None:

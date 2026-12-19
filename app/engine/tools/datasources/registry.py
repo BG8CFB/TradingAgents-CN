@@ -136,11 +136,11 @@ def _build_registry() -> List[DatasourceSpec]:
         DatasourceSpec(
             tool_id="market_quotes",
             display_name="指数行情",
-            domains=["market_quotes"],
+            domains=["index_quotes"],
             markets=["CN", "HK", "US"],
             fn=_lazy_import(f"{_M}.market", "get_index_data"),
             inject_args={"symbol": "ticker", "current_date": "trade_date"},
-            description="指数日线行情数据（窗口截止到分析日）",
+            description="按股票所属板块查询基准指数日线，或直接查询已登记指数（如 000001.SH）。按分析日截断，收盘单位为点。",
         ),
         DatasourceSpec(
             tool_id="financial_data",
