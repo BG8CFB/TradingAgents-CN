@@ -3,7 +3,7 @@
 
 设计原则：
 - 调用实际代码函数，不使用 MagicMock/patch 替代被测逻辑
-- DB/Redis 使用 SimulatedMongoDB/SimulatedRedis（内存实现），连接不可用时优雅降级
+- 数据库和缓存用例使用开发容器，每次测试使用独立数据并恢复原连接
 - LLM 测试拆分为：业务逻辑测试（无 LLM 调用）和 LLM 集成测试（真实 API）
 """
 
@@ -212,6 +212,35 @@ def redis_available():
 
 
 @pytest_asyncio.fixture
+async def isolated_mongo_db():
+    """每例绑定真实临时库到应用和数据层。只清理自己创建的库，并恢复原连接。"""
+    from uuid import uuid4
+
+    from app.core import database
+    from app.data.storage.mongo import client as storage
+
+    name = f"tradingagents_test_case_{uuid4().hex}"
+    previous = database.mongo_client, database.mongo_db, storage._motor_db
+    manager = database.DatabaseManager()
+    try:
+        await manager.init_mongodb()
+        client = manager.mongo_client
+        db = client[name]
+        database.mongo_client, database.mongo_db = client, db
+        storage.reset_client()
+        assert storage.get_motor_db() is db
+        try:
+            yield db
+        finally:
+            await client.drop_database(name)
+    finally:
+        try:
+            await manager.close_connections()
+        finally:
+            database.mongo_client, database.mongo_db, storage._motor_db = previous
+
+
+@pytest_asyncio.fixture
 async def real_app_redis(redis_available):
     """在用例当前事件循环内连接真实 Redis，结束时关闭并恢复原应用连接。"""
     from app.core import database
@@ -241,7 +270,7 @@ import os as _os
 _sys_path_test = _os.path.dirname(_os.path.abspath(__file__))
 if _sys_path_test not in sys.path:
     sys.path.insert(0, _sys_path_test)
-from test_infra import SimulatedMongoDB, SimulatedRedis
+from test_infra import SimulatedMongoDB
 from app.utils.time_utils import now_utc
 
 
@@ -249,12 +278,6 @@ from app.utils.time_utils import now_utc
 def sim_db():
     """创建内存模拟的 MongoDB 数据库"""
     return SimulatedMongoDB()
-
-
-@pytest.fixture
-def sim_redis():
-    """创建内存模拟的 Redis 客户端"""
-    return SimulatedRedis()
 
 
 @pytest.fixture
@@ -591,7 +614,7 @@ def pytest_configure(config):
 
 
 # 依赖真实基础设施的 fixture：用到它们的测试自动归入 integration 层
-_INTEGRATION_FIXTURES = frozenset({"mongodb_available", "redis_available"})
+_INTEGRATION_FIXTURES = frozenset({"mongodb_available", "redis_available", "isolated_mongo_db"})
 
 
 def pytest_collection_modifyitems(config, items):

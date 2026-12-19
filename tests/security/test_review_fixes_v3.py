@@ -18,8 +18,6 @@ import inspect
 
 import pytest
 
-from tests.test_infra import SimulatedRedis
-
 
 # ---------------------------------------------------------------------------
 # 修复1: queue 配置单一来源
@@ -52,12 +50,14 @@ class TestQueueConfigSingleSource:
         ):
             assert not hasattr(q, name), f"queue 子包仍导出: {name}"
 
-    def test_queue_service_reads_from_settings(self):
+    @pytest.mark.asyncio
+    async def test_queue_service_reads_from_settings(self, real_app_redis):
         """QueueService.__init__ 从 settings 读取三个配置值。"""
         from app.core.config import settings
         from app.services.queue_service import QueueService
 
-        qs = QueueService(redis=SimulatedRedis())
+        qs = QueueService(redis=real_app_redis)
+        assert qs.r is real_app_redis
         assert qs.user_concurrent_limit == settings.DEFAULT_USER_CONCURRENT_LIMIT
         assert qs.global_concurrent_limit == settings.GLOBAL_CONCURRENT_LIMIT
         assert qs.visibility_timeout == settings.QUEUE_VISIBILITY_TIMEOUT
@@ -107,28 +107,23 @@ class TestNoDunderImport:
         src = inspect.getsource(module)
         assert "__import__" not in src, f"{module_path} 仍含 __import__"
 
-    def test_counters_get_redis_via_standard_import(self, monkeypatch):
-        """counters.SlidingWindowCounter 通过标准 import 拿到注入的 Redis 实例。
-
-        这是修复2 的端到端验证：标准 import 路径能被 monkeypatch 正确拦截。
-        """
-        sim = SimulatedRedis()
-        from app.data.storage.redis import client as redis_client_mod
-
-        monkeypatch.setattr(redis_client_mod, "get_redis", lambda: sim)
-
+    @pytest.mark.asyncio
+    async def test_counters_get_redis_via_standard_import(self, real_app_redis):
+        """标准导入的计数器写入当前应用连接对应的有序集合。"""
+        from app.data.storage.redis.client import get_redis
         from app.data.storage.redis.counters import SlidingWindowCounter
 
+        assert get_redis() is real_app_redis
         counter = SlidingWindowCounter(window_seconds=60)
-
-        async def _scenario():
-            await counter.increment("test:dunder_import:1")
-            await asyncio.sleep(0.002)
-            await counter.increment("test:dunder_import:1")
-            return await counter.get_count("test:dunder_import:1")
-
-        count = asyncio.run(_scenario())
-        assert count == 2
+        key = f"test:counter:{uuid4().hex}"
+        assert not await real_app_redis.exists(key)
+        try:
+            await counter.increment(key)
+            await counter.increment(key)
+            assert await counter.get_count(key) == 2
+            assert await real_app_redis.zcard(key) == 2
+        finally:
+            await real_app_redis.delete(key)
 
 
 # ---------------------------------------------------------------------------

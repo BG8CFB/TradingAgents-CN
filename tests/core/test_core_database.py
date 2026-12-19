@@ -1,7 +1,7 @@
 """
 测试 app/core/database.py — 数据库连接管理模块
 
-使用 SimulatedMongoDB/SimulatedRedis 进行测试
+验证未连接的生命周期与已初始化的真实服务行为
 需要真实数据库连接的测试标记 @pytest.mark.requires_db
 """
 

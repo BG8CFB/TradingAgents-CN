@@ -1,50 +1,31 @@
-"""RateLimiter Token 感知分桶 + 日配额测试（真实 Redis）。
-
-覆盖 Phase 2 改造点：
-
-1. 同一 Token 的两个数据源共享分钟级配额桶（Tushare 三市场同账号积分共享）
-2. 无 Token 的源维持 ``ratelimit:{source}`` 独立桶
-3. ``rate_per_day`` 日配额：Redis INCR 日计数，超额拒绝并给出等待时间
-
-全部走真实 Redis（docker 实例）；测试结束清理自己写入的键。
-"""
+"""用应用 Redis 验证跨源共享分钟配额、无 Token 独立分桶及日配额。"""
 
 import hashlib
-from datetime import datetime
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta
+from uuid import uuid4
 
 import pytest
-import pytest_asyncio
-import redis.asyncio as aioredis
 
-from app.core.config import settings
 from app.data.processor.rate_limiter import RateLimiter, _bucket_key
+from app.data.storage.redis.counters import _memory_counters
 
 
-@pytest_asyncio.fixture
-async def real_redis(monkeypatch):
-    """连接真实 Redis 并注入到 storage.client.get_redis。
-
-    注入的是真实客户端（非模拟），仅绕过 lifespan 初始化。
-    """
-    from app.data.storage.redis import client as redis_client_mod
-
-    client = aioredis.from_url(
-        settings.REDIS_URL,
-        decode_responses=True,
-        socket_connect_timeout=5,
-        socket_timeout=10,
-    )
-    await client.ping()
-    monkeypatch.setattr(redis_client_mod, "get_redis", lambda: client)
-    yield client
-    await client.aclose()
+@asynccontextmanager
+async def _fresh_keys(redis, *keys):
+    """Token 桶仅含八位摘要，写入前检查冲突，只清理由本用例占用的键。"""
+    assert not await redis.exists(*keys)
+    try:
+        yield
+    finally:
+        await redis.delete(*keys)
 
 
 class TestBucketKey:
     """_bucket_key 分桶键格式。"""
 
     def test_with_token_uses_hash_only(self):
-        token = "secret-token-abc"
+        token = uuid4().hex
         digest = hashlib.sha256(token.encode()).hexdigest()[:8]
         assert _bucket_key("tushare", token) == f"ratelimit:{digest}"
         assert _bucket_key("tushare_hk", token) == f"ratelimit:{digest}"
@@ -61,95 +42,93 @@ class TestTokenSharedBucket:
     """同一 Token 跨源共享分钟级配额。"""
 
     @pytest.mark.asyncio
-    async def test_same_token_two_sources_share_quota(self, real_redis):
-        token = "test-token-shared-bucket"
-        digest = hashlib.sha256(token.encode()).hexdigest()[:8]
-        bucket = f"ratelimit:{digest}"
-        await real_redis.delete(bucket)
+    @pytest.mark.parametrize("separate_limiters", [False, True], ids=["same-instance", "two-instances"])
+    async def test_same_token_two_sources_share_quota(self, real_app_redis, separate_limiters):
+        source_a = f"tushare_test_a_{uuid4().hex}"
+        source_b = f"tushare_test_b_{uuid4().hex}"
+        token, other_token = uuid4().hex, uuid4().hex
+        bucket = _bucket_key(source_a, token)
+        other_bucket = _bucket_key(source_b, other_token)
+        assert bucket != other_bucket
+        limiter_a = RateLimiter()
+        limiter_b = RateLimiter() if separate_limiters else limiter_a
+        limiter_a.configure(source_a, rate_per_minute=3, polite_interval_ms=0)
+        limiter_b.configure(source_b, rate_per_minute=3, polite_interval_ms=0)
 
-        limiter = RateLimiter()
-        limiter.configure("tushare_test_a", rate_per_minute=3, polite_interval_ms=0)
-        limiter.configure("tushare_test_b", rate_per_minute=3, polite_interval_ms=0)
-
-        try:
-            # 源 A 消耗 3 次配额
+        async with _fresh_keys(real_app_redis, bucket, other_bucket):
             for _ in range(3):
-                ok, _ = await limiter.acquire("tushare_test_a", token=token)
+                ok, _ = await limiter_a.acquire(source_a, token=token)
                 assert ok is True
 
-            # 同 Token 的源 B 第 4 次应被拒（共享桶已满）
-            ok, wait = await limiter.acquire("tushare_test_b", token=token)
+            # 另一源共享同一桶，即使另建限流器也不能重复获得额度。
+            ok, wait = await limiter_b.acquire(source_b, token=token)
             assert ok is False
             assert wait > 0
-
-            # Redis 中确实只有一个桶
-            count = await real_redis.zcard(bucket)
-            assert count == 3
-        finally:
-            await real_redis.delete(bucket)
+            assert await limiter_b.acquire(source_b, token=other_token) == (True, 0)
+            assert await real_app_redis.zcard(bucket) == 3
+            assert await real_app_redis.zcard(other_bucket) == 1
+            assert bucket not in _memory_counters
 
     @pytest.mark.asyncio
-    async def test_no_token_sources_keep_independent_buckets(self, real_redis):
-        # 不注入 Token（源不在 _DS_ENV_MAP 中，DB 也不会配置）→ 无 Token 路径
+    async def test_no_token_sources_keep_independent_buckets(self, real_app_redis):
+        source_x = f"notoken_x_{uuid4().hex}"
+        source_y = f"notoken_y_{uuid4().hex}"
+        bucket_x, bucket_y = f"ratelimit:{source_x}", f"ratelimit:{source_y}"
         limiter = RateLimiter()
-        limiter.configure("notoken_src_x", rate_per_minute=2, polite_interval_ms=0)
-        limiter.configure("notoken_src_y", rate_per_minute=2, polite_interval_ms=0)
+        limiter.configure(source_x, rate_per_minute=2, polite_interval_ms=0)
+        limiter.configure(source_y, rate_per_minute=2, polite_interval_ms=0)
 
-        for key in ("ratelimit:notoken_src_x", "ratelimit:notoken_src_y"):
-            await real_redis.delete(key)
-
-        try:
-            ok1, _ = await limiter.acquire("notoken_src_x")
-            ok2, _ = await limiter.acquire("notoken_src_x")
+        async with _fresh_keys(real_app_redis, bucket_x, bucket_y):
+            # 显式空值跳过外部数据源配置解析。
+            ok1, _ = await limiter.acquire(source_x, token="")
+            ok2, _ = await limiter.acquire(source_x, token="")
             assert ok1 and ok2
-            ok3, _ = await limiter.acquire("notoken_src_x")
+            ok3, wait = await limiter.acquire(source_x, token="")
             assert ok3 is False
+            assert wait > 0
 
-            # 另一个源不受影响（独立桶）
-            ok_other, _ = await limiter.acquire("notoken_src_y")
+            ok_other, _ = await limiter.acquire(source_y, token="")
             assert ok_other is True
-        finally:
-            await real_redis.delete("ratelimit:notoken_src_x")
-            await real_redis.delete("ratelimit:notoken_src_y")
+            assert await real_app_redis.zcard(bucket_x) == 2
+            assert await real_app_redis.zcard(bucket_y) == 1
 
 
 class TestRatePerDay:
-    """rate_per_day 日配额 — Redis INCR 日计数、超额拒绝。"""
+    """日配额在分钟额度通过后按本地自然日累计。"""
 
     @pytest.mark.asyncio
-    async def test_daily_quota_rejects_after_limit(self, real_redis):
-        token = "test-token-daily-quota"
-        digest = hashlib.sha256(token.encode()).hexdigest()[:8]
-        bucket = f"ratelimit:{digest}"
-        day = datetime.now().strftime("%Y%m%d")
-        daily_key = f"ratelimit_day:{bucket}:{day}"
-        await real_redis.delete(bucket)
-        await real_redis.delete(daily_key)
-
+    async def test_daily_quota_rejects_after_limit(self, real_app_redis):
+        source = f"tushare_test_day_{uuid4().hex}"
         limiter = RateLimiter()
-        limiter.configure(
-            "tushare_test_day",
-            rate_per_minute=100,
-            rate_per_day=2,
-            polite_interval_ms=0,
-        )
+        limiter.configure(source, rate_per_minute=3, rate_per_day=2, polite_interval_ms=0)
 
-        try:
-            ok1, _ = await limiter.acquire("tushare_test_day", token=token)
-            ok2, _ = await limiter.acquire("tushare_test_day", token=token)
-            assert ok1 and ok2
+        # 若恰好跨午夜，清理两天的独立计数并用新桶重新验证同日三次请求。
+        for _ in range(2):
+            token = uuid4().hex
+            bucket = _bucket_key(source, token)
+            today = datetime.now().date()
+            daily_key = f"ratelimit_day:{bucket}:{today:%Y%m%d}"
+            tomorrow_key = f"ratelimit_day:{bucket}:{today + timedelta(days=1):%Y%m%d}"
 
-            # 第 3 次：分钟窗口未满但日配额触顶 → 拒绝
-            ok3, wait = await limiter.acquire("tushare_test_day", token=token)
-            assert ok3 is False
-            assert wait > 0
+            async with _fresh_keys(real_app_redis, bucket, daily_key, tomorrow_key):
+                ok1, _ = await limiter.acquire(source, token=token)
+                ok2, _ = await limiter.acquire(source, token=token)
+                ok3, wait = await limiter.acquire(source, token=token)
+                if datetime.now().date() != today:
+                    continue
 
-            # Redis 日计数 key 存在且值为 3（INCR 先占额再判断）
-            count = await real_redis.get(daily_key)
-            assert int(count) == 3
-            # TTL 已设置（48h 窗口）
-            ttl = await real_redis.ttl(daily_key)
-            assert 0 < ttl <= 48 * 3600
-        finally:
-            await real_redis.delete(bucket)
-            await real_redis.delete(daily_key)
+                assert ok1 and ok2
+                assert ok3 is False
+                assert wait > 0
+                # 日配额先 INCR 再判断，第三次已通过分钟检查，两个计数均为 3。
+                assert int(await real_app_redis.get(daily_key)) == 3
+                assert 0 < await real_app_redis.ttl(daily_key) <= 48 * 3600
+                assert await real_app_redis.zcard(bucket) == 3
+                # 第四次触发分钟限制，不再占用日配额。
+                ok4, wait4 = await limiter.acquire(source, token=token)
+                assert ok4 is False
+                assert wait4 > 0
+                assert await real_app_redis.zcard(bucket) == 3
+                assert int(await real_app_redis.get(daily_key)) == 3
+                return
+        pytest.fail("两次配额验证均跨日，未能在同一自然日内完成三次请求")

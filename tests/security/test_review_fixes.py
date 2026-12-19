@@ -6,110 +6,80 @@
 - P0-4: WebSocket fail-closed 在 accept 之后 close
 - P1-1: circuit_breaker 添加 SERVICE_UNAVAILABLE 冷却倍率
 - L1: operation_log_middleware 移除 operation_log_user 死代码
-- L2: rate_limiter 在 Redis 不可用时返回 False（fail-closed）
+- L2: rate_limiter 在 Redis 初次故障时拒绝请求并返回退避时间
 """
 
-import asyncio
 import time
+from uuid import uuid4
 
 import pytest
-
-from tests.test_infra import SimulatedRedis
-
-
-@pytest.fixture(autouse=True)
-def _clear_memory_counters():
-    """每个测试前后清理模块级 _memory_counters，防跨测试污染。
-
-    SlidingWindowCounter 的内存降级路径使用模块级全局 _memory_counters；
-    RateLimiter 内部也有自己的 _memory_counters 实例字段（不共享）。
-    本 fixture 只清前者，避免与限流器逻辑耦合。
-    """
-    from app.data.storage.redis.counters import _memory_counters
-    _memory_counters.clear()
-    yield
-    _memory_counters.clear()
+import pytest_asyncio
 
 
-# ---------------------------------------------------------------------------
-# P0-5: SlidingWindowCounter.get_count Redis-aware
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def inject_sim_redis(monkeypatch):
-    """注入 SimulatedRedis 到 counters 模块读取的 get_redis 路径。
-
-    counters.py 通过标准 import 引用 app.data.storage.redis.client.get_redis，
-    这里直接 patch 模块属性，让所有调用点拿到同一实例。
-    """
-    sim = SimulatedRedis()
-
-    from app.data.storage.redis import client as redis_client_mod
-
-    monkeypatch.setattr(redis_client_mod, "get_redis", lambda: sim)
-    return sim
+@pytest_asyncio.fixture
+async def quota_source(real_app_redis):
+    """每次只允许占用和清理独立的分钟配额桶。"""
+    source = f"review_{uuid4().hex}"
+    key = f"ratelimit:{source}"
+    assert not await real_app_redis.exists(key)
+    try:
+        yield source
+    finally:
+        await real_app_redis.delete(key)
 
 
 class TestSlidingWindowCounterRedisAware:
     """P0-5：预检与递增读到同一个 Redis 视图。"""
 
     @pytest.mark.asyncio
-    async def test_get_count_zero_on_fresh_key(self, inject_sim_redis):
+    async def test_get_count_zero_on_fresh_key(self, real_app_redis, quota_source):
         from app.data.storage.redis.counters import SlidingWindowCounter
 
         counter = SlidingWindowCounter(window_seconds=60)
-        assert await counter.get_count("ratelimit:tushare") == 0
+        key = f"ratelimit:{quota_source}"
+        assert await counter.get_count(key) == 0
+        assert not await real_app_redis.exists(key)
 
     @pytest.mark.asyncio
-    async def test_get_count_reflects_increment(self, inject_sim_redis):
+    async def test_get_count_reflects_increment(self, real_app_redis, quota_source):
         from app.data.storage.redis.counters import SlidingWindowCounter
 
         counter = SlidingWindowCounter(window_seconds=60)
-        await counter.increment("ratelimit:tushare")
-        # time.time() 在同一毫秒内可能返回相同值导致 member 冲突，主动错开
-        await asyncio.sleep(0.002)
-        await counter.increment("ratelimit:tushare")
-
-        # 预检读出的计数应等于递增结果（修复前为 0，因为只读内存视图）
-        assert await counter.get_count("ratelimit:tushare") == 2
+        key = f"ratelimit:{quota_source}"
+        assert await counter.increment(key) == 1
+        assert await counter.increment(key) == 2
+        assert await counter.get_count(key) == 2
+        assert await real_app_redis.zcard(key) == 2
 
     @pytest.mark.asyncio
-    async def test_get_count_after_window_expiry(self, inject_sim_redis):
-        """窗口外成员应被清理。"""
+    async def test_get_count_after_window_expiry(self, real_app_redis, quota_source):
+        """清除实际有序集合中的过期成员，保留窗口内记录。"""
         from app.data.storage.redis.counters import SlidingWindowCounter
 
         counter = SlidingWindowCounter(window_seconds=60)
-        await counter.increment("ratelimit:tushare")
-
-        # 通过底层 SimulatedRedis 的 zset 直接注入一条过期成员
-        # （SimulatedRedis.zadd 接受 {member: score}）
-        old_score = time.time() - 120
-        await inject_sim_redis.zadd("ratelimit:tushare", {"ancient": old_score})
-
-        # get_count 应清理掉过期成员
-        count = await counter.get_count("ratelimit:tushare")
-        assert count == 1  # 仍包含刚 increment 的那条；过期那条被清掉
+        key = f"ratelimit:{quota_source}"
+        assert await counter.increment(key) == 1
+        await real_app_redis.zadd(key, {"ancient": time.time() - 120})
+        assert await real_app_redis.zcard(key) == 2
+        assert await counter.get_count(key) == 1
+        assert await real_app_redis.zscore(key, "ancient") is None
+        assert await real_app_redis.zcard(key) == 1
 
     @pytest.mark.asyncio
-    async def test_get_count_without_redis_falls_back_to_memory(self, monkeypatch):
-        """Redis 不可用时降级内存视图。"""
-        from app.data.storage.redis import client as redis_client_mod
-        from app.data.storage.redis.counters import SlidingWindowCounter
+    async def test_get_count_without_redis_falls_back_to_memory(self):
+        """应用未初始化时直接读取本地窗口。"""
+        from app.data.storage.redis.client import get_redis
+        from app.data.storage.redis.counters import SlidingWindowCounter, _memory_counters
 
-        # 让 get_redis 返回 None（模拟 Redis 未初始化）
-        monkeypatch.setattr(redis_client_mod, "get_redis", lambda: None)
-
+        assert get_redis() is None
+        key = f"ratelimit:mem_{uuid4().hex}"
         counter = SlidingWindowCounter(window_seconds=60)
-        # 通过内存视图递增
-        await counter.increment("ratelimit:mem_only")
-        # 内存视图应反映出来
-        from app.data.storage.redis.counters import _memory_counters
-        # 清理残留避免跨用例污染
-        _memory_counters.pop("ratelimit:mem_only", None)
-        await counter.increment("ratelimit:mem_only")
-        assert await counter.get_count("ratelimit:mem_only") == 1
-        _memory_counters.pop("ratelimit:mem_only", None)
+        try:
+            assert await counter.increment(key) == 1
+            assert await counter.get_count(key) == 1
+            assert len(_memory_counters[key]) == 1
+        finally:
+            _memory_counters.pop(key, None)
 
 
 # ---------------------------------------------------------------------------
@@ -411,100 +381,68 @@ class TestOperationLogMiddlewareNoDeadCode:
 
 
 # ---------------------------------------------------------------------------
-# L2: rate_limiter Redis 故障 fail-closed
+# L2: rate_limiter 初次 Redis 故障退避
 # ---------------------------------------------------------------------------
 
 
 class TestRateLimiterFailClosed:
-    """L2：Redis 故障时 acquire 返回 False。"""
+    """L2：初次 Redis 故障、配额耗尽都不能消耗额外额度。"""
 
     @pytest.mark.asyncio
-    async def test_redis_exception_returns_false(self, monkeypatch):
-        """counter.get_count/increment 抛异常时，应 fail-closed 返回 False。"""
+    async def test_redis_exception_returns_false(self, real_app_redis, quota_source):
+        """独立键中的值类型错误会使真实 Redis 拒绝 ZSET 操作。"""
+        from redis.exceptions import ResponseError
+
         from app.data.processor.rate_limiter import RateLimiter
+        from app.data.storage.redis.counters import SlidingWindowCounter, _memory_counters
+
+        key = f"ratelimit:{quota_source}"
+        assert await real_app_redis.set(key, "invalid-type", nx=True, ex=120)
+        with pytest.raises(ResponseError, match="WRONGTYPE"):
+            await SlidingWindowCounter().try_increment(key, 60)
 
         limiter = RateLimiter()
-        limiter.configure(source="tushare", rate_per_minute=60, polite_interval_ms=0)
-
-        # 让 counter 抛异常（模拟 Redis 连接断开）：直接替换 limiter 内的实例
-        class _BoomCounter:
-            async def get_count(self, key):
-                raise RuntimeError("redis connection reset")
-
-            async def increment(self, key):
-                raise RuntimeError("redis connection reset")
-
-        limiter._counters["tushare"] = _BoomCounter()
-
-        allowed, wait = await limiter.acquire("tushare", domain="daily_quotes")
+        limiter.configure(source=quota_source, rate_per_minute=60, polite_interval_ms=0)
+        allowed, wait = await limiter.acquire(quota_source, domain="daily_quotes", token="")
         assert allowed is False
-        assert wait == 5  # 短暂等待，给 Redis 恢复时间
+        assert wait == 5
+        assert key not in _memory_counters
+        assert await real_app_redis.get(key) == "invalid-type"
 
     @pytest.mark.asyncio
-    async def test_quota_pre_check_blocks_when_full(self, inject_sim_redis):
-        """配额预检：超过 rate_per_minute 时返回 False。"""
+    async def test_quota_pre_check_blocks_when_full(self, real_app_redis, quota_source):
+        """配额用满后，第三次被拒绝且不写入 Redis。"""
         from app.data.processor.rate_limiter import RateLimiter
 
         limiter = RateLimiter()
-        # 设个低限便于快速触发
-        limiter.configure(source="akshare", rate_per_minute=2, polite_interval_ms=0)
-
-        # 调用三次，前两次允许，第三次被预检拒绝
-        # 注意：SlidingWindowCounter 用 time.time() 作为 member，同一毫秒内会冲突
-        results = []
-        for _ in range(3):
-            allowed, _ = await limiter.acquire("akshare", domain="daily_indicators")
-            results.append(allowed)
-            await asyncio.sleep(0.002)  # 错开毫秒，避免 member 冲突
-
-        # 修复前：第三次 increment 后才会拒绝；修复后：预检阶段直接拒绝
-        assert results[:2] == [True, True]
-        assert results[2] is False
+        limiter.configure(source=quota_source, rate_per_minute=2, polite_interval_ms=0)
+        results = [await limiter.acquire(quota_source, domain="daily_indicators", token="") for _ in range(3)]
+        assert [ok for ok, _ in results[:2]] == [True, True]
+        assert results[2][0] is False
+        assert results[2][1] > 0
+        assert await real_app_redis.zcard(f"ratelimit:{quota_source}") == 2
 
     @pytest.mark.asyncio
-    async def test_pre_check_does_not_consume_quota(self, monkeypatch):
-        """关键修复点：被拒绝的请求不应消耗配额。
-
-        场景：rate=2，前两次通过；第三次调用 5 次，每次都应被拒绝且不递增。
-        之后仍允许通过 0 次（配额已被前两次耗尽）。
-
-        注意：原测试用 inject_sim_redis，但 SimulatedRedis 不支持 eval(Lua)，
-        try_increment 会降级到 _memory_counters；而 get_count 仍走 sim_redis，
-        两者数据源不一致 → 测试结果假阴。
-        修复：让 get_redis 返回 None，强制两条路径都走 _memory_counters。
-        """
-        from app.data.storage.redis import client as redis_client_mod
+    async def test_pre_check_does_not_consume_quota(self):
+        """未启动应用时，内存桶的五次拒绝也不增加计数。"""
         from app.data.processor.rate_limiter import RateLimiter, _bucket_key
-        from app.data.storage.redis.counters import _memory_counters
+        from app.data.storage.redis.client import get_redis
+        from app.data.storage.redis.counters import SlidingWindowCounter, _memory_counters
 
-        # 统一走内存降级路径，保证写入与读取同源
-        monkeypatch.setattr(redis_client_mod, "get_redis", lambda: None)
-
-        # 显式传 token，使分桶 key 确定为 _bucket_key(source, token) ——
-        # 不传 token 时限流器会经 ds_key_utils 解析（本机 .env/DB 配了
-        # tushare token 时桶 key 是 token 哈希而非源名，测试会因环境漂移）
-        test_token = "unit-test-token"
-        bucket = _bucket_key("tushare", test_token)
-        _memory_counters.pop(bucket, None)
-
+        assert get_redis() is None
+        source, token = f"review_{uuid4().hex}", uuid4().hex
+        bucket = _bucket_key(source, token)
+        assert bucket not in _memory_counters
         limiter = RateLimiter()
-        limiter.configure(source="tushare", rate_per_minute=2, polite_interval_ms=0)
-
-        # 两次通过（错开毫秒避免 time.time() 同值）
-        await limiter.acquire("tushare", domain="daily_quotes", token=test_token)
-        await asyncio.sleep(0.002)
-        await limiter.acquire("tushare", domain="daily_quotes", token=test_token)
-
-        # 被拒绝 5 次（原子 try_increment 在 limit 已满时直接返回 False，不写入）
-        for _ in range(5):
-            allowed, _ = await limiter.acquire("tushare", domain="daily_quotes", token=test_token)
-            assert allowed is False
-
-        # 内存计数仍应只有 2（修复前会是 7）
-        from app.data.storage.redis.counters import SlidingWindowCounter
-        counter = SlidingWindowCounter(window_seconds=60)
-        actual = await counter.get_count(bucket)
-        assert actual == 2
-
-        # 清理避免污染后续测试
-        _memory_counters.pop(bucket, None)
+        limiter.configure(source=source, rate_per_minute=2, polite_interval_ms=0)
+        try:
+            for _ in range(2):
+                assert await limiter.acquire(source, domain="daily_quotes", token=token) == (True, 0)
+            for _ in range(5):
+                allowed, wait = await limiter.acquire(source, domain="daily_quotes", token=token)
+                assert allowed is False
+                assert wait > 0
+            counter = SlidingWindowCounter(window_seconds=60)
+            assert await counter.get_count(bucket) == 2
+        finally:
+            _memory_counters.pop(bucket, None)

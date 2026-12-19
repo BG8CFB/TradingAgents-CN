@@ -13,6 +13,7 @@ PR4 数据平台测试
 
 import asyncio
 from collections import OrderedDict
+from uuid import uuid4
 
 import pytest
 
@@ -341,7 +342,7 @@ class TestCheckFreshness:
 
 
 class TestRateLimiterLockScope:
-    """C5：Redis I/O 移出锁外，仅 last_request_time 在锁内。"""
+    """C5：同一限流器复用内部锁，Redis I/O 失败时按阈值退避和恢复。"""
 
     def test_acquire_allowed_for_unconfigured_source(self):
         """未配置的 source 应直接放行。"""
@@ -353,73 +354,110 @@ class TestRateLimiterLockScope:
         assert wait == 0
 
     def test_polite_interval_blocks_second_request(self):
-        """polite_interval_ms 内的二次请求必须被拒。"""
+        """同一来源在不同事件循环内调用时也遵守最小间隔。"""
         from app.data.processor.rate_limiter import RateLimiter
+        from app.data.storage.redis.client import get_redis
+        from app.data.storage.redis.counters import _memory_counters
 
+        assert get_redis() is None
+        source = f"interval_{uuid4().hex}"
+        key = f"ratelimit:{source}"
         limiter = RateLimiter()
-        limiter.configure("test_src", rate_per_minute=100, polite_interval_ms=500)
+        limiter.configure(source, rate_per_minute=100, polite_interval_ms=500)
+        try:
+            allowed1, _ = asyncio.run(limiter.acquire(source, "x", token=""))
+            assert allowed1 is True
+            allowed2, wait2 = asyncio.run(limiter.acquire(source, "x", token=""))
+            assert allowed2 is False
+            assert wait2 > 0
+            assert len(_memory_counters[key]) == 1
+        finally:
+            _memory_counters.pop(key, None)
 
-        allowed1, _ = asyncio.run(limiter.acquire("test_src", "x"))
-        assert allowed1 is True
+    @pytest.mark.asyncio
+    async def test_redis_failure_transitions_to_fail_open_after_3_errors(self, real_app_redis):
+        """两次连接失败先退避，第三次用本地窗口，恢复后继续消耗原有的共享配额。"""
+        import socket
 
-        allowed2, wait2 = asyncio.run(limiter.acquire("test_src", "x"))
-        assert allowed2 is False
-        assert wait2 > 0
+        from redis.asyncio import Redis
+        from redis.asyncio.retry import Retry
+        from redis.backoff import NoBackoff
 
-    def test_redis_failure_transitions_to_fail_open_after_3_errors(self):
-        """Redis 持续故障：前 N-1 次返回 (False, 5) 退避；达阈值后切到 fail-open 内存计数放行。
+        from app.core import database
+        from app.data.processor.rate_limiter import _PROBE_INTERVAL, RateLimiter
+        from app.data.storage.redis.client import get_redis
+        from app.data.storage.redis.counters import _memory_counters
 
-        与 H3 实现对齐：原 test_redis_failure_does_not_block_business 假设 Redis 故障即
-        放行，但实际 H3 用熔断式策略——前 2 次仍 fail-closed 短暂退避给 Redis 恢复机会，
-        第 3 次起切到内存计数兜底，避免单点故障拖死所有同步任务。
-        """
-        from app.data.processor.rate_limiter import RateLimiter
+        source = f"fail_open_{uuid4().hex}"
+        key = f"ratelimit:{source}"
+        limiter, other = RateLimiter(), RateLimiter()
+        for instance in (limiter, other):
+            instance.configure(source, rate_per_minute=2, polite_interval_ms=0)
 
-        # 注入会抛异常的计数器，模拟 Redis 故障（不使用 mock，符合 CLAUDE.md 测试规则）
-        class BoomCounter:
-            async def get_count(self, key):
-                raise ConnectionError("redis down")
+        assert not await real_app_redis.exists(key)
+        try:
+            assert await other.acquire(source, "x", token="") == (True, 0)
+            assert await real_app_redis.zcard(key) == 1
 
-            async def increment(self, key):
-                raise ConnectionError("redis down")
+            # 保持本机动态端口已绑定且不监听，让真实客户端遇到连接错误。
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reserved:
+                reserved.bind(("127.0.0.1", 0))
+                host, port = reserved.getsockname()
+                async with Redis(
+                    host=host,
+                    port=port,
+                    socket_connect_timeout=0.2,
+                    socket_timeout=0.2,
+                    retry=Retry(NoBackoff(), 0),
+                ) as unavailable:
+                    previous = database.redis_client, database.redis_pool
+                    try:
+                        database.redis_client, database.redis_pool = unavailable, unavailable.connection_pool
+                        assert get_redis() is unavailable
+                        r1 = await limiter.acquire(source, "x", token="")
+                        r2 = await limiter.acquire(source, "x", token="")
+                        assert r1 == (False, 5.0) and r2 == (False, 5.0)
+                        assert key not in _memory_counters
+                        r3 = await limiter.acquire(source, "x", token="")
+                        r4 = await limiter.acquire(source, "x", token="")
+                        assert r3[0] is True
+                        assert r4[0] is True
+                        assert limiter._fail_open_mode is True
+                        assert len(_memory_counters[key]) == 2
+                    finally:
+                        database.redis_client, database.redis_pool = previous
 
-        async def _run():
-            limiter = RateLimiter()
-            limiter.configure(
-                "fail_open_test", rate_per_minute=100, polite_interval_ms=0
-            )
-            limiter._counters["fail_open_test"] = BoomCounter()
+            assert get_redis() is real_app_redis
+            assert await real_app_redis.zcard(key) == 1
+            local_allowed, wait = await limiter.acquire(source, "x", token="")
+            assert local_allowed is False
+            assert wait > 0
 
-            # 第 1、2 次：未到阈值，fail-closed 退避
-            r1 = await limiter.acquire("fail_open_test", "x")
-            r2 = await limiter.acquire("fail_open_test", "x")
-            # 第 3 次：达到阈值，切换 fail-open 内存计数
-            r3 = await limiter.acquire("fail_open_test", "x")
-            # 第 4 次：仍处于 fail-open（探测间隔内）
-            r4 = await limiter.acquire("fail_open_test", "x")
-            return r1, r2, r3, r4
-
-        r1, r2, r3, r4 = asyncio.run(_run())
-        assert r1 == (False, 5.0) and r2 == (
-            False,
-            5.0,
-        ), f"前两次应 fail-closed 退避 5s: r1={r1} r2={r2}"
-        assert r3[0] is True, f"第 3 次应切到 fail-open 放行: r3={r3}"
-        assert r4[0] is True, f"第 4 次应继续 fail-open 放行: r4={r4}"
+            # 按真实探测间隔等待，不改时钟或限流器状态。
+            await asyncio.sleep(_PROBE_INTERVAL + 0.05)
+            assert await limiter.acquire(source, "x", token="") == (True, 0)
+            assert limiter._fail_open_mode is False
+            assert limiter._redis_fail_count == 0
+            allowed, wait = await other.acquire(source, "x", token="")
+            assert allowed is False
+            assert wait > 0
+            assert await real_app_redis.zcard(key) == 2
+        finally:
+            _memory_counters.pop(key, None)
+            await real_app_redis.delete(key)
 
     def test_lock_is_module_level_not_per_call(self):
-        """每个 source 共用同一把锁（非每次 acquire 新建）。"""
+        """重复配置同一来源不会替换限流器的共享锁。"""
         from app.data.processor.rate_limiter import RateLimiter
 
+        source = f"lock_{uuid4().hex}"
         limiter = RateLimiter()
-        limiter.configure("lock_test", rate_per_minute=100)
-        lock1 = limiter._locks.get("lock_test")
-
-        # 再次 configure 不应创建新锁
-        limiter.configure("lock_test", rate_per_minute=200)
-        lock2 = limiter._locks.get("lock_test")
-
+        limiter.configure(source, rate_per_minute=100)
+        lock1 = limiter._lock
+        limiter.configure(source, rate_per_minute=200)
+        lock2 = limiter._lock
         assert lock1 is lock2
+        assert not lock1.locked()
 
 
 # ---------------------------------------------------------------------------

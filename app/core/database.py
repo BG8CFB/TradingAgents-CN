@@ -124,7 +124,9 @@ class DatabaseManager:
         # 关闭Redis连接
         if self.redis_client:
             try:
-                await self.redis_client.close()
+                # redis-py 5.0.0 仅提供 close；5.0.1 起使用异步专用名称。
+                close = getattr(self.redis_client, "aclose", None) or self.redis_client.close
+                await close()
                 self._redis_healthy = False
                 self.redis_client = None
                 redis_client = None
