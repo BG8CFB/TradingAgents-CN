@@ -39,7 +39,7 @@ _HORIZON_ROLES = {
     "analyst": "analyst",
     "debater": "debater",
     "judge": "judge",
-    "terminal": "judge",
+    "terminal": "terminal",
     "trader": "trader",
 }
 
@@ -229,7 +229,8 @@ def create_generic_node(
             ticker = state.get("company_of_interest", "Unknown")
             trade_date = state.get("trade_date", "")
             context_prefix = await _build_context_prefix(ticker, trade_date)
-            anchor = _horizon_anchor(horizon, node_type)
+            # 终态 judge 使用带 action 的 terminal 提交契约，普通裁决仅提交正文。
+            anchor = _horizon_anchor(horizon, schema_type)
             system = context_prefix + "\n\n" + role_definition + anchor
 
             inputs_message = _compose_inputs_message(stage_inputs, slots)

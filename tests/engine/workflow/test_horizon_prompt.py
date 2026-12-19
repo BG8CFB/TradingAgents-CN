@@ -27,7 +27,7 @@ BASKET = [
 ]
 
 ANCHOR_MARK = "【投资期限指令"
-ROLES = ("analyst", "debater", "judge", "trader", "risk_manager", "summary")
+ROLES = ("analyst", "debater", "judge", "trader", "risk_manager", "summary", "terminal")
 
 
 class _RecordingClient(BaseLLMClient):
@@ -109,6 +109,26 @@ class TestAnchorBuilder:
             anchor = build_horizon_anchor(horizon, role)
             assert anchor.count("无法核实未来开市日时仅标注交易日序号") == 1
             assert "基准日不计入" in anchor
+
+    @pytest.mark.parametrize("horizon", ["short", "mid", "long"])
+    def test_hold_action_guidance_only_reaches_decision_roles(self, horizon):
+        from app.engine.agents.generic_node import _horizon_anchor
+        from app.engine.agents.stage_3.risk_manager import build_risk_manager_system_prompt
+
+        judge = build_horizon_anchor(horizon, "judge")
+        terminal = _horizon_anchor(horizon, "terminal")
+        assert terminal.startswith(judge) and terminal == build_horizon_anchor(horizon, "terminal")
+        for prompt in (
+            build_horizon_anchor(horizon, "trader"),
+            terminal,
+            build_risk_manager_system_prompt("环境", "角色定义", horizon),
+        ):
+            assert prompt.count('action="持有"') == 1
+            assert all(word in prompt for word in ("观望", "等待", "暂不交易", "submit_report", "Hold"))
+            assert "空仓" in prompt and "已有持仓" in prompt
+            assert "省略入场区间、目标价和止损价" in prompt
+        for role in ("analyst", "debater", "judge", "summary"):
+            assert 'action="持有"' not in build_horizon_anchor(horizon, role)
 
     def test_short_trader_plan_constraints(self):
         t = build_horizon_anchor("short", "trader")

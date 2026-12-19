@@ -298,7 +298,7 @@ def create_generic_judge(
                 build_context_prefix(ticker, company_name, currency)
                 + "\n\n"
                 + base_prompt
-                + build_horizon_anchor(horizon, role="judge")
+                + build_horizon_anchor(horizon, role=node_type)
             )
             messages = inject_report_messages(
                 all_reports,

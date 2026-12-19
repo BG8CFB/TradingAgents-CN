@@ -121,6 +121,24 @@ class TestSchema:
         assert "唯一提交入口" in desc
         assert "action" in desc
 
+    @pytest.mark.parametrize("role", ["trader", "terminal"])
+    def test_hold_submission_contract_reaches_registry_and_direct_tool(self, role):
+        from app.engine.orchestrator.workflow.node_types import get_node_type
+
+        registered = get_node_type(role).schema_builder()
+        tool = make_submit_report_tool(SubmissionBox(), node_type=role)
+        action = tool.params_schema["properties"]["action"]
+        assert action == registered.properties["action"]
+        assert action["enum"] == ["买入", "持有", "卖出"]
+        assert tool.params_schema["required"] == ["content", "action"]
+        assert registered.required == ("action",)
+        assert tool.stop_on_success
+        for wording in (action["description"], registered.description_extra, tool.description):
+            for token in ("观望", "等待", "暂不交易", 'action="持有"', "Hold"):
+                assert token in wording
+        assert "submit_report" in tool.description
+        assert 'action="持有"' not in build_tool_description("judge")
+
 
 class TestValidation:
     def test_content_missing_rejected(self):
@@ -281,6 +299,31 @@ class TestValidation:
 
 
 class TestToolHandler:
+    @pytest.mark.parametrize("role", ["trader", "terminal"])
+    @pytest.mark.parametrize("action", ["持有", "观望", "Hold"])
+    async def test_flat_hold_requires_explicit_submission_and_never_invents_prices(self, role, action):
+        box = SubmissionBox()
+        state = {"reports": {}}
+        tool = make_submit_report_tool(box, node_type=role, report_key="plan", state=state)
+        content = "当前空仓观望，等待成交量恢复后重新评估。"
+        with pytest.raises(SubmissionError, match="action"):
+            await tool.handler(content=content)
+        assert box.value is None and not state["reports"]
+        fallback = finalize_submission(box, final_text=content)
+        assert fallback.source == SUBMISSION_FALLBACK and not fallback.fields
+
+        await tool.handler(content=content, action=action)
+        result = finalize_submission(box, final_text="")
+        assert result.source == SUBMISSION_STRUCTURED and result.content == content
+        assert result.fields == {"action": "持有"}
+        assert state["reports"] == {"plan": content}
+        inputs = _summarizer_fields(
+            final_signal=result.fields["action"], key_indicators={},
+            analysis_summary=content, investment_recommendation="空仓观望",
+        )
+        summary = validate_submission("summarizer", content, inputs)
+        assert summary["final_signal"] == "Hold" and summary["key_indicators"] == {}
+
     async def test_valid_submission_writes_box_and_board(self):
         box = SubmissionBox()
         state = {"reports": {}}

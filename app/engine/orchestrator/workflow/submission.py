@@ -31,6 +31,7 @@ from app.engine.orchestrator.block_trade_review import block_amount_issue
 from app.engine.orchestrator.ma_review import ma_comparison_issue
 from app.engine.orchestrator.price_review import index_cutoff_issue, price_move_issue
 from app.engine.orchestrator.window_review import window_issue
+from app.engine.prompts.horizon import HOLD_ACTION_HINT, HOLD_POSITION_HINT
 from app.llm.core.types import ToolDef
 from app.utils.tool_markup import has_tool_markup
 
@@ -234,7 +235,7 @@ _DECISION_PROPS: Dict[str, Any] = {
     "action": {
         "type": "string",
         "enum": list(_ACTION_CANONICAL),
-        "description": "投资动作（买入/持有/卖出，必填）",
+        "description": f"投资动作（买入/持有/卖出，必填）。{HOLD_ACTION_HINT}。{HOLD_POSITION_HINT}",
     },
     "target_price": {
         "type": "number",
@@ -384,8 +385,8 @@ _TYPE_EXTRA_REQUIRED: Dict[str, List[str]] = {
 
 # 内置类型的工具描述补充语（供 schema_builder 与 build_tool_description 共用）
 _BUILTIN_DESCRIPTION_EXTRA: Dict[str, str] = {
-    "trader": "，并填写结构化决策参数（action 必填）",
-    "terminal": "，并填写最终决策参数（action 必填）",
+    "trader": f"，并填写结构化决策参数（action 必填）。{HOLD_ACTION_HINT}",
+    "terminal": f"，并填写最终决策参数（action 必填）。{HOLD_ACTION_HINT}",
     "summarizer": "，并填写全部结构化总结字段",
 }
 

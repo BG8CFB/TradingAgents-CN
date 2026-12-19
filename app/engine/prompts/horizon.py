@@ -16,7 +16,11 @@ from typing import Literal, Optional
 
 from app.core.horizons import horizon_days_of, horizon_label
 
-HorizonRole = Literal["analyst", "debater", "judge", "trader", "risk_manager", "summary"]
+HorizonRole = Literal["analyst", "debater", "judge", "trader", "terminal", "risk_manager", "summary"]
+
+# 交易决策的正文可区分仓位，工具的三值 action 则统一表达当前不交易。
+HOLD_ACTION_HINT = '正文结论为观望、等待或暂不交易时，仍须调用 submit_report，填写 action="持有"（最终信号 Hold）'
+HOLD_POSITION_HINT = "空仓观望时省略入场区间、目标价和止损价。如已有持仓，“持有”表示维持原头寸。"
 
 _HEADER = (
     "【投资期限指令｜优先级高于角色定义中的一切周期表述】\n"
@@ -138,7 +142,7 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
             " 0 < stop_loss < entry_low <= entry_high < target_price，使用第一目标价。"
             "条件未满足时以观望为当前结论，写明反例、缺少的证据和重新评估条件。"
         )
-    elif role in ("debater", "judge"):
+    elif role in ("debater", "judge", "terminal"):
         body = _DEBATER_OVERRIDE.format(n=n, label=label)
         if n == 7:
             body += _SHORT_HORIZON_SCOPE
@@ -157,4 +161,6 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
         body += "\n分清当前结论与尚未触发的情景。点位仅摘录最终获采纳的同一方案，未提供时标为缺失。"
     else:
         body = _ANALYST_OVERRIDE.format(n=n, label=label, focus=_TIER_FOCUS.get(n, ""))
+    if role in ("trader", "terminal", "risk_manager"):
+        body += f"\n{HOLD_ACTION_HINT}。{HOLD_POSITION_HINT}"
     return f"\n\n{head}{body}"
