@@ -20,3 +20,19 @@
 | 删除上述三项豁免 | `tests/lint/test_data_access_conventions.py`、`tests/data/test_consumer_read_boundaries.py` | 真实隔离库按照测试标识清理临时数据 |
 
 主控执行 `python -m pytest tests/data/test_consumer_read_boundaries.py tests/lint/test_data_access_conventions.py tests/data/test_knowledge_kb.py tests/data/test_screening_query.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_knowledge_api.py tests/services/chat/test_chat_tools.py tests/routers/test_chat_api.py -m "not ai" -q`，85 项通过。初次运行发现测试样本违反 symbol 唯一索引、时间断言忽略了库端 UTC 时区。按实际标准表修正测试，未删除索引或降低数据质量要求。
+
+## v1.1 应用记录和共享连接
+
+聊天记录、筛选历史、洞察、推荐与策略模板属于应用记录，生命周期和市场行情不同。原设计由各个服务自行构造仓储。改为由 `DataInterface` 初始化五个无连接状态的领域对象，公开 `chat`、`screening_runs`、`screening_insights`、`screening_recommendations`、`screening_templates` 属性。保留聊天服务已有可注入构造参数。消费者只使用领域方法，不能获取底层集合或跨请求缓存用户状态。保留已有实体名和仓储模块以兼容数据层内部任务。连接由原有数据库管理器统一维护。
+
+缓存管理和退出状态读写走应用已有 Redis 连接，客户端未初始化时维持原有降级语义。内存缓存注册只约束服务实际使用的操作，不再由服务直接导入具体实现。禁止 `app.services` 直接导入存储与来源包。通过静态依赖、真实数据读写与既有 API 测试检查。无需更换 DB 或迁移索引，应用回滚可继续读写相同记录。
+
+### v1.1 应用记录对应表
+
+| 契约 | 实现 | 验证 |
+| --- | --- | --- |
+| 应用记录复用无连接状态的仓储 | `app/data/core/interface.py` 初始化五个对象，连接在各仓储执行时从当前数据库管理器取得 | `tests/data/test_application_repositories.py` 重建门面后可读旧记录 |
+| 问答历史和审计 | `app/services/chat/chat_service.py`、`conversation_runner.py` | 服务写入会话与审计，历史按时间顺序，其他用户查不到会话 |
+| 筛选记录、洞察、策略模板与推荐 | `app/services/screening/{run_service,insight_service,strategy_service}.py` | 分用户查询记录，区分完成与失败，模板增改删和每日推荐实库回读 |
+
+主控使用隔离测试库执行 `python -m pytest tests/data/test_application_repositories.py tests/lint/test_data_access_conventions.py tests/services/chat tests/routers/test_chat_api.py tests/data/test_screening_repos.py tests/services/test_strategy_service.py tests/routers/test_screening_strategies_api.py tests/routers/test_screening_api.py tests/services/test_screening_status.py tests/routers/test_screening_knowledge_api.py -m "not ai" -q`，73 项通过，1 个 AI 用例未选中。移除 `tests/lint/test_data_access_conventions.py` 五个文件的豁免，Ruff 和原有三项导入约束通过。

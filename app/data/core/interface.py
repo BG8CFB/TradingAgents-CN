@@ -18,9 +18,11 @@ from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.core.symbols import normalize_symbol
 from app.data.storage.cache.memory_cache import TTLCache
+from app.data.storage.mongo.repositories.chat_repo import ChatRepo
 
-# 消费方可从本门面直接取用的数据层常量：history_days 的上限（路由层入参校验用）
-__all__ = ["DataInterface", "HISTORY_DAYS_MAX_DAYS", "database_reads_only"]
+# 消费方可从本门面直接取用的数据层常量：history_days 的上限（路由层入参校验用）；
+# ChatRepo 供服务层可注入构造参数做类型注解，避免服务层直接导入存储包
+__all__ = ["DataInterface", "ChatRepo", "HISTORY_DAYS_MAX_DAYS", "database_reads_only"]
 
 logger = logging.getLogger(__name__)
 
@@ -86,8 +88,26 @@ class DataInterface:
         self._sync_trigger_callback = sync_trigger_callback
 
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
+        from app.data.storage.mongo.repositories.screening_insights_repo import (
+            ScreeningInsightsRepo,
+        )
+        from app.data.storage.mongo.repositories.screening_recommendations_repo import (
+            ScreeningRecommendationsRepo,
+        )
+        from app.data.storage.mongo.repositories.screening_runs_repo import (
+            ScreeningRunsRepo,
+        )
+        from app.data.storage.mongo.repositories.screening_strategy_templates_repo import (
+            ScreeningStrategyTemplatesRepo,
+        )
 
         self._metadata_repo = MetadataRepo()
+        # 应用记录领域仓储：均无连接状态，操作经数据库管理器取当前连接
+        self.chat = ChatRepo()
+        self.screening_runs = ScreeningRunsRepo()
+        self.screening_insights = ScreeningInsightsRepo()
+        self.screening_recommendations = ScreeningRecommendationsRepo()
+        self.screening_templates = ScreeningStrategyTemplatesRepo()
         # Dashboard 统计 60s 共享缓存（stats 与 overview 各自键位、键含 market+domains）：
         # 数据本身分钟级更新，同步后 60s 内 dashboard 数字略旧是可接受的
         self._dashboard_cache = TTLCache(default_ttl=60)

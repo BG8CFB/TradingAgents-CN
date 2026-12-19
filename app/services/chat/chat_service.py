@@ -1,4 +1,3 @@
-# data-access-exempt: ChatRepo（应用层集合仓储暂居 data.storage）；仓储归位后移除
 """AI 问答选股助手服务 — 会话 CRUD + settings 读取 + 每日配额。
 
 设置键（system_configs.system_settings 透传，与 screening insight 同范式）：
@@ -14,7 +13,7 @@
 import logging
 from typing import Any, Dict, List, Optional, Tuple
 
-from app.data.storage.mongo.repositories.chat_repo import ChatRepo
+from app.data.core.interface import ChatRepo, DataInterface
 from app.services.chat.prompts import DEFAULT_CHAT_SYSTEM_PROMPT
 from app.utils.timezone import now_tz
 
@@ -37,7 +36,7 @@ class ChatService:
     """会话/配额门面；LLM 执行在 conversation_runner（避免 service ↔ runner 循环依赖）。"""
 
     def __init__(self, repo: Optional[ChatRepo] = None):
-        self._repo = repo or ChatRepo()
+        self._repo = repo or DataInterface.get_instance().chat
 
     # ── 设置 ────────────────────────────────────────────────
 

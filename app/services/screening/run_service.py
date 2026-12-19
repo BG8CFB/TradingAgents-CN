@@ -1,4 +1,3 @@
-# data-access-exempt: ScreeningRuns 应用集合仓储直连（应用层集合，无业务数据域归属）；仓储归位后移除
 """筛选运行记录服务 — 落库、分页列表、详情与 CSV/JSON 导出。
 
 策略运行与自定义条件运行成功后都会写入 screening_runs；导出对两类运行通用。
@@ -13,7 +12,7 @@ import logging
 import uuid
 from typing import Any, Dict, List, Optional
 
-from app.data.storage.mongo.repositories.screening_runs_repo import ScreeningRunsRepo
+from app.data.core.interface import DataInterface
 from app.models import screening_dsl as dsl
 from app.utils.timezone import now_tz
 
@@ -97,18 +96,18 @@ async def persist_run(
         "as_of": as_of,
         "created_at": now_tz().isoformat(),
     }
-    await ScreeningRunsRepo().insert_run(doc)
+    await DataInterface.get_instance().screening_runs.insert_run(doc)
     return run_id
 
 
 async def list_runs(user_id: str, offset: int = 0, limit: int = 20) -> Dict[str, Any]:
     limit = max(1, min(int(limit), 100))
     offset = max(0, int(offset))
-    return await ScreeningRunsRepo().list_runs(user_id, skip=offset, limit=limit)
+    return await DataInterface.get_instance().screening_runs.list_runs(user_id, skip=offset, limit=limit)
 
 
 async def get_run(run_id: str, user_id: str) -> Optional[Dict[str, Any]]:
-    return await ScreeningRunsRepo().get_run(run_id, user_id=user_id)
+    return await DataInterface.get_instance().screening_runs.get_run(run_id, user_id=user_id)
 
 
 def _export_payload(doc: Dict[str, Any]) -> Dict[str, Any]:

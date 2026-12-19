@@ -1,4 +1,3 @@
-# data-access-exempt: FactorScores/ScreeningInsights/Recommendations 仓储直连；仓储归位后移除
 """L1 快速研判服务 — 独立单次 LLM 调用（不经过 engine/工作流）。
 
 成本边界（spec §4/§10）：
@@ -17,12 +16,6 @@ from typing import Any, Dict, List, Optional
 from app.data.core.interface import DataInterface
 from app.models.screening_dsl import validate_screening_date
 from app.services.screening.strategy_service import StrategyService
-from app.data.storage.mongo.repositories.screening_insights_repo import (
-    ScreeningInsightsRepo,
-)
-from app.data.storage.mongo.repositories.screening_recommendations_repo import (
-    ScreeningRecommendationsRepo,
-)
 from app.llm.core.types import Message, Role
 from app.utils.timezone import now_tz
 
@@ -79,7 +72,7 @@ class ScreeningInsightService:
     async def quota_remaining(self, user_id: str) -> int:
         settings = await self.get_settings()
         today = now_tz().strftime("%Y-%m-%d")
-        used = await ScreeningInsightsRepo().count_today_done(user_id, today)
+        used = await DataInterface.get_instance().screening_insights.count_today_done(user_id, today)
         return max(0, settings["manual_daily_limit"] - used)
 
     # ── 手动路径 ────────────────────────────────────────────
@@ -119,7 +112,7 @@ class ScreeningInsightService:
                 "trade_date": trade_date, "insights": insights,
                 "tokens_used": usage, "status": "done",
             })
-            await ScreeningInsightsRepo().insert_one(audit)
+            await DataInterface.get_instance().screening_insights.insert_one(audit)
             return {
                 "insights": insights, "trade_date": trade_date,
                 "quota_remaining": remaining - 1,
@@ -131,7 +124,7 @@ class ScreeningInsightService:
             audit["status"] = "failed"
             audit["error"] = str(e)[:500]
             try:
-                await ScreeningInsightsRepo().insert_one(audit)
+                await DataInterface.get_instance().screening_insights.insert_one(audit)
             except Exception as log_err:
                 logger.error("研判失败审计落库异常: %s", log_err, exc_info=True)
             raise
@@ -146,7 +139,7 @@ class ScreeningInsightService:
         settings = await self.get_settings()
         if not settings["daily_enabled"]:
             return None
-        repo = ScreeningRecommendationsRepo()
+        repo = DataInterface.get_instance().screening_recommendations
         from app.data.factors.strategy_config import get_default_strategy
         default_id = get_default_strategy()["id"]
         doc = await repo.get_latest_by_strategy("CN", default_id)

@@ -1,7 +1,6 @@
-# data-access-exempt: FactorScores/ScreeningRecommendations 仓储直连；仓储归位后移除
 """选股策略运行服务 — L0 消费层（读 factor_scores，过滤+排序+落库推荐）与自定义策略模板 CRUD。
 
-边界：只经 DataInterface/repo 读标准库，不直连数据源；
+边界：只经 DataInterface 读标准库，不直连数据源；
 LLM 相关（L1）在 insight_service，本服务不触 LLM（自动研判由
 generate_daily_recommendations 的调用方（worker job）串联，见 Task 8/9）。
 自定义策略模板存 screening_strategy_templates 集合；内置策略保持 YAML 只读。
@@ -15,12 +14,6 @@ from typing import Any, Dict, List, Optional
 from app.data.core.interface import DataInterface
 from app.data.factors.strategy_config import get_strategies
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
-from app.data.storage.mongo.repositories.screening_recommendations_repo import (
-    ScreeningRecommendationsRepo,
-)
-from app.data.storage.mongo.repositories.screening_strategy_templates_repo import (
-    ScreeningStrategyTemplatesRepo,
-)
 from app.models import screening_dsl as dsl
 from app.services.screening.status_service import get_data_status, screening_date_filter
 from app.utils.timezone import now_tz
@@ -84,18 +77,18 @@ class StrategyService:
     # ── 自定义策略模板 CRUD ─────────────────────────────────
 
     async def list_custom_strategies(self) -> List[Dict[str, Any]]:
-        docs = await ScreeningStrategyTemplatesRepo().list_all()
+        docs = await DataInterface.get_instance().screening_templates.list_all()
         return [self._public_template(d) for d in docs]
 
     async def get_custom_strategy(self, key: str) -> Dict[str, Any]:
-        doc = await ScreeningStrategyTemplatesRepo().get_by_id_or_slug(key)
+        doc = await DataInterface.get_instance().screening_templates.get_by_id_or_slug(key)
         if not doc:
             raise StrategyNotFoundError(f"自定义策略模板不存在: {key}")
         return self._public_template(doc)
 
     async def create_custom_strategy(self, payload: Dict[str, Any],
                                      user_id: str) -> Dict[str, Any]:
-        repo = ScreeningStrategyTemplatesRepo()
+        repo = DataInterface.get_instance().screening_templates
         slug = payload.get("slug")
         if not isinstance(slug, str) or not _SLUG_RE.match(slug):
             raise ValueError("slug 必须为 1-64 位字母、数字、下划线或连字符")
@@ -117,7 +110,7 @@ class StrategyService:
         return self._public_template(doc)
 
     async def update_custom_strategy(self, key: str, payload: Dict[str, Any]) -> Dict[str, Any]:
-        repo = ScreeningStrategyTemplatesRepo()
+        repo = DataInterface.get_instance().screening_templates
         existing = await repo.get_by_id_or_slug(key)
         if not existing:
             raise StrategyNotFoundError(f"自定义策略模板不存在: {key}")
@@ -134,7 +127,7 @@ class StrategyService:
         return self._public_template(updated or {**existing, **updates})
 
     async def delete_custom_strategy(self, key: str) -> None:
-        deleted = await ScreeningStrategyTemplatesRepo().delete(key)
+        deleted = await DataInterface.get_instance().screening_templates.delete(key)
         if not deleted:
             raise StrategyNotFoundError(f"自定义策略模板不存在: {key}")
 
@@ -302,7 +295,7 @@ class StrategyService:
         builtin = next((s for s in get_strategies() if s["id"] == strategy_id), None)
         if builtin:
             return {**builtin, "is_custom": False}
-        doc = await ScreeningStrategyTemplatesRepo().get_by_id_or_slug(strategy_id)
+        doc = await DataInterface.get_instance().screening_templates.get_by_id_or_slug(strategy_id)
         if doc:
             return self._public_template(doc)
         raise StrategyNotFoundError(f"未知策略模板: {strategy_id}")
@@ -626,7 +619,7 @@ class StrategyService:
 
     async def get_daily(self, strategy_id: Optional[str] = None) -> Dict[str, Any]:
         """读最新交易日落库推荐（router /daily 委托此方法，避免 routers 触 storage）。"""
-        repo = ScreeningRecommendationsRepo()
+        repo = DataInterface.get_instance().screening_recommendations
         if strategy_id:
             docs = [d for d in [await repo.get_latest_by_strategy("CN", strategy_id)] if d]
         else:
@@ -653,7 +646,7 @@ class StrategyService:
                 if not result["as_of"]:
                     logger.warning("factor_scores 无数据，跳过 %s", s["id"])
                     continue
-                await ScreeningRecommendationsRepo().upsert_daily({
+                await DataInterface.get_instance().screening_recommendations.upsert_daily({
                     "strategy_id": s["id"],
                     "trade_date": result["as_of"],
                     "strategy_name": s["name"],

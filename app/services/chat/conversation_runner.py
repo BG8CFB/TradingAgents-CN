@@ -1,4 +1,3 @@
-# data-access-exempt: ChatRepo（应用层集合仓储暂居 data.storage）；仓储归位后移除
 """AI 问答会话执行器 — run_conversation 封装 + 运行注册表 + stop。
 
 并发控制三层：
@@ -15,7 +14,7 @@ import logging
 import time
 from typing import Any, Dict, List, Optional
 
-from app.data.storage.mongo.repositories.chat_repo import ChatRepo
+from app.data.core.interface import DataInterface
 from app.llm.core.types import Message, Role
 
 logger = logging.getLogger(__name__)
@@ -108,7 +107,7 @@ async def _build_history(session_id: str) -> List[Message]:
     repo 按时间倒序取，reverse 回升序；run_conversation 会原地 append 本轮消息，
     故必须构造新列表（repo 返回值即新列表，直接用）。
     """
-    rows = await ChatRepo().list_messages(session_id, limit=HISTORY_MESSAGES)
+    rows = await DataInterface.get_instance().chat.list_messages(session_id, limit=HISTORY_MESSAGES)
     rows.reverse()
     return [
         Message(role=Role.USER if r.get("role") == "user" else Role.ASSISTANT, content=r.get("content") or "")
