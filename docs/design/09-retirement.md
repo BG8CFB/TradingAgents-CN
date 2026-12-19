@@ -123,3 +123,16 @@
 | 取消依赖覆盖、替身身份和模拟执行器 | `tests/routers/test_screening_api.py`、`tests/routers/test_verification_api.py` 的真实登录、排队、认领、样本预测、审核、导出及 ai 用例 | 主控 `python -m pytest tests/engine/test_engine_dynamic_analyst.py tests/data/test_tushare_common_client.py tests/routers/test_verification_api.py tests/routers/test_screening_api.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_prefetch_status.py tests/services/test_redis_progress_tracker.py -m "not ai" -q`，83 通过，单列真实模型用例 |
 
 主控另跑 `python -m pytest tests/routers/test_verification_api.py::test_http_create_analysis_and_report -m ai -vv`，1 通过，132.63 秒。独立开发环境载入已有 Qwen3.5-9B Q4_K_M，经校验发布摘要的 [llama.cpp b13523](https://github.com/ggml-org/llama.cpp/releases/tag/b13523) 本机服务（[消息协议说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)），单并发、49152 上下文、启用工具模板、关闭推理段与网页。仅进程环境指向本地端点，未改用户模型配置。使用 999720 的可核算行情样本，验证实际分析及报告读取，不评价真实证券预测能力，不代表远端凭据或模型可用。按提交撤回测试即可，无运行配置迁移。
+
+### 空库不预置示例模型
+
+主控在隔离测试库先调用本机模型，随后只读取快速研判设置，发现新写入一份包含 3 个试例模型的活跃配置。启用项及其地址替代进程环境，首次研判返回真实 HTTP 401，后续工作流辩论计数为零。两种现象是否同因须分别复验。依据 `app/models/config.py::SystemConfig`，默认模型允许为空，列表默认空；已有 `app/utils/api_key_utils.py` 可以辨识旧示例中的占位符。
+
+| 规则 | 文件与位置 | 验收 |
+|---|---|---|
+| 新库创建设置不添加示例模型、示例凭据；其余有效设置保留 | `app/services/config/system_service.py::_create_default_config` | `tests/services/test_system_config_save.py` 从空库读取并回读 |
+| 忽略已知占位配置；显式用户配置按原优先级，主备与指定模型按同一解析规则 | `app/llm/providers.py::resolve_provider` 的 `fallback_for` 与 `resolve_task_override_bundle` | `tests/llm/test_provider_protocol.py`、真实研判与工作流，保留有效配置实际 401 |
+
+先核对旧值识别，再移除占位初始化和重复的备选解析，运行 `python -m pytest tests/services/test_system_config_save.py tests/llm/test_provider_protocol.py tests/llm/test_retry_policies.py`，以及独立 `-m ai` 实机验收。旧库不迁移，不修改已选模型和环境。撤回本提交可恢复旧读法，空库会再次写入示例。
+
+旧测试库原有三个示例模型，直接读路由后两个角色均回到配置好的本地模型。空白备用配置曾截断后续可用项，单测得到 `'unset' != 'backup'`，现主备共用一套解析，主模型仍兼容原有环境回退，备选必须独立可用。厂家已有效配置时不因模型旧掩码拒绝继承。删除冗余的备选解析函数和基于同名配置的二次查找。主控测试库 89 项通过，真实研判与完整事件顺序 `2 passed in 749.61s`。本次用本地 Qwen3.5-9B 的两个协议入口验证，未更改已配置的外部服务，外部鉴权失败仍按原规则报错。

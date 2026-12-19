@@ -118,3 +118,21 @@ async def test_concurrent_plain_saves_keep_exactly_one_active(real_mongo_db, svc
 
     assert all(outcomes)
     assert await coll.count_documents({"config_name": NAME, "is_active": True}) == 1
+
+async def test_first_settings_read_does_not_register_sample_models(threaded_mongo_db):
+    """读取设置首次建立默认值，不应改变本机分析角色的路由。"""
+    from app.llm.providers import _load_all_sync, resolve_provider
+    from app.utils.api_key_utils import is_placeholder_api_key
+
+    service = SystemService()
+    assert await threaded_mongo_db.system_configs.count_documents({}) == 0
+    assert (await service.get_system_settings())["app_timezone"] == "Asia/Shanghai"
+    config = await service.get_system_config()
+    assert config.default_llm is None
+    assert not config.llm_configs
+    assert config.default_data_source == "AKShare"
+    assert all(not is_placeholder_api_key(item.api_key) for item in config.data_source_configs)
+    configs, defaults, _ = _load_all_sync()
+    assert not configs
+    for role in ("analyst", "debate"):
+        assert resolve_provider(configs, role, defaults) is None

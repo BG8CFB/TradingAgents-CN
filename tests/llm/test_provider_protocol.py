@@ -66,14 +66,12 @@ class TestResolveProviderProtocol:
         assert resolved is not None and resolved.protocol == "openai"
 
     def test_fallback_resolution_uses_provider_protocol(self):
-        from app.llm.providers import _resolve_fallback
-
         configs = [
             _cfg("openai", "primary-model", priority=10),
             _cfg("custom_x", "fallback-model", priority=5),
         ]
-        fallback = _resolve_fallback(
-            configs, "both", "primary-model",
+        fallback = resolve_provider(
+            configs, "both", fallback_for="primary-model",
             provider_defaults={"custom_x": {"api_key": "sk-x", "default_base_url": None, "protocol": "anthropic"}},
         )
         assert fallback is not None and fallback.protocol == "anthropic"
@@ -92,3 +90,27 @@ class TestNormalize:
         ])
         assert defaults["myvendor"]["protocol"] == "anthropic"
         assert defaults["other"]["protocol"] is None
+
+
+def test_retired_examples_are_not_primary_or_fallback():
+    """旧库高优先级示例不得抢占正常的模型或消耗备用位置。"""
+    example = _cfg("zhipu", "retired-example", priority=50, api_key="***")
+    primary = _cfg("local", "primary", priority=30)
+    backup = _cfg("local", "backup", priority=10)
+    assert resolve_provider([example]) is None
+    assert resolve_provider([example, primary]).model == "primary"
+    configs = [primary, dict(example, priority=20), _cfg("local", "unset", priority=15, api_key=""), backup]
+    fallback = resolve_provider(configs, "analyst", fallback_for="primary")
+    assert fallback.model == "backup"
+    assert resolve_provider([primary, dict(example, priority=20)], "debate", fallback_for="primary") is None
+
+
+def test_legacy_placeholder_keeps_valid_same_provider_defaults():
+    """厂家后来已配置时可用原模型，纯占位厂家不能代替模型凭据。"""
+    model = _cfg("ZHIPU", "retired-example", api_key="***")
+    assert resolve_provider([model], provider_defaults={"zhipu": {"api_key": "***"}}) is None
+    defaults = {"zhipu": {"api_key": _cfg("zhipu")["api_key"], "protocol": "anthropic"}}
+    resolved = resolve_provider([model], provider_defaults=defaults)
+    assert resolved.model == "retired-example"
+    assert resolved.protocol == "anthropic"
+    assert resolved.api_key == defaults["zhipu"]["api_key"]

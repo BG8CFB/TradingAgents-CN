@@ -16,6 +16,8 @@ from typing import Any, Dict, List, Optional
 
 import logging
 
+from app.utils.api_key_utils import is_placeholder_api_key
+
 from .config import load_config
 from .core.base import BaseLLMClient
 from .core.factory import create_client
@@ -118,22 +120,42 @@ def _pick_candidates(configs: List[Dict[str, Any]], role: str = "both") -> List[
     return sorted(candidates, key=lambda c: c.get("priority", 0), reverse=True)
 
 
+def _configured_key(*values: Optional[str]) -> Optional[str]:
+    """按显式、模型、厂家顺序选值。仅有旧占位符时返回 None，未填写时保留空值回退语义。"""
+    placeholder = False
+    for value in values:
+        if not value or not value.strip():
+            continue
+        if is_placeholder_api_key(value):
+            placeholder = True
+        else:
+            return value
+    return None if placeholder else ""
+
+
 def resolve_provider(
     configs: List[Dict[str, Any]],
     role: str = "both",
     provider_defaults: Optional[Dict[str, Dict[str, Any]]] = None,
+    *,
+    fallback_for: Optional[str] = None,
 ) -> Optional[ResolvedProvider]:
     """数据库配置 → ResolvedProvider；无可用配置返回 None。
+
+    主模型可继承环境配置，备选必须有独立配置，并跳过所有与主模型同名的项。
 
     provider_defaults：{provider_name: {"api_key":…, "default_base_url":…, "protocol":…}}（厂家配置），
     模型配置缺 key/base_url 时按 provider 回退，协议取厂家级 protocol（与 llm_service.test_llm_config 同语义）。
     """
-    candidates = _pick_candidates(configs, role)
-    if not candidates:
+    for cfg in _pick_candidates(configs, role):
+        if fallback_for is not None and cfg.get("model_name") == fallback_for:
+            continue
+        defaults = (provider_defaults or {}).get((cfg.get("provider") or "").strip().lower()) or {}
+        api_key = _configured_key(cfg.get("api_key"), defaults.get("api_key"))
+        if api_key is not None and (api_key or fallback_for is None):
+            break
+    else:
         return None
-    cfg = candidates[0]
-    defaults = (provider_defaults or {}).get((cfg.get("provider") or "").strip().lower()) or {}
-    api_key = cfg.get("api_key") or defaults.get("api_key") or ""
     base_url = cfg.get("api_base") or cfg.get("custom_endpoint") or defaults.get("default_base_url") or None
     return ResolvedProvider(
         protocol=infer_protocol(cfg.get("provider", ""), defaults.get("protocol")),
@@ -152,32 +174,6 @@ def resolve_provider(
         max_concurrency=cfg.get("max_concurrency"),
     )
 
-
-def _resolve_fallback(
-    configs: List[Dict[str, Any]],
-    role: str,
-    primary_model: str,
-    provider_defaults: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Optional[ResolvedProvider]:
-    """次高优先级且与 primary 不同的配置 → fallback 候选；无则 None"""
-    candidates = _pick_candidates(configs, role)
-    for cfg in candidates[1:]:
-        if cfg["model_name"] != primary_model:
-            defaults = (provider_defaults or {}).get((cfg.get("provider") or "").strip().lower()) or {}
-            return ResolvedProvider(
-                protocol=infer_protocol(cfg.get("provider", ""), defaults.get("protocol")),
-                model=cfg["model_name"],
-                api_key=cfg.get("api_key") or defaults.get("api_key") or "",
-                base_url=(
-                    cfg.get("api_base") or cfg.get("custom_endpoint")
-                    or defaults.get("default_base_url") or None
-                ),
-                source="db",
-                provider=cfg.get("provider"),
-                thinking_budget=cfg.get("thinking_budget"),
-                thinking_effort=cfg.get("thinking_effort"),
-            )
-    return None
 
 
 def resolve_from_env(protocol_hint: str = "anthropic") -> ResolvedProvider:
@@ -352,9 +348,7 @@ async def _resolve_role_bundle(
         resolved = resolve_from_env()
         logger.info(f"[providers] role={role} 无数据库配置，使用 .env 回退 ({resolved.model})")
 
-    provider = next(
-        (c.get("provider", "") for c in configs if c.get("model_name") == resolved.model), ""
-    ).strip().lower()
+    provider = (resolved.provider or "").strip().lower()
     limits_ = resolve_output_limits(
         resolved.model,
         provider or None,
@@ -365,14 +359,14 @@ async def _resolve_role_bundle(
     bundle_context_window = resolved.context_window or limits_.context_window
     logger.info(
         f"[providers] role={role} → {resolved.protocol}:{resolved.model} "
-        f"(数据库配置, base_url={resolved.base_url or '默认'}, "
+        f"(配置来源={resolved.source}, "
         f"max_tokens={bundle_max_tokens}, upper_limit={limits_.upper_limit}, "
         f"context_window={bundle_context_window or '未知'})"
     )
 
-    fallback_resolved = _resolve_fallback(configs, role, resolved.model, provider_defaults)
+    fallback_resolved = resolve_provider(configs, role, provider_defaults, fallback_for=resolved.model)
     fallback_client = None
-    if fallback_resolved is not None and fallback_resolved.api_key:
+    if fallback_resolved is not None:
         try:
             fallback_client = build_client(fallback_resolved)
             logger.info(
@@ -445,7 +439,7 @@ async def resolve_task_override_bundle(
     resolved = ResolvedProvider(
         protocol=infer_protocol(prov, defaults.get("protocol")),
         model=model,
-        api_key=api_key or inherit.get("api_key") or defaults.get("api_key") or "",
+        api_key=_configured_key(api_key, inherit.get("api_key"), defaults.get("api_key")) or "",
         base_url=base_url or inherit.get("api_base") or defaults.get("default_base_url") or None,
         source="engine-config",
         provider=prov,
