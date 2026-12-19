@@ -252,6 +252,30 @@ async def isolated_mongo_db(temporary_mongo_db):
 
 
 @pytest_asyncio.fixture
+async def threaded_mongo_db(isolated_mongo_db):
+    """让工作线程的同步读写与 Web 主循环共享本例真实库，不跨库复用工作流缓存。"""
+    from app.core import database
+    from app.core.async_utils import get_main_loop, set_main_loop
+    from app.engine.orchestrator import registry
+    from app.engine.orchestrator.workflow import store
+
+    previous = database.get_mongo_db_sync()
+    loop = get_main_loop()
+    try:
+        database._sync_mongo_db = previous.client[isolated_mongo_db.name]
+        set_main_loop(asyncio.get_running_loop())
+        store.invalidate_store_cache()
+        registry.clear_registry_cache()
+        assert database.get_mongo_db_sync().name == isolated_mongo_db.name
+        yield isolated_mongo_db
+    finally:
+        database._sync_mongo_db = previous
+        set_main_loop(loop)
+        store.invalidate_store_cache()
+        registry.clear_registry_cache()
+
+
+@pytest_asyncio.fixture
 async def real_app_redis(redis_available):
     """在用例当前事件循环内连接真实 Redis，结束时关闭并恢复原应用连接。"""
     from app.core import database

@@ -1,61 +1,30 @@
-"""/api/verification 路由端到端测试（真实路由 + 真实 MongoDB，无 mock 库）。
+"""/api/verification 路由契约，使用真实用户、应用、MongoDB 与结算服务。
 
-覆盖：鉴权 401、创建请求校验（未来日期/非法 horizon|market 被拒）、创建→后台执行→
-详情/列表筛选、评分（已结算/未到期）、审核字段校验与状态流转、统计看板、
-md/csv/json 导出。分析执行器注入确定性 runner，其余链路（鉴权、路由、服务、
-MongoDB 持久化、报告落库、结算 backtest 同步）全部真实。
+离线验证创建排队和已知预测样本发布，评分、复核、统计及导出均走 HTTP。
+完整的 HTTP 创建和模型分析由独立 ai 用例覆盖。
 """
 
 import csv
 import io
 import json
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import pytest
+from fastapi import BackgroundTasks
 
 from app.data.storage.mongo.collections import get_collection_name
 from app.models.verification import CreateVerificationRequest
-from app.services.verification_service import VerificationService, get_verification_service
+from app.routers.verification import create_verification_task
+from app.services.analysis import get_analysis_service, lifecycle
+from app.services.verification_service import get_verification_service
 
 pytestmark = pytest.mark.requires_db
 
 FAKE_API = "999720"
 FAKE_NOT_DUE = "999721"
-ALL_FAKES = [FAKE_API, FAKE_NOT_DUE]
 INDEX_HS300 = "000300.SH"
-
-
-def _runner(decision: dict, captured=None):
-    async def run(request, analysis_task_id, user_id):
-        if captured is not None:
-            captured.append(request)
-        p = request.parameters
-        ad = p.analysis_date
-        ad_str = ad.strftime("%Y-%m-%d") if isinstance(ad, datetime) else str(ad)[:10]
-        summary = {
-            "final_signal": decision.get("signal"),
-            "model_confidence": decision.get("confidence"),
-            "key_indicators": decision.get("key_indicators", {}),
-            "analysis_summary": "路由测试摘要",
-        }
-        return {
-            "stock_code": request.get_symbol(),
-            "stock_symbol": request.get_symbol(),
-            "analysis_date": ad_str,
-            "market_type": p.market_type,
-            "summary": "路由测试摘要",
-            "recommendation": decision.get("signal"),
-            "confidence_score": decision.get("confidence", 0.0),
-            "structured_summary": summary,
-            "decision": {"action": decision.get("signal"), "confidence": decision.get("confidence", 0.0)},
-            "reports": {"market_report": "路由测试报告"},
-            "analysts": p.selected_nodes or [],
-            "state": {},
-            "horizon": p.horizon,
-        }
-
-    return run
 
 
 async def _seed_quote(db, symbol, trade_date, open_, high, low, close, pre_close):
@@ -104,51 +73,17 @@ async def _seed_index(db, symbol, trade_date, open_, close):
     )
 
 
-@pytest.fixture(autouse=True)
-async def _cleanup(real_mongo_db):
-    from app.main import app
-
-    db = real_mongo_db
-    yield
-    app.dependency_overrides.pop(get_verification_service, None)
-    vdocs = await db["verification_tasks"].find(
-        {"symbol": {"$in": ALL_FAKES}}, {"task_id": 1, "analysis_task_id": 1}
-    ).to_list(length=None)
-    vids = [d["task_id"] for d in vdocs if d.get("task_id")]
-    aids = [d["analysis_task_id"] for d in vdocs if d.get("analysis_task_id")]
-    await db["verification_tasks"].delete_many({"symbol": {"$in": ALL_FAKES}})
-    if vids:
-        await db["decision_settlements"].delete_many({"task_id": {"$in": vids}})
-    if aids:
-        await db["analysis_tasks"].delete_many({"task_id": {"$in": aids}})
-        await db["analysis_reports"].delete_many({"task_id": {"$in": aids}})
-    for domain in ("daily_quotes", "adj_factors", "financial_data", "news", "corporate_actions"):
-        await db[get_collection_name(domain, "CN")].delete_many({"symbol": {"$in": ALL_FAKES}})
-    await db[get_collection_name("index_quotes", "CN")].delete_many({"symbol": INDEX_HS300})
-
-
 @pytest.fixture
-async def trade_days(real_mongo_db):
+async def trade_days(isolated_mongo_db):
     from app.data.storage.mongo.repositories.trade_calendar_repo import TradeCalendarRepo
 
-    db = real_mongo_db
-    end = date.today()
+    end = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     start = end - timedelta(days=60)
-    cal_coll = db[get_collection_name("trade_calendar", "CN")]
-    existing = {
-        r["cal_date"]
-        async for r in cal_coll.find(
-            {"exchange": "SSE", "cal_date": {"$gte": start.isoformat(), "$lte": end.isoformat()}},
-            {"cal_date": 1},
-        )
-    }
-    missing = [
+    await isolated_mongo_db[get_collection_name("trade_calendar", "CN")].insert_many([
         {"exchange": "SSE", "cal_date": d.isoformat(), "is_open": True}
         for d in (start + timedelta(days=i) for i in range((end - start).days + 1))
-        if d.weekday() < 5 and d.isoformat() not in existing
-    ]
-    if missing:
-        await cal_coll.insert_many(missing)
+        if d.weekday() < 5
+    ])
     rows = await TradeCalendarRepo().get_range("SSE", "CN", start.isoformat(), end.isoformat())
     days = sorted(r["cal_date"] for r in rows if r.get("is_open"))
     assert len(days) >= 15
@@ -156,9 +91,9 @@ async def trade_days(real_mongo_db):
 
 
 @pytest.fixture
-async def seeded_flow(real_mongo_db, trade_days):
+async def seeded_flow(isolated_mongo_db, trade_days):
     """已知可核算样本（7 日收益 8%、基准 1%、alpha 7%）。"""
-    db = real_mongo_db
+    db = isolated_mongo_db
     as_of = trade_days[-15]
     days = trade_days[-14:]
     entry_day, exit_day = days[0], days[6]
@@ -177,12 +112,61 @@ async def seeded_flow(real_mongo_db, trade_days):
     return {"as_of": as_of, "entry_day": entry_day, "exit_day": exit_day}
 
 
-def _install_runner(decision: dict, captured=None) -> VerificationService:
-    from app.main import app
+@pytest.fixture
+async def verification_db(isolated_mongo_db):
+    """关联分析会在进程内留下任务，只移除本次临时库拥有的任务。"""
+    yield isolated_mongo_db
+    manager = get_analysis_service().memory_manager
+    async for row in isolated_mongo_db.analysis_tasks.find({}, {"task_id": 1}):
+        await manager.remove_task(row["task_id"])
 
-    svc = VerificationService(analysis_runner=_runner(decision, captured))
-    app.dependency_overrides[get_verification_service] = lambda: svc
-    return svc
+
+async def _publish_prediction(client, db, symbol: str, as_of: str, confidence: float) -> str:
+    """离线分段验证真实创建入队和样本发布，模型推理由 ai 集成用例验证。"""
+    me = await client.get("/api/auth/me")
+    assert me.status_code == 200
+    user = me.json()["data"]
+    svc = get_verification_service()
+    queue = BackgroundTasks()
+    request = CreateVerificationRequest(
+        symbol=symbol, market="CN", as_of_date=as_of, horizon="short",
+        parameters={"range_mode": "target_based", "analyst_model": "archived", "debate_model": "archived"},
+    )
+    body = await create_verification_task(request, queue, user, svc)
+    assert body["success"] is True
+    task = body["data"]
+    task_id, linked = task["task_id"], task["analysis_task_id"]
+    assert task["channel"] == "backtest" and task["status"] == "pending"
+    assert len(queue.tasks) == 1
+    assert queue.tasks[0].func == svc.run_analysis_task and queue.tasks[0].args == (task_id,)
+    analysis = await db.analysis_tasks.find_one({"task_id": linked, "user_id": user["id"]})
+    assert analysis["parameters"]["analysis_date"].date().isoformat() == as_of
+    assert analysis["parameters"]["prefetch_data"] is False
+    assert analysis["parameters"]["historical_mode"] is True
+
+    run_id = uuid4().hex
+    claimed = await db.verification_tasks.update_one(
+        {"task_id": task_id, "user_id": user["id"], "status": "pending"},
+        {"$set": {"status": "running", "analysis_run_id": run_id}},
+    )
+    assert claimed.modified_count == 1
+    assert await lifecycle.claim(linked, run_id)
+    assert await lifecycle.begin_save(linked, run_id)
+    running = await db.verification_tasks.find_one({"task_id": task_id})
+    sample = {
+        "stock_symbol": symbol, "analysis_date": as_of,
+        "structured_summary": {
+            "final_signal": "Buy", "model_confidence": confidence,
+            "key_indicators": {"target_price": "10.7", "stop_loss": "9.8"},
+            "analysis_summary": "验算样本以 10.7 为目标价，9.8 为止损位。",
+        },
+    }
+    published = await svc._publish_analysis(running, sample, run_id, user["id"], get_analysis_service())
+    assert published["status"] == "analyzed"
+    report = await db.analysis_reports.find_one({"task_id": linked, "user_id": user["id"]})
+    assert report["analysis_id"] == published["report_id"]
+    assert await db.decision_settlements.count_documents({"task_id": task_id, "channel": "backtest"}) == 1
+    return task_id
 
 
 @pytest.mark.asyncio
@@ -194,8 +178,7 @@ async def test_endpoints_require_auth(client):
 
 
 @pytest.mark.asyncio
-async def test_create_validation_rejects_future_and_invalid_enums(authed_client):
-    _install_runner({"signal": "Buy", "confidence": 70.0})
+async def test_create_validation_rejects_future_and_invalid_enums(admin_client):
     tomorrow = (datetime.now(ZoneInfo("Asia/Shanghai")).date() + timedelta(days=1)).isoformat()
 
     bad_payloads = [
@@ -205,7 +188,7 @@ async def test_create_validation_rejects_future_and_invalid_enums(authed_client)
         {"symbol": FAKE_API, "market": "CN", "as_of_date": "2026/01/15", "horizon": "short"},
     ]
     for payload in bad_payloads:
-        resp = await authed_client.post("/api/verification/tasks", json=payload)
+        resp = await admin_client.post("/api/verification/tasks", json=payload)
         assert resp.status_code == 422, (payload, resp.text)
 
     with pytest.raises(Exception):
@@ -213,39 +196,10 @@ async def test_create_validation_rejects_future_and_invalid_enums(authed_client)
 
 
 @pytest.mark.asyncio
-async def test_full_flow_score_review_statistics_export(authed_client, seeded_flow):
-    captured = []
-    _install_runner(
-        {
-            "signal": "Buy",
-            "confidence": 78.0,
-            "key_indicators": {"target_price": "10.7", "stop_loss": "9.8"},
-        },
-        captured=captured,
-    )
+async def test_full_flow_score_review_statistics_export(admin_client, seeded_flow, verification_db):
+    task_id = await _publish_prediction(admin_client, verification_db, FAKE_API, seeded_flow["as_of"], 78.0)
 
-    # 创建 → 后台执行隔离分析
-    resp = await authed_client.post(
-        "/api/verification/tasks",
-        json={
-            "symbol": FAKE_API,
-            "market": "CN",
-            "as_of_date": seeded_flow["as_of"],
-            "horizon": "short",
-            "parameters": {"range_mode": "target_based"},
-        },
-    )
-    assert resp.status_code == 200, resp.text
-    body = resp.json()
-    assert body["success"] is True
-    task_id = body["data"]["task_id"]
-    assert body["data"]["channel"] == "backtest"
-    assert len(captured) == 1
-    assert captured[0].parameters.analysis_date.strftime("%Y-%m-%d") == seeded_flow["as_of"]
-    assert captured[0].parameters.prefetch_data is False
-
-    # 详情：后台执行完成后为 analyzed
-    detail = await authed_client.get(f"/api/verification/tasks/{task_id}")
+    detail = await admin_client.get(f"/api/verification/tasks/{task_id}")
     assert detail.status_code == 200
     d = detail.json()["data"]
     assert d["status"] == "analyzed"
@@ -256,23 +210,23 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert d["data_cutoff"] == seeded_flow["as_of"]
 
     # 列表筛选
-    listed = await authed_client.get("/api/verification/tasks", params={"symbol": FAKE_API})
+    listed = await admin_client.get("/api/verification/tasks", params={"symbol": FAKE_API})
     assert listed.status_code == 200
     ldata = listed.json()["data"]
     assert ldata["total"] == 1
     assert ldata["items"][0]["task_id"] == task_id
 
-    listed_analyzed = await authed_client.get(
+    listed_analyzed = await admin_client.get(
         "/api/verification/tasks", params={"symbol": FAKE_API, "status": "analyzed"}
     )
     assert listed_analyzed.json()["data"]["total"] == 1
-    listed_scored = await authed_client.get(
+    listed_scored = await admin_client.get(
         "/api/verification/tasks", params={"symbol": FAKE_API, "status": "scored"}
     )
     assert listed_scored.json()["data"]["total"] == 0
 
     # 到期评分
-    scored = await authed_client.post(f"/api/verification/tasks/{task_id}/score")
+    scored = await admin_client.post(f"/api/verification/tasks/{task_id}/score")
     assert scored.status_code == 200, scored.text
     sdata = scored.json()["data"]
     assert sdata["scored"] is True
@@ -291,14 +245,14 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert prelim["range_hit"] is True
 
     # 非法审核 verdict → 422
-    bad_review = await authed_client.post(
+    bad_review = await admin_client.post(
         f"/api/verification/tasks/{task_id}/review",
         json={"verdict": "great", "reason": "ok"},
     )
     assert bad_review.status_code == 422
 
     # 提交审核
-    review = await authed_client.post(
+    review = await admin_client.post(
         f"/api/verification/tasks/{task_id}/review",
         json={
             "verdict": "accurate",
@@ -319,7 +273,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert rdata["review"]["reviewed_at"]
 
     # 重新提交 pending → 状态回 scored，再复核确认
-    reopen = await authed_client.post(
+    reopen = await admin_client.post(
         f"/api/verification/tasks/{task_id}/review",
         json={
             "verdict": "partial",
@@ -332,7 +286,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert reopen.json()["data"]["status"] == "scored"
     assert reopen.json()["data"]["review"]["review_status"] == "pending"
 
-    confirm = await authed_client.post(f"/api/verification/tasks/{task_id}/review/confirm")
+    confirm = await admin_client.post(f"/api/verification/tasks/{task_id}/review/confirm")
     assert confirm.status_code == 200
     cdata = confirm.json()["data"]
     assert cdata["status"] == "reviewed"
@@ -341,7 +295,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert cdata["review"]["reviewed_at"]
 
     # 统计看板：按 symbol 过滤
-    stats_resp = await authed_client.get(
+    stats_resp = await admin_client.get(
         "/api/verification/statistics", params={"symbol": FAKE_API}
     )
     assert stats_resp.status_code == 200, stats_resp.text
@@ -367,7 +321,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert by_v["accurate"]["count"] == 0
 
     # 导出三格式
-    md_resp = await authed_client.get(
+    md_resp = await admin_client.get(
         f"/api/verification/tasks/{task_id}/export", params={"format": "md"}
     )
     assert md_resp.status_code == 200
@@ -377,7 +331,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert "部分准确，待复核" in md_resp.text
     assert "8.0%" in md_resp.text
 
-    csv_resp = await authed_client.get(
+    csv_resp = await admin_client.get(
         f"/api/verification/tasks/{task_id}/export", params={"format": "csv"}
     )
     assert csv_resp.status_code == 200
@@ -389,7 +343,7 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert rows[0]["verdict"] == "partial"
     assert rows[0]["controllable_factors"] == "info_lag"
 
-    json_resp = await authed_client.get(
+    json_resp = await admin_client.get(
         f"/api/verification/tasks/{task_id}/export", params={"format": "json"}
     )
     assert json_resp.status_code == 200
@@ -400,28 +354,22 @@ async def test_full_flow_score_review_statistics_export(authed_client, seeded_fl
     assert exported["review"]["verdict"] == "partial"
 
     # 不支持的导出格式 → 400；不存在的任务 → 404
-    bad_fmt = await authed_client.get(
+    bad_fmt = await admin_client.get(
         f"/api/verification/tasks/{task_id}/export", params={"format": "pdf"}
     )
     assert bad_fmt.status_code == 400
-    missing = await authed_client.get("/api/verification/tasks/no-such-task")
+    missing = await admin_client.get("/api/verification/tasks/no-such-task")
     assert missing.status_code == 404
-    missing_score = await authed_client.post("/api/verification/tasks/no-such-task/score")
+    missing_score = await admin_client.post("/api/verification/tasks/no-such-task/score")
     assert missing_score.status_code == 404
 
 
 @pytest.mark.asyncio
-async def test_not_due_score_flow(authed_client, trade_days):
-    _install_runner({"signal": "Buy", "confidence": 80.0, "key_indicators": {}})
+async def test_not_due_score_flow(admin_client, trade_days, verification_db):
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-    resp = await authed_client.post(
-        "/api/verification/tasks",
-        json={"symbol": FAKE_NOT_DUE, "market": "CN", "as_of_date": today, "horizon": "short"},
-    )
-    assert resp.status_code == 200, resp.text
-    task_id = resp.json()["data"]["task_id"]
+    task_id = await _publish_prediction(admin_client, verification_db, FAKE_NOT_DUE, today, 80.0)
 
-    scored = await authed_client.post(f"/api/verification/tasks/{task_id}/score")
+    scored = await admin_client.post(f"/api/verification/tasks/{task_id}/score")
     assert scored.status_code == 200, scored.text
     data = scored.json()["data"]
     assert data["scored"] is False
@@ -429,11 +377,11 @@ async def test_not_due_score_flow(authed_client, trade_days):
     assert data["task_status"] == "analyzed"
     assert data["task"]["outcome"] is None
 
-    detail = await authed_client.get(f"/api/verification/tasks/{task_id}")
+    detail = await admin_client.get(f"/api/verification/tasks/{task_id}")
     assert detail.json()["data"]["status"] == "analyzed"
 
     # 统计口径：未到期计数
-    stats = await authed_client.get(
+    stats = await admin_client.get(
         "/api/verification/statistics", params={"symbol": FAKE_NOT_DUE}
     )
     sdata = stats.json()["data"]
@@ -444,19 +392,9 @@ async def test_not_due_score_flow(authed_client, trade_days):
 
 
 @pytest.mark.asyncio
-async def test_list_pagination_and_date_range(authed_client, seeded_flow):
-    _install_runner({"signal": "Buy", "confidence": 70.0, "key_indicators": {}})
-    resp = await authed_client.post(
-        "/api/verification/tasks",
-        json={
-            "symbol": FAKE_API,
-            "market": "CN",
-            "as_of_date": seeded_flow["as_of"],
-            "horizon": "short",
-        },
-    )
-    assert resp.status_code == 200
-    listed = await authed_client.get(
+async def test_list_pagination_and_date_range(admin_client, seeded_flow, verification_db):
+    task_id = await _publish_prediction(admin_client, verification_db, FAKE_API, seeded_flow["as_of"], 70.0)
+    listed = await admin_client.get(
         "/api/verification/tasks",
         params={
             "symbol": FAKE_API,
@@ -469,14 +407,61 @@ async def test_list_pagination_and_date_range(authed_client, seeded_flow):
     assert listed.status_code == 200
     data = listed.json()["data"]
     assert data["total"] == 1
+    assert data["items"][0]["task_id"] == task_id
     assert data["page"] == 1
     assert data["page_size"] == 10
-    outside = await authed_client.get(
+    outside = await admin_client.get(
         "/api/verification/tasks",
         params={"symbol": FAKE_API, "start_date": "2020-01-01", "end_date": "2020-01-31"},
     )
     assert outside.json()["data"]["total"] == 0
-    bad_range = await authed_client.get(
+    bad_range = await admin_client.get(
         "/api/verification/tasks", params={"symbol": FAKE_API, "start_date": "2026/01/01"}
     )
     assert bad_range.status_code == 400
+
+
+@pytest.mark.ai
+@pytest.mark.asyncio
+async def test_http_create_analysis_and_report(
+    admin_client, verification_db, threaded_mongo_db, seeded_flow, require_model_config,
+):
+    """真实模型从 HTTP 创建走到可读报告，只允许客户端工厂判定本地缺配。"""
+    from app.engine.report_integrity import classify_summary_input
+    from app.llm.providers import get_engine_clients
+
+    assert threaded_mongo_db is verification_db
+    with require_model_config():
+        clients = await get_engine_clients()
+        assert clients["analyst"] and clients["debate"]
+
+    # 使用样本最后一根已收盘日线作为截止点，历史分析只能读到该日及以前的数据。
+    as_of = seeded_flow["exit_day"]
+    created = await admin_client.post("/api/verification/tasks", json={
+        "symbol": FAKE_API, "market": "CN", "as_of_date": as_of, "horizon": "short",
+        "parameters": {
+            "workflow_slug": "default-4stage",
+            "selected_nodes": ["market-analyst"],
+            "stage_overrides": {"research_debate": {"enabled": False}, "risk_debate": {"enabled": False}},
+        },
+    })
+    assert created.status_code == 200 and created.json()["success"] is True
+    queued = created.json()["data"]
+    assert queued["channel"] == "backtest" and queued["status"] == "pending"
+    detail = await admin_client.get(f"/api/verification/tasks/{queued['task_id']}")
+    assert detail.status_code == 200
+    task = detail.json()["data"]
+    assert task["status"] == "analyzed", task.get("error")
+    assert task["analysis_task_id"] == queued["analysis_task_id"]
+    assert task["decision"]["signal"] in {"Buy", "Sell", "Hold"}
+    assert task["data_cutoff"] == as_of
+    analysis = await verification_db.analysis_tasks.find_one({"task_id": task["analysis_task_id"]})
+    assert analysis["status"] == "completed"
+    assert analysis["parameters"]["analysis_date"].date().isoformat() == as_of
+    assert analysis["parameters"]["prefetch_data"] is False
+    response = await admin_client.get(f"/api/reports/{task['report_id']}/detail")
+    assert response.status_code == 200
+    report = response.json()["data"]
+    assert report["task_id"] == task["analysis_task_id"]
+    assert report["analysis_id"] == task["report_id"]
+    assert classify_summary_input(report["reports"]["market_report"]) == "valid"

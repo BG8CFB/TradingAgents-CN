@@ -116,3 +116,10 @@
 ### 跨线程测试库契约
 
 真实 HTTP 创建验证任务时，测试中的 Motor 请求和 PyMongo 工作线程必须读写同一用例临时库。旧夹具只绑定异步连接，导致同步进度首次确认所属 run_id 即失败。使用专用夹具复用同库、主循环和缓存复位逻辑，取代各文件的重复切换，不更改生产执行权。离线固定样本覆盖排队、认领、发布、真实评分及复核；单列 ai 标记经项目 SDK 真正请求模型，外部失败保持可见。
+
+| 规则 | 文件与位置 | 结果 |
+|---|---|---|
+| 多线程连接同一实例的同一用例库，恢复上次循环和缓存 | `tests/conftest.py::threaded_mongo_db` 替代 `tests/engine/test_engine_dynamic_analyst.py` 和 `tests/data/test_tushare_common_client.py` 的手写绑定 | 首跑 HTTP 返回 200 但任务 failed。追到首次写入配置进度时没有匹配到持有执行权的任务，修正夹具后可完成。未放宽所属 run_id 的校验 |
+| 取消依赖覆盖、替身身份和模拟执行器 | `tests/routers/test_screening_api.py`、`tests/routers/test_verification_api.py` 的真实登录、排队、认领、样本预测、审核、导出及 ai 用例 | 主控 `python -m pytest tests/engine/test_engine_dynamic_analyst.py tests/data/test_tushare_common_client.py tests/routers/test_verification_api.py tests/routers/test_screening_api.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_prefetch_status.py tests/services/test_redis_progress_tracker.py -m "not ai" -q`，83 通过，单列真实模型用例 |
+
+主控另跑 `python -m pytest tests/routers/test_verification_api.py::test_http_create_analysis_and_report -m ai -vv`，1 通过，132.63 秒。独立开发环境载入已有 Qwen3.5-9B Q4_K_M，经校验发布摘要的 [llama.cpp b13523](https://github.com/ggml-org/llama.cpp/releases/tag/b13523) 本机服务（[消息协议说明](https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md)），单并发、49152 上下文、启用工具模板、关闭推理段与网页。仅进程环境指向本地端点，未改用户模型配置。使用 999720 的可核算行情样本，验证实际分析及报告读取，不评价真实证券预测能力，不代表远端凭据或模型可用。按提交撤回测试即可，无运行配置迁移。

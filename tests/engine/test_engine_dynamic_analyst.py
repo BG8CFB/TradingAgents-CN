@@ -13,9 +13,8 @@ pytestmark = pytest.mark.requires_db
 
 
 @pytest.fixture
-def sample_config(isolated_mongo_db):
-    """让工作流的同步客户端只读写本用例的真实临时库。"""
-    from app.core import database
+def sample_config(threaded_mongo_db):
+    """在本例工作流库中注册可用的分析师。"""
     from app.engine.orchestrator.workflow import store
 
     entries = [
@@ -28,16 +27,8 @@ def sample_config(isolated_mongo_db):
         {"slug": "news-analyst", "name": "新闻分析师", "roleDefinition": "分析新闻舆情", "icon": "📣"},
         {"slug": "fundamentals-analyst", "name": "基本面分析师", "roleDefinition": "分析基本面数据"},
     ]
-    previous = database.get_mongo_db_sync()
-    database._sync_mongo_db = previous.client[isolated_mongo_db.name]
-    try:
-        registry.clear_registry_cache()
-        store.replace_phase_agent_specs(1, entries)
-        yield None  # config_path 仅为签名兼容，加载实际走 agent_specs。
-    finally:
-        database._sync_mongo_db = previous
-        store.invalidate_store_cache()
-        registry.clear_registry_cache()
+    store.replace_phase_agent_specs(1, entries)
+    return None  # config_path 仅为签名兼容，加载实际走 agent_specs。
 
 
 class TestBuildLookupMap:

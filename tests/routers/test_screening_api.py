@@ -7,41 +7,17 @@
 from datetime import date, timedelta
 
 import pytest
-from fastapi import FastAPI
-from httpx import ASGITransport, AsyncClient
 
 pytestmark = pytest.mark.requires_db
 
-from app.routers.auth_db import get_current_user
-from app.routers.screening import router
-
-USER = {"id": "test_screening_user", "username": "screening_tester", "is_admin": False}
 SYMS = [
     "TESTAPI01", "TESTAPI02", "TESTAPI03", "TESTAPI04",
     "TESTAPI05", "TESTAPI06",
 ]
-_COLLS = (
-    "stock_basic_info", "stock_daily_indicators", "market_quotes",
-    "stock_financial_data", "stock_factor_scores", "stock_daily_quotes",
-)
 _SLUG_PREFIX = "test_api_custom_"
 
 
-async def _cleanup(db):
-    for name in _COLLS:
-        await db[name].delete_many({"symbol": {"$in": SYMS}})
-    await db["trade_calendar"].delete_many({"exchange": "TESTCALAPI"})
-    await db["screening_runs"].delete_many({"user_id": USER["id"]})
-    await db["screening_recommendations"].delete_many(
-        {"strategy_id": "volume_breakout", "trade_date": "2026-12-17"}
-    )
-    await db["screening_strategy_templates"].delete_many(
-        {"slug": {"$regex": f"^{_SLUG_PREFIX}"}}
-    )
-
-
 async def _seed(db):
-    await _cleanup(db)
     await db["stock_basic_info"].insert_many([
         {"symbol": "TESTAPI01", "name": "银行甲", "industry": "银行", "area": "北京",
          "market": "主板", "list_date": "2020-01-01", "data_source": "tushare"},
@@ -142,20 +118,10 @@ async def _seed(db):
 
 
 @pytest.fixture
-async def api_env(real_mongo_db):
-    db = real_mongo_db
-    await _seed(db)
-    app = FastAPI()
-    app.include_router(router)
-
-    async def _fake_user():
-        return dict(USER)
-
-    app.dependency_overrides[get_current_user] = _fake_user
-    async with AsyncClient(transport=ASGITransport(app=app),
-                           base_url="http://testserver") as ac:
-        yield ac, db
-    await _cleanup(db)
+async def api_env(user_client, isolated_mongo_db):
+    """在当前登录用户使用的临时库中准备筛选输入。"""
+    await _seed(isolated_mongo_db)
+    return user_client, isolated_mongo_db
 
 
 async def test_fields_metadata(api_env):
@@ -268,7 +234,7 @@ async def test_strategies_include_description_fields(api_env):
         assert s["is_custom"] is False
 
 
-async def test_custom_strategy_crud_and_run(api_env):
+async def test_custom_strategy_crud_and_run(api_env, normal_user_data):
     client, db = api_env
     slug = f"{_SLUG_PREFIX}1"
     create_payload = {
@@ -289,7 +255,7 @@ async def test_custom_strategy_crud_and_run(api_env):
     assert tpl["id"].startswith("tpl_")
     assert tpl["slug"] == slug
     assert tpl["is_custom"] is True
-    assert tpl["created_by"] == USER["id"]
+    assert tpl["created_by"] == normal_user_data["id"]
 
     listed = await client.get("/api/screening/strategies/custom")
     assert any(t["slug"] == slug for t in listed.json()["data"]["strategies"])

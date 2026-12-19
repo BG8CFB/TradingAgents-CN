@@ -163,17 +163,12 @@ class TestTushareClientTokenUnconfigured:
     """同步客户端只查本例空库和未注册的数据源，不触发上游连接。"""
 
     @pytest.fixture
-    def client(self, isolated_mongo_db):
-        """让同步配置读取与异步库指向同一独立数据库，结束时恢复原连接。"""
-        from app.core import database
+    def client(self, threaded_mongo_db):
+        """未配置数据源时只检查本例空库。"""
+        from app.core.database import get_mongo_db_sync
 
-        previous = database.get_mongo_db_sync()
-        database._sync_mongo_db = previous.client[isolated_mongo_db.name]
-        try:
-            assert database.get_mongo_db_sync().system_configs.count_documents({}) == 0
-            yield TushareClient(source_name="tushare_no_such_source_xyz", probe_endpoint="stock_basic")
-        finally:
-            database._sync_mongo_db = previous
+        assert get_mongo_db_sync().system_configs.count_documents({}) == 0
+        return TushareClient(source_name="tushare_no_such_source_xyz", probe_endpoint="stock_basic")
 
     def test_connect_sync_fails_when_token_missing(self, client):
         assert client.resolve_token() is None
