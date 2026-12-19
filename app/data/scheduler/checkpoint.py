@@ -8,6 +8,7 @@ from app.data.config.update_strategy import get_update_strategy
 from app.data.core.market import get_market_timezone
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
+from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.data.storage.mongo.repositories.key_spec import get_domain_key
 from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
@@ -37,6 +38,8 @@ async def latest_stored_day(
     if symbol is not None:
         query["symbol"] = symbol
     query[field] = {"$lte": today.isoformat()}
+    if domain == "daily_indicators":
+        query = await DailyIndicatorsRepo.trading_query(market, query, end=today.isoformat())
     while True:
         row = await collection.find_one(query, {field: 1, "_id": 0}, sort=[(field, -1)])
         if not row:

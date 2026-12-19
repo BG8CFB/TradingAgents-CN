@@ -20,6 +20,7 @@ from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.schema.base.enums import RefreshStatus
 from app.data.storage.mongo.repositories.adj_factors_repo import AdjFactorsRepo
+from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.data.storage.redis.locks import DistributedLock
 from app.data.storage.cache.memory_cache import TTLCache
 from app.core.lru_cache import BoundedLRUCache
@@ -483,6 +484,7 @@ class DataRefreshService:
             else datetime.now(timezone.utc)
         )
 
+        indicator_end = None
         base_query: dict = {"symbol": symbol}
         if as_of:
             if domain == "financial_data":
@@ -500,6 +502,16 @@ class DataRefreshService:
                     else as_of_day_str
                 )
                 base_query[date_field] = {"$lte": upper}
+
+        if market == "CN" and domain == "daily_indicators":
+            # 首尾日期和补采上界使用同一份日历。旧库可能存有供应商按自然日重复的估值。
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            cutoff = min(today, anchor_dt.date()) if as_of_day_str else today
+            closed = await DailyIndicatorsRepo.known_closed_dates(market, end=cutoff.isoformat())
+            while cutoff.isoformat() in closed:
+                cutoff -= timedelta(days=1)
+            indicator_end = cutoff.isoformat()
+            base_query[date_field] = {"$lte": indicator_end, "$nin": sorted(closed)}
 
         try:
             from app.data.storage.mongo.client import get_motor_db
@@ -570,6 +582,9 @@ class DataRefreshService:
                         start = floor
             except (TypeError, ValueError):
                 pass
+
+        if indicator_end:
+            return start, indicator_end, latest_db_date
 
         # end_date 回退到最近交易日，避免周末/节假日请求空数据
         from app.data.core.market import get_latest_trade_day
@@ -766,11 +781,18 @@ class DataRefreshService:
                 domain in _WHOLE_REPLACE_DOMAINS
                 and not (as_of and len(records) != len(fetch_result.records))
             )
-            count = (
-                await self._replace_whole_symbol(symbol, records, domain, market)
-                if use_whole_replace
-                else await self._write_to_mongo(records, domain, market)
-            )
+            if domain == "daily_indicators" and market == "CN":
+                count, accepted = await DailyIndicatorsRepo().upsert_accepted(records, market)
+                if not accepted:
+                    dr.status = "no_data"
+                    dr.source = fetch_result.source
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
+                end_date = max(row["trade_date"] for row in accepted)
+            elif use_whole_replace:
+                count = await self._replace_whole_symbol(symbol, records, domain, market)
+            else:
+                count = await self._write_to_mongo(records, domain, market)
 
             dr.status = "refreshed"
             dr.source = fetch_result.source

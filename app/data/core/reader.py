@@ -727,6 +727,19 @@ class Reader:
             proj["_id"] = 0
         return proj
 
+    async def _apply_trading_query(
+        self, market: str, domain: str, query: Dict,
+        start: Optional[str] = None, end: Optional[str] = None,
+    ) -> Dict:
+        """daily_indicators 的查询前叠加休市日排除，其余域原样返回。"""
+        # 过滤在查询层完成，保证先于排序、限量、投影与分组生效。
+        if domain != "daily_indicators":
+            return query
+        repo = self._get_repo(domain)
+        if repo is None:
+            return query
+        return await repo.trading_query(market, query, start=start, end=end)
+
     def _get_coll(self, market: str, domain: str):
         """获取指定域集合（数据层内部直连，消费方不得绕过 Reader 使用）。"""
         from app.data.storage.mongo.client import get_motor_db
@@ -759,6 +772,8 @@ class Reader:
             else:
                 query[sort_field] = {"$lte": as_of_date}
         sort_spec = [(sort_field, -1), ("updated_at", -1)]
+        end_day = normalize_day(as_of_date) if as_of_date else None
+        query = await self._apply_trading_query(market, domain, query, end=end_day)
         coll = self._get_coll(market, domain)
         doc = await coll.find_one(
             query,
@@ -785,8 +800,11 @@ class Reader:
             return {}
 
         sort_field = self._latest_sort_field(domain)
+        match_query = await self._apply_trading_query(
+            market, domain, {"symbol": {"$in": symbols}},
+        )
         pipeline: List[Dict] = [
-            {"$match": {"symbol": {"$in": symbols}}},
+            {"$match": match_query},
             {"$sort": {sort_field: -1, "updated_at": -1}},
             {"$group": {"_id": "$symbol", "doc": {"$first": "$$ROOT"}}},
             {"$replaceRoot": {"newRoot": "$doc"}},
@@ -825,8 +843,11 @@ class Reader:
             return []
 
         coll = self._get_coll(market, domain)
+        query = await self._apply_trading_query(
+            market, domain, {"symbol": {"$in": symbols}},
+        )
         cursor = coll.find(
-            {"symbol": {"$in": symbols}},
+            query,
             self._normalize_projection(projection),
         )
         if sort:

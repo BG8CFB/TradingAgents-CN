@@ -463,7 +463,8 @@ class BaseSyncJob(ABC):
         repo = reader._get_repo(self.domain)
         if not repo:
             return 0
-        if self.domain == DataDomain.ADJ_FACTORS.value:
+        if self.domain in (DataDomain.ADJ_FACTORS.value, DataDomain.DAILY_INDICATORS.value):
+            # 变化数为零可能只是幂等重放，水位只依据仓储本次接受的记录。
             count, records = await repo.upsert_accepted(records, self.market)
         else:
             count = await repo.upsert_many(records, self.market)

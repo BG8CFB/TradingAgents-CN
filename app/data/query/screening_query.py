@@ -30,6 +30,7 @@ from app.data.core.as_of import (
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
+from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.models import screening_dsl as dsl
 
 logger = logging.getLogger(__name__)
@@ -174,7 +175,7 @@ class ScreeningQueryService:
 
             # ── 拉取各数据集最新值（历史模式按 as_of 截断）──
             indicators_map = await self._fetch_latest_indicators(
-                indicator_coll, candidates, source, as_of=as_of
+                indicator_coll, candidates, source, as_of=as_of, market=market
             )
             quotes_map = await self._fetch_quotes(
                 quotes_coll, candidates, as_of=as_of
@@ -239,7 +240,7 @@ class ScreeningQueryService:
                 matched_set = await self._push_query_expression(
                     push_dataset, tree, eligible, source, date,
                     basic_coll, indicator_coll, quotes_coll,
-                    financial_coll, factor_coll,
+                    financial_coll, factor_coll, market=market,
                 )
 
             matched_symbols: List[str] = []
@@ -339,6 +340,8 @@ class ScreeningQueryService:
             proj["_id"] = 0
 
         query = dict(filters) if filters else {}
+        if stage == "daily_indicators":
+            query = await DailyIndicatorsRepo.trading_query(market, query)
         cursor = coll.find(query, proj)
         if sort:
             cursor = cursor.sort(sort)
@@ -450,7 +453,7 @@ class ScreeningQueryService:
 
     async def _fetch_latest_indicators(
         self, coll, symbols: Optional[List[str]], source: Optional[str],
-        as_of: Optional[str] = None,
+        as_of: Optional[str] = None, market: str = "CN",
     ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
@@ -461,6 +464,9 @@ class ScreeningQueryService:
             visibility = mongo_as_of_filter("daily_indicators", as_of)
             if visibility:
                 match_stage = {"$and": [match_stage, visibility]}
+        match_stage = await DailyIndicatorsRepo.trading_query(
+            market, match_stage, end=as_of_day(as_of) if as_of else None,
+        )
         group_doc: Dict[str, Any] = {"_id": "$symbol"}
         for f in _INDICATOR_GROUP_FIELDS:
             group_doc[f] = {"$first": f"${f}"}
@@ -676,7 +682,7 @@ class ScreeningQueryService:
             basic_coll, {"symbol": {"$in": symbols}}, market, as_of=as_of
         )
         indicators_map = await self._fetch_latest_indicators(
-            indicator_coll, symbols, source, as_of=as_of
+            indicator_coll, symbols, source, as_of=as_of, market=market
         )
         quotes_map = await self._fetch_quotes(quotes_coll, symbols, as_of=as_of)
         financial_map = await self._fetch_latest_financial(
@@ -1011,6 +1017,7 @@ class ScreeningQueryService:
         quotes_coll,
         financial_coll,
         factor_coll,
+        market: str = "CN",
     ) -> set:
         if not symbols:
             return set()
@@ -1026,6 +1033,9 @@ class ScreeningQueryService:
             docs = await quotes_coll.find({"$and": clauses}, {"symbol": 1}).to_list(length=None)
             return {str(d.get("symbol")) for d in docs if d.get("symbol")}
         if dataset == "indicator":
+            base_match = await DailyIndicatorsRepo.trading_query(
+                market, base_match, end=as_of_day(date) if date else None,
+            )
             group_doc: Dict[str, Any] = {"_id": "$symbol"}
             for f in _INDICATOR_GROUP_FIELDS:
                 group_doc[f] = {"$first": f"${f}"}
@@ -1123,8 +1133,11 @@ class ScreeningQueryService:
             if field in _INDICATOR_FIELDS:
                 db_field = _INDICATOR_FIELD_MAP.get(field, field)
                 coll = db[get_collection_name("daily_indicators", "CN")]
+                match_stage = await DailyIndicatorsRepo.trading_query(
+                    "CN", {db_field: {"$exists": True, "$ne": None}},
+                )
                 pipeline = [
-                    {"$match": {db_field: {"$exists": True, "$ne": None}}},
+                    {"$match": match_stage},
                     {"$sort": {"trade_date": -1}},
                     {"$group": {
                         "_id": "$symbol",

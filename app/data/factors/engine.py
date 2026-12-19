@@ -24,6 +24,7 @@ from app.data.factors.strategy_config import get_factor_groups, get_style_weight
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
+from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
 from app.utils.timezone import now_tz
 
@@ -171,6 +172,16 @@ class FactorScoreEngine:
         if as_of:
             # 指定「算到哪一天」时，只取不晚于该日的交易日（补算历史缺口用）
             dates = [d for d in dates if str(d) <= str(as_of)]
+        if dates and coll_name == get_collection_name("daily_indicators", market):
+            # 估值窗口先排除标准日历明示休市日，再截取 n 日；
+            # 窗口与末值共用同一组日期，避免休市行改变样本权重或成为末日。
+            closed = await DailyIndicatorsRepo.known_closed_dates(
+                market,
+                start=str(dates[-1])[:10],
+                end=str(dates[0])[:10],
+            )
+            if closed:
+                dates = [d for d in dates if str(d)[:10] not in closed]
         return dates[:n]
 
     async def _stream_find(self, market: str, domain: str, query: Dict,
@@ -386,7 +397,7 @@ class FactorScoreEngine:
         if not dates:
             return pd.DataFrame(columns=cols)
         ind = await self._stream_find(market, "daily_indicators", {
-            "trade_date": {"$gte": dates[-1], "$lte": trade_date}},
+            "trade_date": {"$in": dates}},
             {"symbol": 1, "trade_date": 1, "pe_ttm": 1, "pb": 1,
              "dividend_yield": 1, "volume_ratio": 1},
             ensure_cols=["symbol", "trade_date", "pe_ttm", "pb",

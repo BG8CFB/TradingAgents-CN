@@ -420,4 +420,5 @@ AKShare 修复提交 `5227ccae`。
 | 一、三 | 报告离线证据 | 统一 Markdown、Word 和 PDF 正文、预取说明、截止声明与快照附录 | Claude Code、主控 | [导出 v1.4](design/03-evidence-order.md) | 95 passed、真实文件复读与 PDF 渲染、Ruff 及依赖检查通过 | 通过 | 4b9b176c |
 | 二、三 | 报告下载与窄屏 | 四入口复用，离线反馈与恢复，标题操作分行 | Claude Code、主控 | [双端断网验收](design/03-evidence-order.md) | 69 passed，类型、ESLint 与构建通过，320/375/1440 真下载与重试 | 通过 | bdf781ee |
 | 一、三 | 同区间价格复算 | 个股与指数基末日相同才相减，异股或日期冲突不合并，修正调用示例 | Claude Code、主控 | [复算窗口 v1.1](design/03-comparable-windows.md) | 169 后端、74 前端，实库 80 根双序列与双端、三格式核验，其他域另追踪 | 通过 | f99302d6 |
-| 一、二 | 龙虎榜刷新与明细边界 | 指定股票、日期、无数据和整域健康分开，修复 Redis 跨事件循环和单股截止日 | Claude Code、主控 | [龙虎榜范围](design/01-dragon-tiger-scope.md) | 240 源与路由、73 健康、48 区间、75 连接组合及 74 前端，独立库 0/1 行、双端实测，Tushare 实网未验 | 通过 | 待登记 |
+| 一、二 | 龙虎榜刷新与明细边界 | 指定股票、日期、无数据和整域健康分开，修复 Redis 跨事件循环和单股截止日 | Claude Code、主控 | [龙虎榜范围](design/01-dragon-tiger-scope.md) | 240 源与路由、73 健康、48 区间、75 连接组合及 74 前端，独立库 0/1 行、双端实测，Tushare 实网未验 | 通过 | bf6ce7b8 |
+| 一、二、七 | A 股每日估值日期 | 已知休市日不进入新写入、最新值、筛选、因子分位和同步水位 | Claude Code、主控 | [估值日期 v1.1](design/01-indicator-trading-dates.md) | 9 项失败复现后 190 项通过，300750 实库 21 自然日收敛到 15 个交易日，缺日历保留未知 | 通过 | 待登记 |
