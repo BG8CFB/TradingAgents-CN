@@ -15,17 +15,15 @@ TEST_USER_ID = "507f1f77bcf86cd799439011"
 
 
 @pytest.fixture(autouse=True)
-async def _real_mongo(mongodb_available):
-    """每用例重建真实 MongoDB 客户端（motor 客户端绑定事件循环，
-    pytest-asyncio 每用例新循环，必须重新初始化避免跨循环游标错误）"""
-    import app.core.database as db_mod
-    from app.core.database import close_database, init_database
+async def _isolate_settings(threaded_mongo_db):
+    """任务快照的同步与异步读取绑定同一空白库，缓存不得跨案例生效。"""
+    from app.services.config_provider import provider
 
-    await init_database()
-    yield
-    await close_database()
-    db_mod.mongo_db = None
-    db_mod.mongo_client = None
+    provider.invalidate()
+    try:
+        yield
+    finally:
+        provider.invalidate()
 
 
 @pytest.mark.requires_db
@@ -121,19 +119,33 @@ class TestTaskParametersPersist:
             await db.analysis_tasks.delete_many({"task_id": task_id})
             await svc.memory_manager.remove_task(task_id)
 
-    async def test_empty_parameters_persisted_as_empty_dict(self):
-        """无 parameters 时也写入空 dict（与内存任务行为一致）"""
-        from app.core.database import get_mongo_db
+    @pytest.mark.parametrize("configured", [False, True], ids=["empty", "role-defaults"])
+    async def test_omitted_parameters_only_freeze_configured_models(self, threaded_mongo_db, configured):
+        """省略参数时，空环境仍保存空字典，有模型时只冻结解析出的两项。"""
+        from tests.utils.environment import env_vars
 
+        db = threaded_mongo_db
+        expected = {}
+        if configured:
+            expected = {"analyst_model": "analysis-only", "debate_model": "debate-only"}
+            await db.system_configs.insert_one({
+                "is_active": True, "version": 1,
+                "llm_configs": [
+                    {"model_name": "analysis-only", "suitable_roles": ["analyst"]},
+                    {"model_name": "debate-only", "suitable_roles": ["debate"]},
+                ],
+            })
         svc = get_analysis_service()
         req = SingleAnalysisRequest(symbol="000002")
-        created = await svc.create_analysis_task(TEST_USER_ID, req)
+        with env_vars({"ARK_API_KEY": "", "ANALYST_MODEL": None, "DEBATE_MODEL": None}):
+            created = await svc.create_analysis_task(TEST_USER_ID, req)
         task_id = created["task_id"]
-        db = get_mongo_db()
         try:
             doc = await db.analysis_tasks.find_one({"task_id": task_id})
             assert doc is not None
-            assert doc.get("parameters") == {}
+            assert doc["parameters"] == expected
+            assert (await svc.memory_manager.get_task(task_id)).parameters == expected
+            assert (await svc.get_task_overview(task_id, user_id=TEST_USER_ID))["parameters"] == expected
+            assert req.parameters is None
         finally:
-            await db.analysis_tasks.delete_many({"task_id": task_id})
             await svc.memory_manager.remove_task(task_id)
