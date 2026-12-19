@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from app.engine.orchestrator.block_trade_review import block_amount_issue
+from app.engine.orchestrator.ma_review import ma_comparison_issue
 from app.llm.core.types import ToolDef
 from app.llm.runner import has_tool_markup
 
@@ -41,12 +42,15 @@ SUBMISSION_FALLBACK = "fallback_text"
 
 TOOL_NAME = "submit_report"
 
-# 未成功提交文本仍含确定金额冲突时的固定占位（不含错误数字，归入 report_failed）
+# 未成功提交文本仍含可证实的数值冲突时的固定占位（不含错误数字，归入 report_failed）
 BLOCK_AMOUNT_FAILURE = (
     "❌ 分析失败：报告中的大宗交易金额与分项合计或同源证据不一致，"
     "未通过提交校验，请核对原始逐笔数据后重试。"
 )
-# 结构化字段与 JSON 文本遍历上限（防环、防无关大对象无限展开）
+MA_COMPARISON_FAILURE = (
+    "❌ 分析失败：收盘价与均线的百分比比较与同源日线不一致，"
+    "未通过提交校验，请核对方向与分母后重试。"
+)
 # trader/terminal 的 action 规范值（SignalProcessor 消费的中文枚举为 canonical）
 _ACTION_CANONICAL = ("买入", "持有", "卖出")
 _ACTION_ALIASES = {
@@ -463,7 +467,7 @@ def parse_submission_object(text: str) -> Optional[dict]:
 
 
 def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
-    """从 state['_data_evidence'] 分组条目中收集 block_trade 证据（去重由 block_trade_review 负责）。"""
+    """收集能用于逐笔金额或均线比较的证据，各自按业务规则判断能否唯一匹配。"""
     raw = state.get("_data_evidence") if isinstance(state, dict) else None
     entries: List[Any] = []
     if isinstance(raw, dict):
@@ -475,17 +479,25 @@ def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
     return tuple(
         entry
         for entry in entries
-        if isinstance(entry, dict) and entry.get("tool_id") == "block_trade"
+        if isinstance(entry, dict)
+        and (
+            entry.get("tool_id") == "block_trade"
+            or (entry.get("tool_id") == "daily_quotes" and entry.get("daily_stats"))
+        )
     )
 
 
-def _block_amount_error(content: str, fields: Dict[str, Any], evidence: Any) -> str:
-    """仅在单个文本值内核验金额，绝不跨 JSON 字段拼接数字。"""
+def _evidence_conflict(
+    content: str, fields: Dict[str, Any], evidence: Any
+) -> Optional[tuple[str, str]]:
+    """逐个文本值核对，不跨字段拼数字。返回模型可用的纠错提示及降级时公开的占位。"""
     obj = parse_submission_object(content)
     for text in _iter_text_leaves((content if obj is None else obj, fields)):
         if issue := block_amount_issue(text, evidence):
-            return issue
-    return ""
+            return issue, BLOCK_AMOUNT_FAILURE
+        if issue := ma_comparison_issue(text, evidence):
+            return issue, MA_COMPARISON_FAILURE
+    return None
 
 
 def validate_submission(
@@ -499,7 +511,7 @@ def validate_submission(
 
     required 缺失 / 枚举非法 / 数值不可解析 → SubmissionError（错误信息面向模型，
     指明修正方向）；数值越界做宽容裁剪（与 SignalProcessor/summary 现状一致）。
-    大宗交易金额确定冲突先于按类型分支抛出 SubmissionError，覆盖正文与结构化字段的文本值。
+    大宗金额或均线比较出现确定冲突时，先于按类型分支抛出 SubmissionError，覆盖正文与结构化字段的文本值。
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")
@@ -507,8 +519,8 @@ def validate_submission(
         raise SubmissionError("报告中含未执行的工具请求，请核对实际结果并提交正式正文")
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
-    if issue := _block_amount_error(content, fields, evidence):
-        raise SubmissionError(issue)
+    if conflict := _evidence_conflict(content, fields, evidence):
+        raise SubmissionError(conflict[0])
     if node_type in ("analyst", "debater", "judge"):
         return {}
     if node_type in ("trader", "terminal"):
@@ -649,7 +661,7 @@ def make_submit_report_tool(
     """
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
-    # 证据只在创建工具时装配一次：分析师显式空列表不回落 state，其他节点收集 block_trade 条目
+    # 证据只在创建工具时装配一次：分析师显式空列表不回落 state，其他节点收集可核验证据
     # 分析师仅引用本节点的预加载结果，其他节点继承启动时已有的汇总证据。
     if node_type != "analyst" and not box.evidence:
         box.evidence = _state_evidence(state)
@@ -691,16 +703,16 @@ def finalize_submission(
 
     降级路径（可靠性保证，§4.6b）：content = final_text，结构化字段回退
     调用方传入的文本解析结果（SignalProcessor / summary JSON 提取），
-    标记 fallback_text。降级文本仍有确定的大宗金额冲突时，改为固定失败占位
+    标记 fallback_text。降级文本仍有可证实的数值冲突时，改为固定失败占位
     并清空结构化字段，交由 report_failed 机制处理。
     """
     if box.value is not None:
         return box.value
     text = (final_text or "").strip()
     fields = dict(fallback_fields or {})
-    if _block_amount_error(text, fields, box.evidence):
+    if conflict := _evidence_conflict(text, fields, box.evidence):
         return Submission(
-            content=BLOCK_AMOUNT_FAILURE,
+            content=conflict[1],
             fields={},
             source=SUBMISSION_FALLBACK,
         )

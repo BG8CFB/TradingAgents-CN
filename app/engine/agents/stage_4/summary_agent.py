@@ -5,6 +5,7 @@ import logging
 from app.engine.orchestrator.invoker import run_node_turn
 from app.engine.orchestrator.workflow.submission import (
     BLOCK_AMOUNT_FAILURE,
+    MA_COMPARISON_FAILURE,
     SUBMISSION_FALLBACK,
     Submission,
     commit_submission,
@@ -311,25 +312,27 @@ _SUMMARY_REQUIRED_KEYS = {
 }
 
 
-def _block_amount_failure_summary(state: dict | None, degraded_inputs: list[str] | None) -> dict:
-    """金额核验失败占位的结构化总结：保留固定失败说明并标记 degraded。"""
+def _evidence_failure_summary(
+    state: dict | None, degraded_inputs: list[str] | None, reason: str
+) -> dict:
+    """核验失败时只保留固定说明，不展示未经核准的数字。"""
     return {
         **_default_structured_data(state),
-        "risk_assessment": {"level": "High", "score": 10.0, "description": BLOCK_AMOUNT_FAILURE},
-        "analysis_summary": BLOCK_AMOUNT_FAILURE,
+        "risk_assessment": {"level": "High", "score": 10.0, "description": reason},
+        "analysis_summary": reason,
         "investment_recommendation": "无建议",
         "degraded": True,
         "degraded_inputs": list(degraded_inputs or []),
     }
 
 
-async def _emit_structured_summary_failed(state: dict | None) -> None:
-    """金额核验失败占位发射一条 structured_summary 的 report_failed（不写黑板）。"""
+async def _emit_structured_summary_failed(state: dict | None, reason: str) -> None:
+    """证据核验失败时仅发射一次 structured_summary 的 report_failed，不写黑板。"""
     event_sink = (state or {}).get("_event_sink")
     if event_sink is None:
         return
     await commit_submission(
-        Submission(content=BLOCK_AMOUNT_FAILURE, fields={}, source=SUBMISSION_FALLBACK),
+        Submission(content=reason, fields={}, source=SUBMISSION_FALLBACK),
         state=None,
         report_key="structured_summary",
         event_sink=event_sink,
@@ -343,15 +346,15 @@ async def _process_summary_result(
 ) -> dict:
     """将一次提交/降级结果转为 structured_summary。
 
-    金额核验失败占位保留固定失败说明、标记 degraded、发出一条键为
+    证据核验失败占位保留固定失败说明、标记 degraded、发出一条键为
     structured_summary 的 report_failed，且不写黑板；其余降级文本经
     parse_submission_object 统一解析直接 JSON 与 JSON 代码块，解析失败抛
     JSONDecodeError，由调用方按原逻辑降级为 JSON 解析失败结构。
     """
     content = (submission.content or "").strip()
-    if content == BLOCK_AMOUNT_FAILURE:
-        await _emit_structured_summary_failed(state)
-        return _block_amount_failure_summary(state, degraded_inputs)
+    if content in (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE):
+        await _emit_structured_summary_failed(state, content)
+        return _evidence_failure_summary(state, degraded_inputs, content)
     if submission.fields:
         return _ensure_required_fields(
             dict(submission.fields), state, degraded_inputs=degraded_inputs

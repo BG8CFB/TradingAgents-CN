@@ -20,6 +20,7 @@ from app.engine.orchestrator.pipeline import _emit_report_ready
 from app.engine.orchestrator.registry import report_title
 from app.engine.orchestrator.workflow.submission import (
     BLOCK_AMOUNT_FAILURE,
+    MA_COMPARISON_FAILURE,
     SUBMISSION_FALLBACK,
     SUBMISSION_STRUCTURED,
     Submission,
@@ -463,3 +464,71 @@ async def test_summary_amount_failure_emits_single_event_and_clean_json_succeeds
     no_sink_summary = await _process_summary_result(failed, {"trade_date": AS_OF})
     assert no_sink_summary["degraded"] is True
     assert no_sink_summary["analysis_summary"] == BLOCK_AMOUNT_FAILURE
+
+
+def _ma_entry():
+    """300750 截至 2026-11-09 的 60 日均线日线证据（真实 ref）。"""
+    return {
+        "tool_id": "daily_quotes",
+        "ref": "D62390bf9",
+        "symbol": SYMBOL,
+        "as_of": AS_OF,
+        "daily_stats": [
+            {
+                "days": 60,
+                "mean_close": 313.281,
+                "end_date": AS_OF,
+                "price_change": {"end_close": 248.64},
+            }
+        ],
+    }
+
+
+@pytest.mark.requires_db
+async def test_ma_comparison_conflict_rejected_then_corrected(event_task_id):
+    entry = _ma_entry()
+    sink = _make_sink(event_task_id)
+    state = {"reports": {}, "_data_evidence": {"market": [entry]}}
+    box = SubmissionBox(evidence=(entry,))
+    tool = make_submit_report_tool(
+        box, node_type="analyst", report_key="market_report", state=state,
+        event_sink=sink, agent_key="market", phase="analysts",
+    )
+    wrong = "MA60 313.2810 高于收盘 20.6336%（计算）。"
+    with pytest.raises(SubmissionError, match="分母"):
+        await tool.handler(content=wrong)
+    assert box.value is None and state["reports"] == {}
+    assert await load_events(event_task_id) == []
+    right = "MA60 313.2810 高于收盘 25.9978%（计算）。"
+    assert (await tool.handler(content=right)).startswith("✅")
+    assert box.value.content == right and box.value.source == SUBMISSION_STRUCTURED
+    events = await load_events(event_task_id)
+    assert [e["event_type"] for e in events] == ["report_ready"]
+    assert events[0]["payload"]["content"] == right
+    assert state["reports"] == {"market_report": right}
+
+
+@pytest.mark.requires_db
+async def test_summary_ma_nested_json_failure_and_fallback_emit_once(event_task_id):
+    entry = _ma_entry()
+    sink = _make_sink(event_task_id)
+    state = {"_data_evidence": {"market": [entry]}, "_event_sink": sink, "trade_date": AS_OF}
+    box = SubmissionBox()
+    tool = make_submit_report_tool(box, node_type="summarizer", state=state)
+    assert box.evidence == (entry,)
+    wrong_text = _summary_long_json("结论：MA60 313.2810 高于收盘 20.6336%（计算）。")
+    with pytest.raises(SubmissionError, match="分母"):
+        await tool.handler(content=f"```json\n{wrong_text}\n```")
+    assert box.value is None and "reports" not in state
+    assert await load_events(event_task_id) == []
+    failed = finalize_submission(box, final_text=wrong_text)
+    assert failed.content == MA_COMPARISON_FAILURE and failed.fields == {}
+    summary = await _process_summary_result(failed, state)
+    assert summary["degraded"] and summary["analysis_summary"] == MA_COMPARISON_FAILURE
+    assert summary["risk_assessment"]["description"] == MA_COMPARISON_FAILURE
+    assert "reports" not in state
+    events = await load_events(event_task_id)
+    assert [(e["seq"], e["event_type"], e["payload"]["reason"]) for e in events] == [
+        (1, "report_failed", "invalid_report")
+    ]
+    assert "20.6336%" not in str(summary) and "20.6336%" not in str(events)
