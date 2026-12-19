@@ -288,3 +288,21 @@ class TestKnowledgeInjectionVersions:
         assert refs_missing == [
             {"entry_id": later["entry_id"], "summary": "", "version": None}
         ]
+
+    async def test_report_hides_misaligned_and_conflicting_snapshots(self, inj_env):
+        """同一任务的多次注入仍按首次顺序去重，快照冲突不能当作首次版本的成绩。"""
+        task = await inj_env["new_task"]()
+        await inj_env["db"].knowledge_injection_logs.insert_many([
+            {"task_id": task, "created_ts": 1, "entry_ids": ["a", "b"],
+             "entry_versions": [1, 1], "entry_previews": ["旧版", "稳定"]},
+            {"task_id": task, "created_ts": 2, "entry_ids": ["a", "b"],
+             "entry_versions": [2, 1], "entry_previews": ["新版", "稳定"]},
+            {"task_id": task, "created_ts": 3, "entry_ids": ["c", "d"],
+             "entry_versions": [1, 1], "entry_previews": ["不能确定是哪一条"]},
+        ])
+        assert kb_entries.build_experience_refs(task) == [
+            {"entry_id": "a", "summary": "", "version": None},
+            {"entry_id": "b", "summary": "稳定", "version": 1},
+            {"entry_id": "c", "summary": "", "version": None},
+            {"entry_id": "d", "summary": "", "version": None},
+        ]

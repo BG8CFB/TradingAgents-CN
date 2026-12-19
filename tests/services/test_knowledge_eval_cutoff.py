@@ -12,6 +12,64 @@ pytestmark = pytest.mark.requires_db
 
 
 @pytest.mark.asyncio
+async def test_evaluation_uses_only_matching_injection_snapshots(real_mongo_db):
+    """旧成绩沿用注入时摘要。同一日志多条经验按原顺序配对，混合版本不归给任何一版。"""
+    db = real_mongo_db
+    svc = KnowledgeEntryService()
+    first, second, task = [uuid4().hex for _ in range(3)]
+    ts = parse_publish_ts("2024-01-02 09:00:00")
+    try:
+        await db.knowledge_entries.insert_many([
+            {"entry_id": first, "version": 2, "lesson": "后续改写", "updated_ts": ts + 86400},
+            {"entry_id": second, "version": 3, "lesson": "第二条", "updated_ts": ts},
+        ])
+        await db.knowledge_injection_logs.insert_many([
+            {"task_id": task, "entry_ids": [first, second], "entry_versions": [1, 3],
+             "entry_previews": ["当时可见", "第二条"], "created_ts": ts},
+            {"task_id": task, "entry_ids": [second, first], "entry_versions": [3, 1],
+             "entry_previews": ["第二条", "当时可见"], "created_ts": ts + 1},
+            {"task_id": task, "entry_ids": [first], "entry_versions": [2],
+             "entry_previews": ["后续改写"], "created_ts": ts + 2 * 86400},
+        ])
+        for day, expected, count in (("2024-01-03", "当时可见", 2), ("2024-01-04", "", 3), (None, "", 3)):
+            rows = {row["entry_id"]: row for row in (await svc.get_eval(day))["entries"]}
+            assert rows[first]["lesson_preview"] == expected
+            assert rows[first]["injection_count"] == count
+            assert rows[second]["lesson_preview"] == "第二条"
+            assert rows[second]["injection_count"] == 2
+    finally:
+        await db.knowledge_injection_logs.delete_many({"task_id": task})
+        await db.knowledge_entries.delete_many({"entry_id": {"$in": [first, second]}})
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("versions", "previews"), [
+    (None, None), ([1], ["同一摘要", "第二条"]), ([1, 1], ["同一摘要"]),
+    ([1, 1], ["另一摘要", "第二条"]), ([2, 1], ["同一摘要", "第二条"]),
+    ([True, 1], ["同一摘要", "第二条"]), ([1, 1], [" ", "第二条"]),
+])
+async def test_ambiguous_snapshot_keeps_counts_without_using_current_lesson(real_mongo_db, versions, previews):
+    db = real_mongo_db
+    first, second, task = [uuid4().hex for _ in range(3)]
+    ambiguous = {"task_id": task, "entry_ids": [first, second]}
+    if versions is not None:
+        ambiguous.update(entry_versions=versions, entry_previews=previews)
+    try:
+        await db.knowledge_entries.insert_one({"entry_id": first, "lesson": "当前正文"})
+        await db.knowledge_injection_logs.insert_many([
+            ambiguous,
+            {"task_id": task, "entry_ids": [first], "entry_versions": [1], "entry_previews": ["同一摘要"]},
+        ])
+        rows = {row["entry_id"]: row for row in (await KnowledgeEntryService().get_eval())["entries"]}
+        assert rows[first]["lesson_preview"] == ""
+        assert rows[first]["injection_count"] == 2
+        assert rows[second]["injection_count"] == 1
+    finally:
+        await db.knowledge_injection_logs.delete_many({"task_id": task})
+        await db.knowledge_entries.delete_one({"entry_id": first})
+
+
+@pytest.mark.asyncio
 async def test_evaluation_uses_resolution_date_and_complete_log(real_mongo_db):
     db = real_mongo_db
     svc = KnowledgeEntryService()

@@ -633,7 +633,7 @@ def _compose_injection(
             if remaining > 0:
                 truncated = dict(entry)
                 truncated["lesson"] = str(entry.get("lesson") or "")[:remaining]
-                truncated["summary"] = _preview(truncated["lesson"])
+                truncated["summary"] = truncated["preview"] = _preview(truncated["lesson"])
                 lines.append(prefix + truncated["lesson"])
                 total = len(prefix) + len(truncated["lesson"])
                 used.append(truncated)
@@ -861,6 +861,21 @@ def _lesson_preview(text: Any) -> str:
     return str(text or "").strip()[:INJECTION_PREVIEW_CHARS]
 
 
+def frozen_injection_snapshot(log: Dict[str, Any], index: int) -> Optional[Tuple[int, str]]:
+    """读取单次注入的版本和摘要。数组错位或快照不完整时不推测历史正文。"""
+    ids, versions, previews = log.get("entry_ids"), log.get("entry_versions"), log.get("entry_previews")
+    if not (isinstance(ids, list) and isinstance(versions, list) and isinstance(previews, list)):
+        return None
+    if not (0 <= index < len(ids) == len(versions) == len(previews)):
+        return None
+    version, preview = versions[index], previews[index]
+    if isinstance(version, bool) or not isinstance(version, int) or version < 1:
+        return None
+    if not isinstance(preview, str) or not preview.strip() or len(preview) > INJECTION_PREVIEW_CHARS:
+        return None
+    return version, preview.strip()
+
+
 def _normalize_versions(raw: Sequence[Any], count: int) -> List[Optional[int]]:
     out: List[Optional[int]] = []
     for i in range(count):
@@ -1015,70 +1030,31 @@ def build_experience_refs(task_id: Optional[str]) -> List[Dict[str, Any]]:
     当前正文；旧日志缺快照时按 as_of 回放历史可见版本，取不到历史时摘要留空但保留
     entry_id，避免把后来的改版正文展示成当时注入的内容。
     """
-    logs = list_injections(task_id)
-    if not logs:
-        return []
-    refs: List[Dict[str, Any]] = []
-    seen = set()
+    snapshots: Dict[str, Optional[Tuple[int, str]]] = {}
     replay_cache: Dict[Tuple[float, float], Dict[str, Dict[str, Any]]] = {}
-    for log in logs:
-        ids = log.get("entry_ids") or []
-        previews = log.get("entry_previews")
-        versions = log.get("entry_versions")
-        frozen_previews = previews if isinstance(previews, list) else None
-        frozen_versions = versions if isinstance(versions, list) else None
-        legacy_visible: Optional[Dict[str, Dict[str, Any]]] = None
+    for log in list_injections(task_id):
+        ids = log.get("entry_ids")
+        if not isinstance(ids, list):
+            continue
+        # 仅从未记录过快照的旧日志可按时点回放。已有但错位的快照不可推断。
+        legacy = "entry_previews" not in log and "entry_versions" not in log
+        visible = {}
+        if legacy:
+            cutoff, floor = _injection_replay_bounds(log)
+            if cutoff is not None and floor is not None:
+                key = (cutoff, floor)
+                if key not in replay_cache:
+                    replay_cache[key] = _resolve_visible_entries_sync(cutoff, floor)[0]
+                visible = replay_cache[key]
         for idx, raw in enumerate(ids):
-            eid = str(raw or "").strip()
-            if not eid or eid in seen:
+            if not isinstance(raw, str) or not (eid := raw.strip()):
                 continue
-            seen.add(eid)
-            version: Optional[int] = None
-            if frozen_versions is not None and idx < len(frozen_versions):
-                try:
-                    parsed = int(frozen_versions[idx])
-                except (TypeError, ValueError):
-                    parsed = None
-                if parsed is not None and parsed >= 1:
-                    version = parsed
-            if frozen_previews is not None and idx < len(frozen_previews):
-                preview = frozen_previews[idx]
-                if preview is not None:
-                    refs.append(
-                        {
-                            "entry_id": eid,
-                            "summary": _lesson_preview(preview),
-                            "version": version,
-                        }
-                    )
-                    continue
-            if legacy_visible is None:
-                cutoff, floor = _injection_replay_bounds(log)
-                if cutoff is None or floor is None:
-                    legacy_visible = {}
-                else:
-                    key = (cutoff, floor)
-                    if key not in replay_cache:
-                        replay_cache[key] = _resolve_visible_entries_sync(cutoff, floor)[0]
-                    legacy_visible = replay_cache[key]
-            doc = legacy_visible.get(eid)
-            if doc is None or (version is not None and doc.get("version") != version):
-                refs.append({"entry_id": eid, "summary": "", "version": version})
-            else:
-                refs.append(
-                    {
-                        "entry_id": eid,
-                        "summary": _lesson_preview(doc.get("lesson")),
-                        "version": int(doc.get("version") or 1),
-                    }
-                )
-    return refs
-
-
-def load_all_entries_sync() -> List[Dict[str, Any]]:
-    """同步读取全部条目（重建索引用）。"""
-    try:
-        return list(_get_sync_db()[ENTRY_MONGO_COLLECTION].find({}, {"_id": 0}))
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[kb-entries] 读取条目失败: {e}")
-        return []
+            snapshot = frozen_injection_snapshot(log, idx)
+            if legacy and (doc := visible.get(eid)):
+                snapshot = (int(doc.get("version") or 1), _lesson_preview(doc.get("lesson")))
+            if snapshots.setdefault(eid, snapshot) != snapshot:
+                snapshots[eid] = None
+    return [
+        {"entry_id": eid, "summary": pair[1] if pair else "", "version": pair[0] if pair else None}
+        for eid, pair in snapshots.items()
+    ]

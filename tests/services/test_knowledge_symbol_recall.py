@@ -12,7 +12,9 @@ import uuid
 import pytest
 
 from app.data.knowledge import entries as kb_entries
+from app.engine.orchestrator.agents import build_tool_data
 from app.engine.tools.datasources.knowledge import get_knowledge_base_brief
+from app.engine.tools.datasources.registry import get_spec_by_id
 from app.models.verification import today_shanghai
 from app.services.knowledge_entry_service import KnowledgeEntryService
 
@@ -235,6 +237,8 @@ class TestKnowledgeSymbolRecall:
         assert [e["entry_id"] for e in experiences] == [first["entry_id"]]
         assert second["entry_id"] not in payload["experience_injected_text"]
         assert payload["experience_injected_chars"] <= 1500
+        assert raw.count("甲") == 900
+        assert "乙" not in raw
         assert experiences[0]["match_reason"] == "same_symbol"
         rule = payload["experience_rule"]
         assert "不强制采用" in rule
@@ -247,6 +251,58 @@ class TestKnowledgeSymbolRecall:
         assert logs[0]["entry_ids"] == [first["entry_id"]]
         assert logs[0]["as_of"] == tool_day
 
+        await recall_env["svc"].update_entry(first["entry_id"], {"lesson": "改版后正文"})
+        for day in (today_shanghai().isoformat(), None):
+            result = await recall_env["svc"].get_eval(day)
+            row = next(r for r in result["entries"] if r["entry_id"] == first["entry_id"])
+            assert row["lesson_preview"] == "甲" * 160
+
+    @pytest.mark.parametrize("length", [250, 2000])
+    async def test_analyst_receives_only_logged_budgeted_text(self, recall_env, length):
+        """检查最终模型输入，包含元信息，不能通过另一字段重复注入或泄漏裁剪后的内容。"""
+        rows = [
+            await recall_env["new_entry"](
+                TOOL_SYMBOL, "CN", char * length, confidence=0.9 - i / 10,
+                source={"type": "verification", "market": "CN", "symbol": TOOL_SYMBOL, "task_id": "长来源" * 600},
+            )
+            for i, char in enumerate("甲乙丙丁")
+        ]
+        task_id = recall_env["new_task"]()
+        spec = get_spec_by_id("knowledge_base")
+        content = await build_tool_data(
+            "市场分析师", [spec], [], {
+                "ticker": TOOL_SYMBOL, "trade_date": today_shanghai().isoformat(),
+                "task_id": task_id, "agent_key": "market",
+            },
+        )
+        outer = json.loads(content.split(f"### {spec.display_name}\n", 1)[1].split("\n\n</tool_data>", 1)[0])
+        assert outer["status"] == "success", outer
+        payload = json.loads(outer["data"])
+        text = payload["experience_injected_text"]
+        expected = rows[:3] if length == 250 else rows[:1]
+        ids = [row["entry_id"] for row in expected]
+        assert [e["entry_id"] for e in payload["experiences"]] == ids
+        assert all(e["match_reason"] == "same_symbol" for e in payload["experiences"])
+        assert all(e["source"] == {"type": "verification", "market": "CN", "symbol": TOOL_SYMBOL}
+                   for e in payload["experiences"])
+        assert "长来源" not in content
+        assert payload["experience_injected_chars"] == len(text) <= 1500
+        if length == 2000:
+            assert len(text) == 1500
+        for char, row in zip("甲乙丙丁", rows):
+            assert content.count(char) == text.count(char)
+            if row in expected:
+                assert row["entry_id"] in text and char in text
+            else:
+                assert row["entry_id"] not in content and char not in text
+        log, = await recall_env["svc"].list_injection_logs(task_id=task_id)
+        assert log["entry_ids"] == ids
+        assert log["entry_versions"] == [row["version"] for row in expected]
+        assert log["entry_versions"] == [e["version"] for e in payload["experiences"]]
+        assert log["scores"] == [e["score"] for e in payload["experiences"]]
+        assert log["entry_previews"] == [row["lesson"][:160] for row in expected]
+        assert log["injected_chars"] == len(text)
+
     async def test_truncated_lesson_summary_respects_the_same_budget(self, recall_env):
         entry = await recall_env["new_entry"]("600519", "CN", "甲" * 100 + "预算外")
         result = kb_entries.search_entries(
@@ -256,6 +312,7 @@ class TestKnowledgeSymbolRecall:
         assert hit["entry_id"] == entry["entry_id"]
         assert len(result["injected_text"]) == 65
         assert hit["summary"] == hit["lesson"]
+        assert hit["preview"] == hit["lesson"]
         assert "预算外" not in hit["summary"]
 
     async def test_ordinary_search_threshold_and_results_unchanged(self, recall_env):

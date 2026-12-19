@@ -126,9 +126,7 @@ def _search_experiences(
             as_of=current_date,
             agent_key=agent_key or None,
             entry_versions=[int(e.get("version") or 1) for e in rows],
-            entry_previews=[
-                str(e.get("lesson") or "").strip()[:160] for e in rows
-            ],
+            entry_previews=[e["lesson"] for e in rows],
         )
     except Exception as e:  # noqa: BLE001 - 台账失败不影响注入
         logger.warning(f"[知识库工具] 历史经验注入台账写入失败 {symbol}: {e}")
@@ -209,13 +207,17 @@ def get_knowledge_base_brief(
     if experiences:
         payload.update({
             "experience_section": "历史经验参考（只读）",
+            # 正文只进入下方按编号拼装的文本，来源仅保留可供核对的短字段。
             "experiences": [
                 {
-                    "entry_id": e.get("entry_id", ""),
-                    "lesson": e.get("lesson", ""),
-                    "summary": e.get("summary", ""),
-                    "score": e.get("score", 0.0),
-                    "source": e.get("source", {}),
+                    "entry_id": e["entry_id"],
+                    "version": e["version"],
+                    "score": e["score"],
+                    "source": {
+                        key: value for key, value in e["source"].items()
+                        if key in ("type", "market", "symbol", "as_of_date")
+                        and isinstance(value, str) and 0 < len(value) <= 32
+                    },
                     "match_reason": e.get("match_reason", ""),
                 }
                 for e in experiences

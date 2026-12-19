@@ -1007,7 +1007,9 @@ class KnowledgeEntryService:
         cutoff_ts = _eval_cutoff(as_of)
         # 列表接口最多返回 1000 条。评估须遍历全部台账，否则早期注入任务会被误归为对照组。
         query = {"created_ts": {"$lte": cutoff_ts}} if cutoff_ts is not None else {}
-        logs = self._logs_coll().find(query, {"task_id": 1, "entry_ids": 1, "_id": 0})
+        logs = self._logs_coll().find(
+            query, {"task_id": 1, "entry_ids": 1, "entry_versions": 1, "entry_previews": 1, "_id": 0}
+        )
         base = {
             "has_data": False,
             "note": "",
@@ -1017,11 +1019,20 @@ class KnowledgeEntryService:
         log_task_ids = set()
         entry_inj_count: Dict[str, int] = {}
         entry_tasks: Dict[str, set] = {}
+        snapshots: Dict[str, Optional[tuple[int, str]]] = {}
         async for log in logs:
             ids = log.get("entry_ids")
             if not isinstance(ids, list):
                 continue
-            unique = {value.strip() for value in ids if isinstance(value, str) and value.strip()}
+            unique = set()
+            for index, value in enumerate(ids):
+                if not isinstance(value, str) or not (eid := value.strip()):
+                    continue
+                unique.add(eid)
+                # 按编号去重计数前先逐项核对。任何一次缺失或冲突都不能用其他次的正文代替。
+                snapshot = kb_entries.frozen_injection_snapshot(log, index)
+                if snapshots.setdefault(eid, snapshot) != snapshot:
+                    snapshots[eid] = None
             if not unique:
                 continue
             base["log_count"] += 1
@@ -1071,21 +1082,21 @@ class KnowledgeEntryService:
                 # 条目后续可能改写正文或审核状态，不将当前版本倒灌到旧评估中。
                 entry_filter["updated_ts"] = {"$lte": cutoff_ts}
             async for doc in self._coll().find(
-                entry_filter, {"_id": 0, "entry_id": 1, "lesson": 1, "review_status": 1, "citation_count": 1}
+                entry_filter, {"_id": 0, "entry_id": 1, "review_status": 1, "citation_count": 1}
             ):
                 entries_map[str(doc["entry_id"])] = doc
 
         entry_stats: List[Dict[str, Any]] = []
         for eid, count in sorted(entry_inj_count.items(), key=lambda kv: (-kv[1], kv[0])):
             doc = entries_map.get(eid) or {}
-            lesson = str(doc.get("lesson") or "")
+            snapshot = snapshots[eid]
             task_ids = entry_tasks.get(eid) or set()
             indices = {i for task_id in task_ids for i in results_by_id.get(task_id, ())}
             stats = self._group_stats([outcomes[i] for i in sorted(indices)])
             entry_stats.append(
                 {
                     "entry_id": eid,
-                    "lesson_preview": lesson[:160],
+                    "lesson_preview": snapshot[1] if snapshot else "",
                     "injection_count": count,
                     "cited_count": count if cutoff_ts is not None else int(doc.get("citation_count") or 0),
                     "review_status": doc.get("review_status"),

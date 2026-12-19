@@ -41,3 +41,20 @@ API 原路径与现有字段兼容，`as_of` 可选 YYYY-MM-DD（上海自然日
 | 工具调用与日志使用同一天，评估在结果落库后重新确定截止日 | `tests/services/test_learning_loop.py`、`tests/services/test_learning_loop_e2e.py` | 保留历史不可见、确认时间、命中和可控验证结果的断言 |
 
 主控执行 `python -m pytest tests/routers/test_knowledge_api.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_symbol_recall.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_eval_cutoff.py -m "not ai" -q`，53 通过，Ruff 与改动范围空白检查通过。修复后本轮执行在同一个自然日内，未修改系统时钟，也未把查询日预设到未来。原全量另有技能市场连接失败，原样重跑 `python -m pytest tests/integration/test_skill_marketplace_integration.py::TestMarketplaceReadOnly::test_ambiguous_bare_slug_raises_or_disambiguates -q`，1 通过，不改网络或失败判定。
+
+## 版本与正文预算收口
+
+先用注入后编辑、混合版本、缺快照、重复正文复现，再按已冻结的 [学习设计](05-knowledge-learning.md) 核对输入。旧评估按条目号回查最新版会把早期成绩配给后来编辑的文字，旧工具同时输出 lesson、summary 和拼接正文会重复消耗预算。
+
+| 契约 | 文件与调用点 | 验收 |
+|---|---|---|
+| 同一条目参与统计的日志都有对齐、有效且一致的版本及摘要时，展示日志里的摘要。缺失、歧义或冲突只显示编号和成绩。用户检查现时效果同样适用，继续按编号统计和按结果去重 | `app/services/knowledge_entry_service.py::get_eval`、`app/data/knowledge/entries.py::record_injection` | `tests/services/test_knowledge_eval_cutoff.py` 在真实库验证修改后、多个版本及旧记录 |
+| 经验正文只传一次，前三条共用实际 1500 字预算。保留编号、命中依据与独立新闻编号，日志只登记真正进入输入的经验 | `app/engine/tools/datasources/knowledge.py` 历史经验工具输出与 `app/data/knowledge/entries.py` 筛选 | `tests/services/test_knowledge_symbol_recall.py` 核查真实工具返回和日志，不只看计数字段 |
+
+运行 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_knowledge_symbol_recall.py tests/services/test_learning_loop_e2e.py`。无迁移，不替旧日志补记内容。按提交撤回可恢复旧展示和输出，存在归因错版风险。
+
+### 归因与回放验收
+
+- `app/data/knowledge/entries.py::frozen_injection_snapshot` 严格检查版本、摘要、编号数组及有效值。`build_experience_refs` 与效果页共用规则，同一任务中的多个版本相互冲突时只留编号。旧报告没有快照字段时仍按日志时点查已发布历史修订，绝不使用后来正文。效果聚合不推测缺失快照。已归档的旧报告不重写。
+- `app/engine/tools/datasources/knowledge.py::get_knowledge_base_brief` 保留单份经验正文，标题、编号、分数、版本、命中依据与四个短来源字段单列。1500 字限额计入正文行首编号，JSON 键与附属元数据单列。原来 900 个相同字符经完整输入统计出现 1960 次，现只出现 900 次。主控抽查日志与报告构建，另发现错位日志影响报告，补 `tests/services/test_knowledge_injection_versions.py` 修前失败，修后通过。清理无调用的 `load_all_entries_sync` 及重复版本解析。
+- 主控 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_knowledge_symbol_recall.py tests/services/test_learning_loop_e2e.py tests/services/test_learning_loop.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_publication_history.py tests/routers/test_knowledge_api.py tests/routers/test_screening_knowledge_api.py tests/services/test_report_injection_snapshots.py tests/services/test_settlement_reflection_knowledge.py tests/services/test_knowledge_injection_versions.py -m "not ai" -q`，76 项通过，含真实库的注入、回放、效果及学习闭环。测试覆盖发给模型的实际输入字符串，不据此推断经验改善了预测。
