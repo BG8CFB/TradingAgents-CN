@@ -104,6 +104,7 @@ class MetadataRepo:
         scope: Optional[str] = None,
         trigger: Optional[str] = None,
         symbol: Optional[str] = None,
+        trade_count: Optional[int] = None,
     ) -> None:
         db = get_motor_db()
         coll = db["sync_checkpoints"]
@@ -117,6 +118,8 @@ class MetadataRepo:
             "status": status,
             "record_count": record_count,
         }
+        if market == "CN" and domain == "block_trade":
+            set_fields["trade_count"] = trade_count
         if duration_ms is not None:
             set_fields["duration_ms"] = duration_ms
         if scope is not None:

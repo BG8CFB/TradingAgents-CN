@@ -582,10 +582,28 @@ class TushareCNAdapter(BaseAdapter):
     # ── block_trade ──
 
     def adapt_block_trade(self, raw: Any) -> List[BlockTradeSchema]:
-        """Tushare block_trade → BlockTradeSchema"""
+        """Tushare block_trade → BlockTradeSchema
+
+        官方单位 vol 为万股、amount 为万元（doc_id=161），统一乘以 10,000
+        转为标准股、元。用 Decimal 放大避免二进制浮点误差，缺失值保持 None。
+        """
+        from decimal import Decimal, InvalidOperation
+
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
         if df.empty:
             return []
+
+        ten_thousand = Decimal("10000")
+
+        def _wan_to_standard(value: Any) -> Any:
+            number = _safe_float(value)
+            if number is None:
+                return None
+            try:
+                return float(Decimal(str(number)) * ten_thousand)
+            except InvalidOperation:
+                return None
+
         results = []
         for _, row in df.iterrows():
             get = row.get
@@ -593,13 +611,6 @@ class TushareCNAdapter(BaseAdapter):
             td = _parse_date(get("trade_date"))
             if not td:
                 continue
-            # 大宗交易 tushare vol 字段单位为"手"（1 手 = 100 股），
-            # 统一转换为"股"写入，与其他行情数据的 volume 单位一致
-            # M3 修复：vol 为 None 时不做转换，避免 None * 100 → TypeError
-            _vol = _safe_float(get("vol"))
-            volume = (
-                float(int(round(_vol * 100))) if _vol is not None else None
-            )
             results.append(
                 BlockTradeSchema(
                     symbol=symbol,
@@ -608,8 +619,8 @@ class TushareCNAdapter(BaseAdapter):
                     trade_date=td,
                     name=str(get("name", "")),
                     price=_safe_float(get("price")),
-                    volume=volume,
-                    amount=_safe_float(get("amount")),
+                    volume=_wan_to_standard(get("vol")),
+                    amount=_wan_to_standard(get("amount")),
                     buyer=str(get("buyer", "")),
                     seller=str(get("seller", "")),
                 )

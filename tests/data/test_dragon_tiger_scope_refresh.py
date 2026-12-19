@@ -1,6 +1,6 @@
-"""龙虎榜单股刷新契约测试：写入前复核与空窗口缓存命中。
+"""龙虎榜与大宗交易单股刷新契约测试：写入前复核与空窗口缓存命中。
 
-纯函数用例直接调用 ``_validate_dragon_tiger_rows``；集成用例使用真实
+纯函数用例直接调用 ``_validate_single_event_rows``；集成用例使用真实
 MongoDB / Redis，直接预置已确认空的窗口条目验证刷新返回 ``no_data``
 且不写检查点。不发起外部网络请求。
 """
@@ -13,8 +13,8 @@ from app.data.core.interface import DataInterface
 from app.data.core.refresh_service import (
     DataRefreshService,
     _cooldown_cache,
-    _dragon_tiger_empty_windows,
-    _validate_dragon_tiger_rows,
+    _event_empty_windows,
+    _validate_single_event_rows,
 )
 from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
@@ -41,7 +41,7 @@ def test_accepts_valid_rows_and_keeps_input_untouched():
     ]
     before = copy.deepcopy(rows)
 
-    assert _validate_dragon_tiger_rows(rows, SYMBOL, START, END) is None
+    assert _validate_single_event_rows(rows, SYMBOL, START, END) is None
     assert rows == before
 
 
@@ -80,17 +80,17 @@ def test_accepts_valid_rows_and_keeps_input_untouched():
 )
 def test_rejects_invalid_batch(rows):
     with pytest.raises(ValueError):
-        _validate_dragon_tiger_rows(rows, SYMBOL, START, END)
+        _validate_single_event_rows(rows, SYMBOL, START, END)
 
 
 def test_leap_day_requires_real_calendar_date():
     leap_rows = [_row(trade_date="2024-02-29")]
     assert (
-        _validate_dragon_tiger_rows(leap_rows, SYMBOL, "2024-02-01", "2024-03-01")
+        _validate_single_event_rows(leap_rows, SYMBOL, "2024-02-01", "2024-03-01")
         is None
     )
     with pytest.raises(ValueError):
-        _validate_dragon_tiger_rows(
+        _validate_single_event_rows(
             [_row(trade_date="2025-02-29")], SYMBOL, "2025-02-01", "2025-03-01"
         )
 
@@ -99,43 +99,44 @@ AS_OF = "2026-12-17"
 REFRESH_SYMBOL = "999999"
 
 
-class TestDragonTigerEmptyWindowCache:
+class TestEventEmptyWindowCache:
     @pytest.mark.asyncio
     @pytest.mark.requires_db
+    @pytest.mark.parametrize("domain", ["dragon_tiger", "block_trade"])
     async def test_preset_same_window_returns_no_data_without_checkpoint(
-        self, patrol_db, real_app_redis
+        self, patrol_db, real_app_redis, domain
     ):
         di = DataInterface()
-        key = f"cooldown:CN:{REFRESH_SYMBOL}:dragon_tiger:as_of={AS_OF}:history_days="
+        key = f"cooldown:CN:{REFRESH_SYMBOL}:{domain}:as_of={AS_OF}:history_days="
         _cooldown_cache.invalidate(key)
         try:
-            coll = patrol_db[get_collection_name("dragon_tiger", "CN")]
+            coll = patrol_db[get_collection_name(domain, "CN")]
             assert await coll.count_documents({"symbol": REFRESH_SYMBOL}) == 0
 
             svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
             start, end, latest = await svc._get_incremental_date_range(
-                "CN", REFRESH_SYMBOL, "dragon_tiger", as_of=AS_OF
+                "CN", REFRESH_SYMBOL, domain, as_of=AS_OF
             )
             assert latest is None
-            _dragon_tiger_empty_windows.set(key, (start, end))
+            _event_empty_windows.set(key, (start, end))
 
             result = await di.refresh(
                 "CN",
                 REFRESH_SYMBOL,
-                domains=["dragon_tiger"],
+                domains=[domain],
                 force=False,
                 timeout=10,
                 as_of=AS_OF,
             )
 
-            dr = result.domains["dragon_tiger"]
+            dr = result.domains[domain]
             assert dr.status == "no_data"
             assert result.status == "no_data"
-            checkpoints = await di.get_sync_status("CN", "dragon_tiger")
+            checkpoints = await di.get_sync_status("CN", domain)
             assert [
                 cp for cp in checkpoints if cp.get("symbol") == REFRESH_SYMBOL
             ] == []
             assert await coll.count_documents({"symbol": REFRESH_SYMBOL}) == 0
         finally:
-            _dragon_tiger_empty_windows.invalidate(key)
+            _event_empty_windows.invalidate(key)
             _cooldown_cache.invalidate(key)

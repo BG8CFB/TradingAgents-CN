@@ -446,6 +446,12 @@ class Reader:
                     end = cutoff_day
                 if _empty_range(start, end):
                     data = None
+                elif domain == "block_trade" and market == "CN":
+                    # CN 大宗按笔展开并在仓储内完成排序与限量
+                    data = await repo.get_by_symbol(
+                        symbol, market, limit=limit,
+                        start_date=start, end_date=end,
+                    )
                 elif start or end:
                     date_cond: Dict[str, Any] = {}
                     if start:
@@ -774,6 +780,9 @@ class Reader:
         sort_spec = [(sort_field, -1), ("updated_at", -1)]
         end_day = normalize_day(as_of_date) if as_of_date else None
         query = await self._apply_trading_query(market, domain, query, end=end_day)
+        if domain == "block_trade" and market == "CN":
+            docs = await self._get_repo(domain).read_details(query, projection=projection, limit=1)
+            return _strip_nan(docs[0]) if docs else None
         coll = self._get_coll(market, domain)
         doc = await coll.find_one(
             query,
@@ -803,12 +812,6 @@ class Reader:
         match_query = await self._apply_trading_query(
             market, domain, {"symbol": {"$in": symbols}},
         )
-        pipeline: List[Dict] = [
-            {"$match": match_query},
-            {"$sort": {sort_field: -1, "updated_at": -1}},
-            {"$group": {"_id": "$symbol", "doc": {"$first": "$$ROOT"}}},
-            {"$replaceRoot": {"newRoot": "$doc"}},
-        ]
         proj = self._normalize_projection(projection)
         if proj != {"_id": 0}:
             # `symbol` 是下方组装返回值用的字典键（doc.get("symbol")）。投影若把它
@@ -821,8 +824,21 @@ class Reader:
                 proj = {**proj, "symbol": 1}
             elif "symbol" in fields:
                 proj = {k: v for k, v in proj.items() if k != "symbol"}
-            pipeline.append({"$project": proj})
 
+        if domain == "block_trade" and market == "CN":
+            docs = await self._get_repo(domain).read_details(
+                match_query, projection=proj, latest_per_symbol=True,
+            )
+            return {doc["symbol"]: _strip_nan(doc) for doc in docs if doc.get("symbol")}
+
+        pipeline = [
+            {"$match": match_query},
+            {"$sort": {sort_field: -1, "updated_at": -1}},
+            {"$group": {"_id": "$symbol", "doc": {"$first": "$$ROOT"}}},
+            {"$replaceRoot": {"newRoot": "$doc"}},
+        ]
+        if proj != {"_id": 0}:
+            pipeline.append({"$project": proj})
         coll = self._get_coll(market, domain)
         result: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
@@ -846,6 +862,10 @@ class Reader:
         query = await self._apply_trading_query(
             market, domain, {"symbol": {"$in": symbols}},
         )
+        if domain == "block_trade" and market == "CN":
+            return _strip_nan(await self._get_repo(domain).read_details(
+                query, projection=projection, sort=sort, limit=limit,
+            ))
         cursor = coll.find(
             query,
             self._normalize_projection(projection),

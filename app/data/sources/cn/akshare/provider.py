@@ -218,13 +218,11 @@ class AKShareCNProvider(BaseProvider):
         )
 
     async def get_block_trade(
-        self, symbol: str, start_date: str, end_date: str, **kwargs
+        self, symbol: str | None, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
         from .api.block_trade import fetch_block_trade
 
-        sd = start_date.replace("-", "")
-        ed = end_date.replace("-", "")
-        return await fetch_block_trade(sd, ed)
+        return await fetch_block_trade(start_date, end_date, symbol=symbol)
 
     async def get_sector_quotes(
         self, symbol: str = "__all__", start_date: str = "", end_date: str = "",

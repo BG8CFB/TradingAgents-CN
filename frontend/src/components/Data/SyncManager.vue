@@ -94,7 +94,11 @@
               <div class="cp-right">
                 <div class="cp-meta">
                   <span class="cp-date">{{ cp.last_sync_date || '--' }}</span>
-                  <span v-if="cp.record_count" class="cp-records">{{ cp.record_count.toLocaleString() }} 条</span>
+                  <span v-if="cp.trade_count != null" class="cp-records record-summary">
+                    <span class="record-unit">{{ cp.trade_count.toLocaleString() }} 笔</span>
+                    <span class="record-unit">· 写入 {{ (cp.record_count ?? 0).toLocaleString() }} 组</span>
+                  </span>
+                  <span v-else-if="cp.record_count" class="cp-records">{{ cp.record_count.toLocaleString() }} 条</span>
                   <span v-if="cp.duration_ms" class="cp-duration">
                     {{ cp.duration_ms >= 1000 ? (cp.duration_ms / 1000).toFixed(1) + ' 秒' : cp.duration_ms + ' 毫秒' }}
                   </span>
@@ -145,7 +149,11 @@
                   </div>
                   <div class="event-detail">
                     <span v-if="ev.data_source">{{ ev.data_source.toUpperCase() }}</span>
-                    <span v-if="ev.record_count">{{ ev.record_count }} 条</span>
+                    <span v-if="ev.trade_count != null" class="record-summary">
+                      <span class="record-unit">{{ ev.trade_count.toLocaleString() }} 笔</span>
+                      <span class="record-unit">· 写入 {{ (ev.record_count ?? 0).toLocaleString() }} 组</span>
+                    </span>
+                    <span v-else-if="ev.record_count">{{ ev.record_count }} 条</span>
                     <span v-if="ev.fallback_from" class="fallback">从 {{ ev.fallback_from }} 降级</span>
                   </div>
                   <div v-if="ev.error_message" class="event-error">{{ ev.error_message }}</div>
@@ -548,6 +556,16 @@ onUnmounted(stopPolling)
   display: grid;
   grid-template-columns: 1fr 1fr;
   gap: 20px;
+}
+
+.record-summary {
+  display: inline-flex;
+  flex-wrap: wrap;
+  column-gap: 4px;
+  min-width: 0;
+  white-space: normal;
+
+  .record-unit { white-space: nowrap; }
 }
 
 /* ── 同步记录列表 ── */

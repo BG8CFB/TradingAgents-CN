@@ -16,6 +16,7 @@ class DomainRefreshResult:
     fallback_from: Optional[str] = None
     error: Optional[str] = None
     latency_ms: int = 0
+    trade_count: Optional[int] = None  # CN 大宗交易的接收笔数，区别于变化的分组文档数
 
 
 @dataclass

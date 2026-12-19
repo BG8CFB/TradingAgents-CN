@@ -83,6 +83,7 @@ async def refresh_cn_stock(
                 "data_source": dr.source,
                 "fallback_from": dr.fallback_from,
                 "records": dr.record_count,
+                **({"trade_count": dr.trade_count} if dr.trade_count is not None else {}),
                 "error": dr.error,
                 "latency_ms": dr.latency_ms,
             }

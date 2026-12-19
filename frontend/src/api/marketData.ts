@@ -108,6 +108,8 @@ export interface SyncCheckpoint {
   last_sync_time: string
   status: string
   record_count: number
+  /** 本批接收的逐笔笔数；仅取得并处理了明细的批次提供（CN 大宗交易），旧记录缺失 */
+  trade_count?: number | null
   duration_ms: number
   /** 同步范围：single 表示单股刷新；旧记录可能缺省 */
   scope?: string | null
@@ -121,6 +123,8 @@ export interface SyncEvent {
   data_source: string
   symbol: string | null
   record_count: number
+  /** 本批接收的逐笔笔数；仅取得并处理了明细的批次提供（CN 大宗交易），旧记录缺失 */
+  trade_count?: number | null
   duration_ms: number
   error_message: string | null
   fallback_from: string | null

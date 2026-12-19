@@ -179,6 +179,7 @@ class BaseSyncJob(ABC):
                 start_dates = {sym: start_date for sym in symbols}
 
             total_count = 0
+            trade_count = None
             last_source = None
             succeeded_count = 0
             failed_items: list[tuple[str, str]] = []
@@ -235,6 +236,8 @@ class BaseSyncJob(ABC):
                     continue
                 succeeded_count += 1
                 total_count += outcome.get("count", 0)
+                if "trade_count" in outcome:
+                    trade_count = (trade_count or 0) + outcome["trade_count"]
                 src = outcome.get("data_source")
                 if src:
                     last_source = src
@@ -270,8 +273,10 @@ class BaseSyncJob(ABC):
                 }
 
             checkpoint_date = await self._resolve_checkpoint_date(checkpoint)
+            # 大宗同键可以有多笔；幂等重放收到的笔数与实际发生变化的组数分别保留。
+            details = {"trade_count": trade_count} if trade_count is not None else {}
             await self._checkpoint.update_checkpoint(
-                self.market, self.domain, "scheduled", checkpoint_date, total_count
+                self.market, self.domain, "scheduled", checkpoint_date, total_count, **details
             )
 
             elapsed = int((time.time() - start) * 1000)
@@ -283,6 +288,7 @@ class BaseSyncJob(ABC):
                         "domain": self.domain,
                         "data_source": last_source,
                         "record_count": total_count,
+                        **details,
                         "failed_count": failed_count,
                         "failed_symbols": [s for s, _ in failed_items[:20]],
                         "error": self._summarize_failures(failed_items),
@@ -292,6 +298,7 @@ class BaseSyncJob(ABC):
                 return {
                     "status": "success",
                     "count": total_count,
+                    **details,
                     "latency_ms": elapsed,
                     "partial": True,
                     "failed_count": failed_count,
@@ -304,11 +311,12 @@ class BaseSyncJob(ABC):
                     "domain": self.domain,
                     "data_source": last_source,
                     "record_count": total_count,
+                    **details,
                     "latency_ms": elapsed,
                 }
             )
 
-            return {"status": "success", "count": total_count, "latency_ms": elapsed}
+            return {"status": "success", "count": total_count, "latency_ms": elapsed, **details}
 
         except Exception as e:
             elapsed = int((time.time() - start) * 1000)
@@ -452,7 +460,10 @@ class BaseSyncJob(ABC):
 
         if result.success and result.records:
             count = await self._write_records(result.records)
-            return {"count": count, "data_source": result.source}
+            outcome = {"count": count, "data_source": result.source}
+            if self.market == "CN" and self.domain == DataDomain.BLOCK_TRADE.value:
+                outcome["trade_count"] = len(result.records)
+            return outcome
         return {"count": 0, "data_source": result.source, "error": result.error}
 
     async def _write_records(self, records: list) -> int:

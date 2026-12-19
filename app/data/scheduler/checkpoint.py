@@ -74,10 +74,13 @@ class CheckpointManager:
         return await self._repo.get_checkpoint(market, domain, source)
 
     async def update_checkpoint(
-        self, market: str, domain: str, source: str, date: str, count: int
+        self, market: str, domain: str, source: str, date: str, count: int,
+        *, trade_count: Optional[int] = None,
     ) -> None:
         """更新检查点。"""
-        await self._repo.update_checkpoint(market, domain, source, date, count)
+        await self._repo.update_checkpoint(
+            market, domain, source, date, count, trade_count=trade_count,
+        )
 
     async def reset_checkpoint(self, market: str, domain: str, source: str) -> None:
         """重置检查点（强制全量同步）。"""

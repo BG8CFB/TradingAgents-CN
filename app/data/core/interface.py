@@ -244,6 +244,7 @@ class DataInterface:
                     "status": domain_result.status,
                     "source": domain_result.source,
                     "record_count": domain_result.record_count,
+                    **({"trade_count": domain_result.trade_count} if domain_result.trade_count is not None else {}),
                     "error": domain_result.error,
                 }
                 try:

@@ -30,6 +30,7 @@ from app.data.core.as_of import (
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
+from app.data.storage.mongo.repositories.block_trade_repo import BlockTradeRepo
 from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.models import screening_dsl as dsl
 
@@ -342,6 +343,11 @@ class ScreeningQueryService:
         query = dict(filters) if filters else {}
         if stage == "daily_indicators":
             query = await DailyIndicatorsRepo.trading_query(market, query)
+        if stage == "block_trade" and market == "CN":
+            repo = BlockTradeRepo()
+            items = await repo.read_details(query, projection=proj, sort=sort, skip=skip, limit=limit)
+            total = await repo.count_details(query) if include_total else None
+            return {"items": items, "total": total}
         cursor = coll.find(query, proj)
         if sort:
             cursor = cursor.sort(sort)
