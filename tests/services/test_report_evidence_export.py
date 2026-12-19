@@ -1,0 +1,161 @@
+"""Markdown 导出中真实数据证据附录的验收测试。"""
+import json
+import re
+
+from app.engine.orchestrator.data_evidence import build_data_evidence
+from app.engine.tools.common.tool_result import format_tool_result, success_result
+from app.utils.report_exporter import report_exporter
+
+_ROWS = [
+    {"trade_date": "2024-12-30", "open": 10.0, "high": 10.5, "low": 9.8, "close": 10.2, "volume": 100000},
+    {"trade_date": "2024-12-31", "open": 10.2, "high": 11.0, "low": 10.1, "close": 10.8, "volume": 120000},
+]
+_EXCERPT_A = "| trade_date | close |\n| --- | --- |\n| 2024-12-31 | 10.8 |"
+_EXCERPT_B = "| trade_date | close |\n| --- | --- |\n| 2024-12-31 | 11.1 |"
+
+
+def _evidence(rows=_ROWS, *, as_of="2024-12-31", symbol="000001", label="日线行情"):
+    payload = format_tool_result(success_result(json.dumps(rows, ensure_ascii=False)))
+    item = build_data_evidence(tool_id="daily_quotes", display_name=label, symbol=symbol, as_of=as_of, payload=payload)
+    assert item is not None
+    return item
+
+
+def _doc(evidence=None, *, cutoff=None, prefetch=None, analysis_date="2025-01-05"):
+    summary = {"data_evidence": evidence} if evidence is not None else {}
+    if cutoff is not None:
+        summary["data_cutoff"] = cutoff
+    return {
+        "stock_symbol": "000001",
+        "analysis_date": analysis_date,
+        "analysts": ["market_analyst"],
+        "analysts_basis": "executed",
+        "summary": "测试摘要",
+        "reports": {"market_report": "市场分析正文"},
+        "structured_summary": summary,
+        **({"prefetch_status": prefetch} if prefetch is not None else {}),
+    }
+
+
+def test_report_without_recorded_snapshot_marks_status_and_omits_appendix():
+    doc = _doc()
+    doc.pop("structured_summary")
+    md = report_exporter.generate_markdown_report(doc)
+    assert "000001" in md and "2025-01-05" in md
+    assert re.search(r"数据截止[^\n]*未记录", md)
+    assert re.search(r"刷新[^\n]*未记录", md)
+    assert "完整指纹" not in md and "摘录" not in md
+
+
+def test_same_ref_and_sha_merges_usage_and_separates_distinct_excerpts():
+    base = _evidence()
+    evidence = [
+        {**base, "excerpt": _EXCERPT_A, "report_key": "market_report", "cited": True},
+        {**base, "excerpt": _EXCERPT_B, "report_key": "capital_report", "cited": False},
+        {**base, "excerpt": _EXCERPT_A, "report_key": "market_report", "cited": False},
+        {**base, "excerpt": _EXCERPT_B, "report_key": "news_report", "cited": True},
+    ]
+    md = report_exporter.generate_markdown_report(_doc(evidence))
+    assert md.count(base["ref"]) == 1 and md.count(base["sha256"]) == 1
+    assert md.count(_EXCERPT_A) == 1 and md.count(_EXCERPT_B) == 1
+    assert md.index(_EXCERPT_A) < md.index(_EXCERPT_B)
+    assert re.search(r"正文引用[^\n；;]*market_report[^\n；;]*news_report", md)
+    assert re.search(r"仅提供未引用[^\n；;]*capital_report", md)
+    assert not re.search(r"正文引用[^\n；;]*capital_report", md)
+
+
+def test_same_ref_with_different_sha_is_not_merged():
+    first = _evidence()
+    changed_rows = [dict(row) for row in _ROWS]
+    changed_rows[-1]["close"] = 11.1
+    second = _evidence(changed_rows)
+    assert first["ref"] != second["ref"] and first["sha256"] != second["sha256"]
+    evidence = [
+        {**first, "excerpt": _EXCERPT_A, "report_key": "market_report", "cited": True},
+        {**second, "ref": first["ref"], "excerpt": _EXCERPT_B, "report_key": "capital_report", "cited": False},
+    ]
+    md = report_exporter.generate_markdown_report(_doc(evidence))
+    assert md.count(first["ref"]) == 2
+    assert md.count(first["sha256"]) == 1 and md.count(second["sha256"]) == 1
+    assert _EXCERPT_A in md and _EXCERPT_B in md
+    assert "market_report" in md and "capital_report" in md
+
+
+def test_invalid_entries_are_skipped_without_hiding_valid_snapshot():
+    base = _evidence()
+    invalid = [
+        None, "bad", 7, [], {},
+        {"ref": "D1234", "sha256": base["sha256"], "excerpt": "非法短编号"},
+        {"ref": "D1234ABCD", "sha256": base["sha256"], "excerpt": "非法大写编号"},
+        {"ref": base["ref"], "sha256": "A" * 64, "excerpt": "非法大写散列"},
+        {"ref": base["ref"], "sha256": base["sha256"][:-1], "excerpt": "非法短散列"},
+    ]
+    invalid.extend([
+        {**base, "ref": base["ref"] + "x", "excerpt": "非法长编号"},
+        {**base, "sha256": base["sha256"] + "x", "excerpt": "非法长散列"},
+        {**base, "sha256": [base["sha256"]], "excerpt": "非法嵌套散列"},
+    ])
+    valid = {**base, "report_key": "market_report", "cited": True}
+    md = report_exporter.generate_markdown_report(_doc([*invalid, valid]))
+    assert base["ref"] in md and base["sha256"] in md
+    for marker in ("非法短编号", "非法大写编号", "非法大写散列", "非法短散列", "非法长编号", "非法长散列", "非法嵌套散列"):
+        assert marker not in md
+
+
+def test_unsafe_metadata_and_excerpt_never_appear_in_appendix():
+    safe = _evidence()
+    changed_rows = [dict(row) for row in _ROWS]
+    changed_rows[-1]["close"] = 11.1
+    unsafe_base = _evidence(changed_rows)
+    unsafe = {
+        **unsafe_base,
+        "label": "<b>危险工具</b> https://evil.example/label",
+        "symbol": '<img src=x onerror="alert(1)">',
+        "excerpt": (
+            "Traceback (most recent call last):\n"
+            '  File "/srv/app/secret.py", line 1\n'
+            "RuntimeError: internal boom\n<script>alert(1)</script>\n"
+            "https://evil.example/leak"
+        ),
+        "report_key": '<a href="https://evil.example/report">report</a>',
+        "cited": True,
+    }
+    md = report_exporter.generate_markdown_report(
+        _doc([{**safe, "report_key": "market_report", "cited": True}, unsafe])
+    )
+    assert safe["ref"] in md and safe["sha256"] in md
+    forbidden = (
+        "Traceback (most recent call last)", 'File "/srv/app/secret.py"',
+        "RuntimeError: internal boom", "<script>alert(1)</script>",
+        "<img src=x onerror=", "<b>危险工具</b>", "<a href=",
+        "https://evil.example",
+    )
+    for marker in forbidden:
+        assert marker not in md
+
+
+def test_cutoff_declaration_analysis_date_and_evidence_as_of_are_distinct():
+    rows = [
+        {"trade_date": "2026-12-09", "close": 10.1, "volume": 1000},
+        {"trade_date": "2026-12-10", "close": 10.2, "volume": 1100},
+    ]
+    evidence = _evidence(rows, as_of="2026-12-10")
+    prefetch = {
+        "enabled": True, "status": "completed", "error": None,
+        "checked_at": "2026-12-15T09:30:00+00:00",
+        "domains": {"daily_quotes": {"status": "refreshed", "record_count": 5, "error": None}},
+        "degraded_domains": [],
+    }
+    md = report_exporter.generate_markdown_report(_doc(
+        [{**evidence, "report_key": "market_report", "cited": True}],
+        cutoff="2026-12-12", prefetch=prefetch, analysis_date="2026-12-15",
+    ))
+    lines = md.splitlines()
+    analysis_line = next(line for line in lines if "分析日期" in line)
+    cutoff_line = next(line for line in lines if line.startswith("- **报告声明的数据截止**"))
+    as_of_line = next(line for line in lines if "截止日" in line and "数据截止" not in line)
+    assert "2026-12-15" in analysis_line and "2026-12-12" not in analysis_line and "2026-12-10" not in analysis_line
+    assert "2026-12-12" in cutoff_line and "2026-12-15" not in cutoff_line and "2026-12-10" not in cutoff_line
+    assert "2026-12-10" in as_of_line and "2026-12-15" not in as_of_line and "2026-12-12" not in as_of_line
+    assert re.search(r"刷新[^\n]*已完成", md)
+    assert "2026-12-15T09:30:00+00:00" in md

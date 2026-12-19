@@ -1,6 +1,7 @@
 """
 分析报告管理API路由
 """
+import asyncio
 import json
 from typing import List, Optional, Dict, Any, Literal
 
@@ -181,32 +182,10 @@ async def download_report(
             )
 
         elif format == "markdown":
-            # Markdown格式下载
-            reports = doc.get("reports", {})
-            content_parts = []
+            # Markdown格式下载（与 Word/PDF 共用统一正文，含数据截止/刷新说明与证据附录）
+            from app.utils.report_exporter import report_exporter
 
-            # 添加标题
-            content_parts.append(f"# {stock_symbol} 分析报告")
-            content_parts.append(f"**分析日期**: {analysis_date}")
-            basis = doc.get("analysts_basis")
-            label = {"executed": "实际执行的分析师", "planned": "计划分析师"}.get(basis, "候选分析师")
-            content_parts.append(f"**{label}**: {', '.join(doc.get('analysts', [])) or '无记录'}")
-            content_parts.append("")
-
-            # 添加摘要
-            if doc.get("summary"):
-                content_parts.append("## 执行摘要")
-                content_parts.append(doc["summary"])
-                content_parts.append("")
-
-            # 添加各模块内容
-            for module_name, module_content in reports.items():
-                if isinstance(module_content, str) and module_content.strip():
-                    content_parts.append(f"## {module_name}")
-                    content_parts.append(module_content)
-                    content_parts.append("")
-
-            content = "\n".join(content_parts)
+            content = report_exporter.generate_markdown_report(doc)
             filename = f"{stock_symbol}_{analysis_date}_report.md"
             media_type = "text/markdown"
 
@@ -237,7 +216,7 @@ async def download_report(
 
             try:
                 # 生成 Word 文档
-                docx_content = report_exporter.generate_docx_report(doc)
+                docx_content = await asyncio.to_thread(report_exporter.generate_docx_report, doc)
                 filename = f"{stock_symbol}_{analysis_date}_report.docx"
 
                 # 返回文件流
@@ -270,7 +249,7 @@ async def download_report(
 
             try:
                 # 生成 PDF 文档
-                pdf_content = report_exporter.generate_pdf_report(doc)
+                pdf_content = await asyncio.to_thread(report_exporter.generate_pdf_report, doc)
                 filename = f"{stock_symbol}_{analysis_date}_report.pdf"
 
                 # 返回文件流

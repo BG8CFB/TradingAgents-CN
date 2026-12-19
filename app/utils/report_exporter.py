@@ -10,10 +10,15 @@ pip 依赖（均在 pyproject 核心依赖中）:
       不依赖 pandoc）
 """
 
+import html
 import logging
 import os
+import re
 import tempfile
 from typing import Any, Dict, List
+
+from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text
+from app.utils.report_prefetch import normalize_prefetch_status
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +70,231 @@ else:
 # 兼容既有属性名：PDF 导出链路完整可用（pip 包 + 系统二进制齐备）
 PDFKIT_AVAILABLE = PDFKIT_INSTALLED and WKHTMLTOPDF_AVAILABLE
 
+# 证据附录与刷新说明的展示上限/白名单（与网页 ReportDataEvidence 保持同一规则）
+_EVIDENCE_META_LIMIT = 200
+_EVIDENCE_REF_RE = re.compile(r"^D[0-9a-f]{8}$")
+_EVIDENCE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+_PREFETCH_DOMAIN_LABELS = {
+    "basic_info": "基础信息",
+    "daily_quotes": "日K线",
+    "daily_indicators": "每日指标",
+    "adj_factors": "复权因子",
+    "financial_data": "财务数据",
+    "market_quotes": "实时行情",
+    "news": "新闻",
+    "trade_calendar": "交易日历",
+    "corporate_actions": "公司行为",
+    "intraday_quotes": "分时行情",
+    "money_flow": "资金流向",
+    "margin_trading": "融资融券",
+    "dragon_tiger": "龙虎榜",
+    "block_trade": "大宗交易",
+    "connect_status": "互联互通",
+    "southbound_holding": "南向持股",
+    "pre_post_market": "盘前盘后",
+    "index_quotes": "指数行情",
+    "sector_quotes": "板块行情",
+    "dividend": "分红送转",
+    "shareholder": "股东股本",
+    "research_reports": "研报评级",
+    "announcements": "公司公告",
+    "macro": "宏观指标",
+    "concepts": "概念题材",
+    "trading_suspensions": "停复牌",
+    "earnings_forecast": "业绩预告",
+    "factor_scores": "因子得分",
+}
+
+
+def _scalar_text(value: Any, limit: int = _EVIDENCE_META_LIMIT) -> str:
+    """只读取字符串标量并压缩空白、限制长度；不展开字典、列表或对象内部状态。"""
+    if not isinstance(value, str):
+        return ""
+    text = " ".join(value.replace("\x00", " ").split())
+    if len(text) > limit:
+        text = text[: limit - 1] + "…"
+    return text
+
+
+def _md_text(value: Any, limit: int = _EVIDENCE_META_LIMIT) -> str:
+    """把元信息转为安全的行内 Markdown 文本：转义 HTML 字符并中和链接/强调语法。"""
+    text = _scalar_text(value, limit)
+    if not text:
+        return ""
+    text = html.escape(text, quote=False)
+    text = text.replace("\\", "\\\\")
+    text = re.sub(r"(?i)(https?://|ftp://)", lambda m: m.group(1).replace("://", "\\://"), text)
+    text = re.sub(r"(?i)www\.", "www\\.", text)
+    text = re.sub(r"([\[\]`*])", r"\\\1", text)
+    return text
+
+
+def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
+    """按编号与完整指纹聚合快照，保留独立摘录与各报告是否实际引用的记录。"""
+    if not isinstance(raw, list):
+        return []
+    snapshots: Dict[tuple[str, str], Dict[str, Any]] = {}
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        ref, digest = entry.get("ref"), entry.get("sha256")
+        if not isinstance(ref, str) or not _EVIDENCE_REF_RE.fullmatch(ref):
+            continue
+        if not isinstance(digest, str) or not _EVIDENCE_SHA256_RE.fullmatch(digest):
+            continue
+        item = snapshots.setdefault(
+            (ref, digest), {"ref": ref, "sha256": digest, "excerpts": [], "uses": {}}
+        )
+        for key in ("tool_id", "label", "symbol", "as_of"):
+            value = _scalar_text(entry.get(key))
+            if not item.get(key):
+                item[key] = value if not is_unsafe_evidence_text(value) else ""
+
+        # 旧报告可能早于生成端过滤规则，不能靠 Markdown 围栏隐藏原始异常。
+        excerpt = entry.get("excerpt")
+        if isinstance(excerpt, str) and excerpt.strip() and not is_unsafe_evidence_text(excerpt):
+            excerpt = excerpt[:MAX_EXCERPT_CHARS]
+            if excerpt not in item["excerpts"]:
+                item["excerpts"].append(excerpt)
+
+        report = _scalar_text(entry.get("report_key"), 120)
+        if report and not is_unsafe_evidence_text(report):
+            uses = item["uses"]
+            uses[report] = uses.get(report, False) or entry.get("cited") is True
+    return list(snapshots.values())
+
+
+def _format_evidence_usage(uses: Dict[str, bool]) -> str:
+    """同一报告对相同快照只列一次，实际引用优先。"""
+    parts = []
+    for cited, label in ((True, "正文引用"), (False, "仅提供未引用")):
+        names = [_md_text(key) for key, used in uses.items() if used == cited]
+        if names:
+            parts.append(label + "：" + "、".join(names))
+    return "；".join(parts) if parts else "未记录归属"
+
+
+def _fenced_block(text: str) -> List[str]:
+    """用足够长的代码围栏包裹原文，避免摘录被解析为 HTML 或活动链接。"""
+    clean = text.replace("\x00", " ")
+    longest = max((len(run) for run in re.findall(r"`+", clean)), default=0)
+    fence = "`" * max(3, longest + 1)
+    return [f"{fence}text", *clean.splitlines(), fence]
+
+
+def _prefetch_summary_text(normalized: Any) -> str:
+    """生成全局刷新状态文案；只消费规范化快照，缺失时明确未记录。"""
+    if normalized is None:
+        return "未记录"
+
+    status = normalized.get("status")
+    if not normalized.get("enabled") or status == "skipped":
+        text = "未执行（使用库内已有数据）"
+    elif status == "completed":
+        degraded = normalized.get("degraded_domains") or []
+        if degraded:
+            text = f"已完成但部分域降级（{len(degraded)} 个数据域未取得新数据）"
+        else:
+            text = "已完成"
+    elif status == "failed":
+        error = normalized.get("error")
+        text = f"失败（{_md_text(error)}）" if error else "失败"
+    else:
+        text = "未能确认刷新状态"
+
+    checked_at = _md_text(normalized.get("checked_at"))
+    if checked_at:
+        text += f"（记录时间：{checked_at}）"
+    return text
+
+
+def _prefetch_domain_lines(normalized: Any) -> List[str]:
+    """按规范化快照输出逐域固定状态与记录数；不透传原始错误或内部字段。"""
+    if not isinstance(normalized, dict):
+        return []
+    domains = normalized.get("domains")
+    if not isinstance(domains, dict):
+        return []
+
+    lines: List[str] = []
+    for domain, item in domains.items():
+        label = _PREFETCH_DOMAIN_LABELS.get(domain, domain)
+        status_text = _md_text(item.get("error")) or "未能确认"
+        record_count = item.get("record_count")
+        if not isinstance(record_count, int) or isinstance(record_count, bool):
+            record_count = 0
+        suffix = f"写入 {record_count} 条" if item.get("status") == "refreshed" else f"记录 {record_count} 条"
+        lines.append(f"  - {label}（{domain}）：{status_text}，{suffix}")
+    return lines
+
+
+def _build_data_status_section(report_doc: Dict[str, Any]) -> List[str]:
+    """构造数据截止与刷新说明；不根据分析日期推定数据截止或刷新结果。"""
+    summary = report_doc.get("structured_summary")
+    if not isinstance(summary, dict):
+        summary = {}
+    cutoff = _md_text(summary.get("data_cutoff"))
+    prefetch = normalize_prefetch_status(report_doc.get("prefetch_status"))
+    lines = [
+        "## 数据截止与刷新说明",
+        "",
+        f"- **报告声明的数据截止**：{cutoff or '未记录'}",
+        f"- **分析前数据刷新**：{_prefetch_summary_text(prefetch)}",
+    ]
+    lines.extend(_prefetch_domain_lines(prefetch))
+    lines.extend(["", "---", ""])
+    return lines
+
+
+def _build_evidence_appendix(report_doc: Dict[str, Any]) -> List[str]:
+    """构造证据附录；无合法条目时不输出，任何异常都不阻断报告导出。"""
+    summary = report_doc.get("structured_summary")
+    if not isinstance(summary, dict):
+        return []
+    items = _parse_evidence_items(summary.get("data_evidence"))
+    if not items:
+        return []
+
+    lines = [
+        "## 数据证据附录",
+        "",
+        "以下为分析时取得的本地数据快照。归属栏区分正文已引用和仅提供的材料。编号可用于核对摘录，计算与结论仍需另行验证。",
+        "",
+    ]
+    for item in items:
+        label = _md_text(item["label"])
+        tool_id = _md_text(item["tool_id"])
+        title_tool = label or tool_id or "未知工具"
+        if label and tool_id and tool_id != label:
+            title_tool += f"（{tool_id}）"
+        lines.append(f"### [{item['ref']}] {title_tool}")
+        lines.append("")
+        lines.append(f"- **工具**：{title_tool}")
+        lines.append(f"- **标的**：{_md_text(item['symbol']) or '未记录'}")
+        lines.append(f"- **截止日**：{_md_text(item['as_of']) or '未记录'}")
+        lines.append(f"- **完整指纹 (SHA-256)**：{item['sha256']}")
+        lines.append(f"- **归属**：{_format_evidence_usage(item['uses'])}")
+        lines.append("")
+
+        excerpts = item["excerpts"]
+        if not excerpts:
+            lines.append("摘录：未保留数据片段")
+            lines.append("")
+        else:
+            for index, excerpt in enumerate(excerpts, start=1):
+                if len(excerpts) > 1:
+                    lines.append(
+                        f"摘录 {index}/{len(excerpts)}（同一编号与完整指纹下的不同摘录，分别列出）："
+                    )
+                else:
+                    lines.append("摘录（限定长度原文）：")
+                lines.append("")
+                lines.extend(_fenced_block(excerpt))
+                lines.append("")
+        lines.extend(["---", ""])
+    return lines
+
 
 class ReportExporter:
     """报告导出器 - 支持 Markdown、Word、PDF 格式"""
@@ -103,16 +333,32 @@ class ReportExporter:
         elif not WKHTMLTOPDF_AVAILABLE:
             missing.append("wkhtmltopdf（系统工具，https://wkhtmltopdf.org/downloads.html）")
         return missing
-    
+
     def generate_markdown_report(self, report_doc: Dict[str, Any]) -> str:
-        """生成 Markdown 格式报告"""
+        """生成 Markdown 格式报告（Markdown/DOCX/PDF 共用的正文）。
+
+        保留股票代码、分析日期、分析师名单及依据、原摘要、全部模块与原有
+        免责声明；附加只依赖持久化字段的数据截止与刷新说明，并在有合法
+        证据快照时附加归并、转义后的证据附录。
+        """
         logger.info("📝 生成 Markdown 报告...")
-        
-        stock_symbol = report_doc.get("stock_symbol", "unknown")
-        analysis_date = report_doc.get("analysis_date", "")
+
+        stock_symbol = _md_text(report_doc.get("stock_symbol", "unknown")) or "unknown"
+        analysis_date = _md_text(report_doc.get("analysis_date", ""))
         analysts = report_doc.get("analysts", [])
+        if isinstance(analysts, str):
+            analysts = [analysts]
+        analyst_names = [
+            _md_text(name) for name in (analysts if isinstance(analysts, list) else [])
+            if isinstance(name, str) and name.strip()
+        ]
         reports = report_doc.get("reports", {})
+        if not isinstance(reports, dict):
+            reports = {}
         summary = report_doc.get("summary", "")
+
+        basis = report_doc.get("analysts_basis")
+        basis_label = {"executed": "实际执行的分析师", "planned": "计划分析师"}.get(basis, "候选分析师")
 
         content_parts = []
 
@@ -120,32 +366,26 @@ class ReportExporter:
         content_parts.append(f"# {stock_symbol} 股票分析报告")
         content_parts.append("")
         content_parts.append(f"**分析日期**: {analysis_date}")
-        if analysts:
-            content_parts.append(f"**分析师**: {', '.join(analysts)}")
+        content_parts.append("")
+        content_parts.append(f"**{basis_label}**: {', '.join(analyst_names) or '无记录'}")
+        content_parts.append("")
+        content_parts.append("> 本报告仅供学习与研究，不构成投资建议。数据与模型判断可能存在偏差，请核对来源和截止时间。")
         content_parts.append("")
         content_parts.append("---")
         content_parts.append("")
-        
+
+        # 数据截止与刷新说明（只采信持久化字段）
+        content_parts.extend(_build_data_status_section(report_doc))
+
         # 执行摘要
-        if summary:
-            content_parts.append("## 📊 执行摘要")
+        if isinstance(summary, str) and summary:
+            content_parts.append("## 执行摘要")
             content_parts.append("")
             content_parts.append(summary)
             content_parts.append("")
             content_parts.append("---")
             content_parts.append("")
-        
-        # 各模块内容
-        module_order = [
-            "company_overview",
-            "financial_analysis", 
-            "technical_analysis",
-            "market_analysis",
-            "risk_analysis",
-            "valuation_analysis",
-            "investment_recommendation"
-        ]
-        
+
         module_titles = {
             "company_overview": "🏢 公司概况",
             "financial_analysis": "💰 财务分析",
@@ -153,162 +393,86 @@ class ReportExporter:
             "market_analysis": "🌍 市场分析",
             "risk_analysis": "⚠️ 风险分析",
             "valuation_analysis": "💎 估值分析",
-            "investment_recommendation": "🎯 投资建议"
+            "investment_recommendation": "🎯 投资建议",
         }
-        
-        # 按顺序添加模块
-        for module_key in module_order:
-            if module_key in reports:
-                module_content = reports[module_key]
-                if isinstance(module_content, str) and module_content.strip():
-                    title = module_titles.get(module_key, module_key)
-                    content_parts.append(f"## {title}")
-                    content_parts.append("")
-                    content_parts.append(module_content)
-                    content_parts.append("")
-                    content_parts.append("---")
-                    content_parts.append("")
-        
-        # 添加其他未列出的模块
-        for module_key, module_content in reports.items():
-            if module_key not in module_order:
-                if isinstance(module_content, str) and module_content.strip():
-                    content_parts.append(f"## {module_key}")
-                    content_parts.append("")
-                    content_parts.append(module_content)
-                    content_parts.append("")
-                    content_parts.append("---")
-                    content_parts.append("")
-        
-        # 页脚
-        content_parts.append("")
-        content_parts.append("---")
-        content_parts.append("")
+        # 旧模块维持既有顺序。工作流报告沿用快照标题和顺序，避免把内部键当成第二个标题。
+        for key in dict.fromkeys((*module_titles, *reports)):
+            body = reports.get(key)
+            if not isinstance(key, str) or not isinstance(body, str) or not body.strip():
+                continue
+            title = module_titles.get(key)
+            if title or not re.match(r"^#{1,3}\s", body.lstrip()):
+                content_parts.extend([f"## {title or _md_text(key) or '未命名模块'}", ""])
+            content_parts.extend([body, "", "---", ""])
+
+        content_parts.extend(_build_evidence_appendix(report_doc))
         content_parts.append("*本报告由 TradingAgents-CN 自动生成*")
         content_parts.append("")
-        
+
         markdown_content = "\n".join(content_parts)
         logger.info(f"✅ Markdown 报告生成完成，长度: {len(markdown_content)} 字符")
-        
+
         return markdown_content
-    
-    def _clean_markdown_for_pandoc(self, md_content: str) -> str:
-        """清理 Markdown 内容，避免 pandoc 解析问题"""
-        import re
 
-        # 移除可能导致 YAML 解析问题的内容
-        # 如果开头有 "---"，在前面添加空行
-        if md_content.strip().startswith("---"):
-            md_content = "\n" + md_content
+    @staticmethod
+    def _clean_markdown_for_pandoc(md_content: str) -> str:
+        """将模型提供的图片保留为文字引用，Word 转换不得读取本地或远程资源。"""
+        return md_content.replace("![", "图示 [")
 
-        # 🔥 移除可能导致竖排的 HTML 标签和样式
-        # 移除 writing-mode 相关的样式
-        md_content = re.sub(r'<[^>]*writing-mode[^>]*>', '', md_content, flags=re.IGNORECASE)
-        md_content = re.sub(r'<[^>]*text-orientation[^>]*>', '', md_content, flags=re.IGNORECASE)
-
-        # 移除 <div> 标签中的 style 属性（可能包含竖排样式）
-        md_content = re.sub(r'<div\s+style="[^"]*">', '<div>', md_content, flags=re.IGNORECASE)
-        md_content = re.sub(r'<span\s+style="[^"]*">', '<span>', md_content, flags=re.IGNORECASE)
-
-        # 🔥 移除可能导致问题的 HTML 标签
-        # 保留基本的 Markdown 格式，移除复杂的 HTML
-        md_content = re.sub(r'<style[^>]*>.*?</style>', '', md_content, flags=re.DOTALL | re.IGNORECASE)
-
-        # 🔥 确保所有段落都是正常的横排文本
-        # 在每个段落前后添加明确的换行，避免 Pandoc 误判
-        lines = md_content.split('\n')
-        cleaned_lines = []
-        for line in lines:
-            # 跳过空行
-            if not line.strip():
-                cleaned_lines.append(line)
-                continue
-
-            # 如果是标题、列表、表格等 Markdown 语法，保持原样
-            if line.strip().startswith(('#', '-', '*', '|', '>', '```', '1.', '2.', '3.', '4.', '5.', '6.', '7.', '8.', '9.')):
-                cleaned_lines.append(line)
-            else:
-                # 普通段落：确保没有特殊字符导致竖排
-                cleaned_lines.append(line)
-
-        md_content = '\n'.join(cleaned_lines)
-
-        return md_content
-
-    def _create_pdf_css(self) -> str:
-        """创建 PDF 样式表，控制表格分页和文本方向"""
+    @staticmethod
+    def _create_pdf_css() -> str:
+        """A4 纸张边距由转换器提供，固定表宽，长摘录在可打印区域内折行。"""
         return """
-<style>
-/* 🔥 强制所有文本横排显示（修复中文竖排问题） */
-* {
-    writing-mode: horizontal-tb !important;
-    text-orientation: mixed !important;
-}
+        body {
+            font: 15px/1.6 "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", Arial, sans-serif;
+            margin: 0;
+            color: #263747;
+            word-wrap: break-word;
+        }
+        h1, h2, h3, h4, h5, h6 {
+            margin: 1.15em 0 .55em;
+            color: #1d4055;
+            line-height: 1.42;
+            page-break-after: avoid;
+        }
+        h1 { font-size: 1.38em; }
+        h1:first-child {
+            font-size: 1.85em;
+            padding-bottom: .36em;
+            border-bottom: 3px solid #217a76;
+            margin: 0 0 .6em;
+        }
+        h2 { font-size: 1.28em; border-bottom: 1px solid #afc8d3; padding-bottom: .32em; }
+        h3 { font-size: 1.1em; color: #125851; }
+        p, ul, ol { margin: .52em 0; orphans: 2; widows: 2; }
+        ul, ol { padding-left: 1.8em; }
+        li { margin: .25em 0; }
+        table { width: 100%; table-layout: fixed; border-collapse: collapse; margin: 1em 0; font-size: .92em; }
+        thead { display: table-header-group; }
+        tr { page-break-inside: avoid; }
+        th, td { border: 1px solid #c6d4db; padding: .44em .58em; text-align: left; word-break: break-all; }
+        th { color: white; background: #286560; }
+        tbody tr:nth-child(even) { background-color: #f3f7f8; }
+        pre, code {
+            font-family: Consolas, "Noto Sans Mono CJK SC", "Microsoft YaHei", monospace;
+            white-space: pre-wrap;
+            word-wrap: break-word;
+            word-break: break-all;
+        }
+        code { font-size: .91em; }
+        pre, blockquote {
+            background: #f3f7f8;
+            border-left: 3px solid #217a76;
+            padding: .7em .9em;
+            margin: .6em 0;
+            line-height: 1.5;
+        }
+        pre { page-break-inside: avoid; }
+        hr { border: 0; border-top: 1px solid #d7e2e4; margin: 1em 0; }
+        a { color: #125851; text-decoration: none; }
+        body > p:last-child { color: #536976; font-size: .88em; page-break-before: avoid; }
+        """
 
-body {
-    writing-mode: horizontal-tb !important;
-    direction: ltr !important;
-}
-
-/* 段落和文本 */
-p, div, span, td, th, li {
-    writing-mode: horizontal-tb !important;
-    text-orientation: mixed !important;
-}
-
-/* 表格样式 - 允许跨页 */
-table {
-    width: 100%;
-    border-collapse: collapse;
-    page-break-inside: auto;
-    writing-mode: horizontal-tb !important;
-}
-
-/* 表格行 - 避免在行中间分页 */
-tr {
-    page-break-inside: avoid;
-    page-break-after: auto;
-}
-
-/* 表头 - 在每页重复显示 */
-thead {
-    display: table-header-group;
-}
-
-/* 表格单元格 */
-td, th {
-    padding: 8px;
-    border: 1px solid #ddd;
-    writing-mode: horizontal-tb !important;
-    text-orientation: mixed !important;
-}
-
-/* 表头样式 */
-th {
-    background-color: #f2f2f2;
-    font-weight: bold;
-}
-
-/* 避免标题后立即分页 */
-h1, h2, h3, h4, h5, h6 {
-    page-break-after: avoid;
-    writing-mode: horizontal-tb !important;
-}
-
-/* 避免在列表项中间分页 */
-li {
-    page-break-inside: avoid;
-}
-
-/* 代码块 */
-pre, code {
-    writing-mode: horizontal-tb !important;
-    white-space: pre-wrap;
-    word-wrap: break-word;
-}
-</style>
-"""
-    
     def generate_docx_report(self, report_doc: Dict[str, Any]) -> bytes:
         """生成 Word 文档格式报告"""
         logger.info("📄 开始生成 Word 文档...")
@@ -328,7 +492,7 @@ pre, code {
 
             # Pandoc 参数
             extra_args = [
-                '--from=markdown-yaml_metadata_block',  # 禁用 YAML 元数据块解析
+                '--sandbox',  # 禁止转换期间访问附加资源
                 '--standalone',  # 生成独立文档
                 '--wrap=preserve',  # 保留换行
                 '--columns=120',  # 设置列宽
@@ -343,7 +507,7 @@ pre, code {
             pypandoc.convert_text(
                 cleaned_content,
                 'docx',
-                format='markdown',
+                format='markdown-yaml_metadata_block-raw_html-raw_tex-raw_attribute',
                 outputfile=output_file,
                 extra_args=extra_args
             )
@@ -392,7 +556,7 @@ pre, code {
             os.unlink(output_file)
 
             return docx_content
-            
+
         except Exception as e:
             logger.error(f"❌ Word 文档生成失败: {e}", exc_info=True)
             # 清理临时文件
@@ -403,7 +567,7 @@ pre, code {
                 logger.debug(f"清理临时文件失败: {e}")
                 pass
             raise RuntimeError(f"生成 Word 文档失败: {e}") from e
-    
+
     def _markdown_to_html(self, md_content: str) -> str:
         """将 Markdown 转换为 HTML"""
         import markdown
@@ -416,227 +580,24 @@ pre, code {
         ]
 
         # 转换为 HTML
-        html_content = markdown.markdown(md_content, extensions=extensions)
+        renderer = markdown.Markdown(extensions=extensions)
+        # 只渲染文档结构和表格，报告内标记不能加载脚本、样式或外部图片。
+        renderer.preprocessors.deregister("html_block")
+        for name in ("html", "image_link", "image_reference", "short_image_ref"):
+            renderer.inlinePatterns.deregister(name, strict=False)
+        html_content = renderer.convert(md_content)
 
-        # 添加 HTML 模板和样式
-        # WeasyPrint 优化的 CSS（移除不支持的属性）
-        html_template = f"""
-<!DOCTYPE html>
+        return f"""<!DOCTYPE html>
 <html lang="zh-CN" dir="ltr">
 <head>
     <meta charset="UTF-8">
     <title>分析报告</title>
-    <style>
-        /* 基础样式 - 确保文本方向正确 */
-        html {{
-            direction: ltr;
-        }}
-
-        body {{
-            font-family: "Noto Sans CJK SC", "Microsoft YaHei", "SimHei", "Arial", sans-serif;
-            line-height: 1.8;
-            color: #333;
-            margin: 20mm;
-            padding: 0;
-            background: white;
-            direction: ltr;
-        }}
-
-        /* 标题样式 */
-        h1, h2, h3, h4, h5, h6 {{
-            color: #2c3e50;
-            margin-top: 1.5em;
-            margin-bottom: 0.8em;
-            font-weight: 600;
-            page-break-after: avoid;
-            direction: ltr;
-        }}
-
-        h1 {{
-            font-size: 2em;
-            border-bottom: 3px solid #3498db;
-            padding-bottom: 0.3em;
-            page-break-before: always;
-        }}
-
-        h1:first-child {{
-            page-break-before: avoid;
-        }}
-
-        h2 {{
-            font-size: 1.6em;
-            border-bottom: 2px solid #bdc3c7;
-            padding-bottom: 0.25em;
-        }}
-
-        h3 {{
-            font-size: 1.3em;
-            color: #34495e;
-        }}
-
-        /* 段落样式 */
-        p {{
-            margin: 0.8em 0;
-            text-align: left;
-            direction: ltr;
-        }}
-
-        /* 表格样式 - 优化分页 */
-        table {{
-            width: 100%;
-            border-collapse: collapse;
-            margin: 1.5em 0;
-            font-size: 0.9em;
-            direction: ltr;
-        }}
-
-        /* 表头在每页重复 */
-        thead {{
-            display: table-header-group;
-        }}
-
-        tbody {{
-            display: table-row-group;
-        }}
-
-        /* 表格行避免跨页断开 */
-        tr {{
-            page-break-inside: avoid;
-        }}
-
-        th, td {{
-            border: 1px solid #ddd;
-            padding: 10px 12px;
-            text-align: left;
-            direction: ltr;
-        }}
-
-        th {{
-            background-color: #3498db;
-            color: white;
-            font-weight: bold;
-        }}
-
-        tbody tr:nth-child(even) {{
-            background-color: #f8f9fa;
-        }}
-
-        tbody tr:hover {{
-            background-color: #e9ecef;
-        }}
-
-        /* 代码块样式 */
-        code {{
-            background-color: #f4f4f4;
-            padding: 2px 6px;
-            border-radius: 3px;
-            font-family: "Consolas", "Monaco", "Courier New", monospace;
-            font-size: 0.9em;
-            direction: ltr;
-        }}
-
-        pre {{
-            background-color: #f4f4f4;
-            padding: 15px;
-            border-radius: 5px;
-            border-left: 4px solid #3498db;
-            page-break-inside: avoid;
-            direction: ltr;
-        }}
-
-        pre code {{
-            background-color: transparent;
-            padding: 0;
-        }}
-
-        /* 列表样式 */
-        ul, ol {{
-            margin: 0.8em 0;
-            padding-left: 2em;
-            direction: ltr;
-        }}
-
-        li {{
-            margin: 0.4em 0;
-            direction: ltr;
-        }}
-
-        /* 强调文本 */
-        strong, b {{
-            font-weight: 700;
-            color: #2c3e50;
-        }}
-
-        em, i {{
-            font-style: italic;
-            color: #555;
-        }}
-
-        /* 水平线 */
-        hr {{
-            border: none;
-            border-top: 2px solid #ecf0f1;
-            margin: 2em 0;
-        }}
-
-        /* 链接样式 */
-        a {{
-            color: #3498db;
-            text-decoration: none;
-        }}
-
-        a:hover {{
-            text-decoration: underline;
-        }}
-
-        /* 分页控制 */
-        @page {{
-            size: A4;
-            margin: 20mm;
-
-            @top-center {{
-                content: "分析报告";
-                font-size: 10pt;
-                color: #999;
-            }}
-
-            @bottom-right {{
-                content: "第 " counter(page) " 页";
-                font-size: 10pt;
-                color: #999;
-            }}
-        }}
-
-        /* 避免孤行和寡行 */
-        p, li {{
-            orphans: 3;
-            widows: 3;
-        }}
-
-        /* 图片样式 */
-        img {{
-            max-width: 100%;
-            height: auto;
-            page-break-inside: avoid;
-        }}
-
-        /* 引用块样式 */
-        blockquote {{
-            margin: 1em 0;
-            padding: 0.5em 1em;
-            border-left: 4px solid #3498db;
-            background-color: #f8f9fa;
-            font-style: italic;
-            page-break-inside: avoid;
-        }}
-    </style>
+    <style>{self._create_pdf_css()}</style>
 </head>
 <body>
 {html_content}
 </body>
-</html>
-"""
-        return html_template
+</html>"""
 
     def _generate_pdf_with_pdfkit(self, html_content: str) -> bytes:
         """使用 pdfkit 生成 PDF"""
@@ -647,12 +608,16 @@ pre, code {
         # 配置选项
         options = {
             'encoding': 'UTF-8',
-            'enable-local-file-access': None,
+            'disable-local-file-access': None,
+            'disable-javascript': None,
             'page-size': 'A4',
-            'margin-top': '20mm',
-            'margin-right': '20mm',
-            'margin-bottom': '20mm',
-            'margin-left': '20mm',
+            'margin-top': '16mm',
+            'margin-right': '16mm',
+            'margin-bottom': '19mm',
+            'margin-left': '16mm',
+            'footer-right': '[page] / [topage]',
+            'footer-spacing': '6',
+            'footer-font-size': '8',
         }
 
         # 生成 PDF
@@ -693,4 +658,3 @@ pre, code {
 
 # 创建全局导出器实例
 report_exporter = ReportExporter()
-

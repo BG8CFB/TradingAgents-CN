@@ -9,7 +9,11 @@
 「越权访问」指：拿到别人的资源 id 就直接操作。修复前读 / 删 / 下载均可用
 他人 id 成功（校验字段在格式化输出里根本不存在）。
 """
+import io
+import json
 import uuid
+import xml.etree.ElementTree as ET
+import zipfile
 
 import pytest
 from bson import ObjectId
@@ -19,6 +23,8 @@ pytestmark = pytest.mark.requires_db
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app.engine.orchestrator.data_evidence import build_data_evidence
+from app.engine.tools.common.tool_result import format_tool_result, success_result
 from app.routers.reports import router as reports_router
 from app.utils.passwords import hash_password
 from app.utils.time_utils import now_utc
@@ -69,6 +75,41 @@ async def reports_env(real_mongo_db):
     suffix = uuid.uuid4().hex[:8]
     task_a1 = f"task-a1-{suffix}"
     aid_a1 = f"aid-a1-{suffix}"
+    quote_rows = [
+        {
+            "trade_date": "2026-11-28",
+            "open": 10.0,
+            "high": 10.5,
+            "low": 9.8,
+            "close": 10.2,
+            "volume": 100000,
+        },
+        {
+            "trade_date": "2026-12-01",
+            "open": 10.2,
+            "high": 11.0,
+            "low": 10.1,
+            "close": 10.8,
+            "volume": 120000,
+        },
+    ]
+    evidence_entry = build_data_evidence(
+        tool_id="daily_quotes",
+        display_name="日线行情",
+        symbol="000001",
+        as_of="2026-12-01",
+        payload=format_tool_result(success_result(json.dumps(quote_rows))),
+    )
+    assert evidence_entry is not None
+    stored_evidence = {**evidence_entry, "report_key": "market_report", "cited": True}
+    prefetch_status = {
+        "enabled": True,
+        "status": "completed",
+        "checked_at": "2026-12-01T08:30:00+08:00",
+        "domains": {
+            "daily_quotes": {"status": "refreshed", "record_count": len(quote_rows)},
+        },
+    }
     report_a1 = await db.analysis_reports.insert_one({
         "analysis_id": aid_a1,
         "task_id": task_a1,
@@ -78,10 +119,15 @@ async def reports_env(real_mongo_db):
         "analysis_date": "2026-12-01",
         "market_type": "A股",
         "status": "completed",
-        "reports": {"market_report": "市场分析内容"},
+        "reports": {"market_report": f"市场分析内容，引用日线数据 [{evidence_entry['ref']}]"},
         "analysts": ["market-analyst", "news-analyst"],
         "workflow_snapshot": {"executed_analysts": ["market-analyst"]},
         "summary": "摘要",
+        "structured_summary": {
+            "data_cutoff": "2026-12-01",
+            "data_evidence": [stored_evidence],
+        },
+        "prefetch_status": prefetch_status,
         "created_at": now_utc(),
         "updated_at": now_utc(),
     })
@@ -131,6 +177,8 @@ async def reports_env(real_mongo_db):
         "report_legacy_id": str(report_legacy.inserted_id),
         "task_restore": task_restore,
         "aid_restore": aid_restore,
+        "evidence_entry": stored_evidence,
+        "prefetch_status": prefetch_status,
     }
 
     await db.analysis_reports.delete_many({
@@ -217,22 +265,40 @@ async def test_delete_scoped_by_owner(reports_env):
 
 
 async def test_download_scoped_by_owner(reports_env):
-    """下载：B 下 A 的报告 404；A 下自己的 200（markdown）。"""
+    """下载：B 下 A 的报告 404；A 下自己的 200（markdown 含证据与刷新说明，JSON 保留原快照）。"""
     env = reports_env
+    evidence = env["evidence_entry"]
     async with _client(env, USER_B) as ac:
-        resp = await ac.get(f"/api/reports/{env['report_a1_id']}/download")
-        assert resp.status_code == 404
+        for fmt in ("markdown", "json", "pdf", "docx"):
+            resp = await ac.get(
+                f"/api/reports/{env['report_a1_id']}/download", params={"format": fmt}
+            )
+            assert resp.status_code == 404, fmt
 
     async with _client(env, USER_A) as ac:
         resp = await ac.get(f"/api/reports/{env['report_a1_id']}/download")
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/markdown")
-        assert "**实际执行的分析师**: market-analyst" in resp.text
-        assert "news-analyst" not in resp.text
+        assert "attachment; filename=000001_2026-12-01_report.md" in resp.headers["content-disposition"]
+        text = resp.text
+        assert "**实际执行的分析师**: market-analyst" in text
+        assert "news-analyst" not in text
+        assert "## 数据截止与刷新说明" in text
+        assert "- **报告声明的数据截止**：2026-12-01" in text
+        assert "日K线（daily_quotes）：已刷新，写入 2 条" in text
+        assert "## 数据证据附录" in text
+        assert f"### [{evidence['ref']}]" in text
+        assert f"**完整指纹 (SHA-256)**：{evidence['sha256']}" in text
+        assert "正文引用：market_report" in text
+
         exported = await ac.get(f"/api/reports/{env['report_a1_id']}/download?format=json")
         assert exported.status_code == 200
-        assert exported.json()["analysts"] == ["market-analyst"]
-        assert exported.json()["analysts_basis"] == "executed"
+        body = exported.json()
+        assert body["analysts"] == ["market-analyst"]
+        assert body["analysts_basis"] == "executed"
+        assert body["structured_summary"]["data_cutoff"] == "2026-12-01"
+        assert body["structured_summary"]["data_evidence"] == [evidence]
+        assert body["prefetch_status"] == env["prefetch_status"]
 
 
 async def test_detail_restore_from_tasks_scoped_by_owner(reports_env):
@@ -268,3 +334,39 @@ async def test_pdf_download_missing_dep_message_matches_real_chain(reports_env):
             detail = resp.json()["detail"]
             assert "wkhtmltopdf" in detail
             assert "pandoc" not in detail
+
+
+async def test_docx_download_integration(reports_env):
+    """DOCX 下载：缺依赖时报 400 并指明依赖；有 pandoc 时真实 Word 含标题、数据截止、非投资建议与指纹。"""
+    from app.utils.report_exporter import report_exporter
+
+    env = reports_env
+    evidence = env["evidence_entry"]
+    async with _client(env, USER_A) as ac:
+        resp = await ac.get(f"/api/reports/{env['report_a1_id']}/download", params={"format": "docx"})
+        if not report_exporter.pandoc_available:
+            assert resp.status_code == 400
+            detail = resp.json()["detail"]
+            assert "Word 导出功能不可用" in detail
+            assert "pandoc" in detail
+            return
+        assert resp.status_code == 200
+        assert resp.headers["content-type"].startswith(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+        assert "000001_2026-12-01_report.docx" in resp.headers["content-disposition"]
+        with zipfile.ZipFile(io.BytesIO(resp.content)) as archive:
+            assert archive.testzip() is None
+            root = ET.fromstring(archive.read("word/document.xml"))
+        paragraphs = []
+        for paragraph in root.iter("{http://schemas.openxmlformats.org/wordprocessingml/2006/main}p"):
+            text = "".join(node.text or "" for node in paragraph.iter(
+                "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}t"
+            ))
+            if text:
+                paragraphs.append(text)
+        full_text = "\n".join(paragraphs)
+        assert "000001 股票分析报告" in paragraphs
+        assert "报告声明的数据截止：2026-12-01" in paragraphs
+        assert "不构成投资建议" in full_text
+        assert evidence["sha256"] in full_text

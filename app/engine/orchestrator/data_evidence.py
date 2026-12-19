@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from app.data.core.index_universe import index_quote_window, resolve_index_target
 from app.engine.tools.common.index_snapshot import index_daily_row, index_row
+from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text as _is_unsafe
 
 ALLOWED_TOOL_IDS = frozenset(
     {
@@ -27,23 +28,12 @@ ALLOWED_TOOL_IDS = frozenset(
     }
 )
 
-MAX_EXCERPT_CHARS = 1000
 DAILY_STATS_WINDOWS = (3, 5, 10, 20, 60)
 
 _CITATION_RE = re.compile(r"\[(D[0-9a-f]{8})\](?!\()")
-_UNSAFE_TEXT_RE = re.compile(
-    r"(?i)(?:https?://|ftp://|www\.|password\s*[:=]|passwd\s*[:=]|api[_-]?key\s*[:=]"
-    r"|secret\s*[:=]|authorization\s*[:=]|bearer\s+\S+|traceback \(most recent call last\)"
-    r'|(?:token|cookie|credential|password|secret|authorization|api[_-]?key)["\x27]?\s*[:=]'
-    r'|file "|exception:|获取失败)'
-)
 _SENSITIVE_KEY_RE = re.compile(
     r"(?i)(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|credential)"
 )
-
-
-def _is_unsafe(text: str) -> bool:
-    return bool(_UNSAFE_TEXT_RE.search(text))
 
 
 def _escape_cell(text: str) -> str:

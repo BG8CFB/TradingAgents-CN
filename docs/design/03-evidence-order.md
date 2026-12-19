@@ -38,3 +38,33 @@
 | 缺项提示、已失败占位、别名和期限 | `app/engine/agents/stage_4/summary_agent.py` 的 `prepare_summary_input`、`create_summary_agent` | 同上，另见 `tests/engine/workflow/test_horizon_prompt.py` 短线与长线实际提示词 |
 
 在隔离库运行 `python -m pytest tests/engine/test_engine_summary_agent.py tests/engine/workflow tests/engine/test_data_evidence.py tests/engine/test_daily_evidence_stats.py -m "not ai" -q`，397 项通过、1 项模型测试未选中。首次新增的自定义计划与重复执行用例暴露了旧报告穿透，已将明确声明但来源未执行的槽位也纳入过滤。没有可识别计划时仍用旧规则。仅影响新执行的分析，回退可恢复原代码，无需迁移记录。
+
+## 导出与故障交互 v1.4
+
+前端两个报告页只在成功时关闭永久的“正在生成”消息，导出失败后会保留旧提示。报告列表、详情、任务报告、批量页分别实现了 Blob 下载，文件名、资源释放和失败处理存在偏差。使用同一个下载函数处理扩展名、日期与浏览器资源。文件名优先使用实际分析日期，保留批量串行处理与单项重试。各入口保留业务判断和反馈，等待中禁止重复提交，失败时关闭加载、恢复操作并显示已有接口返回的信息。用户切换页面时不得把旧响应命名成新报告。用浏览器临时断网验证异常反馈，恢复联网后验证真实下载，禁止替身响应。
+
+服务端先按现有报告归属取快照，再把 Word 和 PDF 同步转换移出事件循环。使用无脚本、无外部图片和本地文件访问的渲染方式；分页标题、长行、长指纹需可读。Markdown、DOCX、PDF 统一正文和本地数据附录，JSON 保持完整快照。
+
+375 像素截图中，桌面式的标题与操作横排导致返回按钮被卡片裁掉，固定网络状态条还覆盖了下载失败提示。窄屏改为标题信息上置、下载和返回同排，网络状态条避开顶部反馈与底部导航，重试按钮不得遮挡。浏览器须验证两个操作的可见边界、网络提示互不重叠、菜单展开及三格式下载。
+
+### 离线导出的文档—代码对应表
+
+| 内容 | 实现 | 复验 |
+|---|---|---|
+| 预取状态与截止声明 | `app/utils/report_prefetch.py`、`app/services/reports_service.py`、`app/utils/report_exporter.py` | test_report_prefetch_visibility、test_report_evidence_export；只展示固定原因和已记录的时间、条数 |
+| 快照编号、摘录、归属 | `app/utils/report_evidence.py`、`app/engine/orchestrator/data_evidence.py`、导出器 | 同号不同完整指纹分开，重复引用不丢归属；真实测试包含异常条目、摘录和日期分离 |
+| 统一文档与权限 | `app/routers/reports.py`、`app/utils/report_exporter.py` | test_reports_access_control、test_report_rendering；真实 HTML 渲染、DOCX 压缩包、PDF、四种格式跨用户返回 404 |
+
+旧摘录直接透出异常上下文、截止测试错取栏目标题、第一次生成 Word 后日期和名单挤成一段，都已通过回归修正。测试初稿的格式字符串语法错误在收集时被拒绝，修正后重跑。真实首版 PDF 附录长行越界、末页只剩页脚，调整为单层页边距、固定表宽与摘录换行。主控用 Pandoc 3.12.1、wkhtmltopdf 0.12.6（patched qt）、pypdf 和 pdftoppm 验证。不同部署的字体与分页可能不同，缺少转换依赖应按具体格式返回错误，JSON 与 Markdown 不依赖外部转换器。
+
+```powershell
+$env:MONGODB_DATABASE = 'tradingagents_test_1219_exps6'
+$env:REDIS_DB = '10'
+python -m pytest tests/services/test_report_exporter.py tests/services/test_report_evidence_export.py tests/routers/test_reports_access_control.py tests/services/test_report_rendering.py tests/services/test_report_prefetch_visibility.py tests/services/test_reports_service.py tests/engine/test_data_evidence.py tests/engine/test_daily_evidence_stats.py -q --disable-warnings --tb=short
+# 95 passed in 28.37s
+ruff check app tests scripts
+lint-imports
+# All checks passed! / Contracts: 4 kept, 0 broken.
+```
+
+隔离历史报告 300750_20261219_061658，五条归属对应四份快照。实际输出 Markdown 41296 字节、Word 34829 字节、PDF 269567 字节共 13 页。逐份解析正文均有四个编号和四个完整指纹。参见 [PDF 首页](../research/screenshots/evidence-sheet-qa3-01.png)、[PDF 末页](../research/screenshots/evidence-sheet-qa3-13.png)。以上数字仅指 v1.4 渲染样本，后续展示变更不以文件大小为契约。回退导出器、路由和预取规范化模块即可，不改存量报告。
