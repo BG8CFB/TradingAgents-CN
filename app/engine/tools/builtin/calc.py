@@ -19,7 +19,7 @@ from decimal import Decimal, ROUND_HALF_UP, getcontext
 from typing import List
 
 from app.engine.tools.common.momentum import ema_series
-from app.llm.core.types import ToolDef
+from app.llm.core.types import BatchToolResult, ToolDef
 from app.llm.tools.wrappers import func_to_tooldef
 
 logger = logging.getLogger(__name__)
@@ -468,6 +468,22 @@ _BATCH_MAX_TASKS = 50  # 单批上限，防输出 token 爆炸（50 条结果约
 _BATCH_OPS = {f.__name__: f for f in _TOOL_FUNCS}
 
 
+def _calc_batch_item(task: object) -> str:
+    """分发单项计算，参数或执行失败沿用计算工具的错误前缀，不影响后续任务。"""
+    if not isinstance(task, dict):
+        return "错误：任务必须是对象（含 op 与 args）"
+    op = task.get("op")
+    if not isinstance(op, str) or op not in _BATCH_OPS:
+        return f"错误：未知操作 {op!r}，可用：{', '.join(_BATCH_OPS)}"
+    args = task.get("args", {})
+    if not isinstance(args, dict):
+        return "错误：args 必须为对象"
+    try:
+        return _BATCH_OPS[op](**args)
+    except Exception as e:  # noqa: BLE001 - 单任务失败不阻断整批，错误回传
+        return f"错误：{e.__class__.__name__}: {e}"
+
+
 def calc_batch(tasks: list) -> str:
     """批量精确计算：一次调用完成本轮全部计算任务，结果按 [id] 逐行回传。同一轮有 2 个及以上计算时必须用本工具一次性提交，禁止逐条调用单函数。
     tasks 为任务数组（1-50 项），每项 {"id": "结果引用名（可省略，默认序号）", "op": "操作名", "args": {该操作的参数}}，args 与同名单函数工具的入参完全一致。可用 op 及参数：
@@ -491,24 +507,15 @@ def calc_batch(tasks: list) -> str:
     if len(tasks) > _BATCH_MAX_TASKS:
         return f"错误：单批任务数不得超过 {_BATCH_MAX_TASKS}，请拆分提交"
     lines = []
+    failed_count = 0
     for i, task in enumerate(tasks, 1):
+        # 只检查计算函数约定的前缀。任务编号可包含任意文字，不能参与错误判定。
+        item = _calc_batch_item(task)
+        if item.startswith("错误："):
+            failed_count += 1
         label = f"[{task.get('id') or i}]" if isinstance(task, dict) else f"[{i}]"
-        if not isinstance(task, dict):
-            lines.append(f"{label} 错误：任务必须是对象（含 op 与 args）")
-            continue
-        op = task.get("op")
-        if not isinstance(op, str) or op not in _BATCH_OPS:
-            lines.append(f"{label} 错误：未知操作 {op!r}，可用：{', '.join(_BATCH_OPS)}")
-            continue
-        args = task.get("args", {})
-        if not isinstance(args, dict):
-            lines.append(f"{label} 错误：args 必须为对象")
-            continue
-        try:
-            lines.append(f"{label} {_BATCH_OPS[op](**args)}")
-        except Exception as e:  # noqa: BLE001 - 单任务失败不阻断整批，错误回传
-            lines.append(f"{label} 错误：{e.__class__.__name__}: {e}")
-    return "\n".join(lines)
+        lines.append(f"{label} {item}")
+    return BatchToolResult("\n".join(lines), failed_count, len(tasks))
 
 
 def _calc_batch_tooldef() -> ToolDef:

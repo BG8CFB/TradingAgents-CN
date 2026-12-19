@@ -42,6 +42,29 @@ class ToolUseBlock:
     input: Dict[str, Any] = field(default_factory=dict)
 
 
+class BatchToolResult(str):
+    """保留工具原文与非空批次的逐项计数，非法计数会引发 ValueError。"""
+
+    failed_count: int
+    total_count: int
+
+    def __new__(cls, text: str, failed_count: int, total_count: int):
+        if (
+            type(failed_count) is not int
+            or type(total_count) is not int
+            or total_count <= 0
+            or not 0 <= failed_count <= total_count
+        ):
+            raise ValueError("批次总数必须为正整数，失败数必须是零到总数之间的整数")
+        result = super().__new__(cls, text)
+        result.failed_count = failed_count
+        result.total_count = total_count
+        return result
+
+    def __getnewargs__(self):
+        return str(self), self.failed_count, self.total_count
+
+
 @dataclass
 class ToolResultBlock:
     """user 消息中的工具执行结果，回填给模型"""
@@ -49,6 +72,10 @@ class ToolResultBlock:
     tool_use_id: str
     content: str
     is_error: bool = False
+    # 本地调度字段。供应商协议只接收正文以及各自支持的错误标记。
+    partial: bool = False
+    failed_count: int | None = None
+    total_count: int | None = None
 
 
 @dataclass

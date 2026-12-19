@@ -10,11 +10,12 @@ import { defineStore } from 'pinia'
 import { ref } from 'vue'
 import { chatApi, type ChatSession, type ChatMessageDoc } from '@/api/chat'
 import { useAuthStore } from '@/stores/auth'
-import type {
-  UserChatMessage,
-  ThinkingChatMessage,
-  AssistantChatMessage,
-  ToolChatMessage
+import {
+  createToolEventTracker,
+  type UserChatMessage,
+  type ThinkingChatMessage,
+  type AssistantChatMessage,
+  type ToolChatMessage
 } from '@/components/Analysis/ChatTimeline/buildChatMessages'
 
 export type UIMessage =
@@ -35,22 +36,6 @@ interface ChatWSMessage {
   assistant_text?: string
   error?: string
   [key: string]: unknown
-}
-
-/** 截断超长文本用于折叠展示（与 ChatTimeline 同规格） */
-function truncateText(value: unknown, max = 800): string {
-  let text: string
-  if (typeof value === 'string') {
-    text = value
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2)
-    } catch {
-      text = String(value)
-    }
-  }
-  if (!text) return ''
-  return text.length > max ? `${text.slice(0, max)}…(已截断)` : text
 }
 
 let localSeq = -1
@@ -81,8 +66,7 @@ export const useChatProcessStore = defineStore('chatProcess', () => {
   let currentRunId = ''
   /** 本轮 llm_response 文本（轮内去重：turn_done 与已推送正文重复时不追加） */
   let turnTexts: string[] = []
-  /** tool_use_id → messages 中待配对 tool 消息下标 */
-  const pendingTools = new Map<string, number>()
+  const toolEvents = createToolEventTracker('chat')
 
   function clearReconnectTimer() {
     if (reconnectTimer) {
@@ -194,63 +178,10 @@ export const useChatProcessStore = defineStore('chatProcess', () => {
         }
         break
       }
-      case 'tool_call': {
-        const name =
-          typeof p.tool === 'string' ? p.tool : typeof p.name === 'string' ? p.name : 'unknown_tool'
-        const toolUseId = typeof p.tool_use_id === 'string' ? p.tool_use_id : ''
-        messages.value.push({
-          kind: 'tool',
-          id: `ev:${msg.seq}`,
-          name,
-          input: truncateText(p.input ?? p.arguments ?? p.parameters ?? ''),
-          output: '',
-          durationMs: null,
-          isError: false,
-          toolUseId: toolUseId || null,
-          hasResult: false,
-          isSubmission: false,
-          submissionContent: ''
-        })
-        if (toolUseId) pendingTools.set(toolUseId, messages.value.length - 1)
-        break
-      }
+      case 'tool_call':
       case 'tool_result': {
-        const name =
-          typeof p.tool === 'string' ? p.tool : typeof p.name === 'string' ? p.name : 'unknown_tool'
-        const toolUseId = typeof p.tool_use_id === 'string' ? p.tool_use_id : ''
-        const result = {
-          output: truncateText(p.output ?? p.result ?? ''),
-          durationMs: typeof p.duration_ms === 'number' ? p.duration_ms : null,
-          isError: p.is_error === true,
-          hasResult: true
-        }
-        let idx = toolUseId ? pendingTools.get(toolUseId) : undefined
-        if (idx === undefined) {
-          // 无 id 兜底：找最后一条同名且无结果的 tool 消息
-          for (let i = messages.value.length - 1; i >= 0; i--) {
-            const m = messages.value[i]
-            if (m.kind === 'tool' && m.name === name && !m.hasResult) {
-              idx = i
-              break
-            }
-          }
-        }
-        const target = idx !== undefined ? messages.value[idx] : undefined
-        if (idx !== undefined && target && target.kind === 'tool') {
-          Object.assign(target, result)
-          if (toolUseId) pendingTools.delete(toolUseId)
-        } else {
-          messages.value.push({
-            kind: 'tool',
-            id: `ev:${msg.seq}`,
-            name,
-            input: '',
-            ...result,
-            toolUseId: toolUseId || null,
-            isSubmission: false,
-            submissionContent: ''
-          })
-        }
+        const runId = msg.run_id || currentRunId
+        toolEvents.apply(messages.value, evType, p, `tool:${runId}:${msg.seq}`, runId)
         break
       }
       case 'llm_response': {
@@ -300,7 +231,7 @@ export const useChatProcessStore = defineStore('chatProcess', () => {
     streamingText.value = ''
     streamingThinking.value = ''
     turnTexts = []
-    pendingTools.clear()
+    toolEvents.clear()
   }
 
   // ── 会话与消息 actions ──
@@ -394,7 +325,7 @@ export const useChatProcessStore = defineStore('chatProcess', () => {
     streamingText.value = ''
     streamingThinking.value = ''
     turnTexts = []
-    pendingTools.clear()
+    toolEvents.clear()
     quotaRemaining.value = resp.data.quota_remaining
     return null
   }

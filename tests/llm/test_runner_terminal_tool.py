@@ -13,21 +13,14 @@ from app.engine.orchestrator.workflow.submission import (
     finalize_submission,
     make_submit_report_tool,
 )
-from app.llm.core.types import Message, Role, ToolDef, ToolResultBlock, ToolUseBlock
-from app.llm.runner import _execute_partitioned, _terminal_tool_succeeded
+from app.llm.core.types import Message, Role, ToolDef, ToolUseBlock
+from app.llm.runner import _execute_partitioned, _terminal_tool_succeeded, _tool_result_block
 from app.llm.tools.registry import ToolRegistry, get_current_time
 
 
 def _result_blocks(tool_uses, outputs):
     """按 Runner 的形状用实际输出构造 ToolResultBlock，并核对数据类消息块序。"""
-    blocks = [
-        ToolResultBlock(
-            tool_use_id=tu.id,
-            content=out,
-            is_error=out.startswith("错误") or out.startswith("工具执行失败"),
-        )
-        for tu, out in zip(tool_uses, outputs)
-    ]
+    blocks = [_tool_result_block(tu.id, out) for tu, out in zip(tool_uses, outputs)]
     assistant = Message(role=Role.ASSISTANT, content=list(tool_uses))
     tool_message = Message(role=Role.USER, content=blocks)
     assert assistant.blocks() == list(tool_uses)

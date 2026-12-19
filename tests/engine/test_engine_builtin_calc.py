@@ -326,6 +326,16 @@ class TestToolDefs:
 
 
 class TestCalcBatch:
+    def test_sample_shortage_is_counted_before_labels_are_added(self):
+        tasks = [
+            {"id": "错误：仅为标签", "op": "calc_expression", "args": {"expression": "2+3"}},
+            {"id": "DEA_1027", "op": "ema", "args": {"prices": "1,2,3,4,5,6,7,8", "window": 9}},
+        ]
+        output = calc_batch(tasks)
+        assert isinstance(output, str)
+        assert output == "[错误：仅为标签] 2+3 = 5.0000\n[DEA_1027] 错误：样本不足（8 个 < window=9）"
+        assert (output.failed_count, output.total_count) == (1, 2)
+
     def test_mixed_ops_with_ids(self):
         out = calc_batch(
             [
@@ -340,6 +350,7 @@ class TestCalcBatch:
         assert lines[1].startswith("[ma]") and "1302.0000" in lines[1]
         # 无 id 任务回退序号
         assert lines[2].startswith("[3]") and "= 25.0000" in lines[2]
+        assert (out.failed_count, out.total_count) == (0, 3)
 
     def test_single_failure_not_blocking(self):
         out = calc_batch(
@@ -356,6 +367,7 @@ class TestCalcBatch:
         assert "[div0]" in lines[1] and "错误" in lines[1]
         # 参数名错误（TypeError）由 calc_batch 兜底捕获
         assert "[bad_args]" in lines[2] and "TypeError" in lines[2]
+        assert (out.failed_count, out.total_count) == (2, 3)
 
     def test_unknown_op(self):
         out = calc_batch(
@@ -385,6 +397,7 @@ class TestCalcBatch:
         assert "任务必须是对象" in lines[0]
         assert "未知操作" in lines[1]
         assert "args 必须为对象" in lines[2]
+        assert (out.failed_count, out.total_count) == (3, 3)
 
     def test_empty_id_falls_back_to_index(self):
         out = calc_batch([{"id": "", "op": "calc_expression", "args": {"expression": "2*3"}}])

@@ -1,6 +1,9 @@
 <template>
-  <div class="chat-item tool-item" :class="{ 'is-error': msg.isError, 'is-submission': msg.isSubmission }">
-    <div class="tool-head" @click="expanded = !expanded">
+  <div
+    class="chat-item tool-item"
+    :class="{ 'is-error': msg.isError, 'is-partial': msg.isPartial, 'is-submission': msg.isSubmission }"
+  >
+    <button type="button" class="tool-head" :aria-expanded="expanded" @click="expanded = !expanded">
       <el-icon class="tool-expand-icon" :class="{ expanded }"><ArrowRight /></el-icon>
       <span v-if="msg.isSubmission" class="tool-name submission-name">📄 提交报告</span>
       <span v-else class="tool-name">{{ msg.name }}</span>
@@ -9,7 +12,10 @@
       </span>
       <span v-else-if="msg.durationMs != null" class="tool-duration">{{ msg.durationMs }}ms</span>
       <el-tag v-if="msg.isError" type="danger" size="small" effect="plain">错误</el-tag>
-    </div>
+      <el-tag v-else-if="msg.isPartial" class="tool-partial" type="warning" size="small" effect="plain">
+        部分失败<span v-if="msg.failedCount != null && msg.totalCount != null"> {{ msg.failedCount }}/{{ msg.totalCount }}</span>
+      </el-tag>
+    </button>
     <div v-show="expanded" class="tool-detail">
       <template v-if="msg.isSubmission">
         <div v-if="msg.submissionContent" class="tool-block">
@@ -55,6 +61,10 @@ const submissionContentPreview = computed(() =>
 
 <style scoped>
 .tool-item {
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  box-sizing: border-box;
   width: 100%;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
@@ -63,6 +73,7 @@ const submissionContentPreview = computed(() =>
 }
 
 .tool-item.is-error { border-color: var(--el-color-danger-light-5); }
+.tool-item.is-partial { border-color: var(--el-color-warning-light-5); }
 
 /* 提交报告卡（submit_report 专属变体）：主色描边区分普通工具调用 */
 .tool-item.is-submission { border-color: var(--el-color-primary-light-5); }
@@ -74,15 +85,29 @@ const submissionContentPreview = computed(() =>
 
 .tool-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
   min-width: 0;
 }
 
 .tool-head:hover { background: var(--el-fill-color-light); }
+.tool-head:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
+
+.tool-partial {
+  max-width: 100%;
+  height: auto;
+  min-height: 20px;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
 
 .tool-expand-icon {
   transition: transform 0.15s;

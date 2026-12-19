@@ -17,11 +17,22 @@
 
         <!-- 连续同名工具折叠组 -->
         <div v-else-if="msg.kind === 'tool_group'" class="tool-group">
-          <div class="tool-group-head" @click="toggleGroup(msg.id)">
+          <button
+            type="button"
+            class="tool-group-head"
+            :aria-expanded="!!expandedGroups[msg.id]"
+            @click="toggleGroup(msg.id)"
+          >
             <el-icon class="caret" :class="{ expanded: expandedGroups[msg.id] }"><ArrowRight /></el-icon>
             <span class="tool-group-name">{{ msg.name }}</span>
             <span class="tool-group-count">× {{ msg.items.length }}</span>
-          </div>
+            <el-tag v-if="msg.items.some(item => item.isPartial)" class="tool-group-partial" type="warning" size="small" effect="plain">
+              部分失败
+            </el-tag>
+            <el-tag v-if="msg.name === 'calc_batch' && msg.items.some(item => item.isError)" type="danger" size="small" effect="plain">
+              有错误
+            </el-tag>
+          </button>
           <div v-show="expandedGroups[msg.id]" class="tool-group-body">
             <ToolMessage v-for="t in msg.items" :key="t.id" :msg="t" />
           </div>
@@ -175,6 +186,7 @@ async function onLoadEarlier() {
 
 /* 连续同名工具折叠组 */
 .tool-group {
+  flex-shrink: 0;
   border: 1px solid var(--el-border-color-lighter);
   border-radius: 6px;
   background: var(--el-fill-color-blank);
@@ -183,15 +195,23 @@ async function onLoadEarlier() {
 
 .tool-group-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  width: 100%;
   gap: 6px;
   padding: 5px 10px;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
   cursor: pointer;
   user-select: none;
   font-size: 12px;
 }
 
 .tool-group-head:hover { background: var(--el-fill-color-light); }
+.tool-group-head:focus-visible { outline: 2px solid var(--el-color-primary); outline-offset: -2px; }
 
 .tool-group-head .caret {
   font-size: 12px;

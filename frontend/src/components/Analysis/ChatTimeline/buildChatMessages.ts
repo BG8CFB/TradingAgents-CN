@@ -49,6 +49,10 @@ export interface ToolChatMessage {
   output: string
   durationMs: number | null
   isError: boolean
+  /** 仅接受批算的显式部分失败标记，全败优先。缺失或互相矛盾的计数成对留空。 */
+  isPartial: boolean
+  failedCount: number | null
+  totalCount: number | null
   toolUseId: string | null
   hasResult: boolean
   /** submit_report 提交卡（P3 §5.2⑥）：专属「提交报告」卡渲染 */
@@ -135,6 +139,103 @@ export function truncateText(value: unknown, max = 800): string {
   return text.length > max ? `${text.slice(0, max)}…(已截断)` : text
 }
 
+type ToolEventType = 'tool_call' | 'tool_result'
+
+interface ToolFrame {
+  scope: string
+  name: string
+  toolUseId: string | null
+  payload: Record<string, unknown>
+  index: number
+  id: string
+}
+
+/** 批算状态来自事件元数据。事件输出已受服务端预算限制，保留末尾的失败项供展开核对。 */
+function readToolResult(name: string, result?: ToolFrame) {
+  const p = result?.payload ?? {}
+  const output = p.output ?? p.result ?? ''
+  const isError = p.is_error === true
+  const isPartial = name === 'calc_batch' && !isError && p.partial === true
+  const failed = p.failed_count
+  const total = p.total_count
+  const validCounts = isPartial && typeof failed === 'number' && typeof total === 'number'
+    && Number.isSafeInteger(failed) && Number.isSafeInteger(total) && failed > 0 && failed < total
+  return {
+    hasResult: !!result,
+    output: name === 'calc_batch' && typeof output === 'string' ? output : truncateText(output),
+    durationMs: typeof p.duration_ms === 'number' ? p.duration_ms : null,
+    isError,
+    isPartial,
+    failedCount: validCounts ? failed : null,
+    totalCount: validCounts ? total : null,
+  }
+}
+
+/**
+ * 实时问答和分析回放共用的工具事件配对。逐帧更新传入的消息列表，允许结果先到。
+ * scope 隔离任务和节点或问答轮次。只追踪尚未配对的帧，切换会话或结束轮次时清空。
+ */
+export function createToolEventTracker(mode: 'analysis' | 'chat') {
+  const calls: ToolFrame[] = []
+  const results: ToolFrame[] = []
+
+  function apply(
+    messages: Array<{ kind: string }>,
+    type: ToolEventType,
+    payload: Record<string, unknown>,
+    id: string,
+    scope: string,
+  ) {
+    const name = typeof payload.tool === 'string' ? payload.tool
+      : typeof payload.name === 'string' ? payload.name : ''
+    const toolUseId = typeof payload.tool_use_id === 'string' && payload.tool_use_id ? payload.tool_use_id : null
+    const frame: ToolFrame = { scope, name, toolUseId, payload, index: messages.length, id }
+    const isCall = type === 'tool_call'
+    const waiting = isCall ? results : calls
+    let index = toolUseId
+      ? waiting.findIndex((item) => item.scope === scope && item.toolUseId === toolUseId)
+      : -1
+    if (index < 0) {
+      // 两个明确且不同的调用 ID 不能靠同名兜底，否则并发批次的失败会串到另一张卡。
+      index = waiting.findIndex((item) =>
+        item.scope === scope && item.name === name && (!toolUseId || !item.toolUseId))
+    }
+    const paired = index >= 0 ? waiting.splice(index, 1)[0] : undefined
+    const call = isCall ? frame : paired
+    const result = isCall ? paired : frame
+    const toolName = call?.name || result?.name || 'unknown_tool'
+    const input = call?.payload ?? {}
+    const isSubmission = mode === 'analysis' && toolName === SUBMIT_TOOL_NAME
+    const submission = isSubmission ? parseSubmissionInput(input) : null
+    const message: ToolChatMessage = {
+      kind: 'tool',
+      id: paired?.id ?? id,
+      name: toolName,
+      input: submission?.fields ?? truncateText(input.input ?? input.arguments ?? input.parameters ?? ''),
+      toolUseId: toolUseId ?? paired?.toolUseId ?? null,
+      isSubmission,
+      submissionContent: submission?.content ?? '',
+      ...readToolResult(toolName, result),
+    }
+    if (paired) {
+      Object.assign(messages[paired.index], message)
+    } else {
+      messages.push(message)
+      const pending = isCall ? calls : results
+      // 沿用旧无 ID 事件顺序：分析按先调用先返回，问答按最近调用优先。
+      if (mode === 'chat') pending.unshift(frame)
+      else pending.push(frame)
+    }
+  }
+
+  function clear() {
+    calls.length = 0
+    results.length = 0
+  }
+
+  return { apply, clear }
+}
+
 /** 从 system-reminder 包装中提取用户原文（服务器落库全文） */
 export function extractUserText(raw: string): string {
   const m = raw.match(/while you were working:\s*([\s\S]*?)\s*\n\s*IMPORTANT:/)
@@ -164,10 +265,7 @@ function compactBoundaryText(p: Record<string, unknown>): string {
  */
 export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
   const messages: ChatMessage[] = []
-  /** tool_use_id → 未匹配 tool_call 在 items 中的下标 */
-  const pendingById = new Map<string, number>()
-  /** 工具名 → 未匹配 tool_call（无 id）下标队列（顺序兜底） */
-  const pendingByName = new Map<string, number[]>()
+  const tools = createToolEventTracker('analysis')
   // 排队气泡只由同任务、同节点的最终事件替代，兼容旧版的本地临时事件。
   const messageKey = (ev: AgentEvent, id: string) => JSON.stringify([ev.task_id, ev.agent_key, id])
   const resolvedMessageIds = new Set<string>()
@@ -175,40 +273,6 @@ export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
     if (ev.event_type !== 'user_message_injected' && ev.event_type !== 'user_message_dropped') continue
     const { message_id: id, local } = payload(ev)
     if (local !== true && typeof id === 'string' && id) resolvedMessageIds.add(messageKey(ev, id))
-  }
-
-  function registerPending(name: string, id: string | null) {
-    const idx = messages.length - 1
-    if (id) pendingById.set(id, idx)
-    const queue = pendingByName.get(name) ?? []
-    queue.push(idx)
-    pendingByName.set(name, queue)
-  }
-
-  /** 匹配结果：优先 id，其次同名顺序队列；返回 tool 消息下标或 null */
-  function matchResult(name: string, id: string | null): number | null {
-    if (id) {
-      const byId = pendingById.get(id)
-      if (byId !== undefined) {
-        pendingById.delete(id)
-        // 同步清理顺序队列中的同一项，避免后续重复消费
-        const queue = pendingByName.get(name)
-        if (queue) {
-          const qi = queue.indexOf(byId)
-          if (qi >= 0) queue.splice(qi, 1)
-        }
-        return byId
-      }
-    }
-    const queue = pendingByName.get(name)
-    const idx = queue?.shift()
-    if (idx != null) {
-      // 反查该下标的 tool_useId 以同步清理 id 索引
-      const item = messages[idx]
-      if (item && item.kind === 'tool' && item.toolUseId) pendingById.delete(item.toolUseId)
-      return idx
-    }
-    return null
   }
 
   for (const ev of evs) {
@@ -303,62 +367,9 @@ export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
         })
         break
       }
-      case 'tool_call': {
-        const name =
-          typeof p.tool === 'string' ? p.tool
-          : typeof p.name === 'string' ? p.name
-          : 'unknown_tool'
-        const toolUseId = typeof p.tool_use_id === 'string' ? p.tool_use_id : null
-        const isSubmission = name === SUBMIT_TOOL_NAME
-        const sub = isSubmission ? parseSubmissionInput(p) : { content: '', fields: '' }
-        messages.push({
-          kind: 'tool',
-          id: `e${ev.seq}`,
-          name,
-          input: isSubmission ? sub.fields : truncateText(p.input ?? p.arguments ?? p.parameters ?? ''),
-          output: '',
-          durationMs: null,
-          isError: false,
-          toolUseId,
-          hasResult: false,
-          isSubmission,
-          submissionContent: sub.content,
-        })
-        registerPending(name, toolUseId)
-        break
-      }
+      case 'tool_call':
       case 'tool_result': {
-        const name =
-          typeof p.tool === 'string' ? p.tool
-          : typeof p.name === 'string' ? p.name
-          : 'unknown_tool'
-        const toolUseId = typeof p.tool_use_id === 'string' ? p.tool_use_id : null
-        const result = {
-          output: truncateText(p.output ?? p.result ?? ''),
-          durationMs: typeof p.duration_ms === 'number' ? p.duration_ms : null,
-          isError: p.is_error === true,
-          hasResult: true,
-        }
-        const idx = matchResult(name, toolUseId)
-        const target = idx != null ? messages[idx] : undefined
-        if (idx != null && target && target.kind === 'tool') {
-          Object.assign(target, result)
-        } else {
-          // 没有配对 tool_call 的结果，单独展示
-          messages.push({
-            kind: 'tool',
-            id: `e${ev.seq}`,
-            name,
-            input: '',
-            output: result.output,
-            durationMs: result.durationMs,
-            isError: result.isError,
-            toolUseId,
-            hasResult: true,
-            isSubmission: name === SUBMIT_TOOL_NAME,
-            submissionContent: '',
-          })
-        }
+        tools.apply(messages, ev.event_type, p, `e${ev.seq}`, JSON.stringify([ev.task_id, ev.agent_key]))
         break
       }
       default:

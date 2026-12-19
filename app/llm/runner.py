@@ -15,7 +15,6 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
   （思考在生成顺序上先于正文，seq 决定时间线与回放呈现顺序）
 """
 
-import inspect
 import time
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
@@ -28,7 +27,7 @@ from .compact.auto_compactor import AutoCompactor, CompactConfig
 from .compact.token_counter import TokenCounter
 from .core.base import BaseLLMClient
 from .core.errors import ContextWindowExceededError
-from .core.types import ChatResponse, Message, Role, ToolDef, ToolResultBlock, ToolUseBlock
+from .core.types import BatchToolResult, ChatResponse, Message, Role, ToolDef, ToolResultBlock, ToolUseBlock
 from .message_queue import AgentMessageInbox, wrap_user_message
 from .limits import resolve_output_limits
 from .orchestration.concurrency import partition_tool_calls, run_batches
@@ -37,6 +36,7 @@ from .events import (
     messages_event_payload,
 )
 from .retry import DEFAULT_MAX_RETRIES, FallbackTriggeredError, with_retry
+from .tools.registry import execute_tool_handler
 
 logger = logging.getLogger("app.llm.runner")
 
@@ -66,6 +66,29 @@ TOOL_MARKUP_RECOVERY_INSTRUCTION = (
 )
 
 
+def _tool_result_status(output: str) -> dict[str, bool | int]:
+    """模型与事件共用工具判定。仅原生批次使用逐项计数，其他工具沿用原前缀。"""
+    if not isinstance(output, BatchToolResult):
+        return {"is_error": output.startswith(("错误", "工具执行失败"))}
+    failed, total = output.failed_count, output.total_count
+    status = {"is_error": failed == total, "failed_count": failed, "total_count": total}
+    if 0 < failed < total:
+        status["partial"] = True
+    return status
+
+
+def _tool_result_block(tool_use_id: str, output: str) -> ToolResultBlock:
+    """转换为模型消息。混合批次提示只处理失败项，原始回放文本不附加提示。"""
+    status = _tool_result_status(output)
+    content = str(output)
+    if status.get("partial"):
+        content = (
+            f"本批部分失败（{status['failed_count']}/{status['total_count']} 项失败）。"
+            f"请保留成功结果，仅修正失败项。\n{content}"
+        )
+    return ToolResultBlock(tool_use_id=tool_use_id, content=content, **status)
+
+
 def _terminal_tool_succeeded(
     tool_defs: List[ToolDef],
     tool_uses: List[ToolUseBlock],
@@ -74,14 +97,14 @@ def _terminal_tool_succeeded(
     """本轮是否有成功执行的终止工具（ToolDef.stop_on_success=True）。
 
     工具定义以本轮实际调度的 defs 为准；结果块按调用 ID 与 ToolUseBlock 配对，
-    只有对应结果非错误时才判定成功。不按工具名称硬编码。
+    只有对应结果全部成功时才终止。不按工具名称硬编码。
     """
     terminal_names = {t.name for t in tool_defs if getattr(t, "stop_on_success", False)}
     if not terminal_names:
         return False
     # 分区执行按调用顺序返回。仅靠 ID 建字典会让重号的普通工具覆盖失败结果。
     return any(
-        use.name in terminal_names and use.id == block.tool_use_id and not block.is_error
+        use.name in terminal_names and use.id == block.tool_use_id and not block.is_error and not block.partial
         for use, block in zip(tool_uses, result_blocks)
     )
 
@@ -449,14 +472,7 @@ async def run_conversation(
             reg, tool_uses, safe_map, extra_defs=extra_defs, emit=emit, task_id=task_id
         )
         result.tool_calls_executed += len(tool_uses)
-        result_blocks = [
-            ToolResultBlock(
-                tool_use_id=tu.id,
-                content=out,
-                is_error=out.startswith("错误") or out.startswith("工具执行失败"),
-            )
-            for tu, out in zip(tool_uses, outputs)
-        ]
+        result_blocks = [_tool_result_block(tu.id, out) for tu, out in zip(tool_uses, outputs)]
         messages.append(Message(role=Role.USER, content=result_blocks))
 
         # 终止工具成功：本轮完整结果与计数已记录，立即结束循环；
@@ -558,10 +574,7 @@ async def _execute_partitioned(
             await emit("tool_call", tool=tu.name, tool_use_id=tu.id, input=tu.input)
         try:
             if extra_defs and tu.name in extra_defs:
-                result = extra_defs[tu.name].handler(**tu.input)
-                if inspect.isawaitable(result):
-                    result = await result
-                out = str(result)
+                out = await execute_tool_handler(extra_defs[tu.name], tu.input, task_id=task_id)
             else:
                 out = await reg.execute(tu.name, tu.input, task_id=task_id)
         except Exception as e:  # noqa: BLE001 - 回传错误而非中断
@@ -573,7 +586,7 @@ async def _execute_partitioned(
                 tool_use_id=tu.id,
                 output=out[:TOOL_RESULT_MAX_CHARS],
                 duration_ms=int((time.time() - start) * 1000),
-                is_error=out.startswith("错误") or out.startswith("工具执行失败"),
+                **_tool_result_status(out),
             )
         return out
 
