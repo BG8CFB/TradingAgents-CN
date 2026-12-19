@@ -255,6 +255,16 @@ class BatchAnalysisRequest(BaseModel):
         """获取股票代码列表(兼容旧字段)"""
         return self.symbols or self.stock_codes or []
 
+    def single_requests(self) -> List[SingleAnalysisRequest]:
+        """按原顺序拆分批次，保留选定的工作流并隔离各股票的运行参数。"""
+        return [
+            SingleAnalysisRequest(
+                symbol=symbol, stock_code=symbol, workflow_slug=self.workflow_slug,
+                parameters=self.parameters.model_copy(deep=True) if self.parameters is not None else None,
+            )
+            for symbol in self.get_symbols()
+        ]
+
 
 class AnalysisTaskResponse(BaseModel):
     """分析任务响应"""

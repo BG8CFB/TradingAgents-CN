@@ -149,7 +149,7 @@ const stageNo = (stage: StageSpecDto): number => props.spec.stages.findIndex((s)
 /** 批阶段成员：pool 模式取智能体库 phase1 全集；显式枚举按 NodeRef 顺序取元数据 */
 const batchMembers = (stage: StageSpecDto): BatchNode[] => {
   if (stage.pool) return props.agents
-  return (stage.nodes || []).map((ref) => {
+  return (stage.nodes || []).filter(ref => !ref.disabled).map((ref) => {
     const meta = props.agents.find((a) => a.slug === ref.ref)
     const nodeDef = props.spec.nodes?.find((n) => n.slug === ref.ref)
     return (

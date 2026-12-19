@@ -126,3 +126,16 @@ docker exec tradingagents-dev-backend sh -c 'cd /app && lint-imports'
 | 结构用例使用真实 MongoDB 与当前事件循环 | `tests/engine/workflow/conftest.py::workflow_replay_db` | golden、horizon、按规格新增、阶段开关、结构化提交的显式 usefixtures 标记 |
 
 执行 `python -m pytest tests/data/test_database_reads_only.py tests/engine/workflow -m "not ai" -q`，281 项通过。运行完整非 AI 组时，补数功能仍由 `tests/data/contract/test_auto_refresh.py` 独立验证。结构测试沿用既有的确定性模型回复，不作为真实模型运行的证明。
+
+### 股票分析入口与业务流程分流（2026-12-19）
+
+复现时验证页把 3 个业务流程与 2 个股票分析流程并列，批量请求虽携带工作流名称，拆分建单和实际执行都只复制了分析参数。选择快速流程可能执行默认流程。统一用节点类型判定，避免依赖种子名称。无需迁移库存规格，列表新增只读字段 `service_only`。停用、仅含业务节点的流程不能设为分析默认项或进入分析队列，管理页仍可检查和试运行。分析任务在入队前绑定具体 slug，执行时重新检查可用性，版本以实际编译的快照为准。
+
+| 设计 | 代码位置 | 回归证据 |
+| --- | --- | --- |
+| 从规格派生入口类别 | `app/engine/orchestrator/workflow/{spec,validator,loader}.py` 中的 `WorkflowSpec.service_only` 和 `load_analysis_workflow`、`app/engine/orchestrator/pipeline.py` | `tests/routers/test_workflows_api.py` 三个业务流程均保留管理试运行，禁止设默认和分析预览 |
+| 单股、批量、历史验证统一选用已启用的分析流程 | `app/routers/{workflows,analysis}.py` 的列表、预览和 `_bind_workflow`，`app/services/verification_service.py::create_task` | 服务流程在三类任务创建前都被拒绝 |
+| 每只股票沿用批次工作流，独立持有参数 | `app/models/analysis.py::BatchAnalysisRequest.single_requests` 和批量创建、执行循环 | `tests/models/test_models_analysis.py` 校验 slug、股票与参数互不干扰 |
+| 管理和选择页面分流 | `frontend/src/api/workflows.ts`、`components/Workflow/{WorkflowSelector,NodeSelectGrid}.vue`、`views/Settings/WorkflowManagement.vue`（均相对前端 src） | 预置列表在管理页可区分，历史验证选择器实测从 5 项收敛为 2 项 |
+
+联合验收在 Miniconda 运行 `python -m pytest tests/models/test_models_analysis.py tests/routers/test_workflows_api.py tests/routers/test_verification_api.py tests/services/test_verification_service.py tests/engine/workflow`，418 项通过。前端实测见[预测验证设计](04-prediction-validation.md)的工作流预览一节。

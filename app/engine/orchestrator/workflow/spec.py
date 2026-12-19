@@ -277,6 +277,15 @@ class WorkflowSpec(BaseModel):
     nodes: Tuple[NodeSpec, ...] = ()
     stages: Tuple[StageSpec, ...] = ()
 
+    @property
+    def service_only(self) -> bool:
+        """无需分析模型的业务工作流。分析师动态池也算分析节点，不能通过业务入口运行。"""
+        return (
+            bool(self.nodes)
+            and all(node.type.value == "service" for node in self.nodes)
+            and not any(isinstance(stage, ParallelBatchStage) and stage.pool is not None for stage in self.stages)
+        )
+
     def node_by_slug(self, slug: str) -> Optional[NodeSpec]:
         """slug → 库内 NodeSpec（未命中 None）"""
         for node in self.nodes:

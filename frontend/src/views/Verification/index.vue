@@ -20,73 +20,56 @@
             </div>
           </template>
           <el-form :model="createForm" label-width="96px" class="create-form">
-            <el-row :gutter="16">
-              <el-col :xs="24" :sm="8" :md="6">
-                <el-form-item label="股票代码" required>
-                  <el-input
-                    v-model="createForm.symbol"
-                    placeholder="如 000001 / 600519"
-                    clearable
-                  />
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="8" :md="4">
-                <el-form-item label="市场">
-                  <el-select v-model="createForm.market" style="width: 100%">
-                    <el-option label="A股" value="CN" />
-                    <el-option label="港股" value="HK" />
-                    <el-option label="美股" value="US" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="8" :md="6">
-                <el-form-item label="历史截止日" required>
-                  <el-date-picker
-                    v-model="createForm.as_of_date"
-                    type="date"
-                    value-format="YYYY-MM-DD"
-                    format="YYYY-MM-DD"
-                    :disabled-date="disabledFutureDate"
-                    placeholder="选择历史日期"
-                    style="width: 100%"
-                  />
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="12" :md="8">
-                <el-form-item label="投资期限">
-                  <el-radio-group v-model="createForm.horizon">
-                    <el-radio-button value="short">短线·7日</el-radio-button>
-                    <el-radio-button value="mid">中线·20日</el-radio-button>
-                    <el-radio-button value="long">长线·60日</el-radio-button>
-                  </el-radio-group>
-                </el-form-item>
-              </el-col>
-            </el-row>
-            <el-row :gutter="16">
-              <el-col :xs="24" :sm="8" :md="6">
-                <el-form-item label="区间命中口径">
-                  <el-select v-model="createForm.range_mode" style="width: 100%">
-                    <el-option label="目标价/止损价触及 (target_based)" value="target_based" />
-                    <el-option label="收益区间 (return_band)" value="return_band" />
-                  </el-select>
-                </el-form-item>
-              </el-col>
-              <el-col v-if="createForm.range_mode === 'return_band'" :xs="24" :sm="8" :md="4">
-                <el-form-item label="区间±%">
-                  <el-input-number v-model="createForm.return_band_pct" :min="0.5" :max="100" :step="1" style="width: 100%" />
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="8" :md="6">
-                <el-form-item label="工作流">
-                  <el-input v-model="createForm.workflow_slug" placeholder="留空=默认工作流" clearable />
-                </el-form-item>
-              </el-col>
-              <el-col :xs="24" :sm="8" :md="4">
-                <el-form-item label=" ">
-                  <el-button type="primary" :loading="creating" @click="createTask">开始验证</el-button>
-                </el-form-item>
-              </el-col>
-            </el-row>
+            <div class="task-grid">
+              <el-form-item label="股票代码" required>
+                <el-input
+                  v-model="createForm.symbol"
+                  placeholder="如 000001 / 600519"
+                  clearable
+                />
+              </el-form-item>
+              <el-form-item label="市场">
+                <el-select v-model="createForm.market" style="width: 100%">
+                  <el-option label="A股" value="CN" />
+                  <el-option label="港股" value="HK" />
+                  <el-option label="美股" value="US" />
+                </el-select>
+              </el-form-item>
+              <el-form-item label="历史截止日" required>
+                <el-date-picker
+                  v-model="createForm.as_of_date"
+                  type="date"
+                  value-format="YYYY-MM-DD"
+                  format="YYYY-MM-DD"
+                  :disabled-date="disabledFutureDate"
+                  placeholder="选择历史日期"
+                  style="width: 100%"
+                />
+              </el-form-item>
+              <el-form-item label="投资期限">
+                <el-radio-group v-model="createForm.horizon">
+                  <el-radio-button value="short">短线·7日</el-radio-button>
+                  <el-radio-button value="mid">中线·20日</el-radio-button>
+                  <el-radio-button value="long">长线·60日</el-radio-button>
+                </el-radio-group>
+              </el-form-item>
+              <el-form-item label="区间判定">
+                <el-select v-model="createForm.range_mode" style="width: 100%">
+                  <el-option label="触及目标价或止损价" value="target_based" />
+                  <el-option label="收益区间" value="return_band" />
+                </el-select>
+              </el-form-item>
+              <el-form-item v-if="createForm.range_mode === 'return_band'" label="区间±%">
+                <el-input-number v-model="createForm.return_band_pct" :min="0.5" :max="100" :step="1" style="width: 100%" />
+              </el-form-item>
+            </div>
+            <VerificationWorkflow :horizon="createForm.horizon" @change="workflowParams = $event" />
+            <div class="start-verification">
+              <el-button type="primary" :loading="creating" :disabled="!workflowParams" @click="createTask">
+                开始验证
+              </el-button>
+              <span v-if="!workflowParams" class="muted">工作流校验通过后可开始验证</span>
+            </div>
             <el-alert
               type="info"
               :closable="false"
@@ -139,7 +122,7 @@
             <el-table-column label="当时结论" min-width="150">
               <template #default="{ row }">
                 <template v-if="row.decision">
-                  <el-tag :type="signalTagType(row.decision.signal)" size="small">{{ row.decision.signal || '无信号' }}</el-tag>
+                  <el-tag :type="signalTagType(row.decision.signal)" size="small">{{ SIGNAL_LABELS[row.decision.signal || ''] || row.decision.signal || '无信号' }}</el-tag>
                   <span v-if="row.decision.confidence != null" class="muted"> 置信度 {{ row.decision.confidence }}</span>
                   <el-tag
                     v-if="row.decision.degraded || row.decision.summary_fallback"
@@ -364,7 +347,7 @@
         <el-descriptions v-if="detail.decision" :column="detailColumns" border size="small" class="mt-12">
           <el-descriptions-item label="信号">
             <el-tag :type="signalTagType(detail.decision.signal)" size="small" class="value-nowrap">
-              {{ detail.decision.signal || '无信号' }}
+              {{ SIGNAL_LABELS[detail.decision.signal || ''] || detail.decision.signal || '无信号' }}
             </el-tag>
           </el-descriptions-item>
           <el-descriptions-item label="置信度">
@@ -379,8 +362,8 @@
         <h4 class="sub-title">真实结果对照</h4>
         <template v-if="detail.outcome">
           <el-descriptions :column="detailColumns" border size="small">
-            <el-descriptions-item label="结算状态">{{ detail.outcome.settlement_status || '—' }}</el-descriptions-item>
-            <el-descriptions-item label="实际方向">{{ detail.outcome.actual_direction || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="结算状态">{{ SETTLEMENT_LABELS[detail.outcome.settlement_status || ''] || detail.outcome.settlement_status || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="实际方向">{{ DIRECTION_LABELS[detail.outcome.actual_direction || ''] || detail.outcome.actual_direction || '—' }}</el-descriptions-item>
             <el-descriptions-item label="入场">{{ detail.outcome.entry_date || '—' }} @ {{ detail.outcome.entry_price ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="出场">{{ detail.outcome.exit_date || '—' }} @ {{ detail.outcome.exit_price ?? '—' }}</el-descriptions-item>
             <el-descriptions-item label="区间收益">{{ formatPct(detail.outcome.return_pct) }}</el-descriptions-item>
@@ -402,7 +385,7 @@
           <el-tag :type="boolTag(detail.prelim_score.direction_hit)" effect="plain">方向命中：{{ boolText(detail.prelim_score.direction_hit) }}</el-tag>
           <el-tag :type="boolTag(detail.prelim_score.direction_hit_vs_benchmark)" effect="plain">超额方向：{{ boolText(detail.prelim_score.direction_hit_vs_benchmark) }}</el-tag>
           <el-tag :type="boolTag(detail.prelim_score.range_hit)" effect="plain">区间命中：{{ boolText(detail.prelim_score.range_hit) }}</el-tag>
-          <el-tag type="info" effect="plain">口径：{{ detail.prelim_score.range_mode || 'target_based' }}</el-tag>
+          <el-tag type="info" effect="plain">口径：{{ detail.prelim_score.range_mode === 'return_band' ? '收益区间' : '目标价与止损价' }}</el-tag>
         </div>
         <div v-else class="muted mt-12">暂无评分。</div>
 
@@ -513,11 +496,13 @@ import {
   listVerificationTasks,
   reviewVerificationTask,
   scoreVerificationTask,
+  type VerificationParameters,
   type VerificationStatistics,
   type VerificationTask
 } from '@/api/verification'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import WindowQuotesChart from './WindowQuotesChart.vue'
+import VerificationWorkflow from './VerificationWorkflow.vue'
 
 const STATUS_LABELS: Record<string, string> = {
   pending: '排队中',
@@ -527,6 +512,9 @@ const STATUS_LABELS: Record<string, string> = {
   reviewed: '已审核',
   failed: '失败'
 }
+const SETTLEMENT_LABELS: Record<string, string> = { pending: '待结算', settled: '已结算', unfillable: '无法成交' }
+const DIRECTION_LABELS: Record<string, string> = { up: '上涨', down: '下跌', flat: '持平' }
+const SIGNAL_LABELS: Record<string, string> = { Buy: '买入', Sell: '卖出', Hold: '持有或观望' }
 const HORIZON_LABELS: Record<string, string> = { short: '短线', mid: '中线', long: '长线' }
 const VERDICT_LABELS: Record<string, string> = { accurate: '准确', partial: '部分准确', inaccurate: '不准确' }
 
@@ -540,9 +528,10 @@ const createForm = reactive({
   as_of_date: yesterday(),
   horizon: 'short' as 'short' | 'mid' | 'long',
   range_mode: 'target_based' as 'target_based' | 'return_band',
-  return_band_pct: 5,
-  workflow_slug: ''
+  return_band_pct: 5
 })
+type WorkflowSelection = Pick<VerificationParameters, 'workflow_slug' | 'selected_nodes' | 'stage_overrides'>
+const workflowParams = ref<WorkflowSelection | null>(null)
 const creating = ref(false)
 
 const disabledFutureDate = (d: Date) => d.getTime() > Date.now()
@@ -581,6 +570,7 @@ const applyFilter = () => {
 }
 
 const createTask = async () => {
+  if (creating.value || !workflowParams.value) return
   if (!createForm.symbol.trim()) {
     ElMessage.warning('请填写股票代码')
     return
@@ -600,7 +590,7 @@ const createTask = async () => {
         horizon: createForm.horizon,
         range_mode: createForm.range_mode,
         return_band_pct: createForm.return_band_pct,
-        workflow_slug: createForm.workflow_slug.trim() || null
+        ...workflowParams.value
       }
     })
     ElMessage.success('验证任务已创建，开始历史时点分析')
@@ -1004,6 +994,29 @@ onMounted(() => {
   margin: 0;
   color: var(--el-text-color-secondary);
 }
+.create-form {
+  container-type: inline-size;
+}
+.task-grid {
+  display: grid;
+  grid-template-columns: 1.35fr 1fr 1fr;
+  column-gap: 16px;
+}
+.task-grid > * {
+  min-width: 0;
+}
+@container (max-width: 970px) {
+  .task-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .task-grid :deep(.el-form-item__label) { width: auto !important; }
+}
+@container (max-width: 690px) {
+  .task-grid { grid-template-columns: minmax(0, 1fr); }
+  .task-grid :deep(.el-form-item) { display: block; }
+  .task-grid :deep(.el-form-item__label) { justify-content: start; }
+  .task-grid :deep(.el-radio-group) { width: 100%; }
+  .task-grid :deep(.el-radio-button) { flex: 1; }
+  .task-grid :deep(.el-radio-button__inner) { padding-inline: 4px; width: 100%; }
+}
 .create-card,
 .list-card {
   margin-bottom: 16px;
@@ -1038,6 +1051,13 @@ onMounted(() => {
 }
 .ml-8 {
   margin-left: 8px;
+}
+.start-verification {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  align-items: center;
+  margin: 16px 0;
 }
 .mt-12 {
   margin-top: 12px;

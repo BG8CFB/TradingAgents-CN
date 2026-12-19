@@ -823,6 +823,43 @@ async def test_workflow_runs_empty_and_unknown(authed_client, workflow_env):
 # ── service 节点工作流运行 ─────────────────────────────────────────────
 
 
+async def test_analysis_and_service_entry_points_are_distinct(workflow_env, authed_client):
+    """业务流程可在管理页试跑，但不可用作缺省股票分析。"""
+    from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
+
+    response = await authed_client.get("/api/workflows")
+    entries = {item["slug"]: item for item in response.json()["data"]["workflows"]}
+    for slug in ["default-4stage", "quick-2stage"]:
+        assert entries[slug]["service_only"] is False
+        assert load_analysis_workflow(slug)[0].slug == slug
+
+    for slug in ("flow-screening", "flow-verification", "flow-review-learning"):
+        assert entries[slug]["service_only"] is True
+        with pytest.raises(WorkflowLoadError, match="业务工作流"):
+            load_analysis_workflow(slug)
+        preview = await authed_client.post("/api/workflows/validate-run", json={"workflow_slug": slug})
+        assert preview.status_code == 200
+        assert preview.json()["data"]["valid"] is False
+        assert "业务工作流" in preview.json()["data"]["errors"][0]
+        assert (await authed_client.post(f"/api/workflows/{slug}/default")).status_code == 400
+        assert (await authed_client.post(f"/api/workflows/{slug}/dry-run", json={})).json()["data"]["valid"]
+    assert default_workflow_slug() == BUILTIN_SLUG
+
+
+async def test_service_workflow_rejected_before_queuing_stock_analysis(workflow_env, authed_client):
+    """单股、批量和历史验证都在创建任务前拒绝不兼容的业务流程。"""
+    slug = "flow-screening"
+    for path, payload in [
+        ("/api/analysis/single", {"symbol": "600519", "workflow_slug": slug}),
+        ("/api/analysis/batch", {"title": "工作流校验", "symbols": ["600519"], "workflow_slug": slug}),
+        ("/api/verification/tasks", {"symbol": "600519", "as_of_date": "2025-10-10",
+                                     "parameters": {"workflow_slug": slug}}),
+    ]:
+        response = await authed_client.post(path, json=payload)
+        assert response.status_code == 400, (path, response.text)
+        assert "业务工作流" in response.text
+
+
 async def test_run_service_workflow_endpoint(workflow_env, authed_client):
     """POST /api/workflows/{slug}/run 执行纯 service 流程并返回报告/结构化结果。"""
     resp = await authed_client.post(

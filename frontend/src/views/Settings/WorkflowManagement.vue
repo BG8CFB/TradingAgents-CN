@@ -32,6 +32,7 @@
               <span class="card-title" :title="item.slug">{{ item.name || item.slug }}</span>
               <div class="card-badges">
                 <el-tag v-if="item.builtin" size="small" type="info" effect="plain">内置</el-tag>
+                <el-tag v-if="item.service_only" size="small" type="info" effect="plain">业务流程</el-tag>
                 <el-tag v-if="item.is_default" size="small" type="success" effect="plain">默认</el-tag>
                 <el-tag v-if="!item.valid" size="small" type="danger" effect="plain">校验失败</el-tag>
                 <el-tag v-if="!item.enabled" size="small" type="warning" effect="plain">已停用</el-tag>
@@ -71,7 +72,7 @@
             </el-button>
             <el-button v-else size="small" text type="primary" @click="goView(item.slug)">查看</el-button>
             <el-button
-              v-if="!item.is_default && item.valid && item.enabled"
+              v-if="!item.service_only && !item.is_default && item.valid && item.enabled"
               size="small"
               text
               :loading="defaultPending === item.slug"

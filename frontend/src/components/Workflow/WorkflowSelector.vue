@@ -45,7 +45,7 @@ const emit = defineEmits<{
 const loading = ref(false)
 const items = ref<WorkflowListItem[]>([])
 
-const selectable = computed(() => items.value.filter((i) => i.enabled && i.valid))
+const selectable = computed(() => items.value.filter((i) => i.enabled && i.valid && !i.service_only))
 
 const currentDescription = computed(() => {
   const current = selectable.value.find((i) => i.slug === props.modelValue)
@@ -64,7 +64,7 @@ onMounted(async () => {
     // 未选中时回落默认工作流；默认缺失（异常配置）时取第一个可选项
     if (!props.modelValue) {
       const fallback =
-        items.value.find((i) => i.is_default && i.enabled && i.valid) ||
+        selectable.value.find((i) => i.is_default) ||
         selectable.value[0]
       if (fallback) emit('update:modelValue', fallback.slug)
     }

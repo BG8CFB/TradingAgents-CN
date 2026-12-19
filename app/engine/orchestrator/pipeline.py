@@ -274,11 +274,11 @@ async def run_pipeline(
             # ── 工作流编译（延迟 import 避免 pipeline ↔ workflow.executor 模块级循环）──
             from .workflow.compiler import compile_workflow, params_from_legacy_config
             from .workflow.executor import run_compiled
-            from .workflow.loader import check_required_inputs, default_workflow_slug, load_workflow_by_slug
+            from .workflow.loader import check_required_inputs, default_workflow_slug, load_analysis_workflow
 
             # P5-c：任务级 workflow_slug（缺省=默认工作流）；加载失败 fail-fast 不静默回退
             workflow_slug = config.get("workflow_slug") or default_workflow_slug()
-            spec, spec_hash = load_workflow_by_slug(workflow_slug)
+            spec, spec_hash = load_analysis_workflow(workflow_slug)
             params = params_from_legacy_config(config, selected_analysts)
             plan = compile_workflow(spec, params, spec_hash=spec_hash)
             # 输入契约提示：裁掉必需分析师不再拒绝任务（用户可自由选择分析师与阶段），

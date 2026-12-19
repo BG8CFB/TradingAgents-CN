@@ -29,6 +29,8 @@ export interface WorkflowListItem {
   stages: StageSummary[]
   valid: boolean
   validation_errors: string[]
+  /** 纯业务流程需要专用的运行参数，不作为股票分析模板。 */
+  service_only?: boolean
   is_default: boolean
 }
 
@@ -58,7 +60,7 @@ export interface StageSpecDto {
   report_view?: string
   report_key?: string
   pool?: string
-  nodes?: { ref: string; inputs?: Record<string, InputBinding> }[]
+  nodes?: { ref: string; inputs?: Record<string, InputBinding>; disabled?: boolean }[]
   /** debate 组输入 / single 节点输入：槽 → 上游连线 */
   inputs?: Record<string, InputBinding>
   sides?: string[]

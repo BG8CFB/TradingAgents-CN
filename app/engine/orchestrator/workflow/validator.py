@@ -511,10 +511,7 @@ def validate_or_raise(spec: WorkflowSpec, *, check_anchor: bool = True) -> None:
     errors = validate(spec)
     # 锚点校验只针对含分析节点的内置工作流种子（与 registry 静态 9 节点对照）；
     # 纯 service 内置流程不使用 registry 静态节点，跳过锚点但仍保持 builtin 只读语义。
-    service_only = bool(spec.nodes) and all(
-        node.type.value == "service" for node in spec.nodes
-    )
-    if check_anchor and spec.builtin and not service_only:
+    if check_anchor and spec.builtin and not spec.service_only:
         errors.extend(validate_registry_anchor(
             spec, require_complete=(spec.slug == "default-4stage")
         ))

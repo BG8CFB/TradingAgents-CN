@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import inspect
 import io
@@ -34,6 +35,7 @@ from app.core.database import get_mongo_db
 from app.core.horizons import HORIZON_DEFAULT_POOL, horizon_days_of
 from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
+from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
 from app.models.analysis import AnalysisParameters, AnalysisStatus, SingleAnalysisRequest
 from app.models.verification import (
     CONTROLLABLE_FACTOR_LABELS,
@@ -516,6 +518,11 @@ class VerificationService:
         as_of_date = parse_as_of_date(req.as_of_date)
         horizon_days = horizon_days_of(req.horizon) or DEFAULT_HORIZON_DAYS
         params_snapshot = self._build_parameters_snapshot(req)
+        try:
+            spec, _ = await asyncio.to_thread(load_analysis_workflow, req.parameters.workflow_slug)
+        except WorkflowLoadError as exc:
+            raise VerificationValidationError(str(exc)) from exc
+        params_snapshot["workflow_slug"] = spec.slug
         if not params_snapshot.get("analyst_model") or not params_snapshot.get("debate_model"):
             rec_analyst, rec_debate = await self._resolve_default_models()
             if rec_analyst and not params_snapshot.get("analyst_model"):

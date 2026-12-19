@@ -148,3 +148,13 @@
 复验用 `python -m pytest tests/services/test_verification_service.py tests/services/test_settlement_service.py tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py tests/routers/test_verification_api.py tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py tests/engine/workflow/test_p4b_terminal_contract.py -m "not ai" -q`，134 项通过，2 项 AI 用例不在该命令范围。
 
 验证页的 `frontend/src/views/Verification/index.vue` 与 `frontend/src/api/verification.ts` 同步完整性标志、未判定结果与审核状态。确认后可前往复盘页，验证编号只用于预填。见 [真实浏览器验收和文档—代码对应表](../research/2026-12-19-verification-learning.md)。
+
+### 工作流预览与历史验证参数（2026-12-19）
+
+此前验证页只能选流程名，无法在创建前核查使用的分析师、辩论阶段和工作量。现在先根据投资期限装载推荐名单，用户可改选、调整阶段与轮次。保留默认关闭辩论的验证配置。改动时立即作废旧预览，校验通过才解锁提交。切换期限重算推荐名单。界面按可用宽度显示三列、两列或单列。
+
+| 契约 | 文档—代码对应 | 浏览器验收 |
+| --- | --- | --- |
+| 只允许股票分析流程，显示参与者与真实编译计划 | `frontend/src/views/Verification/VerificationWorkflow.vue` 的 `runPreview` 请求 `POST /api/workflows/validate-run` | [桌面默认](../research/screenshots/verify-plan-overview.png)及[手机快速流程](../research/screenshots/verify-plan-mobile-quick.png)，后者两位分析师、3 组 4 个执行单元 |
+| 成员为空、校验进行中或失败时阻止提交，用序号舍弃过期响应 | 同组件的 `invalidatePreview`、`schedulePreview`、`emitChange` 和 `frontend/src/views/Verification/index.vue` 的 `createTask` | 1440 与 375 宽度下实测长短线切换、清空禁用、5 人减至 4 人、[开启阶段并增加一轮辩论](../research/screenshots/verify-plan-mobile-stages.png)，计划单元数依次为 7、6、18、20，无浏览器错误 |
+| 绑定流程、选中节点与阶段覆盖，拒绝业务流程 | `app/services/verification_service.py::create_task` 及[工作流引擎设计](06-workflow-engine.md) | 联合后端 418 项通过，前端 29 项、类型、ESLint、构建通过 |

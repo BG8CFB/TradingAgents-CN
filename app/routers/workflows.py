@@ -22,6 +22,7 @@ from app.engine.orchestrator.workflow.loader import (
     WorkflowLoadError,
     check_required_inputs,
     default_workflow_slug,
+    load_analysis_workflow,
 )
 from app.engine.orchestrator.workflow.spec import StageOverride, WorkflowSpec
 from app.engine.orchestrator.workflow.validator import WorkflowValidationError, validate
@@ -183,6 +184,7 @@ async def list_workflows(user: dict = Depends(get_current_user)):
                 "stages": _stage_summary(spec) if spec is not None else [],
                 "valid": not errors,
                 "validation_errors": errors,
+                "service_only": bool(spec and spec.service_only),
                 "is_default": doc.get("_id") == default_slug,
             }
         )
@@ -277,6 +279,10 @@ async def set_default_workflow(
     if not (doc.get("spec") or {}).get("enabled", True):
         raise HTTPException(status_code=400, detail=f"已停用的工作流不可设为默认: {slug}")
     try:
+        load_analysis_workflow(slug)
+    except WorkflowLoadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
         store.set_default_workflow_slug(slug)
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=500, detail=safe_error_message(exc, "写入默认工作流失败"))
@@ -300,14 +306,13 @@ async def validate_workflow(payload: Dict[str, Any], user: dict = Depends(requir
 async def validate_run(payload: ValidateRunPayload, user: dict = Depends(get_current_user)):
     """分析页裁剪可行性校验：compile + required 槽检查，恒 200 由前端按 valid 判定。"""
     from app.engine.orchestrator.workflow.compiler import CompileError, compile_workflow
-    from app.engine.orchestrator.workflow.loader import load_workflow_by_slug
     from app.engine.orchestrator.workflow.spec import CompileParams
 
     errors: List[str] = []
     warnings: List[str] = []
     plan = None
     try:
-        spec, _ = load_workflow_by_slug(payload.workflow_slug)
+        spec, _ = load_analysis_workflow(payload.workflow_slug)
         params = CompileParams(
             selected_nodes=tuple(payload.selected_nodes or ()),
             stage_overrides=dict(payload.stage_overrides),

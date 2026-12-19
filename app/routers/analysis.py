@@ -12,6 +12,7 @@ import asyncio
 from app.routers.auth_db import get_current_user
 from app.services.queue_service import get_queue_service, QueueService
 from app.services.websocket_manager import get_websocket_manager
+from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
 from app.models.analysis import SingleAnalysisRequest, BatchAnalysisRequest
 from app.core.config import settings
 from app.core.response import safe_error_message
@@ -24,7 +25,15 @@ logger = logging.getLogger(__name__)
 # 保存后台任务的引用，防止 GC 提前回收
 _background_tasks: set = set()
 
-# 新版API端点
+async def _bind_workflow(request: SingleAnalysisRequest | BatchAnalysisRequest) -> None:
+    """入队前解析默认分析流程，整个批次复用同一名称。执行时仍复核是否启用。"""
+    try:
+        spec, _ = await asyncio.to_thread(load_analysis_workflow, request.workflow_slug)
+    except WorkflowLoadError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    request.workflow_slug = spec.slug
+
+
 async def _run_analysis_task(task_id: str, user_id: str, request: SingleAnalysisRequest) -> None:
     """BackgroundTasks 包装：在后台运行一次分析任务（首次提交与失败重试共用）。"""
     try:
@@ -47,6 +56,7 @@ async def submit_single_analysis(
     user: dict = Depends(get_current_user)
 ):
     """提交单股分析任务 - 使用 BackgroundTasks 异步执行"""
+    await _bind_workflow(request)
     try:
         logger.info(f"🎯 收到单股分析请求, 用户: {user.get('username', 'unknown')}")
 
@@ -88,6 +98,7 @@ async def retry_analysis_task(
         raise HTTPException(status_code=404, detail="任务不存在")
     except RetryNotAllowedError as e:
         raise HTTPException(status_code=409, detail=str(e))
+    await _bind_workflow(request)
 
     try:
         service = get_analysis_service()
@@ -584,6 +595,7 @@ async def submit_batch_analysis(
     ⚠️ 注意：不使用 BackgroundTasks，因为它是串行执行的！
     改用 asyncio.create_task 实现真正的并发执行。
     """
+    await _bind_workflow(request)
     try:
         logger.info(f"🎯 [批量分析] 收到批量分析请求: title={request.title}")
 
@@ -608,15 +620,10 @@ async def submit_batch_analysis(
         if len(stock_symbols) > MAX_BATCH_SIZE:
             raise ValueError(f"批量分析最多支持 {MAX_BATCH_SIZE} 个股票，当前提交了 {len(stock_symbols)} 个")
 
-        # 为每只股票创建单股分析任务
-        for i, symbol in enumerate(stock_symbols):
-            logger.info(f"📝 [批量分析] 正在创建第 {i+1}/{len(stock_symbols)} 个任务: {symbol}")
-
-            single_req = SingleAnalysisRequest(
-                symbol=symbol,
-                stock_code=symbol,  # 兼容字段
-                parameters=request.parameters
-            )
+        requests = request.single_requests()
+        for i, single_req in enumerate(requests):
+            symbol = single_req.get_symbol()
+            logger.debug("创建批量分析任务 %s/%s: %s", i + 1, len(requests), symbol)
 
             try:
                 create_res = await simple_service.create_analysis_task(user["id"], single_req)
@@ -643,13 +650,8 @@ async def submit_batch_analysis(
                 return
 
             tasks = []
-            for i, symbol in enumerate(stock_symbols):
-                task_id = task_ids[i]
-                single_req = SingleAnalysisRequest(
-                    symbol=symbol,
-                    stock_code=symbol,
-                    parameters=request.parameters
-                )
+            for task_id, single_req in zip(task_ids, requests, strict=True):
+                symbol = single_req.get_symbol()
 
                 # 创建异步任务
                 async def run_single_analysis(tid: str, req: SingleAnalysisRequest, uid: str):

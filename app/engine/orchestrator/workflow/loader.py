@@ -57,9 +57,20 @@ def load_workflow_by_slug(slug: str) -> Tuple[WorkflowSpec, str]:
     return spec, spec_hash
 
 
+def load_analysis_workflow(slug: str | None) -> Tuple[WorkflowSpec, str]:
+    """为股票分析加载已启用的工作流，缺省解析当前默认，拒绝仅支持业务参数的流程。"""
+    slug = slug or default_workflow_slug()
+    spec, spec_hash = load_workflow_by_slug(slug)
+    if not spec.enabled:
+        raise WorkflowLoadError(f"已停用的工作流不可执行: {slug}")
+    if spec.service_only:
+        raise WorkflowLoadError(f"业务工作流 {slug} 请从工作流管理页运行，不能用于股票分析")
+    return spec, spec_hash
+
+
 def load_default_spec() -> Tuple[WorkflowSpec, str]:
-    """默认工作流 → (WorkflowSpec, spec_hash)"""
-    return load_workflow_by_slug(default_workflow_slug())
+    """加载默认股票分析工作流，返回规格及其内容指纹。"""
+    return load_analysis_workflow(None)
 
 
 def default_workflow_slug() -> str:

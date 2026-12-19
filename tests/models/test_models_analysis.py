@@ -410,6 +410,20 @@ class TestSingleAnalysisRequest:
 class TestBatchAnalysisRequest:
     """批量分析请求测试"""
 
+    @pytest.mark.parametrize("field", ["symbols", "stock_codes"])
+    def test_split_preserves_workflow_and_isolates_each_stock(self, field):
+        batch = BatchAnalysisRequest(
+            title="回归测试", workflow_slug="quick-2stage",
+            parameters={"selected_nodes": ["market-analyst"], "stage_overrides": {"summary": {"enabled": True}}},
+            **{field: ["000001", "600519"]},
+        )
+        first, second = batch.single_requests()
+        assert [first.get_symbol(), second.get_symbol()] == batch.get_symbols()
+        assert first.workflow_slug == second.workflow_slug == "quick-2stage"
+        assert first.parameters == second.parameters == batch.parameters
+        first.parameters.selected_nodes.append("short-term-capital-analyst")
+        assert second.parameters.selected_nodes == batch.parameters.selected_nodes == ["market-analyst"]
+
     def test_minimal_request(self):
         """最小批量请求"""
         req = BatchAnalysisRequest(title="测试批次")
