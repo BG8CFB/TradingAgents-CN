@@ -14,8 +14,9 @@ from apscheduler.triggers.interval import IntervalTrigger
 
 from app.core.config import Settings, settings
 from app.data.core.market import is_market_sync_enabled
+from app.data.scheduler.cron import cron_trigger
 
-logger = logging.getLogger("app.scheduler_setup")
+logger = logging.getLogger(__name__)
 
 
 def add_resilient_job(sched: AsyncIOScheduler, func, trigger, **kwargs):
@@ -89,7 +90,7 @@ async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_ba
         if settings.SYNC_STOCK_BASICS_CRON:
             add_resilient_job(
                 scheduler, run_basics_sync_func,
-                CronTrigger.from_crontab(settings.SYNC_STOCK_BASICS_CRON, timezone=tz),
+                cron_trigger(settings.SYNC_STOCK_BASICS_CRON, timezone=tz),
                 id="basics_sync_service",
                 name="股票基础信息同步（多数据源）",
                 kwargs=sync_kwargs,
@@ -158,9 +159,7 @@ async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_ba
         )
         logger.info("验证到期自动评分已配置: 每日 21:00")
 
-    # 港美辅助任务沿用各自的时间表与子开关。
-    _register_hk_auxiliary_jobs(scheduler)
-    _register_us_auxiliary_jobs(scheduler)
+    _register_market_status_checks(scheduler)
 
 
 def _start_scheduler_engine(scheduler: AsyncIOScheduler):
@@ -198,82 +197,47 @@ def _handle_basics_sync_task_result(task: asyncio.Task) -> None:
         logger.error(f"启动期基础信息同步任务失败: {exc}", exc_info=True)
 
 
-def _register_hk_auxiliary_jobs(sched: AsyncIOScheduler, *, config: Settings = settings):
-    """港股启用后才登记辅助任务，子开关关闭的任务保留为暂停状态。"""
-    if not is_market_sync_enabled("HK", config=config):
-        return
-    from app.data.sync.hk_sync_service import (
-        run_hk_basic_info_sync, run_hk_daily_quotes_sync, run_hk_status_check,
-    )
-    tz = config.TIMEZONE
-
-    add_resilient_job(
-        sched, run_hk_basic_info_sync,
-        CronTrigger.from_crontab(config.HK_BASIC_INFO_SYNC_CRON, timezone=tz),
-        id="hk_basic_info_sync",
-        name="港股基础信息同步",
-        kwargs={"force_update": False},
-    )
-    if not config.HK_BASIC_INFO_SYNC_ENABLED:
-        sched.pause_job("hk_basic_info_sync")
-
-    add_resilient_job(
-        sched, run_hk_daily_quotes_sync,
-        CronTrigger.from_crontab(config.HK_DAILY_QUOTES_SYNC_CRON, timezone=tz),
-        id="hk_daily_quotes_sync",
-        name="港股日线行情同步",
-        kwargs={"incremental": True},
-    )
-    if not config.HK_DAILY_QUOTES_SYNC_ENABLED:
-        sched.pause_job("hk_daily_quotes_sync")
-
-    add_resilient_job(
-        sched, run_hk_status_check,
-        CronTrigger.from_crontab(config.HK_STATUS_CHECK_CRON, timezone=tz),
-        id="hk_status_check",
-        name="港股数据源状态检查",
-    )
-    if not config.HK_STATUS_CHECK_ENABLED:
-        sched.pause_job("hk_status_check")
+def _register_market_status_checks(sched: AsyncIOScheduler, *, config: Settings = settings):
+    """域同步由 SchedulerEngine 独占。独立状态任务只读取本地统计与健康信号。"""
+    for market, label in (("HK", "港股"), ("US", "美股")):
+        if not is_market_sync_enabled(market, config=config):
+            continue
+        enabled = getattr(config, f"{market}_STATUS_CHECK_ENABLED")
+        expression = getattr(config, f"{market}_STATUS_CHECK_CRON")
+        add_resilient_job(
+            sched, _run_market_status_check, cron_trigger(expression, config.TIMEZONE),
+            id=f"{market.lower()}_status_check", name=f"{label}数据源状态检查",
+            kwargs={"market": market},
+            **({} if enabled else {"next_run_time": None}),
+        )
 
 
-def _register_us_auxiliary_jobs(sched: AsyncIOScheduler, *, config: Settings = settings):
-    """美股启用后才登记辅助任务，子开关关闭的任务保留为暂停状态。"""
-    if not is_market_sync_enabled("US", config=config):
-        return
-    from app.data.sync.us_sync_service import (
-        run_us_basic_info_sync, run_us_daily_quotes_sync, run_us_status_check,
-    )
-    tz = config.TIMEZONE
+async def _run_market_status_check(market: str, *, config: Settings = settings) -> dict:
+    """读取已启用市场的缓存统计和最近交易日，不探测上游或按熔断状态推断可用性。"""
+    if not is_market_sync_enabled(market, config=config):
+        return {"market": market, "status": "skipped", "reason": "market_disabled"}
 
-    add_resilient_job(
-        sched, run_us_basic_info_sync,
-        CronTrigger.from_crontab(config.US_BASIC_INFO_SYNC_CRON, timezone=tz),
-        id="us_basic_info_sync",
-        name="美股基础信息同步",
-        kwargs={"force_update": False},
-    )
-    if not config.US_BASIC_INFO_SYNC_ENABLED:
-        sched.pause_job("us_basic_info_sync")
+    from app.data.core.interface import DataInterface
 
-    add_resilient_job(
-        sched, run_us_daily_quotes_sync,
-        CronTrigger.from_crontab(config.US_DAILY_QUOTES_SYNC_CRON, timezone=tz),
-        id="us_daily_quotes_sync",
-        name="美股日线行情同步",
-        kwargs={"incremental": True},
+    di = DataInterface.get_instance()
+    stats = await di.get_domain_stats(market, ["basic_info", "daily_quotes"])
+    latest = await di.screen(
+        market, "daily_quotes", filters={"period": {"$in": [None, "daily"]}},
+        projection={"trade_date": 1}, sort=[("trade_date", -1)], limit=1, include_total=False,
     )
-    if not config.US_DAILY_QUOTES_SYNC_ENABLED:
-        sched.pause_job("us_daily_quotes_sync")
-
-    add_resilient_job(
-        sched, run_us_status_check,
-        CronTrigger.from_crontab(config.US_STATUS_CHECK_CRON, timezone=tz),
-        id="us_status_check",
-        name="美股数据源状态检查",
-    )
-    if not config.US_STATUS_CHECK_ENABLED:
-        sched.pause_job("us_status_check")
+    health = await di.get_source_health(market)
+    updated = stats["basic_info"]["last_updated"]
+    fields = ("data_source", "domain", "circuit_state", "success_rate_1h", "total_calls")
+    result = {
+        "market": market,
+        "basic_info_count": stats["basic_info"]["records"],
+        "daily_quotes_count": stats["daily_quotes"]["records"],
+        "latest_basic_info_update": str(updated) if updated else None,
+        "latest_trade_date": latest["items"][0].get("trade_date") if latest["items"] else None,
+        "source_health": [{key: row.get(key) for key in fields} for row in health],
+    }
+    logger.info("%s 状态检查完成，最近交易日=%s 源健康记录=%d", market, result["latest_trade_date"], len(health))
+    return result
 
 
 # ── 辅助异步任务函数 ──

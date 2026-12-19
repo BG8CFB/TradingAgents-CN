@@ -51,3 +51,15 @@
 | 三市场 HTTP | `market_data.register_market_data_routes`、`register_quality_routes`、`market_sync.register_sync_routes`、`MetadataRepo` | 子任务核对 40 条 URL、操作名和鉴权依赖，主控复跑真实权限、失败映射、持锁、运行中防重、优先级、单域全量与全域抽查 |
 
 主控运行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_database_reads_only.py tests/data/test_data_interface.py::TestDataInterfaceSync tests/data/test_scheduler_engine.py tests/data/test_freshness_patrol.py tests/data/test_market_overview_readonly.py tests/routers/test_sync_market_routes.py tests/security/test_router_auth.py tests/lint/test_router_conventions.py tests/data/test_sync_event_pagination.py tests/data/test_quality_check.py tests/routers/test_cn_corporate_actions.py tests/routers/test_cn_sync_history_days.py tests/routers/test_cn_daily_gaps.py -m "not ai"` 共 181 项通过。Ruff 和四条导入约束通过。消息保留测试使用项目原生进程内队列，未消费用户 Redis 中的排队任务。历史优先级顶层 sources 可回显，实际执行时旧格式的优先级兼容另验。
+
+### 调度单一入口和星期边界
+
+`SchedulerEngine.load_schedule` 按市场和域唯一登记。港美沿用总开关、市场时区和 YAML，显式的子开关、用户 Cron 在原域任务上生效，Cron 覆盖沿用项目时区。只保留 `hk_basic_info`、`us_basic_info`、`hk_daily_quotes`、`us_daily_quotes`，去掉重复的四个 `*_sync` ID 和三份旧服务。管理操作若仍使用旧 ID，应换成对应域 ID。停用市场不会登记或恢复任务，也不能经依赖递归启动采集。独立的状态检查只读本地统计、行情日和来源健康，不探测上游。
+
+| 约束 | 依据及落地 | 实测 |
+|---|---|---|
+| 五字段配置的星期 | [crontab(5) 时间字段表](https://man7.org/linux/man-pages/man5/crontab.5.html) 中 0、7 为周日，[APScheduler 3.x CronTrigger.from_crontab](https://apscheduler.readthedocs.io/en/3.x/modules/triggers/cron.html) 的数字星期从周一 0 开始。`app/data/scheduler/cron.py` 先把数字、名称、范围和步长转为去重的星期名。由调度引擎和 `app/worker/scheduler_setup.py` 共用 | 3.11.2 实测周五 23 时后的 A 股任务从 2026-01-03 周六纠正至 01-05 周一 16:15。三市场均核对 1 月和 7 月，不改变交易日历过滤 |
+| 市场本地日 | `app/data/core/market.py` 默认交易日及最近交易日按交易所时区取日期，显式日期保持原值 | 独立库写入三个市场相邻三天日历，旧实现纽约跨日用例失败。修正后均通过，无港美外部请求 |
+| 并发与状态 | `app/data/scheduler/engine.py`、`tests/data/test_disabled_market_jobs.py` 与 `test_scheduler_distributed_lock.py` | 以 Redis 实锁和应用的日线、复权任务替换固定成功的记录器。验证同域拦截、跨域放行到休市检查、同名不同市场锁并存、停用市场无执行事件 |
+
+主控在独立开发库完成 308 项调度相关检查，补市场日期后执行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_scheduler_distributed_lock.py tests/data/test_sync_checkpoint_fix.py tests/data/test_freshness_patrol.py tests/data/test_scheduler_engine.py tests/data/test_scheduler_schedule_phases.py tests/data/test_sync_job_integrity.py tests/data/test_scheduler_compute_job.py -m "not ai"` 共 133 项通过，范围有重叠。Ruff 和四项导入契约通过。未改 YAML、市场总开关或生产数据。若自行按旧 APScheduler 数字语义配置过星期，更新前宜改用星期名。回退本提交会恢复旧触发偏差。

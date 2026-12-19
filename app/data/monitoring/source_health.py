@@ -209,7 +209,7 @@ class SourceHealthMonitor:
             "market": stats["market"],
             # data_source 为标准键；兼容期同步保留 legacy source 别名：
             # 内存路径（interface.get_source_health 回退分支）不经仓储投影，
-            # 仍读 source 的消费方（core/health.py、sync/base_sync_service）依赖它
+            # core/health.py 仍读取 source 别名
             "data_source": stats["data_source"],
             "source": stats["data_source"],
             "domain": stats["domain"],

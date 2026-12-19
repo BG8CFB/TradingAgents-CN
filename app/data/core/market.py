@@ -46,9 +46,9 @@ def to_utc(market_dt: datetime, market: str) -> datetime:
 
 
 async def is_trading_day(market: str, target_date: Optional[date] = None) -> bool:
-    """判断是否为交易日（查询 trade_calendar）。"""
+    """查询指定日是否开市，缺省日期按该交易所的本地时区计算。"""
     if target_date is None:
-        target_date = date.today()
+        target_date = datetime.now(get_market_timezone(market)).date()
 
     from app.data.storage.mongo.repositories.trade_calendar_repo import TradeCalendarRepo
 
@@ -64,12 +64,12 @@ async def is_trading_day(market: str, target_date: Optional[date] = None) -> boo
 async def get_latest_trade_day(
     market: str, before: Optional[date] = None
 ) -> Optional[date]:
-    """查询 <= before（默认今天）的最近一个交易日。
+    """查询 <= before（默认为交易所当地日期）的最近一个交易日。
 
     无交易日历数据时返回 None，由调用方决定兜底策略。
     """
     if before is None:
-        before = date.today()
+        before = datetime.now(get_market_timezone(market)).date()
 
     from datetime import timedelta
 

@@ -1,15 +1,18 @@
 """关闭市场时，旧队列与管理操作都不能重新启动采集。"""
 
 import asyncio
+from datetime import datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from apscheduler.schedulers.base import STATE_PAUSED
 
 from app.core.config import settings
+from app.data.scheduler.cron import cron_trigger
 from app.data.scheduler.refresh_consumer import refresh_queue_consumer_loop
 from app.services.scheduler_service import SchedulerService, is_scheduler_job_enabled
-from app.worker.scheduler_setup import _register_hk_auxiliary_jobs, _register_us_auxiliary_jobs
+from app.worker.scheduler_setup import _register_market_status_checks, _run_market_status_check
 
 pytestmark = pytest.mark.asyncio
 
@@ -26,14 +29,33 @@ async def paused_scheduler(scheduler_engine):
         await asyncio.sleep(0)
 
 
+@pytest.mark.parametrize(("market", "zone", "exchange"), [
+    ("CN", "Asia/Shanghai", "SSE"),
+    ("HK", "Asia/Hong_Kong", "HKEX"),
+    ("US", "America/New_York", "NYSE"),
+])
+async def test_calendar_default_day_uses_local_market(market, zone, exchange, isolated_mongo_db):
+    """同一时刻三个市场的自然日可以不同。查询已有日历不触发采集。"""
+    from app.data.core.market import get_latest_trade_day, is_trading_day
+    from app.data.storage.mongo.collections import get_collection_name
+
+    today = datetime.now(ZoneInfo(zone)).date()
+    await isolated_mongo_db[get_collection_name("trade_calendar", market)].insert_many([
+        {"cal_date": (today + timedelta(days=d)).isoformat(), "exchange": exchange, "is_open": d != 0}
+        for d in (-1, 0, 1)
+    ])
+    assert not await is_trading_day(market)
+    assert await get_latest_trade_day(market) == today - timedelta(days=1)
+    assert await is_trading_day(market, today + timedelta(days=1))
+
+
 async def test_disabled_markets_register_no_auxiliary_jobs(paused_scheduler):
-    _register_hk_auxiliary_jobs(paused_scheduler)
-    _register_us_auxiliary_jobs(paused_scheduler)
+    _register_market_status_checks(paused_scheduler)
     assert not paused_scheduler.get_jobs()
 
 
 @pytest.mark.parametrize("market", ["HK", "US"])
-async def test_auxiliary_jobs_follow_market_then_individual_switches(market, paused_scheduler):
+async def test_auxiliary_jobs_follow_market_then_individual_switches(market, paused_scheduler, scheduler_engine):
     config = settings.model_copy(
         update={
             "HK_UNIFIED_ENABLED": market == "HK",
@@ -42,29 +64,129 @@ async def test_auxiliary_jobs_follow_market_then_individual_switches(market, pau
             "US_BASIC_INFO_SYNC_ENABLED": True,
             f"{market}_DAILY_QUOTES_SYNC_ENABLED": False,
             f"{market}_STATUS_CHECK_ENABLED": True,
+            f"{market}_BASIC_INFO_SYNC_CRON": "17 9 * * 1-5",
+            f"{market}_DAILY_QUOTES_SYNC_CRON": "30 5 * * 2-6",
+            f"{market}_STATUS_CHECK_CRON": "45 10 * * 0",
+            "TIMEZONE": "Asia/Shanghai",
         }
     )
-    _register_hk_auxiliary_jobs(paused_scheduler, config=config)
-    _register_us_auxiliary_jobs(paused_scheduler, config=config)
-    jobs = {job.id: job for job in paused_scheduler.get_jobs()}
+    scheduler_engine._register_all_jobs()
+    for _ in range(2):
+        scheduler_engine._load_all_schedules(config=config)
+        _register_market_status_checks(paused_scheduler, config=config)
+    jobs = {job.id: job for job in paused_scheduler.get_jobs() if job.id.startswith(("hk_", "us_"))}
     prefix = market.lower()
-    assert set(jobs) == {f"{prefix}_basic_info_sync", f"{prefix}_daily_quotes_sync", f"{prefix}_status_check"}
-    assert jobs[f"{prefix}_basic_info_sync"].next_run_time is not None
-    assert jobs[f"{prefix}_daily_quotes_sync"].next_run_time is None
-    assert jobs[f"{prefix}_status_check"].next_run_time is not None
+    domains = {f"{prefix}_{d}" for m, d in scheduler_engine._job_configs if m == market}
+    assert set(jobs) == domains | {f"{prefix}_status_check"}
+    basic, daily, status = (jobs[f"{prefix}_{d}"] for d in ("basic_info", "daily_quotes", "status_check"))
+    assert basic.next_run_time is not None
+    assert daily.next_run_time is None
+    assert status.next_run_time is not None
+    assert all(str(job.trigger.timezone) == config.TIMEZONE for job in (basic, daily, status))
+    start = datetime(2026, 1, 4, tzinfo=ZoneInfo(config.TIMEZONE))  # 周日
+    for job, expected in ((basic, "01-05 09:17"), (daily, "01-06 05:30"), (status, "01-04 10:45")):
+        assert job.trigger.get_next_fire_time(None, start).strftime("%m-%d %H:%M") == expected
+    assert scheduler_engine._registry.get_job("daily_quotes", market)["class"]
+    assert basic.func.__module__ == daily.func.__module__ == "app.data.scheduler.engine"
+    assert status.func is _run_market_status_check
+    assert status.kwargs == {"market": market}
+    assert not scheduler_engine._can_run_job(market, "daily_quotes", force=False, config=config)
+    assert scheduler_engine._can_run_job(market, "daily_quotes", force=True, config=config)
+    assert not scheduler_engine._can_run_job(market, "daily_quotes", force=True)
+    paused_scheduler.resume_job(daily.id)
+    assert scheduler_engine._can_run_job(market, "daily_quotes", force=False, config=config)
+    paused_scheduler.pause_job(basic.id)
+    assert not scheduler_engine._can_run_job(market, "basic_info", force=False, config=config)
+    assert paused_scheduler.state == STATE_PAUSED
+
+
+@pytest.mark.parametrize(("market", "zone", "time"), [
+    ("CN", "Asia/Shanghai", "16:15"),
+    ("HK", "Asia/Hong_Kong", "18:30"),
+    ("US", "America/New_York", "16:30"),
+])
+async def test_market_yaml_keeps_local_time_and_weekdays(market, zone, time, scheduler_engine, paused_scheduler):
+    config = settings.model_copy(update={f"{market}_UNIFIED_ENABLED": True})
+    scheduler_engine._load_all_schedules(config=config)
+    job = paused_scheduler.get_job(f"{market.lower()}_daily_quotes")
+    assert job.next_run_time is not None and str(job.trigger.timezone) == zone
+    for month, friday, monday in ((1, 2, 5), (7, 3, 6)):
+        start = datetime(2026, month, friday, 23, tzinfo=ZoneInfo(zone))
+        fire = job.trigger.get_next_fire_time(None, start)
+        assert (fire.day, fire.strftime("%H:%M")) == (monday, time)
+    assert paused_scheduler.state == STATE_PAUSED
+
+
+@pytest.mark.parametrize(("weekdays", "dates"), [
+    ("*/2", [4, 6, 8, 10, 11]),
+    ("sun,0,7", [4, 11, 18]),
+    ("mon-fri", [5, 6, 7, 8, 9, 12]),
+    ("1-5/2,7", [4, 5, 7, 9, 11]),
+    ("Tue,THU,sat", [6, 8, 10]),
+])
+async def test_cron_uses_sunday_origin(weekdays, dates):
+    trigger = cron_trigger(f"0 8 * * {weekdays}", "Asia/Hong_Kong")
+    now = datetime(2026, 1, 4, tzinfo=ZoneInfo("Asia/Hong_Kong"))
+    previous = None
+    for day in dates:
+        previous = trigger.get_next_fire_time(previous, previous or now)
+        assert (previous.year, previous.month, previous.day, previous.hour) == (2026, 1, day, 8)
+
+
+@pytest.mark.parametrize("expr", ["0 8 * * 8", "0 8 * * */0", "0 8 * * 6-3", "0 8 * *"])
+async def test_cron_rejects_invalid_weekdays_or_arity(expr):
+    with pytest.raises(ValueError):
+        cron_trigger(expr, "America/New_York")
+
+
+@pytest.mark.parametrize("market", ["HK", "US"])
+async def test_market_status_uses_only_local_data(market, paused_scheduler, isolated_mongo_db):
+    from app.data.core.interface import DataInterface
+    from app.data.storage.mongo.collections import get_collection_name
+
+    day = "2026-01-05"
+    await isolated_mongo_db[get_collection_name("basic_info", market)].insert_one(
+        {"symbol": "LOCAL", "updated_at": day}
+    )
+    await isolated_mongo_db[get_collection_name("daily_quotes", market)].insert_many([
+        {"symbol": "LOCAL", "trade_date": day},
+        {"symbol": "LOCAL", "trade_date": "2026-01-09", "period": "weekly"},
+    ])
+    health = dict(data_source="local", domain="daily_quotes", circuit_state="closed",
+                  success_rate_1h=None, total_calls=0)
+    await isolated_mongo_db.source_health.insert_one({"market": market, **health})
+    config = settings.model_copy(update={f"{market}_UNIFIED_ENABLED": True, f"{market}_STATUS_CHECK_ENABLED": False})
+    _register_market_status_checks(paused_scheduler, config=config)
+    status = paused_scheduler.get_job(f"{market.lower()}_status_check")
+    assert status.next_run_time is None
+    assert (await status.func(**status.kwargs))["reason"] == "market_disabled"
+    DataInterface.reset_instance()
+    try:
+        result = await _run_market_status_check(market, config=config)
+        assert result == {
+            "market": market, "basic_info_count": 1, "daily_quotes_count": 2,
+            "latest_basic_info_update": day, "latest_trade_date": day, "source_health": [health],
+        }
+        assert not await isolated_mongo_db.sync_events.count_documents({})
+        assert not await isolated_mongo_db.sync_checkpoints.count_documents({})
+    finally:
+        DataInterface.reset_instance()
     assert paused_scheduler.state == STATE_PAUSED
 
 
 @pytest.mark.parametrize("market", ["HK", "US"])
 @pytest.mark.parametrize("action", ["resume", "trigger"])
-@pytest.mark.parametrize("domain", ["daily_quotes", "basic_info_sync"])
+@pytest.mark.parametrize("domain", ["daily_quotes", "basic_info", "basic_info_sync", "status_check"])
 async def test_cannot_revive_old_jobs(market, action, domain, paused_scheduler, scheduler_engine, isolated_mongo_db):
     config = settings.model_copy(update={f"{market}_UNIFIED_ENABLED": True})
     scheduler_engine._load_all_schedules(config=config)
-    _register_hk_auxiliary_jobs(paused_scheduler, config=config)
-    _register_us_auxiliary_jobs(paused_scheduler, config=config)
+    _register_market_status_checks(paused_scheduler, config=config)
     service = SchedulerService(paused_scheduler)
     job_id = f"{market.lower()}_{domain}"
+    if domain == "basic_info_sync":
+        # 旧任务 ID 仍须受总开关保护。只在暂停调度器上将真实域任务登记到旧 ID。
+        original = paused_scheduler.get_job(f"{market.lower()}_basic_info")
+        paused_scheduler.add_job(original.func, original.trigger, id=job_id, next_run_time=None)
     paused_scheduler.pause_job(job_id)
     assert not is_scheduler_job_enabled(job_id)
     assert await service.get_job(job_id)

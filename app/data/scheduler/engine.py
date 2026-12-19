@@ -8,9 +8,9 @@ import time
 from typing import TYPE_CHECKING, Dict, Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
-from apscheduler.triggers.cron import CronTrigger
 
 from app.data.core.market import is_market_sync_enabled
+from app.data.scheduler.cron import cron_trigger
 from app.data.scheduler.job_registry import JobRegistry
 from app.data.scheduler.checkpoint import CheckpointManager
 from app.data.scheduler.dependencies import DependencyGraph
@@ -94,6 +94,9 @@ class SchedulerEngine:
         market = market.strip().upper()
         if not is_market_sync_enabled(market, config=config):
             return
+        if market in ("HK", "US") and config is None:
+            from app.core.config import settings as config
+
         if not os.path.exists(yaml_path):
             logger.warning("调度配置不存在: %s", yaml_path)
             return
@@ -105,6 +108,18 @@ class SchedulerEngine:
             if not isinstance(job_conf, dict):
                 continue
 
+            enabled = True
+            if market in ("HK", "US") and domain in ("basic_info", "daily_quotes"):
+                # 旧辅助任务的默认值不是用户指令。仅显式设置才覆盖市场时间表。
+                prefix = f"{market}_{domain.upper()}_SYNC"
+                if f"{prefix}_ENABLED" in config.model_fields_set:
+                    enabled = getattr(config, f"{prefix}_ENABLED")
+                if f"{prefix}_CRON" in config.model_fields_set:
+                    job_conf = {
+                        **job_conf,
+                        "cron": getattr(config, f"{prefix}_CRON"),
+                        "timezone": config.TIMEZONE,
+                    }
             cron_expr = job_conf.get("cron")
             if not cron_expr:
                 continue
@@ -119,15 +134,7 @@ class SchedulerEngine:
             job_id = f"{market.lower()}_{domain}"
 
             try:
-                parts = cron_expr.split()
-                trigger = CronTrigger(
-                    minute=parts[0] if len(parts) > 0 else "*",
-                    hour=parts[1] if len(parts) > 1 else "*",
-                    day=parts[2] if len(parts) > 2 else "*",
-                    month=parts[3] if len(parts) > 3 else "*",
-                    day_of_week=parts[4] if len(parts) > 4 else "*",
-                    timezone=timezone,
-                )
+                trigger = cron_trigger(cron_expr, timezone)
                 self._scheduler.add_job(
                     self._make_job_func(market, domain),
                     trigger=trigger,
@@ -140,6 +147,7 @@ class SchedulerEngine:
                     # - coalesce=True：多个错过的实例合并为 1 次，避免重复执行
                     misfire_grace_time=300,
                     coalesce=True,
+                    **({} if enabled else {"next_run_time": None}),
                 )
                 logger.info("注册调度: %s (%s %s)", job_id, cron_expr, timezone)
             except Exception as e:
@@ -153,6 +161,18 @@ class SchedulerEngine:
 
         return job
 
+    def _can_run_job(
+        self, market: str, domain: str, *, force: bool, config: Optional["Settings"] = None,
+    ) -> bool:
+        """市场关闭时总是拒绝。港美定时任务及递归依赖必须仍在调度表中且未暂停。"""
+        if not is_market_sync_enabled(market, config=config):
+            return False
+        if force or market not in ("HK", "US"):
+            return True
+        # 依赖不经 APScheduler 派发，按当前状态判断才能响应管理员的暂停和恢复。
+        scheduled = self._scheduler.get_job(f"{market.lower()}_{domain}")
+        return getattr(scheduled, "next_run_time", None) is not None
+
     async def _run_job_with_dependencies(
         self,
         market: str,
@@ -163,7 +183,7 @@ class SchedulerEngine:
         source: Optional[str] = None,
     ) -> None:
         # 已排队的定时或手动任务也须在遍历依赖前检查当前开关。
-        if not is_market_sync_enabled(market):
+        if not self._can_run_job(market, domain, force=force):
             return
         node_key = f"{market}:{domain}"
         if node_key in visited:
@@ -186,7 +206,7 @@ class SchedulerEngine:
             # 避免手动触发时依赖域跳过非交易日检查。
             # mode/source 同理：依赖域回落 schedule.yaml 默认，不被手动触发覆盖。
             await self._run_job_with_dependencies(market, dep, visited, force=False)
-            if not is_market_sync_enabled(market):
+            if not self._can_run_job(market, domain, force=force):
                 return
 
         logger.debug("执行调度: %s/%s", market, domain)
