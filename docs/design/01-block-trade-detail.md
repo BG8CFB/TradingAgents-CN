@@ -43,3 +43,7 @@ record_count 保留实际新增或修改的存储文档数，CN 大宗交易即�
 python -m pytest tests/data/sources/test_tushare_block_trade_scope.py tests/data/sources/test_akshare_block_trade_scope.py tests/data/sources/test_s_group_fixes.py tests/data/test_fallback_router_trade_dates.py tests/data/test_fallback_router_empty_results.py tests/data/test_akshare_adapter_units.py -q
 python -m pytest tests/data/test_block_trade_groups.py tests/data/test_single_event_read_ranges.py tests/data/test_dragon_tiger_scope_refresh.py tests/data/test_reader_extensions.py tests/data/test_metadata_source_rename.py tests/data/test_metadata_source_indexes.py tests/data/test_data_revisions.py tests/data/test_sync_job_integrity.py tests/data/test_sync_checkpoint_fix.py tests/data/test_update_strategy_revision_audit.py tests/data/test_data_interface.py tests/data/test_indicator_trading_dates.py tests/data/test_indicator_refresh_calendar.py tests/data/test_screening_repos.py tests/data/test_refresh_service.py -q
 ```
+
+### 截止日回归补验
+
+2026-12-19 扩大回归时，原 `tests/data/test_as_of_read.py::TestOtherDomainsAsOf::test_money_flow_margin_block_dragon_tiger_filtered` 多返回一行 02-10。原 `tests/test_infra.py` 中的内存集合 aggregate 忽略管道，无法验证按交易日过滤、展开与限量。该四域测试改用独立 `patrol_db` 真实 MongoDB，日期、数据和两个断言保持不变。运行 `python -m pytest tests/data/test_as_of_read.py tests/data/test_block_trade_groups.py tests/data/test_single_event_read_ranges.py -q` 得 40 passed（26.71 秒）。本次只迁移该用例，未把其他仍使用内存集合的历史用例当作真库覆盖。

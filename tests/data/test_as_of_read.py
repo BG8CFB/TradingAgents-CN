@@ -188,14 +188,15 @@ class TestNewsAsOf:
 
 
 class TestOtherDomainsAsOf:
-    async def test_money_flow_margin_block_dragon_tiger_filtered(self, inject_sim_db, data_interface):
+    async def test_money_flow_margin_block_dragon_tiger_filtered(self, patrol_db, data_interface):
+        """逐笔展开包含 MongoDB 聚合阶段，在独立真库验证四个域的日期边界。"""
         for domain, rows in [
             ("money_flow", [{"trade_date": "2026-01-05"}, {"trade_date": "2026-02-10"}]),
             ("margin_trading", [{"trade_date": "2026-01-05"}, {"trade_date": "2026-02-10"}]),
             ("block_trade", [{"trade_date": "2026-01-05"}, {"trade_date": "2026-02-10"}]),
             ("dragon_tiger", [{"trade_date": "2026-01-05"}, {"trade_date": "2026-02-10"}]),
         ]:
-            coll = inject_sim_db[get_collection_name(domain, "CN")]
+            coll = patrol_db[get_collection_name(domain, "CN")]
             await coll.insert_many([
                 {"symbol": CN_SYM, "data_source": "test", **r} for r in rows
             ])
