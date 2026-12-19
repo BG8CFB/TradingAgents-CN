@@ -84,3 +84,9 @@
 
 - `tests/data/test_tushare_common_client.py` 对应 `app/data/sources/tushare_common/{client,caller}.py` 及 `base/mappers.py`。移除自建客户端与专用异常类。当前环境 SDK 1.4.29，本地公式检查参数与返回，pandas 走真实空结果，未监听的本机预留端口产生连接拒绝，空配置由独立数据库读取。官方 SDK 的方法绑定与调用区分验证。
 - 主控 `python -m pytest tests/data/test_tushare_common_client.py -q --show-capture=no`，24 项通过，净减 16 行。5003/10001 的兼容输入使用公开数值 code 的原生异常对象直接测分类与映射；此 SDK 的本地方法不能触发上游业务码。没有访问港股接口，不以此证明外部授权有效。
+
+### 双协议用量归一
+
+- `app/llm/core/types.py::Usage` 的输入包含缓存。两个协议各保留一份转换，`app/llm/protocols/anthropic_client.py::_message_usage` 处理完整响应和[流事件](https://platform.claude.com/docs/en/build-with-claude/streaming)的逐字段累计值，缺失继承，显式零更新。1000 + 200 + 3000 得 4200，800 + 100 + 2000 得 2900。`app/llm/protocols/openai_client.py::_completion_usage` 接受含缓存的 5000，结果仍为 5000。旧记录不变。
+- `_stream_to_canonical` 退出时释放底层响应。对比 OpenAI Python [1.0.0](https://github.com/openai/openai-python/blob/v1.0.0/src/openai/_streaming.py#L62) 与 [1.109.1](https://github.com/openai/openai-python/blob/v1.109.1/src/openai/_streaming.py#L186) 的响应资源接口，未要求早期迭代器支持异步上下文。实测安装版本 openai 1.109.1、anthropic 0.102.0。移除手写流替身，`tests/llm/test_usage_parsing.py` 用 SDK 对象与真实 AnyIO 通道覆盖取消、断流与正常结束，不把它当作上游账单核验。
+- 主控执行 `python -m pytest tests/llm/test_usage_parsing.py tests/llm/test_provider_protocol.py tests/llm/test_retry_policies.py tests/llm/test_runner_max_turns.py tests/llm/test_runner_terminal_tool.py tests/services/test_token_usage_recorder.py tests/services/test_usage_statistics.py tests/llm/test_usage_recording_hooks.py -q`，当前工作树联合 67 通过。同步与流式用量规则可独立随本提交撤回，回退可能重新低估输入。

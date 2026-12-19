@@ -74,7 +74,7 @@ class PricingCalculator:
             # 缓存价缺省回退输入价（兼容未配置缓存的旧 pricing.json）
             cache_read_price = pricing.get("cache_read_price_per_1k", inp)
             cache_write_price = pricing.get("cache_write_price_per_1k", inp)
-            # input_tokens 含缓存部分（两家 API 语义一致），缓存部分按折扣价计
+            # 协议适配层已将输入统一为含缓存的总量，计价时扣除另行计费的读写。
             billable_plain_input = max(0, input_tokens - cache_read_tokens - cache_creation_tokens)
             total = (
                 (billable_plain_input / 1000) * inp

@@ -9,7 +9,8 @@ OpenAI 兼容协议客户端（官方 openai SDK）
 """
 
 import json
-from typing import Any, AsyncIterator, Dict, List, Optional
+from contextlib import aclosing
+from typing import Any, AsyncGenerator, AsyncIterator, Dict, List, Optional
 
 from app.constants.llm_defaults import DEFAULT_MAX_TOKENS
 from ..core.base import BaseLLMClient, StreamEvent
@@ -39,6 +40,16 @@ _FINISH_MAP = {
     "tool_calls": StopReason.TOOL_USE,
     "length": StopReason.MAX_TOKENS,
 }
+
+
+def _completion_usage(raw: Any) -> Usage:
+    """Chat Completions 的总输入已含缓存读取，部分网关省略用量或明细。"""
+    details = getattr(raw, "prompt_tokens_details", None)
+    return Usage(
+        input_tokens=getattr(raw, "prompt_tokens", 0) or 0,
+        output_tokens=getattr(raw, "completion_tokens", 0) or 0,
+        cache_read_input_tokens=getattr(details, "cached_tokens", 0) or 0,
+    )
 
 
 def _translate_error(e: Exception) -> LLMError:
@@ -195,19 +206,10 @@ class OpenAILLMClient(BaseLLMClient):
             finish = _FINISH_MAP.get(choice.finish_reason, StopReason.OTHER)
             if any(isinstance(b, ToolUseBlock) for b in blocks):
                 finish = StopReason.TOOL_USE
-        usage = Usage()
-        if resp.usage:
-            # 部分网关不回传 prompt_tokens_details，getattr 链兜底
-            details = getattr(resp.usage, "prompt_tokens_details", None)
-            usage = Usage(
-                input_tokens=getattr(resp.usage, "prompt_tokens", 0) or 0,
-                output_tokens=getattr(resp.usage, "completion_tokens", 0) or 0,
-                cache_read_input_tokens=getattr(details, "cached_tokens", 0) or 0 if details else 0,
-            )
         return ChatResponse(
             message=Message(role=Role.ASSISTANT, content=blocks),
             stop_reason=finish,
-            usage=usage,
+            usage=_completion_usage(getattr(resp, "usage", None)),
             model=resp.model or self.model,
             raw=resp,
         )
@@ -289,6 +291,18 @@ class OpenAILLMClient(BaseLLMClient):
         )
         params.update(kwargs)
 
+        try:
+            source = await self._client.chat.completions.create(**params)
+            async with aclosing(self._stream_to_canonical(source)) as events:
+                async for event in events:
+                    yield event
+        except Exception as e:  # noqa: BLE001
+            raise _translate_error(e) from e
+
+    async def _stream_to_canonical(
+        self, source: AsyncIterator[Any]
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """接收 SDK 增量及最终用量块，在退出响应流后给出一次完整消息。"""
         text_parts: List[str] = []
         reasoning_parts: List[str] = []  # 推理模型思考增量（vllm/Qwen/DeepSeek 系）
         tool_calls: Dict[int, Dict[str, str]] = {}  # index → {id, name, arguments}
@@ -296,16 +310,12 @@ class OpenAILLMClient(BaseLLMClient):
         finish_reason: Optional[str] = None
         model_name = self.model
 
-        try:
-            stream = await self._client.chat.completions.create(**params)
-            async for chunk in stream:
-                if chunk.usage:
-                    details = getattr(chunk.usage, "prompt_tokens_details", None)
-                    usage = Usage(
-                        input_tokens=chunk.usage.prompt_tokens or 0,
-                        output_tokens=chunk.usage.completion_tokens or 0,
-                        cache_read_input_tokens=getattr(details, "cached_tokens", 0) or 0 if details else 0,
-                    )
+        # SDK 1.x 的早期流只实现异步迭代，关闭底层响应也能覆盖提前取消的情况。
+        async with aclosing(getattr(source, "response", source)):
+            async for chunk in source:
+                # include_usage 最终块的 choices 为空，不能在候选内容循环里读取。
+                if getattr(chunk, "usage", None) is not None:
+                    usage = _completion_usage(chunk.usage)
                 for choice in chunk.choices or []:
                     if choice.finish_reason:
                         finish_reason = choice.finish_reason
@@ -335,8 +345,6 @@ class OpenAILLMClient(BaseLLMClient):
                                 entry["arguments"] += tc.function.arguments
                 if getattr(chunk, "model", None):
                     model_name = chunk.model
-        except Exception as e:  # noqa: BLE001
-            raise _translate_error(e) from e
 
         blocks: List[Any] = []
         if text_parts:

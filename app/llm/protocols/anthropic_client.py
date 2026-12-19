@@ -9,7 +9,8 @@ Anthropic Messages 协议客户端（官方 anthropic SDK）
 
 import json
 import logging
-from typing import Any, AsyncIterator, Dict, List, Optional
+from contextlib import aclosing
+from typing import Any, AsyncContextManager, AsyncGenerator, AsyncIterator, Dict, List, Optional
 
 from app.constants.llm_defaults import DEFAULT_MAX_TOKENS
 from ..core.base import BaseLLMClient, StreamEvent
@@ -46,6 +47,20 @@ _STOP_REASON_MAP = {
 
 # Anthropic extended thinking 的 budget 下限（官方约束）
 _MIN_THINKING_BUDGET = 1024
+
+
+def _message_usage(raw: Any, counters: Optional[Dict[str, int]] = None) -> Usage:
+    """合并 Messages 累计快照。每个流独立保存原始计数，缺失沿用上次，显式零覆盖。"""
+    if counters is None:
+        counters = {}
+    for name in ("input_tokens", "output_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"):
+        value = getattr(raw, name, None)
+        if value is not None:
+            counters[name] = value
+    # 协议的 input_tokens 只表示未缓存输入，不能把归一化后的总量写回原始累计值。
+    usage = Usage(**counters)
+    usage.input_tokens += usage.cache_creation_input_tokens + usage.cache_read_input_tokens
+    return usage
 
 
 def _apply_thinking(params: Dict[str, Any], thinking_budget: Optional[int], max_tokens: Optional[int]) -> None:
@@ -162,16 +177,10 @@ class AnthropicLLMClient(BaseLLMClient):
                 blocks.append(TextBlock(text=b.text))
             elif b.type == "tool_use":
                 blocks.append(ToolUseBlock(id=b.id, name=b.name, input=dict(b.input or {})))
-        usage = Usage(
-            input_tokens=getattr(resp.usage, "input_tokens", 0) or 0,
-            output_tokens=getattr(resp.usage, "output_tokens", 0) or 0,
-            cache_creation_input_tokens=getattr(resp.usage, "cache_creation_input_tokens", 0) or 0,
-            cache_read_input_tokens=getattr(resp.usage, "cache_read_input_tokens", 0) or 0,
-        )
         return ChatResponse(
             message=Message(role=Role.ASSISTANT, content=blocks),
             stop_reason=_STOP_REASON_MAP.get(resp.stop_reason, StopReason.OTHER),
-            usage=usage,
+            usage=_message_usage(getattr(resp, "usage", None)),
             model=resp.model,
             raw=resp,
         )
@@ -247,6 +256,18 @@ class AnthropicLLMClient(BaseLLMClient):
         _apply_thinking(params, budget, max_tokens or self.max_tokens)
         params.update(kwargs)
 
+        try:
+            source = self._client.messages.stream(**params)
+            async with aclosing(self._stream_to_canonical(source)) as events:
+                async for event in events:
+                    yield event
+        except Exception as e:  # noqa: BLE001
+            raise _translate_error(e) from e
+
+    async def _stream_to_canonical(
+        self, source: AsyncContextManager[AsyncIterator[Any]]
+    ) -> AsyncGenerator[StreamEvent, None]:
+        """逐条转换 SDK 事件，在退出消息流后产出携带最终用量的完整消息。"""
         # SSE 事件装配（参考 claude-code claude.ts 的事件处理）：
         # input_json_delta 增量拼接 tool_use.input，content_block_stop 时块完整
         # extended thinking（opt-in：请求需带 thinking={type,budget_tokens}，
@@ -257,49 +278,39 @@ class AnthropicLLMClient(BaseLLMClient):
         signature_parts: List[str] = []  # thinking 块签名（多轮回传校验必带）
         tool_blocks: List[Any] = []
         usage = Usage()
+        counters: Dict[str, int] = {}
         stop_reason = StopReason.OTHER
         model_name = self.model
 
-        try:
-            async with self._client.messages.stream(**params) as stream:
-                async for event in stream:
-                    et = event.type
-                    if et == "content_block_start":
-                        block = event.content_block
-                        if block.type == "tool_use":
-                            tool_blocks.append({"id": block.id, "name": block.name, "json": ""})
-                    # thinking 块的 signature_delta 仅为多轮回传校验用，
-                    # canonical 层不回传 thinking 块，无需收集
-                    elif et == "content_block_delta":
-                        delta = event.delta
-                        if delta.type == "text_delta":
-                            text_parts.append(delta.text)
-                            yield StreamEvent("text_delta", text=delta.text)
-                        elif delta.type == "thinking_delta":
-                            thinking_parts.append(delta.thinking)
-                            yield StreamEvent("thinking_delta", text=delta.thinking)
-                        elif delta.type == "signature_delta":
-                            signature_parts.append(getattr(delta, "signature", "") or "")
-                        elif delta.type == "input_json_delta":
-                            if tool_blocks:
-                                tool_blocks[-1]["json"] += delta.partial_json
-                    elif et == "message_delta":
-                        if getattr(event.delta, "stop_reason", None):
-                            stop_reason = _STOP_REASON_MAP.get(event.delta.stop_reason, StopReason.OTHER)
-                        if getattr(event, "usage", None):
-                            usage.output_tokens = getattr(event.usage, "output_tokens", 0) or usage.output_tokens
-                    elif et == "message_start":
-                        u = getattr(event.message, "usage", None)
-                        if u:
-                            usage.input_tokens = getattr(u, "input_tokens", 0) or 0
-                            # 缓存 token 只在 message_start 的 usage 中回传（message_delta 仅有 output）
-                            usage.cache_creation_input_tokens = (
-                                getattr(u, "cache_creation_input_tokens", 0) or 0
-                            )
-                            usage.cache_read_input_tokens = getattr(u, "cache_read_input_tokens", 0) or 0
-                        model_name = getattr(event.message, "model", model_name)
-        except Exception as e:  # noqa: BLE001
-            raise _translate_error(e) from e
+        async with source as stream:
+            async for event in stream:
+                et = event.type
+                if et == "content_block_start":
+                    block = event.content_block
+                    if block.type == "tool_use":
+                        tool_blocks.append({"id": block.id, "name": block.name, "json": ""})
+                # thinking 块的 signature_delta 仅为多轮回传校验用，
+                # canonical 层不回传 thinking 块，无需收集
+                elif et == "content_block_delta":
+                    delta = event.delta
+                    if delta.type == "text_delta":
+                        text_parts.append(delta.text)
+                        yield StreamEvent("text_delta", text=delta.text)
+                    elif delta.type == "thinking_delta":
+                        thinking_parts.append(delta.thinking)
+                        yield StreamEvent("thinking_delta", text=delta.thinking)
+                    elif delta.type == "signature_delta":
+                        signature_parts.append(getattr(delta, "signature", "") or "")
+                    elif delta.type == "input_json_delta":
+                        if tool_blocks:
+                            tool_blocks[-1]["json"] += delta.partial_json
+                elif et == "message_delta":
+                    if getattr(event.delta, "stop_reason", None):
+                        stop_reason = _STOP_REASON_MAP.get(event.delta.stop_reason, StopReason.OTHER)
+                    usage = _message_usage(getattr(event, "usage", None), counters)
+                elif et == "message_start":
+                    usage = _message_usage(getattr(event.message, "usage", None), counters)
+                    model_name = getattr(event.message, "model", model_name)
 
         blocks: List[Any] = [TextBlock(text=t) for t in text_parts if t]
         # thinking 开启时 canonical 保留 thinking 块（含 signature）：
