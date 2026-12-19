@@ -10,6 +10,7 @@ from typing import List, Dict, Any
 
 from app.core.database import get_mongo_db
 from app.core.env import get_env
+from app.data.core.interface import DataInterface
 from app.models.config import (
     DataSourceConfig, DataSourceGrouping
 )
@@ -252,6 +253,19 @@ class DataSourceService:
 
             ds_type = ds_config.type.value if hasattr(ds_config.type, 'value') else str(ds_config.type)
 
+            # 公开源探测不需要查询模型或数据源密钥，和实际请求共用超时与回收机制。
+            if ds_type == "baostock":
+                result = await DataInterface.get_instance().probe_baostock()
+                return {
+                    "success": result["ok"],
+                    "message": result["message"],
+                    "response_time": time.time() - start_time,
+                    "details": {
+                        "type": ds_type,
+                        "test_result": "登录成功，获取交易日历成功",
+                    } if result["ok"] else None,
+                }
+
             logger.info(f"🧪 [TEST] Testing data source config: {ds_config.name} ({ds_type})")
 
             # 🔥 优先使用配置中的 API Key，如果没有或被截断，则从数据库获取
@@ -452,78 +466,6 @@ class DataSourceService:
                     return {
                         "success": False,
                         "message": f"AKShare API 调用失败: {str(e)}",
-                        "response_time": time.time() - start_time,
-                        "details": None
-                    }
-
-            elif ds_type == "baostock":
-                # BaoStock 不需要 API Key，直接测试登录
-                try:
-                    import baostock as bs
-
-                    def _test_baostock():
-                        """同步执行 BaoStock 登录 → 查询 → 注销全流程"""
-                        lg = bs.login()
-                        if lg.error_code == '0':
-                            try:
-                                rs = bs.query_trade_dates(start_date="2024-01-01", end_date="2024-01-01")
-                                if rs.error_code == '0':
-                                    bs.logout()
-                                    return {"ok": True}
-                                else:
-                                    bs.logout()
-                                    return {"ok": False, "stage": "query", "msg": rs.error_msg}
-                            except Exception as e:
-                                bs.logout()
-                                return {"ok": False, "stage": "query_exception", "msg": str(e)}
-                        else:
-                            return {"ok": False, "stage": "login", "msg": lg.error_msg}
-
-                    result_bs = await asyncio.to_thread(_test_baostock)
-
-                    if result_bs["ok"]:
-                        response_time = time.time() - start_time
-                        return {
-                            "success": True,
-                            "message": "成功连接到 BaoStock 数据源",
-                            "response_time": response_time,
-                            "details": {
-                                "type": ds_type,
-                                "test_result": "登录成功，获取交易日历成功"
-                            }
-                        }
-                    elif result_bs["stage"] == "login":
-                        return {
-                            "success": False,
-                            "message": f"BaoStock 登录失败: {result_bs['msg']}",
-                            "response_time": time.time() - start_time,
-                            "details": None
-                        }
-                    elif result_bs["stage"] == "query":
-                        return {
-                            "success": False,
-                            "message": f"BaoStock 数据获取失败: {result_bs['msg']}",
-                            "response_time": time.time() - start_time,
-                            "details": None
-                        }
-                    else:
-                        return {
-                            "success": False,
-                            "message": f"BaoStock 数据获取异常: {result_bs['msg']}",
-                            "response_time": time.time() - start_time,
-                            "details": None
-                        }
-                except ImportError:
-                    return {
-                        "success": False,
-                        "message": "BaoStock 库未安装，请运行: pip install baostock",
-                        "response_time": time.time() - start_time,
-                        "details": None
-                    }
-                except Exception as e:
-                    return {
-                        "success": False,
-                        "message": f"BaoStock API 调用失败: {str(e)}",
                         "response_time": time.time() - start_time,
                         "details": None
                     }

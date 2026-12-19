@@ -94,6 +94,8 @@ async def fetch_daily_quotes(
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        # 翻页循环因错误提前终止时补查错误码，避免返回不完整数据
+        _check_rs_error(rs, "baostock", _DOMAIN_DAILY, hint)
         if not rows:
             return None
         return pd.DataFrame(rows, columns=rs.fields)
@@ -224,6 +226,8 @@ async def fetch_adj_factors(
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        # 翻页循环因错误提前终止时补查错误码，避免返回不完整数据
+        _check_rs_error(rs, "baostock", _DOMAIN_ADJ, hint)
         if not rows:
             return None
         return pd.DataFrame(rows, columns=rs.fields)
@@ -241,6 +245,8 @@ async def fetch_adj_factors(
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        # 翻页循环因错误提前终止时补查错误码，避免返回不完整数据
+        _check_rs_error(rs, "baostock", _DOMAIN_ADJ, hint)
         if not rows:
             return None
         return pd.DataFrame(rows, columns=rs.fields)

@@ -22,6 +22,8 @@ import logging
 import threading
 from contextlib import asynccontextmanager
 
+from app.data.sources.base.exceptions import DataSourceUnavailableError
+
 logger = logging.getLogger(__name__)
 
 try:
@@ -82,15 +84,24 @@ async def baostock_session():
 
     if need_login:
         try:
-            await asyncio.to_thread(bs.login)
+            login_result = await asyncio.to_thread(bs.login)
+            error_code = getattr(login_result, "error_code", None)
+            if str(error_code) != "0":
+                error_msg = getattr(login_result, "error_msg", "") or ""
+                raise DataSourceUnavailableError(
+                    "baostock",
+                    "session",
+                    f"login 失败: error_code={error_code} {error_msg}".rstrip(),
+                )
             with _session_lock:
                 _session_login_in_progress = False
                 _session_logged_in = True
             logger.debug("BaoStock 首次 login 成功")
-        except Exception:
-            # login 失败：恢复状态并抛错；等待方也会因 _session_logged_in 仍 False 而失败
+        except BaseException:
+            # login 失败或被取消：恢复状态并抛错；等待方也会因 _session_login_in_progress
+            # 翻 False 而失败，后续调用可重新发起 login
             with _session_lock:
-                _session_refcount -= 1
+                _session_refcount = max(0, _session_refcount - 1)
                 _session_login_in_progress = False
                 _session_logged_in = False
             raise
@@ -99,22 +110,27 @@ async def baostock_session():
         # 等待首个 login 完成（每 50ms 轮询，最多 3 秒）
         # 这里不在 _session_lock 内 await（asyncio 中不能在持锁状态下 await），
         # 通过 sleep 让出事件循环给发起方协程执行 bs.login() 的机会
-        success = False
-        for _ in range(_LOGIN_WAIT_MAX_RETRIES):
-            with _session_lock:
-                if _session_logged_in:
-                    success = True
-                    break
-                if not _session_login_in_progress:
-                    # 发起方已退出但未置 logged_in=True，说明 login 失败
-                    break
-            await asyncio.sleep(_LOGIN_WAIT_INTERVAL)
+        try:
+            success = False
+            for _ in range(_LOGIN_WAIT_MAX_RETRIES):
+                with _session_lock:
+                    if _session_logged_in:
+                        success = True
+                        break
+                    if not _session_login_in_progress:
+                        # 发起方已退出但未置 logged_in=True，说明 login 失败
+                        break
+                await asyncio.sleep(_LOGIN_WAIT_INTERVAL)
 
-        if not success:
-            # 等待失败：减少引用计数后抛错，避免泄漏
+            if not success:
+                raise DataSourceUnavailableError(
+                    "baostock", "session", "BaoStock 并发首登等待超时或失败"
+                )
+        except BaseException:
+            # 等待失败或被取消：减少引用计数后抛错，避免泄漏
             with _session_lock:
-                _session_refcount -= 1
-            raise RuntimeError("BaoStock 并发首登等待超时或失败")
+                _session_refcount = max(0, _session_refcount - 1)
+            raise
 
     try:
         yield

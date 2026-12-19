@@ -664,6 +664,27 @@ class DataInterface:
 
     # ── 数据源管理 ──
 
+    async def probe_baostock(self) -> Dict:
+        """用受限请求校验匿名登录和交易日历，不触发落库。返回可展示的连接状态。"""
+        from app.data.sources.base.exceptions import DataSourceError, NetworkError
+        from app.data.sources.cn.baostock.api.connection import is_available
+        from app.data.sources.cn.baostock.api.isolation import run_baostock
+
+        if not is_available():
+            return {"ok": False, "message": "BaoStock 库未安装"}
+        try:
+            probe = await run_baostock("probe")
+        except NetworkError:
+            return {"ok": False, "message": "BaoStock 连接超时或网络异常"}
+        except DataSourceError:
+            return {"ok": False, "message": "BaoStock 请求未正常完成"}
+        if probe["ok"]:
+            return {"ok": True, "message": "成功连接到 BaoStock 数据源"}
+        return {
+            "ok": False,
+            "message": "BaoStock 登录失败" if probe.get("stage") == "login" else "BaoStock 交易日历查询失败",
+        }
+
     async def get_source_health(self, market: str) -> List[Dict]:
         """获取数据源健康状态。优先从 MongoDB 读取，回退到内存监控。"""
         mongo_health = await self._metadata_repo.get_all_health(market)

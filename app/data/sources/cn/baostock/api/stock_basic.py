@@ -40,6 +40,8 @@ async def fetch_stock_list() -> Optional[pd.DataFrame]:
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        # 翻页循环因错误提前终止时补查错误码，避免返回不完整数据
+        _check_rs_error(rs, "baostock", _DOMAIN, "stock_list")
         if not rows:
             return None
         df = pd.DataFrame(rows, columns=rs.fields)

@@ -8,6 +8,8 @@ import pandas as pd
 
 from app.data.sources.base.provider import BaseProvider
 
+from .api.isolation import run_baostock
+
 logger = logging.getLogger(__name__)
 
 
@@ -62,28 +64,24 @@ class BaoStockCNProvider(BaseProvider):
             return False
 
     async def get_stock_list(self, **kwargs) -> pd.DataFrame:
-        from .api.stock_basic import fetch_stock_list
-        return await fetch_stock_list()
+        return await run_baostock("basic_info")
 
     async def get_daily_quotes(
         self, symbol: str, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
-        from .api.daily_quotes import fetch_daily_quotes
-        return await fetch_daily_quotes(symbol, start_date, end_date)
+        return await run_baostock("daily_quotes", symbol, start_date, end_date)
 
     async def get_financial_data(
         self, symbol: str, start_date: str, end_date: str,
         statement_type: str = "", **kwargs
     ) -> pd.DataFrame:
-        from .api.financial import fetch_financial_data
         # BaoStock 财务接口按 year+quarter 查询，从 start_date/end_date 推导
         # 最近一个季度的 year/quarter 传入（BaoStock 一次只查单个季度）。
         # 若未提供日期则拉取最新一期（year/quarter 为 None 时 BaoStock 返回最新）。
         year, quarter = _derive_year_quarter(start_date, end_date)
-        return await fetch_financial_data(symbol, year=year, quarter=quarter)
+        return await run_baostock("financial_data", symbol, year, quarter)
 
     async def get_adj_factors(
         self, symbol: str, start_date: str, end_date: str, **kwargs
     ) -> pd.DataFrame:
-        from .api.daily_quotes import fetch_adj_factors
-        return await fetch_adj_factors(symbol, start_date, end_date)
+        return await run_baostock("adj_factors", symbol, start_date, end_date)

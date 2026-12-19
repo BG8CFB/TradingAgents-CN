@@ -49,6 +49,7 @@ async def fetch_financial_data(
     ]
 
     try:
+        failures: list[str] = []
         async with baostock_session():
             result: Dict[str, Any] = {"symbol": code, "data_source": "baostock"}
 
@@ -67,17 +68,20 @@ async def fetch_financial_data(
                     logger.warning(
                         f"BaoStock 财务 {name} 网络异常 {hint}: {mapped.message}"
                     )
+                    failures.append(f"{name}: {mapped.message}")
                     continue
                 except DataSourceError as exc:
                     # _run_query 抛出的分类异常（DataFormatError / DataSourceUnavailableError）
                     logger.warning(
                         f"BaoStock 财务 {name} 失败 {hint}: {exc.message}"
                     )
+                    failures.append(f"{name}: {exc.message}")
                     continue
                 except Exception as exc:
                     logger.debug(
                         f"BaoStock 获取财务数据 {name} 失败 {hint}: {exc}"
                     )
+                    failures.append(f"{name}: {type(exc).__name__}: {exc}")
                     continue
 
                 if df is not None and not df.empty:
@@ -88,6 +92,17 @@ async def fetch_financial_data(
                     )
 
         if len(result) <= 2:
+            if failures:
+                # 有子查询失败且无任何成功数据：属于源故障，不能伪装成业务空结果
+                detail = "; ".join(failures)
+                logger.warning(
+                    f"BaoStock {_DOMAIN} 无可用数据（{len(failures)}/{len(queries)} 个子查询失败） {hint}: {detail}"
+                )
+                raise DataSourceUnavailableError(
+                    "baostock",
+                    _DOMAIN,
+                    f"{hint} year={year} quarter={quarter} 财务子查询失败({len(failures)}/{len(queries)}): {detail}",
+                )
             logger.warning(f"BaoStock {_DOMAIN} 返回空: {hint}")
             raise EmptyResultError(
                 "baostock",
@@ -148,6 +163,8 @@ def _run_query(query_fn, code, year, quarter):
         rows = []
         while rs.next():
             rows.append(rs.get_row_data())
+        # 翻页循环因错误提前终止时补查错误码，避免返回不完整数据
+        _check_rs_error(rs, "baostock", _DOMAIN, f"code={code} year={year} q{quarter}")
         if not rows:
             return None
         return pd.DataFrame(rows, columns=rs.fields)
