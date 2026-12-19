@@ -135,7 +135,7 @@
 
       <!-- 数据来源与参考（analysis_reference 兼容对象数组与旧版字符串数组） -->
       <div
-        v-if="references.length || freshnessEntries.length || dataSourceList.length || experiences.injected.length || experiences.model.length"
+        v-if="references.length || freshnessEntries.length || dataSourceList.length || experiences.injected.length || experiences.model.length || dataEvidence.length"
         class="overview-section"
       >
         <h4 class="section-title">📚 数据来源与参考</h4>
@@ -158,6 +158,7 @@
             </ul>
           </div>
           <ReportExperiences :items="experiences" />
+          <ReportDataEvidence :items="dataEvidence" :report-titles="reportTitleMap" />
           <div v-if="references.length" class="overview-summary">
             <h5>参考来源:</h5>
             <ul>
@@ -225,6 +226,8 @@ import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
+import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'
+import ReportDataEvidence from '@/components/Analysis/ReportDataEvidence.vue'
 
 /** 后端 GET /tasks/{id}/result 返回 data 的消费字段（app/routers/analysis.py final_result_data） */
 interface TaskResultData {
@@ -267,6 +270,7 @@ interface TaskResultData {
     experience_refs?: unknown[]
     injected_experiences?: unknown[]
     data_sources?: unknown[]
+    data_evidence?: unknown
   } | Record<string, never>
   reports?: Record<string, string>
   report_titles?: Record<string, string>
@@ -412,6 +416,7 @@ const freshnessEntries = computed(() => {
   }))
 })
 const experiences = computed(() => resolveReportExperiences(structured.value))
+const dataEvidence = computed(() => resolveReportDataEvidence(structured.value))
 
 const dataSourceList = computed<DataSourceItem[]>(() => {
   const raw = structured.value?.data_sources
@@ -491,6 +496,13 @@ const reportEntries = computed<ReportEntry[]>(() => {
       html: formatReportContent(reportsData[key]),
     }
   })
+})
+
+// 证据按 report_key 显示对应的报告标题（与“详细分析报告”标签页同名）
+const reportTitleMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const entry of reportEntries.value) map[entry.key] = entry.title
+  return map
 })
 
 function formatReportContent(content: unknown): string {

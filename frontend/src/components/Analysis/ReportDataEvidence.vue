@@ -1,0 +1,246 @@
+<template>
+  <section v-if="rows.length" class="report-data-evidence">
+    <h5>本地数据快照与引用</h5>
+    <p class="hint">
+      展开可查看分析时提供的行情片段。编号用于定位快照，报告中的计算和结论仍需核对。
+    </p>
+    <ul class="evidence-list">
+      <li v-for="row in rows" :key="`${row.item.ref}-${row.item.sha256}`" class="evidence-item">
+        <details>
+          <summary>
+            <code class="ref">[{{ row.item.ref }}]</code>
+            <span class="tool">{{ row.item.label || row.item.tool_id || '未知工具' }}</span>
+            <span v-if="row.item.symbol" class="meta">{{ row.item.symbol }}</span>
+            <span v-if="row.item.as_of" class="meta">截至 {{ row.item.as_of }}</span>
+            <span :class="['usage', row.usage.cited ? 'cited' : 'uncited']">{{ row.usage.text }}</span>
+          </summary>
+          <div class="detail">
+            <dl class="facts">
+              <div>
+                <dt>工具</dt>
+                <dd>
+                  {{ row.item.label || '—' }}<span v-if="row.item.tool_id">（{{ row.item.tool_id }}）</span>
+                </dd>
+              </div>
+              <div>
+                <dt>标的</dt>
+                <dd>{{ row.item.symbol || '—' }}</dd>
+              </div>
+              <div>
+                <dt>截止日</dt>
+                <dd>{{ row.item.as_of || '—' }}</dd>
+              </div>
+              <div>
+                <dt>完整指纹 (SHA-256)</dt>
+                <dd class="digest"><code>{{ row.item.sha256 }}</code></dd>
+              </div>
+            </dl>
+            <div v-if="row.lines.length" class="excerpt-block">
+              <div class="excerpt-title">截至当时的数据文本</div>
+              <div class="excerpt" tabindex="0" role="region" aria-label="数据证据原文">
+                <div
+                  v-for="(line, index) in row.lines"
+                  :key="index"
+                  :class="['line', isTableExcerptLine(line) ? 'line-table' : 'line-text']"
+                >{{ line || ' ' }}</div>
+              </div>
+            </div>
+            <p v-else class="missing">未保留数据片段</p>
+          </div>
+        </details>
+      </li>
+    </ul>
+  </section>
+</template>
+
+<script setup lang="ts">
+import { computed } from 'vue'
+import {
+  formatEvidenceUsage,
+  isTableExcerptLine,
+  type ReportDataEvidenceItem,
+} from '@/utils/reportDataEvidence'
+
+/**
+ * 两个报告入口共用的本地数据证据区。
+ * 仅以纯文本展示快照字段与片段，不渲染 HTML、不生成外链；
+ * 引用状态只说明正文是否出现该编号，不代表数字已被独立核验。
+ */
+const props = defineProps<{
+  items: ReportDataEvidenceItem[]
+  reportTitles?: Record<string, string>
+}>()
+
+const rows = computed(() =>
+  props.items.map((item) => ({
+    item,
+    usage: formatEvidenceUsage(item, props.reportTitles),
+    lines: item.excerpt ? item.excerpt.split(/\r?\n/) : [],
+  })),
+)
+</script>
+
+<style scoped>
+.report-data-evidence {
+  margin-top: 12px;
+  overflow-wrap: anywhere;
+  font-size: 13px;
+}
+
+h5 {
+  margin: 8px 0 4px;
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.hint {
+  margin: 0 0 8px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--el-text-color-secondary);
+}
+
+.evidence-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.evidence-item {
+  border: 1px solid var(--el-border-color-lighter);
+  border-radius: 6px;
+  background: var(--el-fill-color-blank);
+}
+
+summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  line-height: 1.6;
+  color: var(--el-text-color-primary);
+}
+
+summary::before {
+  content: '▸';
+  color: var(--el-text-color-secondary);
+}
+
+details[open] summary::before {
+  transform: rotate(90deg);
+}
+
+summary:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+  border-radius: 6px;
+}
+
+.ref {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  color: var(--el-color-primary);
+}
+
+.tool {
+  font-weight: 500;
+  color: var(--el-text-color-primary);
+}
+
+.meta {
+  color: var(--el-text-color-secondary);
+}
+
+.usage {
+  font-size: 12px;
+}
+
+.usage.cited {
+  color: var(--el-color-success);
+}
+
+.usage.uncited {
+  color: var(--el-text-color-secondary);
+}
+
+.detail {
+  padding: 8px 10px 10px;
+  border-top: 1px solid var(--el-border-color-lighter);
+}
+
+.facts {
+  margin: 0 0 8px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 4px;
+}
+
+.facts > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+}
+
+dt {
+  flex: 0 0 auto;
+  color: var(--el-text-color-secondary);
+}
+
+dd {
+  margin: 0;
+  min-width: 0;
+  color: var(--el-text-color-primary);
+}
+
+.digest code {
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  white-space: normal;
+  word-break: break-all;
+}
+
+.excerpt-title {
+  margin-bottom: 4px;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+
+.excerpt {
+  max-width: 100%;
+  overflow-x: auto;
+  padding: 8px;
+  border-radius: 4px;
+  background: var(--el-fill-color-light);
+  font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  font-size: 12px;
+  line-height: 1.55;
+  color: var(--el-text-color-primary);
+}
+
+.excerpt:focus-visible {
+  outline: 2px solid var(--el-color-primary);
+  outline-offset: -2px;
+}
+
+.line {
+  min-height: 1.55em;
+}
+
+.line-table {
+  white-space: pre;
+}
+
+.line-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.missing {
+  margin: 0;
+  color: var(--el-text-color-secondary);
+}
+</style>

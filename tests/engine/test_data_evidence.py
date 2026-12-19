@@ -1,0 +1,352 @@
+"""本地结构化数据证据与引用核验纯函数测试。"""
+
+import json
+import re
+from datetime import date, timedelta
+
+import pytest
+
+from app.engine.orchestrator.data_evidence import (
+    ALLOWED_TOOL_IDS,
+    MAX_EXCERPT_CHARS,
+    build_data_evidence,
+    validate_data_citations,
+)
+from app.engine.tools.common.format import format_result
+from app.engine.tools.common.tool_result import (
+    error_result,
+    format_tool_result,
+    no_data_result,
+    success_result,
+)
+
+_ROWS = [
+    {
+        "trade_date": "2024-12-30",
+        "open": 10.0,
+        "high": 10.5,
+        "low": 9.8,
+        "close": 10.2,
+        "volume": 100000,
+    },
+    {
+        "trade_date": "2024-12-31",
+        "open": 10.2,
+        "high": 11.0,
+        "low": 10.1,
+        "close": 10.8,
+        "volume": 120000,
+    },
+]
+
+
+def _quotes_payload(rows=None) -> str:
+    return format_tool_result(success_result(json.dumps(rows if rows is not None else _ROWS)))
+
+
+def _build(
+    *,
+    tool_id: str = "daily_quotes",
+    display_name: str = "日线行情",
+    symbol: str = "000001.SZ",
+    as_of: str = "2024-12-31",
+    payload: str,
+):
+    return build_data_evidence(
+        tool_id=tool_id,
+        display_name=display_name,
+        symbol=symbol,
+        as_of=as_of,
+        payload=payload,
+    )
+
+
+class TestBuildDataEvidence:
+    def test_whitelist_accepts_all_six_tool_ids(self):
+        payload = format_tool_result(success_result(format_result(_ROWS, "Daily Quotes")))
+        for tool_id in ALLOWED_TOOL_IDS:
+            ev = _build(tool_id=tool_id, payload=payload)
+            assert ev is not None, tool_id
+            assert ev["tool_id"] == tool_id
+
+    @pytest.mark.parametrize(
+        "tool_id",
+        ["news", "knowledge_base", "basic_info", "sentiment", "intraday_quotes", "unknown"],
+    )
+    def test_rejects_non_whitelisted_tools(self, tool_id):
+        assert _build(tool_id=tool_id, payload=_quotes_payload()) is None
+
+    def test_success_json_records_builds_standardized_evidence(self):
+        ev = _build(payload=_quotes_payload())
+        assert ev is not None
+        assert re.fullmatch(r"D[0-9a-f]{8}", ev["ref"])
+        assert ev["tool_id"] == "daily_quotes"
+        assert ev["label"] == "日线行情"
+        assert ev["symbol"] == "000001.SZ"
+        assert ev["as_of"] == "2024-12-31"
+        assert re.fullmatch(r"[0-9a-f]{64}", ev["sha256"])
+        assert "trade_date" in ev["excerpt"]
+        assert "| open |" in ev["excerpt"]
+        assert "2024-12-30" in ev["excerpt"]
+        assert "2024-12-31" in ev["excerpt"]
+        assert "10.8" in ev["excerpt"]
+
+    def test_success_markdown_table_keeps_header_and_rows(self):
+        data = format_result(_ROWS, "Valuation Indicators")
+        payload = format_tool_result(success_result(data))
+        ev = _build(tool_id="daily_indicators", display_name="估值指标", payload=payload)
+        assert ev is not None
+        assert "trade_date" in ev["excerpt"]
+        assert "close" in ev["excerpt"]
+        assert "2024-12-31" in ev["excerpt"]
+
+    def test_rejects_error_no_data_and_empty_success(self):
+        payloads = [
+            format_tool_result(error_result("DATA_FETCH_ERROR", "boom")),
+            format_tool_result(no_data_result(message="暂无记录")),
+            format_tool_result(success_result("")),
+            format_tool_result(success_result("[]")),
+            format_tool_result(success_result("{}")),
+            format_tool_result(success_result("null")),
+            format_tool_result(success_result(json.dumps([]))),
+            format_tool_result(success_result(json.dumps({}))),
+        ]
+        for payload in payloads:
+            assert _build(payload=payload) is None
+
+    def test_rejects_non_json_and_malformed_payload(self):
+        for payload in ["not json", '{"status": "success",}', "", "[]"]:
+            assert _build(payload=payload) is None
+
+    def test_rejects_success_without_data(self):
+        payload = json.dumps({"status": "success", "error_code": None, "suggestion": None})
+        assert _build(payload=payload) is None
+
+    def test_same_input_is_deterministic(self):
+        payload = _quotes_payload()
+        first = _build(payload=payload)
+        second = _build(payload=payload)
+        assert first is not None
+        assert first == second
+
+    def test_as_of_change_produces_different_ref(self):
+        payload = _quotes_payload()
+        ev_a = _build(as_of="2024-12-30", payload=payload)
+        ev_b = _build(as_of="2024-12-31", payload=payload)
+        assert ev_a is not None and ev_b is not None
+        assert ev_a["sha256"] == ev_b["sha256"]
+        assert ev_a["ref"] != ev_b["ref"]
+
+    def test_symbol_change_produces_different_ref(self):
+        payload = _quotes_payload()
+        ev_a = _build(symbol="000001.SZ", payload=payload)
+        ev_b = _build(symbol="600000.SH", payload=payload)
+        assert ev_a is not None and ev_b is not None
+        assert ev_a["ref"] != ev_b["ref"]
+
+    def test_data_change_produces_different_ref_and_sha256(self):
+        changed = json.loads(json.dumps(_ROWS))
+        changed[-1]["close"] = 12.34
+        ev_a = _build(payload=_quotes_payload())
+        ev_b = _build(payload=_quotes_payload(changed))
+        assert ev_a is not None and ev_b is not None
+        assert ev_a["ref"] != ev_b["ref"]
+        assert ev_a["sha256"] != ev_b["sha256"]
+
+    def test_oversized_body_is_bounded_and_keeps_latest_rows(self):
+        rows = [
+            {
+                "trade_date": (date(2023, 1, 1) + timedelta(days=idx)).isoformat(),
+                "close": float(idx),
+                "volume": 1000 + idx,
+            }
+            for idx in range(400)
+        ]
+        rows[-1]["trade_date"] = "2024-12-31"
+        rows[-1]["close"] = 99.99
+        ev = _build(payload=_quotes_payload(rows))
+        assert ev is not None
+        assert len(ev["excerpt"]) <= MAX_EXCERPT_CHARS
+        assert "trade_date" in ev["excerpt"]
+        assert "| close |" in ev["excerpt"]
+        assert "2024-12-31" in ev["excerpt"]
+        assert "99.99" in ev["excerpt"]
+        assert "2023-01-01" not in ev["excerpt"]
+
+    def test_unsafe_rows_and_lines_are_skipped(self):
+        rows = [
+            {
+                "trade_date": "2024-12-30",
+                "close": 10.0,
+                "password": "redacted-test-marker",
+            },
+            {
+                "trade_date": "2024-12-31",
+                "close": 11.0,
+                "url": "https://example.com/internal",
+            },
+            {
+                "trade_date": "2025-01-02",
+                "close": 12.0,
+                "note": "Traceback (most recent call last)",
+            },
+        ]
+        ev = _build(payload=_quotes_payload(rows))
+        assert ev is not None
+        assert "2024-12-30" in ev["excerpt"]
+        assert "redacted-test-marker" not in ev["excerpt"]
+        assert "password" not in ev["excerpt"]
+        assert "https://" not in ev["excerpt"]
+        assert "Traceback" not in ev["excerpt"]
+        assert "2024-12-31" not in ev["excerpt"]
+        assert "2025-01-02" not in ev["excerpt"]
+
+        text_data = (
+            "# 日线行情\n"
+            "| trade_date | close |\n"
+            "| --- | --- |\n"
+            "| 2024-12-30 | 10.0 |\n"
+            "| 2024-12-31 | 11.0 |\n"
+            "https://example.com/leak\n"
+            "获取失败: internal detail\n"
+            'File "/srv/app/secret.py", line 1\n'
+        )
+        ev_text = _build(payload=format_tool_result(success_result(text_data)))
+        assert ev_text is not None
+        assert "trade_date" in ev_text["excerpt"]
+        assert "2024-12-31" in ev_text["excerpt"]
+        assert "https://" not in ev_text["excerpt"]
+        assert "获取失败" not in ev_text["excerpt"]
+        assert "secret.py" not in ev_text["excerpt"]
+
+
+def test_structured_excerpt_ignores_nested_metadata_and_nonpublic_columns():
+    rows = [
+        {"trade_date": "2024-12-31", "close": 10.8, "metadata": {"token": "suppressed-field"},
+         "https://example.org/": "unrelated"},
+        {"trade_date": "2025-01-01", "close": 10.9, "metadata": [{"key": "non-scalar"}]},
+    ]
+    ev = _build(payload=_quotes_payload(rows))
+    assert ev is not None
+    assert "10.8" in ev["excerpt"] and "10.9" in ev["excerpt"]
+    assert "suppressed-field" not in ev["excerpt"] and "non-scalar" not in ev["excerpt"]
+    assert "https://" not in ev["excerpt"] and "unrelated" not in ev["excerpt"]
+    assert _build(payload=_quotes_payload([{"metadata": [{"symbol": "hidden"}]}])) is None
+
+
+def test_parallel_sources_are_merged_after_nodes_and_not_taken_from_model():
+    from app.engine.orchestrator.data_evidence import finalize_data_evidence
+    from app.engine.orchestrator.pipeline import _merge_state_update
+
+    entry = _build(payload=_quotes_payload())
+    ref = entry["ref"]
+    state = {"structured_summary": {
+        "data_evidence": [{"ref": "Ddeadbeef"}],
+        "analysis_summary": f"行情 [{ref}] [Ddeadbeef] [1]",
+    }}
+    for report, text in [("market_report", f"收盘 [{ref}]"), ("capital_report", "未使用日线")]:
+        cleaned, refs = validate_data_citations(text, [entry])
+        _merge_state_update(state, {
+            "reports": {report: cleaned},
+            "_data_evidence": [{**entry, "report_key": report, "cited": ref in refs}],
+        })
+    finalize_data_evidence(state)
+    summary = state["structured_summary"]
+    assert "_data_evidence" not in state
+    assert f"[{ref}]" in summary["analysis_summary"] and "[1]" in summary["analysis_summary"]
+    assert "Ddeadbeef" not in str(summary)
+    assert [(x["report_key"], x["cited"]) for x in summary["data_evidence"]] == [
+        ("market_report", True), ("capital_report", False)
+    ]
+
+
+def test_replaced_report_cannot_keep_earlier_snapshots():
+    from app.engine.orchestrator.data_evidence import finalize_data_evidence
+    from app.engine.orchestrator.pipeline import _merge_state_update
+
+    entry = _build(payload=_quotes_payload())
+    state = {}
+    _merge_state_update(state, {
+        "reports": {"market_report": f"收盘 [{entry['ref']}]"},
+        "_data_evidence": [{**entry, "report_key": "market_report", "cited": True}],
+    })
+    _merge_state_update(state, {"reports": {"market_report": "❌ 分析失败"}})
+    finalize_data_evidence(state)
+    assert "structured_summary" not in state
+    assert "_data_evidence" not in state
+
+
+def test_no_evidence_removes_model_claim_and_preserves_absent_summary():
+    from app.engine.orchestrator.data_evidence import finalize_data_evidence
+
+    empty = {}
+    finalize_data_evidence(empty)
+    assert empty == {}
+    state = {"structured_summary": {"data_evidence": [{"ref": "Ddeadbeef"}]}}
+    finalize_data_evidence(state)
+    assert state["structured_summary"] == {}
+
+
+class TestValidateDataCitations:
+    def test_keeps_valid_in_order_deduped_and_strips_unknown(self):
+        ev = _build(payload=_quotes_payload())
+        assert ev is not None
+        ref = ev["ref"]
+        fake = "Ddeadbeef"
+        text = (
+            f"结论 [{ref}] 与 [1] 和 [链接](https://example.com)，"
+            f"未知 [{fake}]，再次 [{ref}]，无空格 [2024]。"
+        )
+        cleaned, cited = validate_data_citations(text, [ev])
+        assert cited == [ref]
+        assert f"[{ref}]" in cleaned
+        assert cleaned.count(f"[{ref}]") == 2
+        assert f"[{fake}]" not in cleaned
+        assert "[1]" in cleaned
+        assert "[2024]" in cleaned
+        assert "[链接](https://example.com)" in cleaned
+
+    def test_does_not_touch_numeric_or_markdown_link_citations(self):
+        ev = _build(payload=_quotes_payload())
+        assert ev is not None
+        text = (
+            "数值引用 [1] [12] [2024] 与 Markdown [D1234abcd](https://example.com) "
+            "以及 [参考](https://example.com/a)。"
+        )
+        cleaned, cited = validate_data_citations(text, [ev])
+        assert cleaned == text
+        assert cited == []
+
+    def test_no_citations_stays_unchanged(self):
+        ev = _build(payload=_quotes_payload())
+        assert ev is not None
+        text = "纯文本结论，没有引用。"
+        cleaned, cited = validate_data_citations(text, [ev])
+        assert cleaned == text
+        assert cited == []
+
+    def test_empty_evidence_removes_all_data_refs(self):
+        text = "结论 [Daaaaaaaa] 与 [Dbbbbbbbb] 和 [3]"
+        cleaned, cited = validate_data_citations(text, [])
+        assert "[Daaaaaaaa]" not in cleaned
+        assert "[Dbbbbbbbb]" not in cleaned
+        assert "[3]" in cleaned
+        assert cited == []
+
+    def test_malformed_evidence_entries_are_ignored(self):
+        text = "结论 [Daaaaaaaa] 与 [2]"
+        cleaned, cited = validate_data_citations(
+            text, [{"ref": "Daaaaaaaa"}, {"tool_id": "daily_quotes"}, "bad", None]
+        )
+        assert "[Daaaaaaaa]" in cleaned
+        assert "[2]" in cleaned
+        assert cited == ["Daaaaaaaa"]
+
+    def test_multiple_refs_deduped_in_appearance_order(self):
+        ev_a = _build(payload=_quotes_payload(), as_of="2024-12-30")
+        ev_b = _build(payload=_quotes_payload(), as_of="2024-12-31")
+        assert ev_a is not None and ev_b is not None
+        text = f"[{ev_b['ref']}] [{ev_a['ref']}] [{ev_b['ref']}]"
+        cleaned, cited = validate_data_citations(text, [ev_a, ev_b])
+        assert cleaned == text
+        assert cited == [ev_b["ref"], ev_a["ref"]]

@@ -20,6 +20,7 @@ from typing import Any, Callable, Dict, List, Optional
 import logging
 
 from . import registry
+from .data_evidence import finalize_data_evidence
 from .state import create_initial_state, export_legacy_state
 
 # 身份映射（节点名 ↔ slug/event_key/显示名/报告标题）的单一权威来源 = registry：
@@ -61,13 +62,23 @@ def _merge_state_update(target: Dict[str, Any], update: Dict[str, Any]) -> None:
     """顺序合并节点增量（reports 字典合并、messages 追加、errors 追加，其余覆盖）"""
     if not update:
         return
-    if "reports" in update and isinstance(update["reports"], dict):
-        target["reports"] = {**(target.get("reports") or {}), **update["reports"]}
+    if isinstance(update.get("reports"), dict):
+        # 仅更新对应的输出槽。重跑失败时没有证据增量，不能沿用前一份正文的引用。
+        previous = target.get("reports") or {}
+        if "_data_evidence" in update or "_data_evidence" in target:
+            grouped = target.setdefault("_data_evidence", {})
+            entries = update.get("_data_evidence") or []
+            for key, body in update["reports"].items():
+                if "_data_evidence" in update or previous.get(key) != body:
+                    grouped[key] = [
+                        item for item in entries if isinstance(item, dict) and item.get("report_key") == key
+                    ]
+        target["reports"] = {**previous, **update["reports"]}
     if "messages" in update and isinstance(update["messages"], list):
         target.setdefault("messages", [])
         target["messages"].extend(update["messages"])
     for k, v in update.items():
-        if k in ("reports", "messages"):
+        if k in ("reports", "messages", "_data_evidence"):
             continue
         target[k] = v
 
@@ -310,6 +321,9 @@ async def run_pipeline(
                             executed_analysts.append(slug)
                 state["_plan_snapshot"] = {**snapshot, "executed_analysts": executed_analysts}
 
+            # 在全部节点执行完毕后附上公开数据证据，避免绕过工作流的输入声明。
+            finalize_data_evidence(state)
+
             # reports 字典回填顶层 *_report 字段（支持自定义智能体，与旧逻辑一致）
             for report_key, report_content in (state.get("reports") or {}).items():
                 if report_key.endswith("_report") and report_content and not state.get(report_key):
@@ -324,6 +338,7 @@ async def run_pipeline(
             return export_legacy_state(state)
         except Exception as e:
             # partial_state 异常语义保留：携带已完成节点的部分结果
+            finalize_data_evidence(state)
             state.pop("_phase", None)
             state.pop("_event_sink", None)
             state.pop("_stage_inputs", None)

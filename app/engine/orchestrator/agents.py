@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from app.llm.core.types import Message, Role, ToolDef
 from app.llm.message_queue import AgentMessageInbox
 from app.llm.runner import run_conversation
+from app.engine.orchestrator.data_evidence import build_data_evidence, validate_data_citations
 from app.engine.orchestrator.invoker import empty_response_reason
 import logging
 
@@ -161,8 +162,10 @@ async def build_tool_data(
     inject_specs: List[Any],
     unavailable_tool_ids: List[str],
     context: Dict[str, str],
+    *,
+    evidence: Optional[List[dict]] = None,
 ) -> Optional[str]:
-    """预调用内置工具并构建 <tool_data> 注入文本（边界符 + 抗注入说明原样保留）"""
+    """返回工具预加载文本。传入列表时同步收集本节点可引用的公开数值快照。"""
     ticker = context.get("ticker", "")
 
     cache_miss_set = set(unavailable_tool_ids)
@@ -191,9 +194,18 @@ async def build_tool_data(
                 result_str = json.dumps(result, ensure_ascii=False, indent=2)
             else:
                 result_str = str(result)
-            data_sections.append(f"### {spec.display_name}\n{result_str}")
-            injected_count += 1
             payload_status = _classify_preload_payload(result_str)
+            title = f"### {spec.display_name}"
+            if evidence is not None and payload_status == "success":
+                entry = build_data_evidence(
+                    tool_id=spec.tool_id, display_name=spec.display_name, symbol=ticker,
+                    as_of=context.get("trade_date", ""), payload=result_str,
+                )
+                if entry:
+                    title += f" [{entry['ref']}]（截止 {entry['as_of']}）"
+                    evidence.append(entry)
+            data_sections.append(f"{title}\n{result_str}")
+            injected_count += 1
             if payload_status == "error":
                 # 工具返回错误文案时并不会抛异常，只看「调用有没有报错」
                 # 会把它们全记成预加载成功，日志与报告口径对不上
@@ -218,9 +230,15 @@ async def build_tool_data(
     if cache_hit_names:
         status_parts.append(f"缓存数据可用（{len(cache_hit_names)}个）：{', '.join(cache_hit_names)}")
     if cache_miss_names:
-        status_parts.append(f"缓存无数据，已尝试实时获取（{len(cache_miss_names)}个）：{', '.join(cache_miss_names)}")
+        status_parts.append(f"预检未命中缓存，请核对下方实际结果（{len(cache_miss_names)}个）：{', '.join(cache_miss_names)}")
 
     header = "【预加载数据】以下数据已提前获取并直接提供给你，无需再调用工具获取。\n"
+    if evidence:
+        header += (
+            "在引用行情数值、计算指标及数据来源表时，紧邻结论原样标注对应标题中的 [D开头编号]。"
+            "计算值还须标明方法、区间与分母。没有编号的资料不得编造编号或网址。"
+            "知识库的数字引用与行情编号分开。\n"
+        )
     if status_parts:
         header += "数据状态：" + "；".join(status_parts) + "\n"
     header += (
@@ -314,6 +332,7 @@ async def run_analyst(
         upstream_content = _format_upstream_inputs(stage_inputs)
         if upstream_content:
             history.append(Message(role=Role.USER, content=upstream_content))
+        evidence: List[dict] = []
         data_content = await build_tool_data(
             spec.name,
             spec.inject_specs,
@@ -326,11 +345,19 @@ async def run_analyst(
                 "task_id": task_id,
                 "agent_key": agent_key,
             },
+            evidence=evidence,
         )
         if data_content:
             history.append(Message(role=Role.USER, content=data_content))
 
         task_message = f"请对股票 {company_name} ({ticker}) 进行全面分析，交易日期：{trade_date}"
+        if evidence:
+            references = "、".join(f"{entry['label']} [{entry['ref']}]" for entry in evidence)
+            task_message += (
+                f"\n本轮可核对的行情快照为 {references}。"
+                "使用行情数字时，在数字后标出对应的方括号编号。计算指标要注明区间和公式，"
+                "只写已完成的计算，尚未得到结果的工具请求不能作为结论。"
+            )
 
         # EngineClientBundle（providers.py）携带每模型参数与 fallback。
         # 压缩配置用该模型真实 context_window/max_tokens（limits/catalog 解析），
@@ -449,7 +476,11 @@ async def run_analyst(
             final_report, task_id, agent_key, ticker, trade_date
         )
 
+        final_report, cited = validate_data_citations(final_report, evidence)
         return {
+            "_data_evidence": [
+                {**entry, "report_key": report_key, "cited": entry["ref"] in cited} for entry in evidence
+            ],
             report_key: final_report,
             "messages": [Message(role=Role.ASSISTANT, content=final_report)],
             "reports": {report_key: final_report},

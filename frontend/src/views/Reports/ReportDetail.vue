@@ -279,6 +279,7 @@
             <strong>不确定性说明：</strong>{{ structuredSummary.uncertainty }}
           </p>
           <ReportExperiences :items="experiences" />
+          <ReportDataEvidence :items="reportDataEvidence" :report-titles="reportTitleMap" />
           <div v-if="reportFreshnessEntries.length" style="margin-top: 12px;">
             <strong>数据新鲜度：</strong>
             <ul>
@@ -419,6 +420,8 @@ import { renderMarkdown } from '@/utils/markdown'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
+import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'
+import ReportDataEvidence from '@/components/Analysis/ReportDataEvidence.vue'
 
 
 // 路由
@@ -580,6 +583,18 @@ const reportDataSources = computed<DataSourceItem[]>(() => {
   }
   return items.filter((x) => x.domain || x.source)
 })
+const reportDataEvidence = computed(() => resolveReportDataEvidence(structuredSummary.value))
+// 证据按 report_key 显示对应模块标题（复用分析报告标签页的名称规则）
+const reportTitleMap = computed<Record<string, string>>(() => {
+  const map: Record<string, string> = {}
+  for (const key of sortedReportKeys.value) map[key] = getModuleDisplayName(key)
+  for (const item of reportDataEvidence.value) {
+    for (const use of item.uses) {
+      if (!map[use.report_key]) map[use.report_key] = getModuleDisplayName(use.report_key)
+    }
+  }
+  return map
+})
 const hasStructuredMeta = computed(() => Boolean(
   structuredSummary.value?.data_cutoff
   || structuredSummary.value?.uncertainty
@@ -587,7 +602,8 @@ const hasStructuredMeta = computed(() => Boolean(
   || reportFreshnessEntries.value.length
   || reportDataSources.value.length
   || experiences.value.injected.length
-  || experiences.value.model.length,
+  || experiences.value.model.length
+  || reportDataEvidence.value.length,
 ))
 
 // 获取模型配置列表

@@ -69,6 +69,35 @@ def _parse(out: str) -> dict:
 # ============================================================
 
 
+@pytest.mark.asyncio
+async def test_evidence_identifies_only_the_injected_historical_daily_quotes(tool_db):
+    """调用真实注册的日线工具，引用与摘要都不能看到截止日后的价格。"""
+    from app.data.core.interface import database_reads_only
+    from app.engine.orchestrator.agents import build_tool_data
+    from app.engine.tools.datasources.registry import get_spec_by_id
+
+    symbol = SYMS[0]
+    coll = tool_db[get_collection_name("daily_quotes", "CN")]
+    await coll.insert_many([
+        {"symbol": symbol, "trade_date": day, "close": close, "data_source": "fixture"}
+        for day, close in [(AS_OF, 18.36), ("2026-01-16", 93.48)]
+    ])
+    spec = get_spec_by_id("daily_quotes")
+    assert spec is not None
+    evidence = []
+    with database_reads_only():
+        content = await build_tool_data(
+            "市场分析", [spec], [], {"ticker": symbol, "trade_date": AS_OF}, evidence=evidence
+        )
+    assert len(evidence) == 1
+    entry = evidence[0]
+    assert entry["as_of"] == AS_OF and entry["symbol"] == symbol
+    assert f"[{entry['ref']}]" in content
+    assert "18.36" in entry["excerpt"] and "18.36" in content
+    assert "93.48" not in content and "93.48" not in entry["excerpt"]
+    assert "2026-01-16" not in content and "2026-01-16" not in entry["excerpt"]
+
+
 def test_registry_injects_analysis_date_into_guarded_tools():
     from app.engine.orchestrator.agents import _resolve_inject_args
     from app.engine.tools.datasources.registry import get_spec_by_id

@@ -183,3 +183,16 @@
 | 列表、详情、导出 | `ReportsService.download_report`、`app/routers/reports.py`、`frontend/src/views/Reports/ReportDetail.vue` | Markdown 与 JSON 使用同一名单。结算信息使用任务编号，路由中的报告编号只用于取报告 |
 
 回归命令 `python -m pytest tests/services/test_report_analyst_participation.py tests/engine/workflow/test_golden_equivalence.py tests/services/test_report_injection_snapshots.py tests/services/test_experience_refs_backfill.py tests/routers/test_reports_access_control.py -q`，32 项通过。浏览器分别在 1440 和 375 像素宽度复核旧报告，没有控制台报错或页面横向溢出。
+
+### 行情引用和原始片段的追溯（2026-12-19）
+
+此前报告只能给出来源名，读者无法区分智能体拿到的日线、正文实际使用的日线和模型自己描述的来源。继续沿用工作流的报告键与 `structured_summary`，数据库是数据源，报告保留一份有限长度的证据。无此字段的旧记录按原格式读取。
+
+| 数据流 | 实现 | 契约和验证 |
+| --- | --- | --- |
+| 获取 | `app/engine/orchestrator/agents.py::build_tool_data`、`data_evidence.py::build_data_evidence` | 日线、每日指标、资金流、融资融券、龙虎榜、大宗交易的成功预加载结果才可入表。仅取公开数据主体，剔除嵌套元信息及敏感字段。完整标准化正文取 SHA-256，再用工具、标的、基准日和完整指纹生成 `D` 加 8 位十六进制短编号。长表片段限 1000 字符，保留表头及末尾数据 |
+| 校验 | `agents.py`、`data_evidence.py::validate_data_citations`、`app/engine/prompts/parts.py` | 分析师只可引用当次收到的编号，按报告键记录 `cited`。知识库的数字序号独立。正文仅出现编号不能证明计算正确 |
+| 合并 | `app/engine/orchestrator/pipeline.py`、`finalize_data_evidence` | 覆写报告时替换该报告原引用，失败时不继承。最终由服务端写入 `structured_summary.data_evidence[]`，模型自行声明的快照不采信。片段不替代历史全量数据 |
+| 阅读 | `frontend/src/utils/reportDataEvidence.ts`、`components/Analysis/ReportDataEvidence.vue`、`TaskReportPanel.vue`、`views/Reports/ReportDetail.vue` | 短编号与完整指纹同时相同才合并，逐份显示已引用或仅提供。内容为纯文本，不产生外链。参见[质量复核](../research/2026-12-19-analysis-quality.md) |
+
+复验时在 Miniconda 的 tradingagents 环境用独立开发测试库运行 `python -m pytest tests/engine/test_data_evidence.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow/test_golden_equivalence.py -m "not ai" -q`。前端目录运行 `node --test tests/reportDataEvidence.test.ts`。

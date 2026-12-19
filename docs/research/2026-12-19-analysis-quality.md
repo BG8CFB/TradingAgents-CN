@@ -25,3 +25,13 @@
 | 期限和风险条件冲突 | `app/engine/prompts/horizon.py`、`app/engine/agents/stage_3/debator_factory.py`、`app/engine/orchestrator/workflow/node_types.py` | [期限协议与测试](../投资期限贯通.md) |
 | 名单和实际阶段不同 | `app/engine/orchestrator/pipeline.py::run_pipeline`、`app/services/reports_service.py::resolve_report_analysts` | [名单和报告的归属](../design/03-analysis-workflow.md) |
 | 早期一次输入失败的 600519 | `app/engine/agents/stage_4/summary_agent.py`、`app/services/verification_service.py::extract_decision` | 该次另有报告编号，专门用于[审核与复盘演示](2026-12-19-verification-learning.md)，没有混入第二次的评分 |
+
+## 600519 的一次不合格复测
+
+报告 `600519_20261219_020139` 为 2026-11-09 截止、7 交易日的真实双分析师快速流程。数据库回读 38 个持久事件，序号与回放 API 服务一致，间隔对应不持久化的实时事件。独立评审依次给出 4、3、4、4、4、5、5，总分 29/35。**主控否决**。两份分析师正文是未执行的 DSML 计算请求，评审把请求中的数值当成了有依据的结论。只有交易员和汇总节点实际调用了提交工具。没有证据支撑两名分析师已得出观点，不能据此认可分析质量。保留该报告以复现问题，后续另取样验证。
+
+| 核对点 | 实测与结论 |
+| --- | --- |
+| 来源和日期 | 真实预载行情截至 11 月 9 日，末行收盘 1444.99，编号 `[D2786453d]`。两份正文都没有引用。两个提供记录对应一个相同的原文快照，界面合并后显示「仅提供未引用」，不生成外链。[桌面截图](screenshots/report-600519-20261219-020139-proof.png) |
+| 手机可读性 | 375 像素视口下页面本身无溢出，原来的指纹占 422 像素，超出 299 像素的资料区。改为可收缩网格和指纹换行后内层宽度为 299/299，只有行情表保留横向滚动。[改前](screenshots/proof-digest-before.png) / [改后](screenshots/report-600519-20261219-020139-proof-mobile.png) |
+| 复核标准 | 应先排除伪调用、错误占位、没有实际结论的正文，再做七维评分。引用状态由真实输入和正文决定，不允许为通过评审而补填。 |
