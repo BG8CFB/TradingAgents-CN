@@ -234,6 +234,8 @@ async def _seed_factor_stocks(db, symbols_cfg: dict, dates: list):
             {"symbol": sym}, {"$set": {
                 "symbol": sym, "market": "CN", "name": cfg["name"],
                 "industry": cfg["industry"], "data_source": "test",
+                # 本组基础资料自首个样本日可见，历史截面的行业排名依赖这一时间。
+                "updated_at": f"{dates[0]}T09:00:00+08:00",
             }}, upsert=True)
         vol = _per_day(cfg["volume"], len(dates))
         q_docs = [{

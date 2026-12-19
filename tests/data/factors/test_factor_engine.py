@@ -1,11 +1,14 @@
 """因子引擎数值正确性测试：种子数据 → 计算 → 与独立手算对比。"""
 import math
 
+import pandas as pd
 import pytest
 
 pytestmark = pytest.mark.requires_db
 
 from app.data.factors.engine import FactorScoreEngine
+from app.data.schema.domains.factor_scores import SCORE_FIELDS
+from app.data.storage.mongo.collections import get_collection_name
 from tests.data.conftest import _cleanup_factor_seeds, _seed_factor_stocks
 
 
@@ -80,3 +83,121 @@ async def test_factor_values_match_hand_calc(seed_factor_inputs, st_stock):
     # macd_golden_days：全程上行 dif>dea 持续 → 正；下行 → 负
     assert got.loc["TESTF001", "macd_golden_days"] > 0
     assert got.loc["TESTF002", "macd_golden_days"] < 0
+
+
+@pytest.mark.parametrize("updated_at", ["2026-09-11T16:00:00Z", None, "bad-date"])
+async def test_later_basic_info_cannot_change_the_actual_trade_day(seed_factor_inputs, updated_at):
+    """查询日为周日，周六才更新的 ST 和行业不能改变周五的截面。"""
+    basic = seed_factor_inputs["db"][get_collection_name("basic_info", "CN")]
+    await basic.update_one({"symbol": "TESTF001"}, {"$set": {
+        "name": "*ST新名称", "industry": "医药", "updated_at": updated_at,
+    }})
+    frame = await FactorScoreEngine().compute_factors("CN", as_of="2026-09-13")
+    got = frame.set_index("symbol")
+    assert "TESTF001" in got.index
+    row = got.loc["TESTF001"]
+    assert row["trade_date"] == "2026-09-11"
+    assert row["name"] == "TESTF001" and pd.isna(row["industry"])
+    close = seed_factor_inputs["cfg"]["TESTF001"]["close"]
+    assert row["ret_5d"] == pytest.approx((close[-1] / close[-6] - 1) * 100)
+    assert pd.isna(row["ret_5d_rank"]) and row[SCORE_FIELDS].isna().all()
+    assert got.loc["TESTF002", "ret_5d_rank"] == 100
+
+
+async def test_unlisted_symbols_and_blank_industry_never_enter_rank(seed_factor_inputs):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    basic = db[get_collection_name("basic_info", "CN")]
+    await basic.update_one({"symbol": "TESTF001"}, {"$set": {"list_date": dates[-1]}})
+    await basic.update_one({"symbol": "TESTF002"}, {"$set": {"industry": "  "}})
+    engine = FactorScoreEngine()
+    got = (await engine.compute_factors("CN", as_of=dates[-2])).set_index("symbol")
+    assert "TESTF001" not in got.index
+    assert pd.isna(got.loc["TESTF002", "industry"])
+    assert got.loc["TESTF002", SCORE_FIELDS].isna().all()
+    await basic.update_one({"symbol": "TESTF002"}, {"$set": {"list_date": dates[-1]}})
+    assert (await engine.compute_factors("CN", as_of=dates[-2])).empty
+
+
+async def test_prior_quote_cannot_be_scored_as_current(seed_factor_inputs):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    quotes = db[get_collection_name("daily_quotes", "CN")]
+    await quotes.delete_one({"symbol": "TESTF001", "trade_date": dates[-1]})
+    await quotes.update_one({"symbol": "TESTF002", "trade_date": dates[-1]}, {"$unset": {"period": ""}})
+    frame = await FactorScoreEngine().compute_factors("CN")
+    assert frame["symbol"].tolist() == ["TESTF002"]
+    assert frame.iloc[0]["trade_date"] == dates[-1]
+
+
+async def test_weekly_row_does_not_advance_the_daily_factor_date(seed_factor_inputs):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    quotes = db[get_collection_name("daily_quotes", "CN")]
+    await quotes.insert_one({
+        "symbol": "TESTF001", "trade_date": "2026-09-14", "period": "weekly",
+        "close": 88.0, "volume": 10_000, "amount": 880_000, "data_source": "test",
+    })
+    result = await FactorScoreEngine().compute_and_store("CN")
+    assert result["status"] == "ok" and result["trade_date"] == dates[-1]
+    factors = db[get_collection_name("factor_scores", "CN")]
+    assert await factors.count_documents({"trade_date": "2026-09-14"}) == 0
+
+
+async def test_weekly_amount_is_not_part_of_daily_flow_ratio(seed_factor_inputs):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    await db[get_collection_name("daily_quotes", "CN")].insert_one({
+        "symbol": "TESTF001", "trade_date": dates[-1], "period": "weekly",
+        "close": 22.9, "volume": 6_000_000, "amount": 250_000_000, "data_source": "test",
+    })
+    got = (await FactorScoreEngine().compute_factors("CN")).set_index("symbol")
+    assert got.loc["TESTF001", "main_inflow_5d_pct"] == pytest.approx(20.0)
+
+
+async def test_explicit_daily_wins_over_same_day_legacy_row(seed_factor_inputs):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    await db[get_collection_name("daily_quotes", "CN")].insert_one({
+        "symbol": "TESTF001", "trade_date": dates[-1], "close": 99.0,
+        "volume": 6_000_000, "amount": 250_000_000, "data_source": "test",
+    })
+    engine = FactorScoreEngine()
+    assert (await engine.compute_and_store("CN"))["status"] == "ok"
+    row = await db[get_collection_name("factor_scores", "CN")].find_one(
+        {"symbol": "TESTF001", "trade_date": dates[-1]}
+    )
+    close = seed_factor_inputs["cfg"]["TESTF001"]["close"]
+    assert row["ret_5d"] == pytest.approx((close[-1] / close[-6] - 1) * 100)
+    assert row["main_inflow_5d_pct"] == pytest.approx(20.0)
+    assert (await engine.backfill_missing("CN", lookback=1))["missing"] == []
+
+
+@pytest.mark.parametrize("field", ["close", "volume"])
+async def test_missing_last_quote_field_is_not_filled_from_previous_day(seed_factor_inputs, field):
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    await db[get_collection_name("daily_quotes", "CN")].update_one(
+        {"symbol": "TESTF001", "trade_date": dates[-1]}, {"$unset": {field: ""}}
+    )
+    row = (await FactorScoreEngine().compute_factors("CN")).set_index("symbol").loc["TESTF001"]
+    if field == "close":
+        assert row[["ret_5d", "ret_20d", "ret_60d", "ma20_slope", "macd_golden_days"]].isna().all()
+        assert row["turnover_amp"] == pytest.approx(2.0)
+    else:
+        assert row[["turnover_amp", "consecutive_vol_up_days"]].isna().all()
+        assert row["ret_5d"] > 0
+
+
+async def test_incomplete_flow_window_and_absent_current_valuation(seed_factor_inputs):
+    """同一截面缺流量、缺成交额独立处理，昨日估值不能填到今日。"""
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    await db[get_collection_name("money_flow", "CN")].update_one(
+        {"symbol": "TESTF001", "trade_date": dates[-3]}, {"$unset": {"main_net_inflow": ""}}
+    )
+    await db[get_collection_name("daily_indicators", "CN")].delete_one(
+        {"symbol": "TESTF001", "trade_date": dates[-1]}
+    )
+    await db[get_collection_name("daily_quotes", "CN")].update_one(
+        {"symbol": "TESTF002", "trade_date": dates[-2]}, {"$unset": {"amount": ""}}
+    )
+    df = (await FactorScoreEngine().compute_factors("CN")).set_index("symbol")
+    assert df.loc["TESTF001", ["main_inflow_5d", "main_inflow_5d_pct"]].isna().all()
+    assert df.loc["TESTF001", ["pe_ttm_percentile", "pb_percentile", "dividend_yield", "volume_ratio"]].isna().all()
+    assert pd.notna(df.loc["TESTF002", "main_inflow_5d"])
+    assert pd.isna(df.loc["TESTF002", "main_inflow_5d_pct"])
+    assert pd.notna(df.loc["TESTF002", "pe_ttm_percentile"])

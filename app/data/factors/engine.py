@@ -2,10 +2,9 @@
 
 设计约束（spec §7）：
 - 全市场批量向量化（groupby + 滚动窗口），禁止逐股串行读库
-- ST / 行情数据不足 60 日的股票剔除（数据不足同时覆盖「上市<60日」与「长期停牌」）
+- 按实际交易日投影基础资料，排除当时可确认的 ST、尚未上市、缺当日日线或窗口不足 60 日的股票
 - 可选域（money_flow 等）当日缺失时对应因子置 NaN，不阻塞
-- 交易日窗口从 daily_quotes distinct trade_date 取（数据驱动，避免日历错位）
-- 流式游标读取控内存；indicators 只投影 4 列
+- 交易日窗口取自 daily_quotes 日线，兼容未标周期的旧记录
 
 对外入口：
 - compute_factors(market) -> DataFrame   纯读+算（测试/诊断用）
@@ -19,15 +18,16 @@ from typing import Dict, List, Optional
 import numpy as np
 import pandas as pd
 
-from app.data.core.as_of import as_of_day, financial_period_day, normalize_day
+from app.data.core.as_of import as_of_day, financial_period_day, normalize_day, project_basic_info_for_as_of
 from app.data.core.financial_history import financial_history_stages
 from app.data.factors.scoring import compute_style_scores, rank_factors_by_industry
 from app.data.factors.strategy_config import get_factor_groups, get_style_weights
-from app.data.schema.domains.factor_scores import FACTOR_FIELDS
+from app.data.schema.domains.factor_scores import FACTOR_FIELDS, SCORE_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
 from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
+from app.models.screening_dsl import is_st_name
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -35,6 +35,7 @@ logger = logging.getLogger(__name__)
 # 补算完整性阈值：因子行数低于「当日行情行数 × 该比例」视为半截写入，
 # 需要重算。引擎剔除 ST 与行情不足 60 日的股票，典型占全市场 <20%，0.8 留出余量
 _BACKFILL_COMPLETENESS_RATIO = 0.8
+_DAILY_QUOTES = {"period": {"$in": [None, "daily"]}}
 
 # 期初因子点查的并发上限：need 覆盖全市场（~5000 标的）时不打满 Motor
 # 连接池（默认 maxPoolSize=100），也避免对库瞬时打出全量 QPS
@@ -75,10 +76,12 @@ def _macd_golden_days(close: np.ndarray) -> float:
     return float(days) if above else -float(days)
 
 
-def _consecutive_up_days(vol: np.ndarray) -> int:
-    """末位起连续放量天数（vol[i] > vol[i-1] 计一天；首日缩量即 0）。"""
+def _consecutive_up_days(vol: np.ndarray) -> float:
+    """末位起连续放量天数。待比较的成交量缺失时无法判定连续天数。"""
     days = 0
     for i in range(len(vol) - 1, 0, -1):
+        if not (np.isfinite(vol[i]) and np.isfinite(vol[i - 1])):
+            return np.nan
         if vol[i] > vol[i - 1]:
             days += 1
         else:
@@ -142,8 +145,8 @@ class FactorScoreEngine:
             if f_cnt == 0:
                 missing.append(d)
                 continue
-            q_cnt = await db[quotes_coll].count_documents(
-                {"trade_date": d, "period": {"$in": [None, "daily"]}})
+            # 同股同日可能兼有旧记录与显式日线，截面完整性按证券数衡量。
+            q_cnt = len(await db[quotes_coll].distinct("symbol", {"trade_date": d, **_DAILY_QUOTES}))
             # 浮点比较（不做 int 截断）：截断会让「差半截」的小样本日漏判
             if q_cnt and f_cnt < q_cnt * _BACKFILL_COMPLETENESS_RATIO:
                 missing.append(d)
@@ -169,7 +172,8 @@ class FactorScoreEngine:
     async def _recent_trade_dates(self, market: str, coll_name: str,
                                   n: int, as_of: Optional[str] = None) -> List[str]:
         db = get_motor_db()
-        distinct = await db[coll_name].distinct("trade_date")
+        query = _DAILY_QUOTES if coll_name == get_collection_name("daily_quotes", market) else {}
+        distinct = await db[coll_name].distinct("trade_date", query)
         dates = sorted([d for d in distinct if d], reverse=True)
         if as_of:
             # 指定「算到哪一天」时，只取不晚于该日的交易日（补算历史缺口用）
@@ -223,23 +227,43 @@ class FactorScoreEngine:
         trade_date = quote_dates[0]
         quote_min = quote_dates[-1]
 
-        # 基础信息（行业/名称/ST 过滤）
-        basic = await self._stream_find(market, "basic_info", {}, {
-            "symbol": 1, "name": 1, "industry": 1},
-            ensure_cols=["symbol", "name", "industry"])
+        # 截止日可能落在周末。用实际交易日投影原始文档，避免 pandas 转换时间与缺值后误判。
+        collection = get_motor_db()[get_collection_name("basic_info", market)]
+        rows = await collection.find({}, {
+            "_id": 0, "symbol": 1, "name": 1, "industry": 1, "list_date": 1, "updated_at": 1,
+        }).to_list(length=None)
+        basic = pd.DataFrame.from_records([
+            row for row in project_basic_info_for_as_of(rows, trade_date)
+            if row.get("symbol") and not is_st_name(row.get("name"), symbol=row["symbol"])
+        ], columns=["symbol", "name", "industry"])
         if basic.empty:
             return pd.DataFrame()
-        basic = basic[~basic["name"].astype(str).str.contains("ST", na=False)]
+        # 空白行业不能组成一个有行业分位的虚构组。
+        basic["industry"] = basic["industry"].replace(r"^\s*$", np.nan, regex=True)
 
         # 行情窗口（复权因子 join）；上界收到 trade_date——指定 as_of 补算历史缺口时，
         # 不能把该日之后的行情读进来（动量/趋势/量能都取窗口末值，读到未来行情会算错日）
         quotes = await self._stream_find(market, "daily_quotes", {
             "trade_date": {"$gte": quote_min, "$lte": trade_date},
-            "period": {"$in": [None, "daily"]},
-        }, {"symbol": 1, "trade_date": 1, "close": 1, "volume": 1,
+            **_DAILY_QUOTES,
+        }, {"symbol": 1, "trade_date": 1, "period": 1, "close": 1, "volume": 1,
             "amount": 1},
-            ensure_cols=["symbol", "trade_date", "close", "volume",
+            ensure_cols=["symbol", "trade_date", "period", "close", "volume",
                          "amount"])
+        if quotes.empty:
+            return pd.DataFrame()
+        # 窗口内最近一笔可能早于本次交易日，不能给缺当日日线的标的沿用旧价格打分。
+        traded = quotes.loc[quotes["trade_date"] == trade_date, "symbol"]
+        eligible = set(basic["symbol"]).intersection(traded)
+        # 日线优先于未标周期的旧记录。先按整行去重，避免同日重复计数或拼接两个版本的字段。
+        quotes = quotes[quotes["symbol"].isin(eligible)].sort_values(["symbol", "trade_date", "period"])
+        if quotes.pop("period").isna().any():
+            quotes = quotes.drop_duplicates(["symbol", "trade_date"])
+        counts = quotes.groupby("symbol")["trade_date"].transform("count")
+        quotes = quotes[counts >= self.MIN_QUOTE_ROWS]
+        if quotes.empty:
+            return pd.DataFrame()
+
         adj = await self._stream_find(market, "adj_factors", {
             "trade_date": {"$gte": quote_min, "$lte": trade_date}},
             {"symbol": 1, "trade_date": 1, "adj_factor": 1},
@@ -255,7 +279,6 @@ class FactorScoreEngine:
             # 都没有因子行的标的同样保持 NaN（close_adj 及受影响的动量/趋势
             # 因子为 NaN），不得假设 1.0 —— 1.0 与窗口内其他日子差一个
             # 因子量级
-            quotes = quotes.sort_values(["symbol", "trade_date"])
             first_na = quotes.groupby("symbol")["adj_factor"].first()
             need = sorted(first_na[first_na.isna()].index.tolist())
             prior = await self._prior_adj_factors(market, need, quote_min)
@@ -276,19 +299,14 @@ class FactorScoreEngine:
             else:
                 quotes["close_adj"] = quotes["close"]
 
-        quotes = quotes[quotes["symbol"].isin(set(basic["symbol"]))]
-        quotes = quotes.sort_values(["symbol", "trade_date"])
-        counts = quotes.groupby("symbol")["trade_date"].transform("count")
-        quotes = quotes[counts >= self.MIN_QUOTE_ROWS]
-
         df = self._compute_momentum_trend_volume(quotes)
-        df = df.merge(basic[["symbol", "name", "industry"]], on="symbol", how="left")
+        df = df.merge(basic, on="symbol", how="left")
         df = df.set_index("symbol")
 
         # 估值分位 + 量比 + 股息（可选窗口数据不足时 NaN）
         df = df.join(await self._compute_valuation(market, trade_date))
         # 资金（可选域）
-        df = df.join(await self._compute_flow(market, quote_dates))
+        df = df.join(await self._compute_flow(market, quote_dates, quotes))
         # 质量财务（按公告日 ≤ trade_date 过滤，保证补算历史日的时点正确）
         df = df.join(await self._compute_quality(market, as_of=trade_date))
 
@@ -302,12 +320,13 @@ class FactorScoreEngine:
     # ── 因子计算（向量化） ─────────────────────────────────
 
     def _compute_momentum_trend_volume(self, q: pd.DataFrame) -> pd.DataFrame:
-        g = q.sort_values(["symbol", "trade_date"]).groupby("symbol", sort=False)
+        """输入为按证券、日期升序的日线。取末行保留当日缺值，避免 groupby.last 回退到往日。"""
+        g = q.groupby("symbol", sort=False)
         last = g.tail(1).set_index("symbol")
 
         def _ret(col: str, k: int) -> pd.Series:
             # k 日收益 = 末值 / k 个交易日前值 - 1（iloc[-(k+1)] 即 T-k 日）
-            return (g[col].last() / g[col].apply(
+            return (last[col] / g[col].apply(
                 lambda s, _k=k: s.iloc[-(_k + 1)] if len(s) >= _k + 1 else np.nan)
                 - 1.0) * 100.0
 
@@ -319,7 +338,7 @@ class FactorScoreEngine:
         high60 = g["close_adj"].apply(lambda s: s.tail(60).max())
         out["dist_to_60d_high"] = (high60 / last["close_adj"] - 1.0) * 100.0
         # 趋势
-        ma20 = g["close_adj"].apply(lambda s: s.tail(20).mean())
+        ma20 = g["close_adj"].apply(lambda s: s.tail(20).mean()).where(last["close_adj"].notna())
         ma20_prev5 = g["close_adj"].apply(lambda s: s.tail(25).head(20).mean())
         out["bias_ma20"] = (last["close_adj"] / ma20 - 1.0) * 100.0
         out["ma20_slope"] = (ma20 / ma20_prev5 - 1.0) * 100.0
@@ -331,7 +350,7 @@ class FactorScoreEngine:
         # 股本为常数，二者放大倍数数学等价；turnover_rate 在当前同步
         # 链路缺失（daily_quotes 不落该字段），volume 口径不依赖它
         vol = g["volume"]
-        out["turnover_amp"] = vol.last() / vol.apply(
+        out["turnover_amp"] = last["volume"] / vol.apply(
             lambda s: s.tail(21).head(20).mean())
         out["consecutive_vol_up_days"] = g["volume"].apply(
             lambda s: _consecutive_up_days(s.to_numpy(dtype=float)))
@@ -400,7 +419,7 @@ class FactorScoreEngine:
             market, get_collection_name("daily_indicators", market),
             self.PERCENTILE_WINDOW_TRADE_DAYS, as_of=trade_date)
         cols = ["pe_ttm_percentile", "pb_percentile", "dividend_yield", "volume_ratio"]
-        if not dates:
+        if not dates or dates[0] != trade_date:
             return pd.DataFrame(columns=cols)
         ind = await self._stream_find(market, "daily_indicators", {
             "trade_date": {"$in": dates}},
@@ -408,6 +427,11 @@ class FactorScoreEngine:
              "dividend_yield": 1, "volume_ratio": 1},
             ensure_cols=["symbol", "trade_date", "pe_ttm", "pb",
                          "dividend_yield", "volume_ratio"])
+        if ind.empty:
+            return pd.DataFrame(columns=cols)
+        # 只有截面有指标的股票才计算分位，历史窗口不能替代当日观测。
+        current = ind.loc[ind["trade_date"] == trade_date, "symbol"]
+        ind = ind[ind["symbol"].isin(current)]
         if ind.empty:
             return pd.DataFrame(columns=cols)
         g = ind.sort_values(["symbol", "trade_date"]).groupby("symbol", sort=False)
@@ -428,23 +452,23 @@ class FactorScoreEngine:
         out["volume_ratio"] = last["volume_ratio"]
         return out
 
-    async def _compute_flow(self, market: str, quote_dates: List[str]) -> pd.DataFrame:
+    async def _compute_flow(self, market: str, quote_dates: List[str], quotes: pd.DataFrame) -> pd.DataFrame:
         recent = quote_dates[: self.FLOW_WINDOW_TRADE_DAYS]
         mf = await self._stream_find(market, "money_flow", {
             "trade_date": {"$in": recent}},
             {"symbol": 1, "trade_date": 1, "main_net_inflow": 1},
-            ensure_cols=["symbol", "main_net_inflow"])
+            ensure_cols=["symbol", "trade_date", "main_net_inflow"])
         if mf.empty:
             return pd.DataFrame(columns=["main_inflow_5d", "main_inflow_5d_pct"])
-        amt = await self._stream_find(market, "daily_quotes", {
-            "trade_date": {"$in": recent}},
-            {"symbol": 1, "amount": 1}, ensure_cols=["symbol", "amount"])
-        amt_sum = amt.groupby("symbol")["amount"].sum()
-        g = mf.groupby("symbol")["main_net_inflow"]
-        out = pd.DataFrame(index=g.sum().index)
-        out["main_inflow_5d"] = g.sum()
-        out["main_inflow_5d_pct"] = (g.sum() / amt_sum * 100.0).dropna()
-        return out
+        # 资金、成交额都必须覆盖同一组交易日。缺一日时不把四天总和标成五日。
+        days = self.FLOW_WINDOW_TRADE_DAYS
+        amt = quotes.loc[quotes["trade_date"].isin(recent)].groupby("symbol")["amount"].sum(min_count=days)
+        mf = mf.drop_duplicates(["symbol", "trade_date"], keep=False)
+        inflow = mf.groupby("symbol")["main_net_inflow"].sum(min_count=days)
+        return pd.DataFrame({
+            "main_inflow_5d": inflow,
+            "main_inflow_5d_pct": inflow / amt.where(amt > 0) * 100.0,
+        })
 
     async def _compute_quality(self, market: str,
                                as_of: Optional[str] = None) -> pd.DataFrame:
@@ -453,7 +477,6 @@ class FactorScoreEngine:
         时点正确性：上界为 as_of 归一化日期（未指定时取实际计算日）。公告日与
         报告期都须可解析且不晚于上界；缺失/空/非法/晚公告/未来报告期均排除，
         不得把缺失公告日视为已可见。最新期与上年同期比较只使用合格行。
-        ST / 行业取自 basic_info 当前快照（非时点数据），见 factor_scores schema 说明。
         """
         columns = ["roe", "gross_margin", "net_profit_yoy", "debt_ratio"]
         cutoff = as_of_day(as_of) if as_of else now_tz().strftime("%Y-%m-%d")
@@ -505,14 +528,13 @@ class FactorScoreEngine:
 
     def _to_records(self, df: pd.DataFrame, market: str) -> List[Dict]:
         now = now_tz().isoformat()
-        keep = (["symbol", "trade_date", "name", "industry"]
-                + FACTOR_FIELDS
-                + [f"score_{s}" for s in ("short_term", "balanced", "value")])
+        keep = ["symbol", "trade_date", "name", "industry"] + FACTOR_FIELDS + SCORE_FIELDS
         recs = []
         for row in df[keep].to_dict("records"):
+            # 仓储按主键 $set，缺值必须显式覆盖，否则同日重算会残留上次的行业或分数。
             rec = {k: (None if pd.isna(v) else
                        (v.item() if isinstance(v, np.generic) else v))
-                   for k, v in row.items() if pd.notna(v) or k in FACTOR_FIELDS}
+                   for k, v in row.items()}
             rec["market"] = market
             rec["data_source"] = "computed"
             rec["updated_at"] = now

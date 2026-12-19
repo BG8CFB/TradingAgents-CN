@@ -13,8 +13,29 @@ import pytest
 pytestmark = pytest.mark.requires_db
 
 from app.data.factors.engine import FactorScoreEngine, _macd_golden_days
+from app.data.schema.domains.factor_scores import SCORE_FIELDS
 from app.data.storage.mongo.collections import get_collection_name
 from tests.data.conftest import SEED_FACTOR_SYMBOLS
+
+
+async def test_recompute_clears_unavailable_industry_and_style_scores(seed_factor_inputs):
+    """同主键更新时，缺值也要覆盖已有行业和综合分，原始行情因子仍可复算。"""
+    db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
+    key = {"symbol": "TESTF001", "trade_date": dates[-2]}
+    scores = db[get_collection_name("factor_scores", "CN")]
+    engine = FactorScoreEngine()
+    assert (await engine.compute_and_store("CN", as_of=dates[-2]))["status"] == "ok"
+    before = await scores.find_one(key)
+    assert before["industry"] == "银行" and all(before[col] is not None for col in SCORE_FIELDS)
+    await db[get_collection_name("basic_info", "CN")].update_one(
+        {"symbol": key["symbol"]},
+        {"$set": {"name": "后更名", "updated_at": f"{dates[-1]}T09:00:00+08:00"}, "$unset": {"industry": ""}},
+    )
+    assert (await engine.compute_and_store("CN", as_of=dates[-2]))["status"] == "ok"
+    after = await scores.find_one(key)
+    assert after["_id"] == before["_id"] and await scores.count_documents(key) == 1
+    assert after["industry"] is None and all(after[col] is None for col in SCORE_FIELDS)
+    assert after["name"] == key["symbol"] and after["ret_5d"] == before["ret_5d"]
 
 
 async def test_backfill_missing_refills_only_missing_dates(real_mongo_db, seed_factor_inputs):

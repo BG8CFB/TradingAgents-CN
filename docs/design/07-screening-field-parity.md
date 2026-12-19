@@ -29,3 +29,20 @@
 - 浏览器高级构造器选择历史截止日 2026-11-09、总市值大于 0，关闭 ST、停牌和新股排除。隔离库 5583 只基础股票中，[补采前](../research/screenshots/screen-fields-desktop-total-mv.png)有 2 只有日指标。用 `DataInterface.refresh` 限定 CN、600519、daily_indicators、30 日及同一截止日，AKShare 实际入库 21 行，截止日后行数仍为 0。[补采后](../research/screenshots/screen-fields-plus-ready-final-desktop-total-mv.png)两端均命中 600519、300750、000001，分别为 18063.55、11505.19、2307.36 亿元，其余 5580 只缺数据。这反映验收库的覆盖范围。
 - 改为流通市值、最新市净率或量比大于 0，三个条件分别返回 0 命中、缺 5583 只。[缺失解释](../research/screenshots/screen-fields-plus-ready-final-mobile-pb-mrq.png)、[调整条件](../research/screenshots/screen-fields-plus-ready-final-mobile-adjusted.png)保留日期、字段和阈值 0。回到表单顶部的纵坐标桌面 75.5、手机 76，标题未被顶栏遮住。[浏览器断网](../research/screenshots/screen-fields-plus-offline-fixed-mobile-error.png)产生预期的网络错误，不显示零命中。[联网重试](../research/screenshots/screen-fields-plus-offline-fixed-mobile-recovery.png)按原参数返回 3 只。常规流程浏览器错误为 0。
 - 没有据此推断其他日期的行情覆盖或源端长期可用性。回滚仅撤回该次字段与页面提交，不删除已采集的行情。
+
+## 因子截面与范围筛选
+
+发现两个错误。策略接口接受 universe.market 但执行层只检查证券和行业，导致板块选错。因子重算只读取最新基础资料，后来的名称和行业会改变历史 ST 排除、行业排名乃至交易候选。依据 [历史筛选契约](07-screening.md)、`app/data/core/as_of.py::project_basic_info_for_as_of`、`app/data/schema/base/common_fields.py` 及实库，CN 表示市场，不能直接和创业板比较。
+
+先验证历史截面重算，再验证条件和策略两条入口。按实际因子交易日使用统一基础资料投影。列表日在该日之后的标的不能参加计算，易变字段不可证时不拿以后的名称、行业或 ST 状态替代。保留代码、可用行情和原始因子，缺少可证明的行业时沿用行业分位缺值规则，不虚构综合分。重新计算时缺失字段显式清空对应旧值，避免同主键更新后保留原行业或分数。证券、行业和板块约束求交集，空条件与 CN、A股、ALL 仍保留原义。跨日标的以实际截面为准，已有旧分数不能声明为严格无偏，未授权批量覆盖历史数据。
+
+| 规则 | 文件与入口 | 验收 |
+|---|---|---|
+| 过滤不可见的基础资料、未上市及晚更新行业，保持同日覆盖幂等 | `app/data/factors/engine.py::FactorScoreEngine.compute_factors`、`_to_records` 与 `app/data/schema/domains/factor_scores.py` | `python -m pytest tests/data/factors tests/data/test_factor_score_job.py` |
+| 资产池交集、板块与市场 | `app/models/screening_dsl.py::matches_universe_metadata`、`app/services/screening/strategy_service.py::_apply_universe`、`app/data/query/screening_query.py` 和 `app/services/screening_service.py` | `python -m pytest tests/services/test_strategy_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py` |
+
+回退时撤回对应提交，存量数据无迁移。历史回算在本次专属测试库进行；无法从当前快照完整重建历史退市样本和行业沿革。
+
+五日资金流按最近五个市场日的有效主力净流入求和，各日只算一笔。任一天缺失就不显示五日总和，金额缺日或五日成交额分母非正时不算占比。估值分位、量比和股息率须有该股截面当日指标，不借用前日值。由 `FactorScoreEngine._compute_flow`、`_compute_valuation` 实施，以 `tests/data/factors/test_factor_engine.py` 缺日和缺值样本对照。
+
+验收采用独立 MongoDB 和代码可核算的日线、未标周期、周线、错位资料及缺失字段。显式日线与旧记录同日重复时，修正前五日动量 340%，实算约 2.2321%；修正后只取显式日线整行，资金占比从 10% 回到 20%。再去掉一日资金字段，旧结果 4000 万、16%，修正后两项均为空。另一只仅缺一日成交额，仍保留五日净额。主控运行 `python -m pytest tests/data/factors tests/data/test_factor_score_job.py tests/services/test_strategy_service.py tests/services/test_insight_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/data/test_indicator_calendar_consumers.py -m "not ai"`，75 项通过，Ruff 与四条导入契约通过。此批仅验证因子生成，板块范围另列。
