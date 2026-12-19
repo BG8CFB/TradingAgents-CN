@@ -139,8 +139,14 @@
             <el-table-column label="当时结论" min-width="150">
               <template #default="{ row }">
                 <template v-if="row.decision">
-                  <el-tag :type="signalTagType(row.decision.signal)" size="small">{{ row.decision.signal || '—' }}</el-tag>
+                  <el-tag :type="signalTagType(row.decision.signal)" size="small">{{ row.decision.signal || '无信号' }}</el-tag>
                   <span v-if="row.decision.confidence != null" class="muted"> 置信度 {{ row.decision.confidence }}</span>
+                  <el-tag
+                    v-if="row.decision.degraded || row.decision.summary_fallback"
+                    type="warning"
+                    size="small"
+                    :title="analysisIntegrity(row.decision).notice"
+                  >{{ row.decision.summary_fallback ? (row.decision.signal ? '交易员结论' : '汇总失败') : '分析不完整' }}</el-tag>
                 </template>
                 <span v-else class="muted">—</span>
               </template>
@@ -347,14 +353,26 @@
         <el-alert v-if="detail.error" :title="detail.error" type="error" show-icon :closable="false" class="mt-12" />
 
         <h4 class="sub-title">当时视角结论</h4>
-        <el-descriptions v-if="detail.decision" :column="detailColumns" border size="small">
+        <el-alert
+          v-if="detailNotice"
+          type="warning"
+          show-icon
+          :closable="false"
+          :title="detailNotice"
+          class="mt-12"
+        />
+        <el-descriptions v-if="detail.decision" :column="detailColumns" border size="small" class="mt-12">
           <el-descriptions-item label="信号">
-            <el-tag :type="signalTagType(detail.decision.signal)" size="small">{{ detail.decision.signal || '—' }}</el-tag>
+            <el-tag :type="signalTagType(detail.decision.signal)" size="small" class="value-nowrap">
+              {{ detail.decision.signal || '无信号' }}
+            </el-tag>
           </el-descriptions-item>
-          <el-descriptions-item label="置信度">{{ detail.decision.confidence ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="目标价">{{ detail.decision.target_price ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="止损价">{{ detail.decision.stop_loss ?? '—' }}</el-descriptions-item>
-          <el-descriptions-item label="摘要" :span="detailColumns">{{ detail.decision.summary || '—' }}</el-descriptions-item>
+          <el-descriptions-item label="置信度">
+            <span class="value-nowrap">{{ detail.decision.confidence ?? '—' }}</span>
+          </el-descriptions-item>
+          <el-descriptions-item label="目标价">{{ detail.decision.summary_fallback ? '—' : (detail.decision.target_price ?? '—') }}</el-descriptions-item>
+          <el-descriptions-item label="止损价">{{ detail.decision.summary_fallback ? '—' : (detail.decision.stop_loss ?? '—') }}</el-descriptions-item>
+          <el-descriptions-item label="摘要" :span="detailColumns">{{ detail.decision.summary || (detail.decision.summary_fallback ? '无完整摘要' : '—') }}</el-descriptions-item>
         </el-descriptions>
         <el-empty v-else description="分析尚未完成" :image-size="48" />
 
@@ -391,6 +409,13 @@
         <h4 class="sub-title">人工审核</h4>
         <template v-if="canReviewDetail">
           <div class="review-toolbar">
+            <el-button
+              v-if="isConfirmedReview && !reEditingReview"
+              size="small"
+              type="primary"
+              :disabled="!canGenerateReview"
+              @click="goGenerateReview"
+            >生成复盘</el-button>
             <el-button
               v-if="isConfirmedReview && !reEditingReview"
               size="small"
@@ -474,7 +499,7 @@
 <script setup lang="ts">
 import { marketLabel } from '@/constants/market'
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Aim, Refresh } from '@element-plus/icons-vue'
 import { formatLocalDate } from '@/utils/datetime'
@@ -491,6 +516,7 @@ import {
   type VerificationStatistics,
   type VerificationTask
 } from '@/api/verification'
+import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import WindowQuotesChart from './WindowQuotesChart.vue'
 
 const STATUS_LABELS: Record<string, string> = {
@@ -588,7 +614,7 @@ const createTask = async () => {
 }
 
 const canScoreRow = (row: VerificationTask) =>
-  (row.status === 'analyzed' || row.status === 'scored') && !row.review?.verdict
+  (row.status === 'analyzed' || row.status === 'scored') && !row.review?.verdict && !!row.decision?.signal
 
 const scoreTask = async (row: VerificationTask) => {
   if (scoringId.value || !canScoreRow(row)) return
@@ -600,6 +626,8 @@ const scoreTask = async (row: VerificationTask) => {
       const reason = String(data.reason || '')
       if (reason === 'not_due') {
         ElMessage.info('尚未到期，暂不能评分')
+      } else if (reason === 'no_signal') {
+        ElMessage.info('本次分析没有有效交易信号，无法评分')
       } else if (reason === 'already_reviewed') {
         ElMessage.info('该任务已有人工审核，未重新评分，已返回已存结果')
       } else if (reason === 'concurrent_update') {
@@ -669,6 +697,26 @@ const isConfirmedReview = computed(() => {
   const d = detail.value
   return !!d && (d.status === 'reviewed' || d.review?.review_status === 'reviewed')
 })
+
+const canGenerateReview = computed(() => {
+  const d = detail.value
+  return (
+    !!d &&
+    isConfirmedReview.value &&
+    !reEditingReview.value &&
+    !loadingDetail.value &&
+    !detailLoadError.value &&
+    typeof d.task_id === 'string' &&
+    d.task_id.trim() !== ''
+  )
+})
+
+const goGenerateReview = () => {
+  if (!canGenerateReview.value || !detail.value) return
+  const id = String(detail.value.task_id).trim()
+  if (!id) return
+  router.push({ path: '/knowledge', query: { tab: 'review', verification_id: id } })
+}
 
 const reviewLocked = computed(() => isConfirmedReview.value && !reEditingReview.value)
 
@@ -897,7 +945,14 @@ const formatRate = (v: number | null | undefined) =>
   v == null ? '—' : `${(v * 100).toFixed(1)}%`
 const formatPct = (v: number | null | undefined) =>
   v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
-const boolText = (v: boolean | null | undefined) => (v == null ? '—' : v ? '命中' : '未中')
+const boolText = (v: boolean | null | undefined) => (v == null ? '未判定' : v ? '命中' : '未中')
+const detailNotice = computed(() => {
+  const decision = detail.value?.decision
+  if (!decision) return ''
+  const status = analysisIntegrity(decision)
+  if (!decision.signal) return status.notice + '没有有效交易信号，无法评分。'
+  return status.fallback ? status.notice + '下列信号和置信度取自交易员的独立结论。' : status.notice
+})
 const boolTag = (v: boolean | null | undefined): 'success' | 'danger' | 'info' =>
   v == null ? 'info' : v ? 'success' : 'danger'
 const statusTagType = (status: string): 'success' | 'danger' | 'warning' | 'info' | 'primary' => {
@@ -919,6 +974,7 @@ const verdictTagType = (verdict: string): 'success' | 'warning' | 'danger' | 'in
 }
 
 const route = useRoute()
+const router = useRouter()
 
 onMounted(() => {
   // 从筛选页「验证」入口带入股票与市场，直接预填创建表单
@@ -1032,10 +1088,31 @@ onMounted(() => {
 .review-toolbar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-height: 24px;
 }
 .review-form {
   margin-top: 8px;
+}
+.value-nowrap {
+  white-space: nowrap;
+}
+@media (max-width: 600px) {
+  .detail-body :deep(.el-descriptions__table) {
+    table-layout: fixed;
+  }
+  .detail-body :deep(.el-descriptions__label) {
+    width: 88px;
+    min-width: 88px;
+    white-space: nowrap;
+  }
+  .detail-body :deep(.el-descriptions__content) {
+    min-width: 0;
+    word-break: break-word;
+  }
+  .detail-body :deep(.el-descriptions__cell) {
+    padding: 8px 10px;
+  }
 }
 </style>

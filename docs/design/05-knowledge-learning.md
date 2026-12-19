@@ -136,3 +136,15 @@
 |---|---|---|
 | 区分来源、缺失值与版本，兼容字符串和对象 | `frontend/src/utils/reportExperiences.ts::resolveReportExperiences` 和 `frontend/src/types/analysis.ts::ReportExperienceItem` | 跨组编号不同、空摘要等两项曾失败，修正后 `node --test frontend/tests/reportExperiences.test.ts` 为 8 passed |
 | 两个入口采用相同的分组、出处、版本和缺证据提示 | `frontend/src/components/Analysis/ReportExperiences.vue`，由 `TaskReportPanel.vue` 和 `frontend/src/views/Reports/ReportDetail.vue` 渲染 | 真实旧记录在报告详情打开，控制台无错误，缺台账不额外展示实际注入 |
+
+## 复盘动作与验证证据（2026-12-19）
+
+[验收步骤、样本和截图](../research/2026-12-19-verification-learning.md) 记录了界面中的实际动作。旧版只回填动作编号，详情刷新后无法看到动作。复盘与知识条目有独立的审批步骤。
+
+### 文档—代码对应表
+
+| 设计 | 实现位置 | 约束 |
+|---|---|---|
+| 输入验证编号只预填，显式确认后才生成 | `frontend/src/views/Verification/index.vue`、`frontend/src/layouts/BasicLayout.vue`、`frontend/src/components/Knowledge/ReviewTab.vue` | 查询参数消费后清除，取消与刷新不产生写入 |
+| 详情附 `actions`，并保留兼容编号 | `app/services/review_service.py::get_review_record`、`create_improvement_action` | 依据复盘外键读取，按创建时间与主键稳定排序，新增 ID 原子去重，不混入其他复盘 |
+| 晋升回填，改进动作可更新和核验 | `frontend/src/api/review.ts::ReviewPromotion`、`ReviewTab.vue::promoteDetail`、`submitActionEvidence` | 使用服务端返回的复盘关联关系，按动作编号更新。状态变更不自动证明已验证，验证时间由操作人明确记录 |

@@ -146,3 +146,5 @@
 | 导出 | `app/services/verification_service.py` 中的 Markdown、CSV、JSON 构建逻辑 | 三种格式均保留标志和缺失清单。Markdown 说明无信号及缺少历史标志的含义 |
 
 复验用 `python -m pytest tests/services/test_verification_service.py tests/services/test_settlement_service.py tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py tests/routers/test_verification_api.py tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py tests/engine/workflow/test_p4b_terminal_contract.py -m "not ai" -q`，134 项通过，2 项 AI 用例不在该命令范围。
+
+验证页的 `frontend/src/views/Verification/index.vue` 与 `frontend/src/api/verification.ts` 同步完整性标志、未判定结果与审核状态。确认后可前往复盘页，验证编号只用于预填。见 [真实浏览器验收和文档—代码对应表](../research/2026-12-19-verification-learning.md)。

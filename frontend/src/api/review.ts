@@ -3,6 +3,7 @@
  * 后端契约见 app/routers/review.py（prefix /api/review）与 app/models/review.py。
  */
 import { ApiClient, type ApiResponse } from './request'
+import type { KnowledgeEntry } from './knowledgeEntries'
 
 export interface ReviewRecord {
   record_id: string
@@ -80,11 +81,17 @@ export function approveReviewRecord(recordId: string): Promise<ApiResponse<Revie
   return ApiClient.post<ReviewRecord>(`/api/review/records/${recordId}/approve`, {})
 }
 
+/** 同一份复盘内容重复晋升会返回原条目及当前关联关系。 */
+export interface ReviewPromotion {
+  entry: KnowledgeEntry
+  review_record: ReviewRecord
+}
+
 export function promoteReviewRecord(
   recordId: string,
   payload?: Record<string, unknown>
-): Promise<ApiResponse<Record<string, unknown>>> {
-  return ApiClient.post<Record<string, unknown>>(
+): Promise<ApiResponse<ReviewPromotion>> {
+  return ApiClient.post<ReviewPromotion>(
     `/api/review/records/${recordId}/promote`,
     payload || {}
   )

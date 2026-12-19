@@ -25,7 +25,7 @@
         type="info"
         :closable="false"
         show-icon
-        :title="`检索模式：${semanticInfo.semantic ? '语义检索' : '关键词/过滤降级'}，命中 ${semanticInfo.count ?? items.length} 条，注入文本 ${semanticInfo.injected_chars ?? 0} 字符（仅 approved + 未过期 + as_of 前创建）`"
+        :title="`检索模式：${semanticInfo.semantic ? '语义检索' : '关键词/过滤降级'}，命中 ${semanticInfo.count ?? items.length} 条，注入文本 ${semanticInfo.injected_chars ?? 0} 字符（仅包含截至查询日已发布且未过期的审核通过版本）`"
         class="mb-12"
       />
 

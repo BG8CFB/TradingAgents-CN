@@ -265,6 +265,10 @@ class TestReviewAuthAndFlow:
             assert r.json()["data"]["status"] == "open"
             r = await client.get(f"/api/review/records/{rid}", headers=headers)
             assert r.json()["data"]["improvement_action_ids"] == [aid]
+            actions = r.json()["data"]["actions"]
+            assert [a["action_id"] for a in actions] == [aid]
+            assert actions[0]["review_record_id"] == rid
+            assert actions[0]["status"] == "open" and "_id" not in actions[0]
 
             r = await client.get(f"/api/review/actions/{aid}", headers=headers)
             assert r.status_code == 200 and r.json()["data"]["action_id"] == aid
@@ -279,6 +283,10 @@ class TestReviewAuthAndFlow:
             assert r.status_code == 200
             assert r.json()["data"]["status"] == "done"
             assert r.json()["data"]["linked_commit"] == "deadbeef"
+            refreshed = await client.get(f"/api/review/records/{rid}", headers=headers)
+            saved = refreshed.json()["data"]["actions"][0]
+            assert saved["status"] == "done" and saved["linked_commit"] == "deadbeef"
+            assert saved["linked_file"] == "app/engine/rules.py"
             r = await client.put(f"/api/review/actions/{aid}", json={"status": "bogus"}, headers=headers)
             assert r.status_code == 422
             r = await client.get("/api/review/actions/act-missing", headers=headers)

@@ -55,7 +55,28 @@ async def promo_env(real_mongo_db, tmp_path, monkeypatch):
     ).to_list(length=None)
     record_ids = [d["record_id"] for d in records if d.get("record_id")]
     if record_ids:
+        await db["improvement_actions"].delete_many({"review_record_id": {"$in": record_ids}})
         await db["review_records"].delete_many({"record_id": {"$in": record_ids}})
+
+
+async def test_concurrent_actions_are_retained_and_loaded_per_review(promo_env):
+    svc = promo_env["review_svc"]
+    rid = await _create_record(svc, promo_env["symbol"])
+    other = await _create_record(svc, promo_env["symbol"])
+    created = await asyncio.gather(*[
+        svc.create_improvement_action(rid, {"description": f"核查第 {i} 项", "type": "flow"})
+        for i in range(4)
+    ])
+    await svc.create_improvement_action(other, {"description": "独立复盘"})
+    first = created[0]["action_id"]
+    await svc.update_improvement_action(first, {"status": "done", "linked_file": "app/services/review_service.py"})
+    record = await svc.get_review_record(rid)
+    expected = {item["action_id"] for item in created}
+    assert set(record["improvement_action_ids"]) == expected
+    actions = {item["action_id"]: item for item in record["actions"]}
+    assert len(record["actions"]) == 4 and set(actions) == expected
+    assert actions[first]["linked_file"] == "app/services/review_service.py"
+    assert actions[first]["status"] == "done"
 
 
 async def _create_record(review_svc: ReviewService, symbol: str) -> str:

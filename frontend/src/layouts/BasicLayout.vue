@@ -58,8 +58,9 @@
         <div class="content-wrapper">
           <!-- 不加内层 transition：App.vue 外层已有 out-in 过渡，双层动画会串联加倍耗时 -->
           <router-view v-slot="{ Component, route }">
+            <!-- 知识库监听查询参数并预填复盘，清理已读参数时保留正在编辑的草稿。 -->
             <keep-alive :include="keepAliveComponents">
-              <component :is="Component" :key="route.fullPath" />
+              <component :is="Component" :key="route.name === 'KnowledgeHome' ? route.path : route.fullPath" />
             </keep-alive>
           </router-view>
         </div>

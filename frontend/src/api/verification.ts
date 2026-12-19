@@ -38,6 +38,13 @@ export interface VerificationDecision {
   stop_loss?: number | null
   summary?: string | null
   key_indicators?: Record<string, unknown>
+  signal_source?: string | null
+  /** 结构化汇总是否处于降级状态 */
+  degraded?: boolean
+  /** 失败或降级的输入标签；旧任务可能缺失 */
+  degraded_inputs?: string[]
+  /** 汇总节点失败并返回占位摘要；旧任务可能缺失 */
+  summary_fallback?: boolean
 }
 
 export interface VerificationWindowQuote {

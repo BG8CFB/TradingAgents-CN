@@ -216,8 +216,8 @@ def _build_draft_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
     if review_reason and verdict in ("inaccurate", "partial"):
         why_wrong_parts.append(f"人工审核意见：{review_reason[:200]}")
 
-    why_right = "；".join(why_right_parts) + ("。" if why_right_parts else "")
-    why_wrong = "；".join(why_wrong_parts) + ("。" if why_wrong_parts else "")
+    why_right = "；".join(part.rstrip("。；") for part in why_right_parts) + ("。" if why_right_parts else "")
+    why_wrong = "；".join(part.rstrip("。；") for part in why_wrong_parts) + ("。" if why_wrong_parts else "")
 
     # 可控/不可控因素初稿
     ctrl: List[str] = []
@@ -460,8 +460,13 @@ class ReviewService:
         return _public(doc)
 
     async def get_review_record(self, record_id: str) -> Dict[str, Any]:
+        """返回复盘详情和该记录的最新改进动作，列表查询只携带关联编号。"""
         await self._ensure_indexes()
-        return _public(await self._load_record(record_id))
+        record = _public(await self._load_record(record_id))
+        # 按动作外键读取，旧记录并发更新丢失的编号也能在详情中恢复。
+        cursor = self._actions().find({"review_record_id": record_id}).sort([("created_at", 1), ("_id", 1)])
+        record["actions"] = [_public(action) async for action in cursor]
+        return record
 
     async def list_review_records(
         self,
@@ -560,7 +565,7 @@ class ReviewService:
     ) -> Dict[str, Any]:
         """为复盘记录创建改进动作，并回填 record.improvement_action_ids。"""
         await self._ensure_indexes()
-        record = await self._load_record(record_id)
+        await self._load_record(record_id)
         if isinstance(payload, ImprovementActionCreate):
             req = payload
         elif isinstance(payload, dict):
@@ -589,12 +594,12 @@ class ReviewService:
             "updated_at": now,
         }
         await self._actions().insert_one(doc)
-        ids = list(record.get("improvement_action_ids") or [])
-        if action_id not in ids:
-            ids.append(action_id)
         await self._coll().update_one(
             {"record_id": record_id},
-            {"$set": {"improvement_action_ids": ids, "updated_at": now, "updated_ts": _now_ts()}},
+            {
+                "$addToSet": {"improvement_action_ids": action_id},
+                "$set": {"updated_at": now, "updated_ts": _now_ts()},
+            },
         )
         return _public(doc)
 
