@@ -146,3 +146,11 @@ sector_quotes:
   description: "每交易日 16:35 全量同步行业/概念板块行情快照"
   depends_on:
     - daily_quotes
+
+corporate_actions:
+  cron: "0 20 * * *"
+  timezone: "Asia/Shanghai"
+  mode: incremental
+  phase: post_market
+  trading_day_only: false
+  description: "每日 20:00 按除权日复查 A 股已实施的现金分红、送股和转增，包含非交易日"

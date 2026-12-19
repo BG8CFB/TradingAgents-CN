@@ -15,6 +15,7 @@ CN:
   margin_trading: [tushare, akshare]
   dragon_tiger: [tushare, akshare]
   block_trade: [tushare, akshare]
+  corporate_actions: [tushare, akshare]
   sector_quotes: [akshare]
   dividend: [akshare]
   shareholder: [akshare]

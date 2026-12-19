@@ -11,12 +11,14 @@
             </span>
             数据中心
           </h1>
-          <p class="hero-subtitle">全市场数据资产监控、同步调度与路由降级配置</p>
+          <p class="hero-subtitle">查看数据覆盖和更新时间，按市场管理同步与数据源。</p>
         </div>
 
         <!-- 市场切换器 -->
         <div class="market-switcher">
-          <div
+          <button
+            type="button"
+            :aria-pressed="activeMarket === m.code"
             v-for="m in markets"
             :key="m.code"
             class="market-chip"
@@ -25,7 +27,7 @@
           >
             <span class="chip-flag">{{ m.flag }}</span>
             <span class="chip-label">{{ m.label }}</span>
-          </div>
+          </button>
         </div>
       </div>
     </div>
@@ -73,19 +75,21 @@
     <!-- 功能 Tab 导航 -->
     <div class="tab-nav-wrapper">
       <div class="tab-nav">
-        <div
+        <button
+          type="button"
+          :aria-pressed="activeTab === tab.key"
           v-for="tab in funcTabs"
           :key="tab.key"
           class="tab-item"
           :class="{ active: activeTab === tab.key }"
           @click="activeTab = tab.key"
         >
-          <div class="tab-icon-wrap">
+          <span class="tab-icon-wrap">
             <el-icon :size="18"><component :is="tab.icon" /></el-icon>
-          </div>
+          </span>
           <span class="tab-label">{{ tab.label }}</span>
-          <div v-if="activeTab === tab.key" class="tab-indicator"></div>
-        </div>
+          <span v-if="activeTab === tab.key" class="tab-indicator"></span>
+        </button>
       </div>
     </div>
 
@@ -104,7 +108,7 @@
 </template>
 
 <script setup lang="ts">
-import { ref, markRaw } from 'vue'
+import { ref, markRaw, watch } from 'vue'
 import { Coin, Monitor, Refresh, Connection, CircleCheck, Grid, DocumentCopy } from '@element-plus/icons-vue'
 import DataOverview from '@/components/Data/DataOverview.vue'
 import DailyGaps from '@/components/Data/DailyGaps.vue'
@@ -139,6 +143,7 @@ const authStore = useAuthStore()
 const activeMarket = ref<MarketCode>('cn')
 const activeTab = ref('overview')
 const summaryStats = ref<SummaryStats | null>(null)
+watch(activeMarket, () => { summaryStats.value = null })
 
 function onStatsLoaded(stats: SummaryStats) {
   summaryStats.value = stats
@@ -320,6 +325,9 @@ function formatNumber(n: number): string {
 }
 
 .tab-item {
+  font: inherit;
+  background: transparent;
+  border: 0;
   display: flex;
   align-items: center;
   gap: 8px;
@@ -395,5 +403,31 @@ function formatNumber(n: number): string {
   }
   .tab-nav { overflow-x: auto; }
   .tab-item { white-space: nowrap; }
+}
+@media (max-width: 600px) {
+  .hero-header { padding: 20px; margin-bottom: 14px; }
+  .market-switcher {
+    width: 100%;
+    gap: 6px;
+    .market-chip { flex: 1; justify-content: center; padding: 9px 3px; white-space: nowrap; }
+    .market-chip .chip-flag { font-size: 13px; }
+  }
+  .stats-row { gap: 10px; margin-bottom: 14px; }
+  .stat-card {
+    gap: 10px;
+    padding: 14px 10px;
+    min-width: 0;
+    .stat-icon { width: 32px; height: 36px; border-radius: 10px; }
+    .stat-body .stat-number { font-size: 17px; overflow-wrap: anywhere; }
+    .stat-body .stat-desc { font-size: 12px; }
+  }
+  .tab-nav { gap: 2px; padding: 4px; }
+  .tab-item {
+    flex: 1 0 auto;
+    justify-content: center;
+    padding: 12px 6px;
+    font-size: 13px;
+    .tab-icon-wrap { display: none; }
+  }
 }
 </style>

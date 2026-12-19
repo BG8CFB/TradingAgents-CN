@@ -146,6 +146,13 @@ markets:
       corporate_actions:
         trading_day_only: false
         revision_audit: true
+        modes: [scheduled, manual, on_demand_before_analysis]
+        # 水位是全市场完成检查的日期，非最后一次有分红的日期。以下窗口均含当日。
+        initial_days: 14
+        overlap_days: 7
+        candidate_quarters: 4
+        batch_timeout_seconds: 2700
+        retry: {max_attempts: 2, backoff_seconds: [60]}
   HK:
     defaults:
       retry: {max_attempts: 2, backoff_seconds: [30]}

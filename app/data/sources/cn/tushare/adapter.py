@@ -8,13 +8,16 @@
 """
 
 import logging
-from datetime import datetime
+from datetime import date, datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, List
 
 import pandas as pd
 
 from app.data.core.as_of import financial_day
 from app.data.sources.base.adapter import BaseAdapter
+from app.data.sources.base.exceptions import DataFormatError
+from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
 from app.data.schema.base.types import _safe_float, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
@@ -30,8 +33,130 @@ from app.data.schema.domains.margin_trading import MarginTradingSchema
 from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
+from app.data.schema.domains.corporate_actions import CorporateActionsSchema
 
 logger = logging.getLogger(__name__)
+
+
+_TUSHARE_ACTION_SOURCE = "tushare"
+_TUSHARE_ACTION_DOMAIN = "corporate_actions"
+_TUSHARE_DISTRIBUTION = "实施分配"
+_TUSHARE_IMPLEMENTED = "实施"
+_TUSHARE_ACTION_REQUIRED_COLUMNS = (
+    "ts_code",
+    "div_proc",
+    "ex_date",
+    "imp_ann_date",
+    "end_date",
+    "cash_div_tax",
+    "stk_bo_rate",
+    "stk_co_rate",
+    "stk_div",
+)
+
+
+def _action_missing(value: Any) -> bool:
+    if value is None:
+        return True
+    try:
+        if pd.isna(value):
+            return True
+    except (TypeError, ValueError):
+        pass
+    return isinstance(value, str) and not value.strip()
+
+
+def _action_iso_date(
+    value: Any, *, field: str, context: str, required: bool
+) -> str | None:
+    if _action_missing(value):
+        if required:
+            raise DataFormatError(
+                _TUSHARE_ACTION_SOURCE,
+                _TUSHARE_ACTION_DOMAIN,
+                f"{context}: 缺少 {field}",
+            )
+        return None
+    if isinstance(value, datetime):
+        parsed = value.date()
+    elif isinstance(value, date):
+        parsed = value
+    else:
+        raw = str(value).strip()
+        if isinstance(value, float) and value.is_integer():
+            raw = str(int(value))
+        compact = raw.replace("-", "")
+        if len(compact) != 8 or not compact.isdigit():
+            raise DataFormatError(
+                _TUSHARE_ACTION_SOURCE,
+                _TUSHARE_ACTION_DOMAIN,
+                f"{context}: {field} 日期格式非法 {value!r}",
+            )
+        try:
+            parsed = datetime.strptime(compact, "%Y%m%d").date()
+        except ValueError as exc:
+            raise DataFormatError(
+                _TUSHARE_ACTION_SOURCE,
+                _TUSHARE_ACTION_DOMAIN,
+                f"{context}: {field} 不是有效日期 {value!r}",
+            ) from exc
+    return parsed.strftime("%Y-%m-%d")
+
+
+def _action_decimal(value: Any, *, field: str, context: str) -> Decimal:
+    """解析源数值；缺失/NaN 视为 0，非有限或非数字报字段异常。"""
+    if _action_missing(value):
+        return Decimal("0")
+    if isinstance(value, bool):
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 必须为数值 {value!r}",
+        )
+    if isinstance(value, float) and value.is_integer():
+        text = str(int(value))
+    else:
+        text = str(value).strip()
+    try:
+        amount = Decimal(text)
+    except (InvalidOperation, ValueError) as exc:
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 无法解析为数值 {value!r}",
+        ) from exc
+    if not amount.is_finite():
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 必须为有限数值 {value!r}",
+        )
+    return amount
+
+
+def _action_symbol(ts_code: Any, *, context: str) -> str:
+    if _action_missing(ts_code):
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: 缺少 ts_code",
+        )
+    raw = str(ts_code).strip().upper()
+    parts = raw.split(".")
+    code = parts[0]
+    if len(code) != 6 or not code.isdigit():
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: ts_code 代码非法 {ts_code!r}",
+        )
+    if len(parts) > 2 or (len(parts) == 2 and parts[1] not in {"SH", "SZ", "BJ"}):
+        raise DataFormatError(
+            _TUSHARE_ACTION_SOURCE,
+            _TUSHARE_ACTION_DOMAIN,
+            f"{context}: ts_code 交易所后缀非法 {ts_code!r}",
+        )
+    return code
 
 
 def _financial_value(row: dict, *names: str) -> Any:
@@ -625,6 +750,120 @@ class TushareCNAdapter(BaseAdapter):
                 )
             )
         return results
+
+    # ── corporate_actions ──
+
+    def adapt_corporate_actions(self, raw: Any) -> List[CorporateActionsSchema]:
+        """Tushare dividend → ActionComponent → CorporateActionsSchema。
+
+        仅映射 div_proc='实施' 的记录；实施公告日取 imp_ann_date，报告期取
+        end_date，现金只取税前 cash_div_tax，送红/转增分别取 stk_bo_rate /
+        stk_co_rate（stk_div 仅用于拒绝无法拆分的合计），现金到账日取
+        pay_date，送转到账日取 div_listdate。
+        """
+        df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
+        if df.empty:
+            return []
+        missing = [
+            column
+            for column in _TUSHARE_ACTION_REQUIRED_COLUMNS
+            if column not in df.columns
+        ]
+        if missing:
+            raise DataFormatError(
+                _TUSHARE_ACTION_SOURCE,
+                _TUSHARE_ACTION_DOMAIN,
+                f"dividend 缺少必要列 {missing}",
+            )
+        components: list[ActionComponent] = []
+        for position, (_, row) in enumerate(df.iterrows()):
+            get = row.get
+            div_proc = get("div_proc")
+            if _action_missing(div_proc) or str(div_proc).strip() != _TUSHARE_IMPLEMENTED:
+                continue
+            base_context = f"dividend row={position}"
+            symbol = _action_symbol(get("ts_code"), context=base_context)
+            ex_date = _action_iso_date(
+                get("ex_date"),
+                field="ex_date",
+                context=f"{base_context} symbol={symbol}",
+                required=True,
+            )
+            context = f"{base_context} symbol={symbol} ex_date={ex_date}"
+            announce_date = _action_iso_date(
+                get("imp_ann_date"),
+                field="imp_ann_date",
+                context=context,
+                required=True,
+            )
+            report_period = _action_iso_date(
+                get("end_date"),
+                field="end_date",
+                context=context,
+                required=True,
+            )
+            record_date = _action_iso_date(
+                get("record_date"), field="record_date", context=context, required=False
+            )
+            cash_pay_date = _action_iso_date(
+                get("pay_date"), field="pay_date", context=context, required=False
+            )
+            stock_pay_date = _action_iso_date(
+                get("div_listdate"),
+                field="div_listdate",
+                context=context,
+                required=False,
+            )
+
+            cash_tax = _action_decimal(
+                get("cash_div_tax"), field="cash_div_tax", context=context
+            )
+            bonus_rate = _action_decimal(
+                get("stk_bo_rate"), field="stk_bo_rate", context=context
+            )
+            transfer_rate = _action_decimal(
+                get("stk_co_rate"), field="stk_co_rate", context=context
+            )
+            stock_total = _action_decimal(
+                get("stk_div"), field="stk_div", context=context
+            )
+
+            def _add(action_type: str, per_share: Decimal, pay_date: str | None) -> None:
+                components.append(
+                    ActionComponent(
+                        symbol=symbol,
+                        ex_date=ex_date,
+                        action_type=action_type,
+                        announce_date=announce_date,
+                        per_share=per_share,
+                        report_period=report_period,
+                        distribution=_TUSHARE_DISTRIBUTION,
+                        record_date=record_date,
+                        pay_date=pay_date,
+                    )
+                )
+
+            if cash_tax != 0:
+                _add("cash_dividend", cash_tax, cash_pay_date)
+            if stock_total < 0:
+                raise DataFormatError(
+                    _TUSHARE_ACTION_SOURCE,
+                    _TUSHARE_ACTION_DOMAIN,
+                    f"{context}: stk_div 不得为负 {stock_total}",
+                )
+            if stock_total > 0 and bonus_rate == 0 and transfer_rate == 0:
+                raise DataFormatError(
+                    _TUSHARE_ACTION_SOURCE,
+                    _TUSHARE_ACTION_DOMAIN,
+                    f"{context}: 仅有 stk_div={stock_total} 合计，无法区分送股与转增",
+                )
+            if bonus_rate != 0:
+                _add("bonus_issue", bonus_rate, stock_pay_date)
+            if transfer_rate != 0:
+                _add("capital_transfer", transfer_rate, stock_pay_date)
+        if not components:
+            return []
+        return combine_cn_actions(components, data_source=_TUSHARE_ACTION_SOURCE)
 
     # ── intraday_quotes ──
 

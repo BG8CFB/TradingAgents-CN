@@ -42,6 +42,7 @@ _PATROL_MARKET_DOMAINS: Dict[str, list] = {
         "margin_trading",
         "dragon_tiger",
         "block_trade",
+        "corporate_actions",
     ],
     "HK": [
         "daily_quotes",

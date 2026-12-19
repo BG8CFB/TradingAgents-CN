@@ -18,6 +18,18 @@ _MARKET = "CN"
 
 
 
+_CORPORATE_ACTIONS_DOMAINS = ["corporate_actions"]
+_CORPORATE_ACTIONS_REFRESH_TIMEOUT = 90
+_DEFAULT_REFRESH_TIMEOUT = 30
+
+
+def _refresh_timeout(domains: Optional[List[str]]) -> int:
+    """仅 domains 恰为 ['corporate_actions'] 时放宽到 90 秒（覆盖受控重试）。"""
+    if domains == _CORPORATE_ACTIONS_DOMAINS:
+        return _CORPORATE_ACTIONS_REFRESH_TIMEOUT
+    return _DEFAULT_REFRESH_TIMEOUT
+
+
 class RefreshRequest(BaseModel):
     domains: Optional[List[str]] = None
     force: bool = False
@@ -28,6 +40,10 @@ class RefreshRequest(BaseModel):
     history_days: Optional[int] = Field(
         None, ge=1, le=HISTORY_DAYS_MAX_DAYS,
         description=f"期望历史深度（自然日），1-{HISTORY_DAYS_MAX_DAYS}",
+    )
+    as_of: Optional[str] = Field(
+        None,
+        description="历史截止日（YYYY-MM-DD），仅采集该日及以前已公告且已除权的事件",
     )
 
 
@@ -68,12 +84,24 @@ async def refresh_cn_stock(
     req: RefreshRequest,
     user: dict = Depends(require_admin),
 ):
-    """按需刷新指定股票的数据（需管理员权限，会触发外部数据源调用）"""
+    """按需刷新指定股票的数据（需管理员权限，会触发外部数据源调用）。
+
+    仅 domains 恰为 ['corporate_actions'] 时超时放宽到 90 秒以覆盖受控重试。
+    as_of 使用请求体字段，非法日期在调用数据层前返回 422。
+    """
+    from app.routers.cn.data_viewer import parse_iso_date
+
+    try:
+        cutoff = parse_iso_date(req.as_of, "as_of")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
     try:
         di = DataInterface.get_instance()
         result = await di.refresh(
-            _MARKET, symbol, domains=req.domains, force=req.force, timeout=30,
-            history_days=req.history_days,
+            _MARKET, symbol, domains=req.domains, force=req.force,
+            timeout=_refresh_timeout(req.domains), history_days=req.history_days,
+            as_of=cutoff,
         )
 
         domain_dict = {}
@@ -95,6 +123,7 @@ async def refresh_cn_stock(
             "data_source": result.source_used,
             "fallback_from": result.fallback_from,
             "error": result.error,
+            "as_of": cutoff,
         })
     except Exception as e:
         return fail(message=f"刷新失败: {e}", code=500)
@@ -102,17 +131,28 @@ async def refresh_cn_stock(
 
 @router.get("/refresh/{symbol}/status")
 async def get_refresh_status(symbol: str, user: dict = Depends(get_current_user)):
-    """获取指定股票各域的新鲜度状态"""
+    """获取指定股票各域的新鲜度状态（含公司行动域）"""
+    from app.data.core.interface import database_reads_only
+
     di = DataInterface.get_instance()
-    domains = ["basic_info", "daily_quotes", "daily_indicators", "adj_factors", "financial_data", "news"]
+    domains = [
+        "basic_info", "daily_quotes", "daily_indicators", "adj_factors",
+        "financial_data", "corporate_actions", "news",
+    ]
     statuses = {}
-    for domain in domains:
-        try:
-            result = await di.read(_MARKET, domain, symbol=symbol)
-            statuses[domain] = result.get("freshness", "unknown")
-        except Exception as e:
-            logger.debug(f"获取CN数据域 {domain} 新鲜度失败: {e}")
-            statuses[domain] = "unknown"
+    with database_reads_only():
+        for domain in domains:
+            try:
+                result = await di.read(_MARKET, domain, symbol=symbol)
+                freshness = getattr(
+                    result.get("freshness"), "value", result.get("freshness")
+                )
+                statuses[domain] = (
+                    freshness if freshness in ("fresh", "stale", "unknown") else "unknown"
+                )
+            except Exception as e:
+                logger.debug(f"获取CN数据域 {domain} 新鲜度失败: {e}")
+                statuses[domain] = "unknown"
     return ok(data={"symbol": symbol, "domains": statuses})
 
 

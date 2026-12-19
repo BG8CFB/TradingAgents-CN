@@ -12,6 +12,7 @@ from app.data.core.as_of import (
     as_of_day,
     as_of_timestamp,
     is_record_visible,
+    mongo_as_of_filter,
     normalize_as_of,
 )
 from app.data.core.domain import DataDomain
@@ -141,6 +142,7 @@ def _index_bars_in_range(
 
 def _validate_single_event_rows(
     records: list, symbol: str, start_date: str, end_date: str,
+    *, date_field: str = "trade_date",
 ) -> None:
     """核对单股事件整批记录；任一行标的、市场或日期不符即抛 ValueError。"""
 
@@ -165,9 +167,11 @@ def _validate_single_event_rows(
             raise ValueError("单股事件记录标的不匹配")
         if "market" in record and record["market"] != "CN":
             raise ValueError("单股事件记录市场无效")
-        day = record.get("trade_date")
+        day = record.get(date_field)
         if not is_day(day) or not start_date <= day <= end_date:
             raise ValueError("单股事件记录日期无效或越界")
+        if date_field == "ex_date" and not is_day(record.get("announce_date")):
+            raise ValueError("公司行动缺少有效的实施公告日")
 
 
 def _history_backfill_required(start_date: str, latest_db_date: Optional[str]) -> bool:
@@ -483,10 +487,18 @@ class DataRefreshService:
             if as_of_day_str
             else datetime.now(timezone.utc)
         )
+        cn_action = market == "CN" and domain == "corporate_actions"
+        if cn_action:
+            today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
+            cutoff = min(today, anchor_dt.date()) if as_of_day_str else today
+            anchor_dt = datetime.combine(cutoff, datetime.min.time())
 
         indicator_end = None
         base_query: dict = {"symbol": symbol}
-        if as_of:
+        if cn_action:
+            # 用读取端的双日历日条件，避免损坏的公告日期推进历史补采基线。
+            base_query.update(mongo_as_of_filter(domain, cutoff.isoformat(), market=market))
+        elif as_of:
             if domain == "financial_data":
                 # 库内已有「当时已披露」的最新报告，避免未披露的未来公告
                 # 把基线顶到 as_of 之后而误判为已最新
@@ -583,6 +595,8 @@ class DataRefreshService:
             except (TypeError, ValueError):
                 pass
 
+        if cn_action:
+            return start, cutoff.isoformat(), latest_db_date
         if indicator_end:
             return start, indicator_end, latest_db_date
 
@@ -652,7 +666,7 @@ class DataRefreshService:
             dr.status = "fresh"
             return dr
 
-        single_event = market == "CN" and domain in {"dragon_tiger", "block_trade"}
+        single_event = market == "CN" and domain in {"dragon_tiger", "block_trade", "corporate_actions"}
         # 获取分布式锁
         lock = DistributedLock(f"lock:{market}:{domain}:{symbol}", ttl=timeout)
         acquired = await lock.acquire_with_wait(max_wait=5)
@@ -679,6 +693,11 @@ class DataRefreshService:
                 start_date, end_date, latest_db_date = await self._get_incremental_date_range(
                     market, symbol, domain, history_days, as_of=as_of,
                 )
+                if market == "CN" and domain == "corporate_actions" and force and history_days:
+                    # 稀疏事件的首尾命中无法证明中间完整。人工补采要覆盖指定整窗。
+                    days = max(1, min(int(history_days), HISTORY_DAYS_MAX_DAYS))
+                    anchor = datetime.strptime(end_date, "%Y-%m-%d")
+                    start_date = (anchor - timedelta(days=days)).date().isoformat()
                 history_backfill = bool(history_days) and _history_backfill_required(
                     start_date, latest_db_date
                 )
@@ -747,7 +766,11 @@ class DataRefreshService:
 
             records = fetch_result.records
             if single_event:
-                _validate_single_event_rows(records, symbol, start_date, end_date)
+                if domain == "corporate_actions" and fetch_result.validation_errors:
+                    raise ValueError("公司行动部分记录校验失败，未写入该批次")
+                _validate_single_event_rows(
+                    records, symbol, start_date, end_date, date_field=_INCREMENTAL_DOMAINS[domain][0],
+                )
             if not records:
                 dr.status = "fresh"
                 dr.source = fetch_result.source
@@ -801,6 +824,8 @@ class DataRefreshService:
             if market == "CN" and domain == "block_trade":
                 dr.trade_count = len(records)
                 end_date = max(row["trade_date"] for row in records)
+            elif market == "CN" and domain == "corporate_actions":
+                end_date = max(row["ex_date"] for row in records)
             dr.latency_ms = int((time.time() - start) * 1000)
 
             # 写 checkpoint，让 Dashboard 状态可见（手动单股刷新）。

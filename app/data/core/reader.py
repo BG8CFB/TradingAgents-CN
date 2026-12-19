@@ -288,6 +288,9 @@ class Reader:
                 start = normalize_day(start_date) or "1970-01-01"
                 end = _capped_day(end_date, "2099-12-31")
                 if not _empty_range(start, end):
+                    if domain == "corporate_actions":
+                        # 仓储在分页前按除权日和公告日共同约束可见记录。
+                        extra_kwargs["as_of"] = as_of_norm
                     data = await repo.get_by_symbol_and_range(
                         symbol, market, start, end, **extra_kwargs,
                     )
@@ -672,7 +675,7 @@ class Reader:
         "index_quotes": "trade_date",
         "daily_indicators": "trade_date",
         "adj_factors": "trade_date",
-        "corporate_actions": "trade_date",
+        "corporate_actions": "ex_date",
         "intraday_quotes": "trade_date",
         "money_flow": "trade_date",
         "margin_trading": "trade_date",
@@ -760,6 +763,19 @@ class Reader:
             ]
             docs = await self._get_coll(market, domain).aggregate(pipeline).to_list(length=1)
             return _strip_nan(docs[0]) if docs else None
+        if domain == "corporate_actions":
+            # 先选当时已知版本，再按该版公告日过滤。排序与投影同次执行，
+            # 避免二次查询取到校验之后发布的更正。
+            pipeline = [
+                *self._get_repo(domain).visibility_pipeline(market, query, as_of_date),
+                {"$sort": {sort_field: -1, "updated_at": -1}},
+                {"$limit": 1},
+                {"$project": self._normalize_projection(projection)},
+            ]
+            docs = await self._get_coll(market, domain).aggregate(
+                pipeline
+            ).to_list(length=1)
+            return _strip_nan(docs[0]) if docs else None
         if as_of_date is not None:
             window = index_quote_window(market, symbol, as_of_date) if domain == "index_quotes" else None
             if window:
@@ -823,13 +839,17 @@ class Reader:
             )
             return {doc["symbol"]: _strip_nan(doc) for doc in docs if doc.get("symbol")}
 
+        stages = (
+            self._get_repo(domain).visibility_pipeline(market, match_query)
+            if domain == "corporate_actions" else [{"$match": match_query}]
+        )
         pipeline = [
-            {"$match": match_query},
+            *stages,
             {"$sort": {sort_field: -1, "updated_at": -1}},
             {"$group": {"_id": "$symbol", "doc": {"$first": "$$ROOT"}}},
             {"$replaceRoot": {"newRoot": "$doc"}},
         ]
-        if proj != {"_id": 0}:
+        if proj != {"_id": 0} or domain == "corporate_actions":
             pipeline.append({"$project": proj})
         coll = self._get_coll(market, domain)
         result: Dict[str, Dict] = {}
@@ -858,6 +878,14 @@ class Reader:
             return _strip_nan(await self._get_repo(domain).read_details(
                 query, projection=projection, sort=sort, limit=limit,
             ))
+        if domain == "corporate_actions":
+            pipeline = self._get_repo(domain).visibility_pipeline(market, query)
+            if sort:
+                pipeline.append({"$sort": dict(sort)})
+            if limit and limit > 0:
+                pipeline.append({"$limit": limit})
+            pipeline.append({"$project": self._normalize_projection(projection)})
+            return _strip_nan(await coll.aggregate(pipeline).to_list(length=None))
         cursor = coll.find(
             query,
             self._normalize_projection(projection),

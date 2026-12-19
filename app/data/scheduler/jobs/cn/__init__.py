@@ -1,11 +1,16 @@
 """A 股调度任务注册。"""
 
+import asyncio
 import logging
 import os
+from datetime import datetime, timedelta
 from typing import Optional
 
 import yaml
 
+from app.data.config.update_strategy import get_update_strategy
+from app.data.core.as_of import normalize_day
+from app.data.core.market import get_market_timezone
 from app.data.scheduler.jobs.base.compute_job import ComputeJob
 from app.data.scheduler.jobs.base.sync_job import BaseSyncJob
 
@@ -174,6 +179,55 @@ class CNBlockTradeJob(BaseSyncJob):
         return _tz_from_schedule("block_trade")
 
 
+class CNCorporateActionsJob(BaseSyncJob):
+    """按除权日检查 A 股全市场，检查点代表成功检查的自然日，允许窗口内无事件。"""
+
+    def __init__(self):
+        super().__init__("CN", "corporate_actions")
+
+    def get_cron(self) -> str:
+        return _cron_from_schedule(self.domain)
+
+    def get_timezone(self) -> str:
+        return _tz_from_schedule(self.domain)
+
+    def _needs_symbol_list(self) -> bool:
+        return False
+
+    def _batch_timeout(self) -> float:
+        """全部重试共享预算，至少预留四分之一租期给取消、持久化和释放锁。"""
+        strategy = get_update_strategy(self.market, self.domain)
+        requested = max(1, int(strategy.get("batch_timeout_seconds", 2700)))
+        return min(requested, self.lock_ttl_seconds * 0.75)
+
+    async def _execute_unlocked(self) -> dict:
+        budget = self._batch_timeout()
+        try:
+            return await asyncio.wait_for(super()._execute_unlocked(), timeout=budget)
+        except TimeoutError:
+            message = f"公司行动同步超过 {budget:g} 秒，未完成的窗口待补采"
+            logger.warning(message)
+            await self._metadata.insert_event({
+                "event_type": "SYNC_FAILED",
+                "market": self.market,
+                "domain": self.domain,
+                "error": message,
+                "latency_ms": int(budget * 1000),
+            })
+            return {"status": "failed", "error": message}
+
+    async def _start_date(self, checkpoint: Optional[str], symbol: Optional[str] = None) -> str:
+        strategy = get_update_strategy(self.market, self.domain)
+        today = datetime.now(get_market_timezone(self.market)).date()
+        checked = normalize_day(checkpoint)
+        if self.sync_mode == "full" or not checked or checked > today.isoformat():
+            window = max(1, int(strategy.get("initial_days", 14)))
+            return (today - timedelta(days=window - 1)).isoformat()
+        # 实施公告可能晚于作业触发时间。补扫已查日期，也不跳过停机期间。
+        days = max(1, int(strategy.get("overlap_days", 7)))
+        return min(checked, (today - timedelta(days=days - 1)).isoformat())
+
+
 class CNSectorQuotesJob(BaseSyncJob):
     """行业/概念板块行情快照同步 — 市场级批量（不查股票列表）。"""
     def __init__(self):
@@ -298,6 +352,7 @@ _CN_JOBS = [
     CNMarginTradingJob,
     CNDragonTigerJob,
     CNBlockTradeJob,
+    CNCorporateActionsJob,
     CNSectorQuotesJob,
     CNDividendJob,
     CNAnnouncementsJob,

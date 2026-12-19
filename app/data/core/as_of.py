@@ -12,6 +12,12 @@
       在 as_of 模式下无法证明当时已披露，一律排除。
     - ``news``：``publish_time`` <= as_of 时刻；兼容 ``publish_ts``
       （epoch 秒，缺失 publish_time 时用作兜底）。
+    - ``corporate_actions``：已知 market=CN（或记录 market=CN）时，
+      ``ex_date`` 与实施公告日 ``announce_date`` 均须为合法 ISO
+      ``YYYY-MM-DD`` 且都不晚于 as_of；任一缺失、空、非法或晚于截止均不可见。
+      market 已知 CN 时，记录省略或带错 market 不降级为单日期口径。港美股
+      （含无 market 的遗留记录）沿用单日期口径：``ex_date``（缺失时按兜底
+      字段）须为合法 ISO 日期且 <= as_of。
 - ``data_cutoff``：一次查询实际可见数据的最新截止日期/时间（字符串），
   供报告标注数据截止时点。
 """
@@ -187,6 +193,69 @@ def financial_period_day(value: Any) -> Optional[str]:
     return financial_day(value)
 
 
+def _normalize_market(market: Any) -> Optional[str]:
+    """市场标签归一为大写；非字符串或空串返回 None。"""
+    if not isinstance(market, str):
+        return None
+    normalized = market.strip().upper()
+    return normalized or None
+
+
+def corporate_action_day(value: Any) -> Optional[str]:
+    """严格解析 A 股公司行动的日期字段，返回 YYYY-MM-DD；非法值返回 None。
+
+    历史可见性只认有效 ISO ``YYYY-MM-DD`` 实际日历日期；空串、不可解析文本、
+    非法日历日、紧凑日、斜杠写法与非字符串均不可作为可见依据。
+    """
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        return None
+    try:
+        date.fromisoformat(value)
+    except ValueError:
+        return None
+    return value
+
+
+def _mongo_iso_day_lte(value_expr: Any, cutoff: datetime) -> Dict[str, Any]:
+    """限定可解析且原样往返的 ISO 日期，避免紧凑日或错误日历日误判。"""
+    parsed = {
+        "$dateFromString": {
+            "dateString": {"$cond": [
+                {"$eq": [{"$type": "$$raw"}, "string"]}, "$$raw", None,
+            ]},
+            "format": "%Y-%m-%d",
+            "onError": None,
+            "onNull": None,
+        }
+    }
+    return {"$let": {
+        "vars": {"raw": value_expr},
+        "in": {"$let": {
+            "vars": {"day": parsed},
+            "in": {"$and": [
+                {"$ne": ["$$day", None]},
+                {"$gte": ["$$raw", "0001-01-01"]},
+                {"$lte": ["$$day", cutoff]},
+                {"$eq": ["$$raw", {"$dateToString": {"date": "$$day", "format": "%Y-%m-%d"}}]},
+            ]},
+        }},
+    }}
+
+
+def _mongo_first_nonempty(fields: List[str]) -> Any:
+    """Mongo 表达式：按顺序取首个非 null/空串字段值，全空返回 null。"""
+    expr: Any = None
+    for field in reversed(fields):
+        expr = {
+            "$cond": [
+                {"$ne": [{"$ifNull": [f"${field}", ""]}, ""]},
+                f"${field}",
+                expr,
+            ]
+        }
+    return expr
+
+
 def normalize_day(value: Any) -> Optional[str]:
     """把日期值归一为 YYYY-MM-DD；无法解析返回 None。
 
@@ -296,12 +365,18 @@ def macro_period_day(value: Any) -> Optional[str]:
     return None
 
 
-def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, Any]]:
+def mongo_as_of_filter(
+    domain: str, as_of: Optional[str], *, market: Optional[str] = None,
+) -> Optional[Dict[str, Any]]:
     """构造 as_of 可见性查询条件（供仓储把可见性过滤下推到 MongoDB）。
 
     与 ``is_record_visible`` 同口径：主可见性字段 <= as_of 日期；主字段缺失时
     按 ``_FALLBACK_FIELDS`` 依次兜底。返回的条件是超集，调用方查询后仍应以
     ``is_record_visible`` 做最终判定（处理空串/混杂格式）。
+
+    ``market`` 给定时表示读取方已知市场：CN 一律要求 ex_date 与 announce_date
+    双有效 ISO 日历日期，记录自身省略或带错 market 也不降级；港美按单日期
+    兜底口径。未给出时由记录 market 决定，供直接调用方兼容。
 
     macro 域缺 publish_date 时按 period 推导期末日，字符串序不可与日期直接比较，
     因此不做下推（返回 None），由调用方取回后以 ``is_record_visible`` 判定。
@@ -317,6 +392,36 @@ def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, 
     if domain == "financial_data":
         # 日期混有紧凑日和 BSON 日期。精确范围比较由历史聚合或可见性判定完成。
         return {"announce_date": {"$exists": True, "$nin": [None, ""]}}
+    if domain == "corporate_actions":
+        cutoff = datetime.strptime(day, "%Y-%m-%d")
+        cn_expr = {
+            "$and": [
+                _mongo_iso_day_lte("$ex_date", cutoff),
+                _mongo_iso_day_lte("$announce_date", cutoff),
+            ]
+        }
+        legacy_expr = _mongo_iso_day_lte(
+            _mongo_first_nonempty(
+                ["ex_date", "announce_date", "trade_date", "record_date"]
+            ),
+            cutoff,
+        )
+        explicit_market = _normalize_market(market)
+        if explicit_market == "CN":
+            return {"$expr": cn_expr}
+        if explicit_market is not None:
+            return {"$expr": legacy_expr}
+        return {
+            "$or": [
+                {"$and": [{"market": "CN"}, {"$expr": cn_expr}]},
+                {
+                    "$and": [
+                        {"market": {"$nin": ["CN"]}},
+                        {"$expr": legacy_expr},
+                    ]
+                },
+            ]
+        }
     primary = {field: {"$exists": True, "$nin": [None, ""], "$lte": day}}
     fallbacks = _FALLBACK_FIELDS.get(domain, [])
     if not fallbacks:
@@ -339,8 +444,15 @@ def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, 
     return {"$or": terms}
 
 
-def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:
-    """记录在 as_of 时点是否已可见（net：refresh 写入过滤与读侧兜底共用）。"""
+def is_record_visible(
+    domain: str, record: Dict, as_of: Optional[str], *,
+    market: Optional[str] = None,
+) -> bool:
+    """记录在 as_of 时点是否已可见（net：refresh 写入过滤与读侧兜底共用）。
+
+    ``market`` 给定时表示读取方已知市场：CN 强制双日期，不因记录 market
+    省略或错误而降级；未给出时沿用记录自身 market。
+    """
     if not as_of:
         return True
     if domain in POINT_IN_TIME_EXEMPT_DOMAINS:
@@ -365,6 +477,27 @@ def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:
             return pub_day is not None and pub_day <= day
         period_day = macro_period_day(record.get("period"))
         return period_day is not None and period_day <= day
+
+    if domain == "corporate_actions":
+        effective_market = _normalize_market(market)
+        if effective_market is None:
+            effective_market = _normalize_market(record.get("market"))
+        if effective_market == "CN":
+            ex_day = corporate_action_day(record.get("ex_date"))
+            announce_day = corporate_action_day(record.get("announce_date"))
+            if ex_day is None or announce_day is None:
+                return False
+            return ex_day <= day and announce_day <= day
+        raw = record.get("ex_date")
+        if raw in (None, ""):
+            for fallback in _FALLBACK_FIELDS["corporate_actions"]:
+                raw = record.get(fallback)
+                if raw not in (None, ""):
+                    break
+        if raw in (None, ""):
+            return False
+        rec_day = corporate_action_day(raw)
+        return rec_day is not None and rec_day <= day
 
     if domain == "news":
         pt = record.get("publish_time")

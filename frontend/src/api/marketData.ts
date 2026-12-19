@@ -272,8 +272,93 @@ export function getSyncEvents(market: MarketCode, params: { page?: number; page_
 
 // ── Stock Data ──
 
-export function getStockData(market: MarketCode, symbol: string, params?: { domain?: string; start_date?: string; end_date?: string; page?: number; page_size?: number }) {
+export function getStockData(market: MarketCode, symbol: string, params?: { domain?: string; start_date?: string; end_date?: string; page?: number; page_size?: number; as_of?: string }) {
   return ApiClient.get(`${base(market)}/stock/${symbol}`, params)
+}
+
+// ── A 股公司行为抽样与补采 ──
+
+/** 抽样数据新鲜度（后端数据层判定） */
+export type SampleFreshness = 'fresh' | 'stale' | 'unknown'
+
+/** 公司行为分项（可选字段，旧记录可能缺失） */
+export interface CorporateActionComponent {
+  report_period?: string | null
+  distribution?: string | null
+  announce_date?: string | null
+  per_share?: number | null
+  record_date?: string | null
+  pay_date?: string | null
+}
+
+/** 单条已实施公司行为（兼容 HK/US 旧记录字段） */
+export interface CorporateActionItem {
+  symbol?: string
+  ex_date: string
+  action_type: string
+  announce_date?: string | null
+  record_date?: string | null
+  pay_date?: string | null
+  amount?: number | null
+  currency?: string | null
+  ratio_from?: number | null
+  ratio_to?: number | null
+  components?: CorporateActionComponent[] | null
+  data_source?: string | null
+  updated_at?: string | null
+}
+
+/** GET /stock/{symbol} 响应中 data.corporate_actions 的结构 */
+export interface CorporateActionsSample {
+  total: number
+  items: CorporateActionItem[]
+  error?: string | null
+  as_of?: string | null
+  data_cutoff?: string | null
+  freshness?: SampleFreshness | string | null
+}
+
+/** 查询 A 股公司行为样本（只读标准库；出错时由调用方展示 error） */
+export function getCorporateActionsSample(
+  symbol: string,
+  params: { start_date?: string; end_date?: string; as_of?: string; page?: number; page_size?: number },
+) {
+  return ApiClient.get<Record<string, CorporateActionsSample>>(
+    `${base('cn')}/stock/${encodeURIComponent(symbol)}`,
+    { domain: 'corporate_actions', ...params },
+    { skipErrorHandler: true },
+  )
+}
+
+export interface StockRefreshPayload {
+  domains: string[]
+  force?: boolean
+  history_days?: number
+  as_of?: string
+}
+
+export interface StockRefreshDomainResult {
+  status?: string | null
+  data_source?: string | null
+  records?: number | null
+  error?: string | null
+}
+
+export interface StockRefreshResult {
+  symbol?: string
+  domains?: Record<string, StockRefreshDomainResult>
+}
+
+/** 单股补采单次请求超时：需覆盖服务端受控重试 */
+export const STOCK_REFRESH_TIMEOUT_MS = 100_000
+
+/** 单股补采（管理员；单独配置 100 秒单次超时，沿用 ApiClient） */
+export function refreshStockData(market: MarketCode, symbol: string, payload: StockRefreshPayload) {
+  return ApiClient.post<StockRefreshResult>(
+    `${base(market)}/refresh/${encodeURIComponent(symbol)}`,
+    payload,
+    { timeout: STOCK_REFRESH_TIMEOUT_MS, skipErrorHandler: true },
+  )
 }
 
 // ── Data Quality ──

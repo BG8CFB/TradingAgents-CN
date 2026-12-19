@@ -13,6 +13,7 @@ import hashlib
 import logging
 import re
 from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, List, Optional, Tuple
 
 import numpy as np
@@ -20,6 +21,8 @@ import pandas as pd
 
 from app.data.core.index_universe import is_cn_index_exchange_allowed
 from app.data.sources.base.adapter import BaseAdapter
+from app.data.sources.base.exceptions import DataFormatError
+from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
 from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
@@ -36,6 +39,7 @@ from app.data.schema.domains.dragon_tiger import DragonTigerSchema
 from app.data.schema.domains.block_trade import BlockTradeSchema
 from app.data.schema.domains.intraday_quotes import IntradayQuotesSchema
 from app.data.schema.domains.sector_quotes import SectorQuotesSchema
+from app.data.schema.domains.corporate_actions import CorporateActionsSchema
 from app.data.schema.domains.dividend import DividendSchema
 from app.data.schema.domains.shareholder import ShareholderSchema
 from app.data.schema.domains.research_reports import ResearchReportSchema
@@ -435,6 +439,83 @@ def _market_amount_unit(row: Any, field_key: Optional[str]) -> str:
     if field_key == "成交额":
         return "元"
     return "万元" if _is_tencent_spot_row(row) else "元"
+
+
+# AKShare 巨潮实施明细分项映射辅助（比例/金额为每 10 股口径，换算为每股）
+_AKSHARE_ACTION_SOURCE = "akshare"
+_AKSHARE_ACTION_DOMAIN = "corporate_actions"
+_AKSHARE_ACTION_REQUIRED_COLUMNS = (
+    "symbol",
+    "除权日",
+    "实施方案公告日期",
+    "分红类型",
+    "报告时间",
+    "派息比例",
+    "送股比例",
+    "转增比例",
+)
+# 巨潮对这两类分配不提供报告期，允许 report_period 为 None；其余类型仍必须有报告期。
+_AKSHARE_ACTION_REPORTLESS_DISTRIBUTIONS = frozenset({"特别分红", "股改分红"})
+
+
+def _action_decimal(value: Any, *, field: str, context: str) -> Decimal:
+    """解析每 10 股口径的非负数值；缺失按 0。"""
+    if _is_missing(value):
+        return Decimal("0")
+    if isinstance(value, bool):
+        raise DataFormatError(
+            _AKSHARE_ACTION_SOURCE,
+            _AKSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 必须为数值，实际 {value!r}",
+        )
+    try:
+        amount = Decimal(str(value).strip())
+    except (InvalidOperation, ValueError) as exc:
+        raise DataFormatError(
+            _AKSHARE_ACTION_SOURCE,
+            _AKSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 无法解析 {value!r}",
+        ) from exc
+    if not amount.is_finite():
+        raise DataFormatError(
+            _AKSHARE_ACTION_SOURCE,
+            _AKSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 必须为有限数值，实际 {value!r}",
+        )
+    if amount < 0:
+        raise DataFormatError(
+            _AKSHARE_ACTION_SOURCE,
+            _AKSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 不得为负，实际 {value!r}",
+        )
+    return amount
+
+
+def _action_per_ten_to_share(value: Any, *, field: str, context: str) -> Decimal:
+    """每 10 股派息/送股/转增口径 → 每股。"""
+    return _action_decimal(value, field=field, context=context) / Decimal("10")
+
+
+def _action_iso_date(
+    value: Any, *, field: str, context: str, required: bool
+) -> Optional[str]:
+    """巨潮日期字段 → ISO YYYY-MM-DD；缺失时仅可选字段返回 None。"""
+    if _is_missing(value):
+        if required:
+            raise DataFormatError(
+                _AKSHARE_ACTION_SOURCE,
+                _AKSHARE_ACTION_DOMAIN,
+                f"{context}: 缺少 {field}",
+            )
+        return None
+    parsed = _parse_valid_date(value)
+    if not parsed:
+        raise DataFormatError(
+            _AKSHARE_ACTION_SOURCE,
+            _AKSHARE_ACTION_DOMAIN,
+            f"{context}: {field} 日期非法 {value!r}",
+        )
+    return parsed
 
 
 class AKShareCNAdapter(BaseAdapter):
@@ -1308,6 +1389,119 @@ class AKShareCNAdapter(BaseAdapter):
             ))
         _log_dropped("dividend", len(df), missing)
         return results
+
+    def adapt_corporate_actions(self, raw: Any) -> List[CorporateActionsSchema]:
+        """AKShare 巨潮实施明细 → ActionComponent → CorporateActionsSchema。
+
+        三个比例按每 10 股口径换算为每股；派息比例映射 cash_dividend（税前），
+        送股比例映射 bonus_issue，转增比例映射 capital_transfer。同日多项按
+        (报告时间, 分红类型) 由 combine_cn_actions 精确求和；零值不造事件。
+        特别分红、股改分红在巨潮无报告期时保留 report_period=None 与分配类型。
+        """
+        df = _to_dataframe(raw)
+        if df.empty:
+            return []
+        missing = [
+            column
+            for column in _AKSHARE_ACTION_REQUIRED_COLUMNS
+            if column not in df.columns
+        ]
+        if missing:
+            raise DataFormatError(
+                _AKSHARE_ACTION_SOURCE,
+                _AKSHARE_ACTION_DOMAIN,
+                f"stock_dividend_cninfo 缺少必要列 {missing}",
+            )
+        components: list[ActionComponent] = []
+        for position, (_, row) in enumerate(df.iterrows()):
+            base_context = f"stock_dividend_cninfo row={position}"
+            symbol = _normalize_symbol(row.get("symbol"))
+            if not symbol or len(symbol) != 6 or not symbol.isdigit():
+                raise DataFormatError(
+                    _AKSHARE_ACTION_SOURCE,
+                    _AKSHARE_ACTION_DOMAIN,
+                    f"{base_context}: symbol 非法 {row.get('symbol')!r}",
+                )
+            ex_date = _action_iso_date(
+                row.get("除权日"),
+                field="除权日",
+                context=base_context,
+                required=True,
+            )
+            context = f"{base_context} symbol={symbol} ex_date={ex_date}"
+            announce_date = _action_iso_date(
+                row.get("实施方案公告日期"),
+                field="实施方案公告日期",
+                context=context,
+                required=True,
+            )
+            distribution = _clean_text(row.get("分红类型"))
+            if not distribution:
+                raise DataFormatError(
+                    _AKSHARE_ACTION_SOURCE,
+                    _AKSHARE_ACTION_DOMAIN,
+                    f"{context}: 分红类型 必须为非空文本",
+                )
+            report_period = _clean_text(row.get("报告时间"))
+            if (
+                not report_period
+                and distribution not in _AKSHARE_ACTION_REPORTLESS_DISTRIBUTIONS
+            ):
+                raise DataFormatError(
+                    _AKSHARE_ACTION_SOURCE,
+                    _AKSHARE_ACTION_DOMAIN,
+                    f"{context}: 报告时间 必须为非空文本",
+                )
+            record_date = _action_iso_date(
+                row.get("股权登记日"),
+                field="股权登记日",
+                context=context,
+                required=False,
+            )
+            cash_pay_date = _action_iso_date(
+                row.get("派息日"), field="派息日", context=context, required=False
+            )
+            stock_pay_date = _action_iso_date(
+                row.get("股份到账日"),
+                field="股份到账日",
+                context=context,
+                required=False,
+            )
+            cash = _action_per_ten_to_share(
+                row.get("派息比例"), field="派息比例", context=context
+            )
+            bonus = _action_per_ten_to_share(
+                row.get("送股比例"), field="送股比例", context=context
+            )
+            transfer = _action_per_ten_to_share(
+                row.get("转增比例"), field="转增比例", context=context
+            )
+
+            def _add(
+                action_type: str, per_share: Decimal, pay_date: Optional[str]
+            ) -> None:
+                if per_share == 0:
+                    return
+                components.append(
+                    ActionComponent(
+                        symbol=symbol,
+                        ex_date=ex_date,
+                        action_type=action_type,
+                        announce_date=announce_date,
+                        per_share=per_share,
+                        report_period=report_period,
+                        distribution=distribution,
+                        record_date=record_date,
+                        pay_date=pay_date,
+                    )
+                )
+
+            _add("cash_dividend", cash, cash_pay_date)
+            _add("bonus_issue", bonus, stock_pay_date)
+            _add("capital_transfer", transfer, stock_pay_date)
+        if not components:
+            return []
+        return combine_cn_actions(components, data_source=_AKSHARE_ACTION_SOURCE)
 
     def adapt_shareholder(self, raw: Any) -> List[ShareholderSchema]:
         """股东股本原始 DataFrame → ShareholderSchema（单位：股 / %）。"""

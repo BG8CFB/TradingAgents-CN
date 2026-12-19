@@ -51,6 +51,9 @@ CN:
   block_trade:
     tushare: full
     akshare: full
+  corporate_actions:
+    tushare: full
+    akshare: partial  # 全市场依赖分红方案候选，单股直接读实施明细
   sector_quotes:
     akshare: full
   dividend:

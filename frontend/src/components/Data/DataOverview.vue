@@ -38,7 +38,7 @@
             </div>
           </div>
           <div class="summary-info">
-            <div class="summary-title">系统综合数据质量</div>
+            <div class="summary-title">平均字段完整度</div>
             <div class="summary-desc" :style="{ color: scoreColor }">
               评级：{{ scoreLabel }}
             </div>
@@ -46,26 +46,27 @@
               包含 {{ totalDomains }} 个数据域 | 共计 {{ formatNumber(totalRecords) }} 条底层记录
             </div>
             <p class="summary-explanation">
-              该评分由各数据源的<strong style="color:var(--el-text-color-primary)">字段完整度</strong>和<strong style="color:var(--el-text-color-primary)">更新及时性</strong>加权计算得出。高评分意味着系统在执行量化回测或 AI 分析时，能够获取更准确、无偏差的底层支持。
+              按有完整度记录的数据域取平均值。数据是否及时更新，请查看下方各域的最近同步时间和状态。
             </p>
           </div>
         </div>
       </div>
 
       <!-- 右：数据抽样校验 -->
-      <div class="stock-search panel">
+      <div ref="searchPanel" class="stock-search panel">
         <div class="search-body">
           <div class="search-title">
             <el-icon :size="18" color="var(--el-color-primary)"><Microphone /></el-icon>
-            底层数据抽样校验
+            按股票查数据
           </div>
           <p class="search-desc">
-            在进行大规模分析前，可通过输入特定标的（如 000001）快速抽样验证数据库中存储的实际落库数据，确保清洗与落库逻辑无误。
+            输入股票代码，选择数据域，查看已入库的记录。A 股公司行为可按历史截止日核对分红与送转。
           </p>
           <div class="search-row">
             <el-input
               v-model="stockSymbol"
-              placeholder="输入标的代码进行抽样..."
+              aria-label="股票代码"
+              placeholder="输入股票代码"
               @keyup.enter="handleStockSearch"
               clearable
             >
@@ -73,10 +74,10 @@
                 <el-icon><Search /></el-icon>
               </template>
             </el-input>
-            <el-select v-model="stockDomain" clearable placeholder="全部数据域" style="width: 140px">
+            <el-select v-model="stockDomain" clearable aria-label="数据域" placeholder="全部数据域">
               <el-option v-for="d in domainOptions" :key="d.value" :label="d.label" :value="d.value" />
             </el-select>
-            <el-button type="primary" :loading="stockLoading" @click="handleStockSearch">
+            <el-button type="primary" :loading="stockLoading" :disabled="!stockSymbol.trim()" @click="handleStockSearch">
               开始抽样
             </el-button>
           </div>
@@ -84,9 +85,16 @@
       </div>
     </div>
 
+    <!-- CN 公司行为专用抽样与补采 -->
+    <CorporateActionsDetail
+      v-if="isCorporateActionsMode"
+      ref="corporateActionsRef"
+      :symbol="stockSymbol"
+    />
+
     <!-- 股票查询结果 -->
     <transition name="el-zoom-in-top">
-      <div v-if="stockData" class="stock-result panel">
+      <div v-if="stockData && !isCorporateActionsMode" class="stock-result panel">
         <div class="panel-header">
           <div class="panel-title">
             <el-icon :size="16"><DocumentChecked /></el-icon>
@@ -171,8 +179,8 @@
             <span class="metric-label">本地存量(条)</span>
           </div>
           <div class="metric-item">
-            <span class="metric-value" :class="freshnessClass(card.freshnessMinutes)">{{ card.freshness }}</span>
-            <span class="metric-label">数据鲜活度</span>
+            <span class="metric-value" :class="freshnessClass(card.freshnessMinutes)" :title="card.lastUpdated || undefined">{{ card.freshness }}</span>
+            <span class="metric-label">{{ card.timeLabel }}</span>
           </div>
           <div class="metric-item" v-if="card.coverage !== null">
             <span class="metric-value" :style="{ color: coverageColor(card.coverage) }">
@@ -197,11 +205,16 @@
             ></div>
           </div>
           <span class="bar-hint" v-if="card.completeness < 1">部分历史或罕见字段缺失</span>
-          <span class="bar-hint" style="color:var(--el-color-success)" v-else>数据结构极其完整</span>
+          <span class="bar-hint" style="color:var(--el-color-success)" v-else>已检查字段完整</span>
         </div>
 
         <div class="card-actions">
-          <el-button size="small" type="primary" plain @click="handleQuickSync(card.domain)">
+          <el-button
+            v-if="authStore.isAdmin && syncable.has(card.domain)"
+            size="small" type="primary" plain
+            :loading="pendingSync.has(card.domain)"
+            @click="handleQuickSync(card.domain)"
+          >
             <el-icon><RefreshRight /></el-icon> 触发增量同步
           </el-button>
           <el-button size="small" @click="handleViewData(card.domain)">
@@ -222,7 +235,7 @@
 
 <script setup lang="ts">
 import { marketLabel } from '@/constants/market'
-import { ref, computed, onMounted, markRaw, watch } from 'vue'
+import { ref, computed, onMounted, markRaw, watch, nextTick } from 'vue'
 import { ElMessage } from 'element-plus'
 import {
   Monitor, Refresh, Search, Grid, Document, WarningFilled,
@@ -230,12 +243,19 @@ import {
   ChatDotRound, Calendar, Microphone, DocumentChecked, RefreshRight, Filter
 } from '@element-plus/icons-vue'
 import {
-  getDashboard, getQualityOverview, triggerSync, getStockData,
+  getDashboard, getSourceConfig, getQualityOverview, triggerSync, getStockData,
   type DomainHealth, type DomainHealthStatus, type DomainStat, type MarketOverall,
   DOMAIN_LABELS,
 } from '@/api/marketData'
 import type { MarketCode } from '@/api/marketData'
 import { usePolling } from '@/composables/usePolling'
+import CorporateActionsDetail from '@/components/Data/CorporateActionsDetail.vue'
+import { useAuthStore } from '@/stores/auth'
+
+const authStore = useAuthStore()
+const syncable = ref(new Set<string>())
+const pendingSync = ref(new Set<string>())
+let dashboardRequest = 0
 
 const props = defineProps<{ market: MarketCode }>()
 const emit = defineEmits<{
@@ -290,6 +310,7 @@ interface DomainCard {
   records: number
   lastUpdated: string | null
   description: string
+  timeLabel: string
   freshness: string
   freshnessMinutes: number
   reason: string
@@ -345,13 +366,19 @@ const marketBanner = computed(() => {
 })
 
 // 股票查询
+const searchPanel = ref<HTMLElement | null>(null)
 const stockSymbol = ref('')
 const stockDomain = ref<string | undefined>(undefined)
 const stockLoading = ref(false)
 const stockData = ref<any>(null)
+const isCorporateActionsMode = computed(() =>
+  props.market === 'cn' && stockDomain.value === 'corporate_actions'
+)
+const corporateActionsRef = ref<InstanceType<typeof CorporateActionsDetail> | null>(null)
+let stockRequestSeq = 0
 
 const domainOptions = computed(() =>
-  Object.keys(domainStats.value).map(d => ({ value: d, label: domainLabel(d) }))
+  domainCards.value.map(card => ({ value: card.domain, label: card.label }))
 )
 
 // 质量评分
@@ -361,10 +388,10 @@ const totalRecords = computed(() =>
 )
 
 const overallScore = computed(() => {
-  const entries = Object.entries(qualityData.value as Record<string, any>)
-  if (entries.length === 0) return null
-  const total = entries.reduce((sum, [, info]) => sum + (info.completeness ?? 0), 0)
-  return Math.round((total / entries.length) * 100)
+  const rates = Object.values(qualityData.value)
+    .map(info => info?.completeness)
+    .filter((value): value is number => typeof value === 'number' && Number.isFinite(value))
+  return rates.length ? Math.round(100 * rates.reduce((sum, rate) => sum + rate, 0) / rates.length) : null
 })
 
 const scoreColor = computed(() => {
@@ -407,8 +434,8 @@ function completenessColor(c: number): string {
 }
 
 function getRelativeTime(iso: string | null): { text: string; minutes: number } {
-  if (!iso) return { text: '暂无数据', minutes: -1 }
-  const diffMs = Date.now() - new Date(iso).getTime()
+  const diffMs = iso ? Date.now() - new Date(iso).getTime() : NaN
+  if (!Number.isFinite(diffMs)) return { text: '未知', minutes: -1 }
   const diffMin = Math.floor(diffMs / 60_000)
   if (diffMin < 1) return { text: '刚刚', minutes: 0 }
   if (diffMin < 60) return { text: `${diffMin}分钟前`, minutes: diffMin }
@@ -416,7 +443,7 @@ function getRelativeTime(iso: string | null): { text: string; minutes: number } 
   if (diffHr < 24) return { text: `${diffHr}小时前`, minutes: diffMin }
   const diffDay = Math.floor(diffHr / 24)
   if (diffDay < 30) return { text: `${diffDay}天前`, minutes: diffMin }
-  return { text: new Date(iso).toLocaleDateString('zh-CN'), minutes: diffMin }
+  return { text: new Date(iso!).toLocaleDateString('zh-CN'), minutes: diffMin }
 }
 
 /** 后端 dashboard summary 聚合口径（市场整体状态 + 各态计数） */
@@ -450,17 +477,20 @@ const domainCards = computed<DomainCard[]>(() => {
     const stat = domainStats.value[domain]
     const health = domainHealth.value.find(h => h.domain === domain)
     const quality = (qualityData.value as Record<string, any>)?.[domain]
-    const lastUpdated = health ? health.last_sync_time ?? null : stat?.last_updated ?? null
+    const lastUpdated = health?.last_sync_time ?? stat?.last_updated ?? null
     const freshness = getRelativeTime(lastUpdated)
     const meta = HEALTH_META[health?.status ?? 'unknown'] ?? HEALTH_META.unknown
 
     return {
       domain,
       label: health?.label || domainLabel(domain),
-      description: health?.description || domainDescription(domain),
+      description: props.market === 'cn' && domain === 'corporate_actions'
+        ? '已实施的现金分红、送红股和转增。按除权日查询，分项可核对实施公告。'
+        : health?.description || domainDescription(domain),
       icon: DOMAIN_ICON_MAP[domain] || markRaw(Document),
       records: health?.record_count ?? stat?.records ?? 0,
       lastUpdated,
+      timeLabel: health?.last_sync_time ? '最近同步' : '最近写入',
       freshness: freshness.text,
       freshnessMinutes: freshness.minutes,
       reason: health?.reason || '暂无健康信号',
@@ -474,16 +504,22 @@ const domainCards = computed<DomainCard[]>(() => {
 })
 
 async function loadData() {
+  const seq = ++dashboardRequest
   loading.value = true
   loadErrors.value = []
   try {
-    const [dashRes, qualRes] = await Promise.allSettled([
+    const [dashRes, qualRes, config] = await Promise.allSettled([
       getDashboard(props.market),
       getQualityOverview(props.market),
+      authStore.isAdmin ? getSourceConfig(props.market) : Promise.resolve(null),
     ])
+    if (seq !== dashboardRequest) return
+    const configData = config.status === 'fulfilled' && config.value?.success ? config.value.data : null
+    syncable.value = new Set(configData?.syncable_domains || [])
 
     // 失败可见：收集 rejected，绝不静默吞掉退回"推断正常"
     const errors: string[] = []
+    if (authStore.isAdmin && !configData) errors.push('可同步数据域')
     if (dashRes.status === 'rejected' || (dashRes.status === 'fulfilled' && !dashRes.value.success)) {
       errors.push('数据总览')
     }
@@ -525,38 +561,63 @@ async function loadData() {
   } catch {
     ElMessage.error('加载数据失败')
   } finally {
-    loading.value = false
+    if (seq === dashboardRequest) loading.value = false
   }
 }
 
 async function handleQuickSync(domain: string) {
+  if (pendingSync.value.has(domain)) return
+  const market = props.market
+  const pending = pendingSync.value
+  pending.add(domain)
   try {
-    await triggerSync(props.market, domain, 'incremental')
-    ElMessage.success(`${domainLabel(domain)} 同步已触发`)
+    const res = await triggerSync(market, domain, 'incremental')
+    if (props.market !== market) return
+    if (!res.success || res.data?.status === 'failed') {
+      ElMessage.error(res.message || '触发同步失败')
+      return
+    }
+    if (res.data?.status === 'already_running') ElMessage.info('该数据域正在同步，可在同步管理查看进度')
+    else ElMessage.success(`${domainLabel(domain)} 同步已触发，可在同步管理查看进度`)
     await loadData()
   } catch {
-    ElMessage.error('触发同步失败')
+    if (props.market === market) ElMessage.error('触发同步失败')
+  } finally {
+    pending.delete(domain)
   }
 }
 
-function handleViewData(domain: string) {
+async function handleViewData(domain: string) {
   stockDomain.value = domain
+  await nextTick()
+  searchPanel.value?.scrollIntoView({ block: 'center' })
   if (stockSymbol.value) {
-    handleStockSearch()
+    void handleStockSearch()
   } else {
     ElMessage.info('请在上方输入股票代码后查询')
   }
 }
 
 async function handleStockSearch() {
-  if (!stockSymbol.value.trim()) return
+  const symbol = stockSymbol.value.trim()
+  if (!symbol) return
+
+  if (isCorporateActionsMode.value) {
+    stockData.value = null
+    await nextTick()
+    corporateActionsRef.value?.search()
+    return
+  }
+
+  const seq = ++stockRequestSeq
   stockLoading.value = true
   try {
-    const res = await getStockData(props.market, stockSymbol.value.trim(), {
+    const res = await getStockData(props.market, symbol, {
       domain: stockDomain.value,
       page: 1,
       page_size: 20,
     })
+    if (seq !== stockRequestSeq) return
     if (res.success) {
       stockData.value = res.data
       if (!stockData.value || Object.keys(stockData.value).length === 0) {
@@ -567,9 +628,9 @@ async function handleStockSearch() {
       stockData.value = null
     }
   } catch {
-    stockData.value = null
+    if (seq === stockRequestSeq) stockData.value = null
   } finally {
-    stockLoading.value = false
+    if (seq === stockRequestSeq) stockLoading.value = false
   }
 }
 
@@ -587,9 +648,30 @@ function formatCell(val: any): string {
   return String(val)
 }
 
+watch(stockSymbol, () => {
+  stockRequestSeq += 1
+  stockLoading.value = false
+  stockData.value = null
+})
+
+watch(stockDomain, () => {
+  stockRequestSeq += 1
+  stockLoading.value = false
+  stockData.value = null
+})
+
 watch(() => props.market, () => {
+  stockRequestSeq += 1
+  stockLoading.value = false
   stockData.value = null
   stockSymbol.value = ''
+  stockDomain.value = undefined
+  syncable.value = new Set()
+  pendingSync.value = new Set()
+  domainHealth.value = []
+  domainStats.value = {}
+  summary.value = null
+  qualityData.value = {}
   loadData()
 })
 
@@ -763,12 +845,10 @@ const { lastRefreshTime } = usePolling(loadData, 60_000)
 }
 
 .search-row {
-  display: flex;
+  display: grid;
   gap: 10px;
-
-  .el-input {
-    flex: 1;
-  }
+  grid-template-columns: minmax(0, 1fr) minmax(120px, 32%) auto;
+  .el-input, .el-select { min-width: 0; width: 100%; }
 }
 
 /* ── 查询结果 ── */
@@ -978,5 +1058,24 @@ const { lastRefreshTime } = usePolling(loadData, 60_000)
   .domain-grid {
     grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
   }
+}
+/* 较窄的双列面板中为股票输入框单独留出整行。 */
+.stock-search { container-type: inline-size; }
+@container (max-width: 475px) {
+  .search-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    .el-input { grid-column: 1 / -1; }
+  }
+}
+@media (max-width: 600px) {
+  .section-title {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+    .title-right { width: 100%; justify-content: space-between; gap: 8px; }
+  }
+  .card-metrics { padding: 8px 0; gap: 4px; }
+  .metric-item .metric-value { font-size: 14px; overflow-wrap: anywhere; }
+  .card-actions { flex-wrap: wrap; .el-button { margin-left: 0; } }
 }
 </style>

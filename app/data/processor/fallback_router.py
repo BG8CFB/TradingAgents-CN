@@ -18,7 +18,7 @@ from app.data.core.registry.capability import CapabilityRegistry
 from app.data.core.registry.priority import PriorityConfig
 from app.data.monitoring.source_health import SourceHealthMonitor
 from app.data.sources.base.error_codes import DataErrorCode
-from app.data.sources.base.exceptions import DataSourceError, EmptyResultError
+from app.data.sources.base.exceptions import DataSourceError, DataSourceUnavailableError, EmptyResultError
 from app.data.sources.base.provider import BaseProvider
 
 logger = logging.getLogger(__name__)
@@ -39,6 +39,11 @@ def _is_batch_symbol(symbol) -> bool:
     取交易日历），这类请求的空结果按整批为空处理，不走逐标的豁免。
     """
     return symbol is None or (isinstance(symbol, str) and symbol.startswith("__"))
+
+
+def _is_cn_corporate_actions(market: str, domain: str) -> bool:
+    """是否为 A 股公司行动域：按自然日稀疏扫描，空窗口/跳过源口径单独处理。"""
+    return market == "CN" and domain == "corporate_actions"
 
 # 交易日历的最长可信停更天数：最新开市日距今超过该值视为日历过期（同步
 # 中断），回退库内行情日期。取值须覆盖真实市场最长闭市（春节连休加前后
@@ -241,14 +246,15 @@ class FallbackRouter:
 
         fallback_chain = []
         no_data_sources: List[str] = []
+        skipped_sources: List[str] = []
         default_exchange = {"CN": "SSE", "HK": "HKEX", "US": "NYSE"}.get(market, "SSE")
 
         for source_name in sources:
             status, records, verrs = await self.fetch_source(
                 market, domain, source_name,
-                lambda p: self._fetch_raw(
+                lambda p, **fetch_options: self._fetch_raw(
                     p, domain, symbol, start_date, end_date, default_exchange,
-                    market=market,
+                    market=market, **fetch_options,
                 ),
                 symbol=symbol,
             )
@@ -260,6 +266,7 @@ class FallbackRouter:
                 no_data_sources.append(source_name)
                 continue
             if status == "skip":
+                skipped_sources.append(source_name)
                 continue
 
             result.success = True
@@ -273,11 +280,13 @@ class FallbackRouter:
             return result
 
         if no_data_sources and not fallback_chain:
-            # 全部源都「正常但无数据」：不是故障，标记 no_data 供下游区分
+            # 全部可用源都「正常但无数据」：不是故障，标记 no_data 供下游区分
             result.no_data = True
+            if _is_cn_corporate_actions(market, domain):
+                result.source = no_data_sources[-1]
             result.error = f"所有源均无数据: {', '.join(no_data_sources)}"
         else:
-            result.error = f"所有源失败: {', '.join(fallback_chain + no_data_sources)}"
+            result.error = f"所有源失败: {', '.join(fallback_chain + no_data_sources + skipped_sources)}"
         result.latency_ms = int((time.time() - start) * 1000)
         return result
 
@@ -294,7 +303,8 @@ class FallbackRouter:
         仅由 fetch() 的循环体调用（全仓库无其他生产调用方）。
 
         Args:
-            raw_fetch: ``async (provider) -> raw``，返回原始数据；
+            raw_fetch: 异步函数，接收 provider 并返回原始数据，CN 公司行动
+                批量路径另接收 request_runner，将重试限定到当前上游请求。
                 返回 ``_BATCH_NOT_SUPPORTED`` 哨兵表示源不支持该调用形态。
             symbol: 本次请求的标的，None 与 "__all__" 均表示全市场批量。
                 仅用于区分空结果的熔断口径：逐标的空结果是业务常态（稀疏域
@@ -355,7 +365,11 @@ class FallbackRouter:
                 max_retries=retry_cfg.get("max_retries", self._retry_max_retries),
                 backoff_base=retry_cfg.get("backoff_base", 1.0),
             )
-            raw_data = await retry_policy.execute_with_retry(raw_fetch, provider)
+            if _is_cn_corporate_actions(market, domain) and symbol == "__all__":
+                # 逐次重试，防止后一个代码的瞬时错误触发全市场重抓。
+                raw_data = await raw_fetch(provider, request_runner=retry_policy.execute_with_retry)
+            else:
+                raw_data = await retry_policy.execute_with_retry(raw_fetch, provider)
 
             # 批量模式不支持 → 静默跳过，不记录失败
             if raw_data is self._BATCH_NOT_SUPPORTED:
@@ -364,6 +378,9 @@ class FallbackRouter:
                     source_name, domain=domain, market=market, probe_token=probe_token
                 )
                 return "skip", [], None
+
+            if raw_data is None and _is_cn_corporate_actions(market, domain):
+                raise DataSourceUnavailableError(source_name, domain, "接口未返回查询结果")
 
             if raw_data is None or (hasattr(raw_data, "empty") and raw_data.empty):
                 # 空结果的口径按请求形态区分：
@@ -388,7 +405,10 @@ class FallbackRouter:
             records = normalize_result.records
             if not records:
                 if normalize_result.status == "error":
-                    self._circuit.record_failure(source_name, domain=domain, market=market)
+                    self._circuit.record_failure(
+                        source_name, domain=domain, market=market,
+                        probe_token=probe_token,
+                    )
                 self._health_monitor.record_call(
                     market,
                     source_name,
@@ -437,14 +457,24 @@ class FallbackRouter:
 
         except EmptyResultError as e:
             # 数据源明确表示「请求成功、上游无记录」：与路由内部拿到空 DataFrame
-            # 同口径——逐标的豁免熔断（健康计 no_data），整批为空按源故障计
+            # 同口径，逐标的和 CN 公司行动空窗口豁免熔断。
             logger.debug(f"源 {source_name}/{domain} 无记录: {e}")
             return self._handle_empty_result(
                 market, source_name, domain, symbol, source_start,
                 detail=str(e), probe_token=probe_token,
             ), [], None
         except DataSourceError as e:
-            if e.code in (DataErrorCode.SYMBOL_NOT_FOUND, DataErrorCode.NOT_SUPPORTED):
+            is_cn_actions = _is_cn_corporate_actions(market, domain)
+            if is_cn_actions and e.code == DataErrorCode.NOT_SUPPORTED:
+                # 源不支持该域：跳过，不能记为已检查的无事件，也不计入健康统计
+                logger.debug(f"源 {source_name}/{domain} 不支持该域，跳过: {e}")
+                self._circuit.clear_probe(
+                    source_name, domain=domain, market=market,
+                    probe_token=probe_token,
+                )
+                return "skip", [], None
+            batch_missing = is_cn_actions and symbol == "__all__" and e.code == DataErrorCode.SYMBOL_NOT_FOUND
+            if not batch_missing and e.code in (DataErrorCode.SYMBOL_NOT_FOUND, DataErrorCode.NOT_SUPPORTED):
                 # 标的不存在 / 源不支持该域：业务性结果而非源故障，豁免熔断，
                 # 健康监控按 no_data 计（不计失败，避免稀疏域拖垮域健康判定）
                 self._circuit.record_failure(
@@ -464,9 +494,10 @@ class FallbackRouter:
             # 其余异常照常计失败。EMPTY_RESULT 码但非 EmptyResultError 的
             # DataNotFoundError 属数据源侧未迁移完的兜底分支（吞掉了真实故障），
             # 防御性按真失败计（不传码，避免落进熔断器豁免清单）
-            failure_code = None if e.code == DataErrorCode.EMPTY_RESULT else e.code
+            failure_code = None if batch_missing or e.code == DataErrorCode.EMPTY_RESULT else e.code
             self._circuit.record_failure(
-                source_name, domain=domain, market=market, error_code=failure_code
+                source_name, domain=domain, market=market, error_code=failure_code,
+                probe_token=probe_token,
             )
             self._health_monitor.record_call(
                 market,
@@ -488,7 +519,10 @@ class FallbackRouter:
             )
             return "skip", [], None
         except Exception as e:
-            self._circuit.record_failure(source_name, domain=domain, market=market)
+            self._circuit.record_failure(
+                source_name, domain=domain, market=market,
+                probe_token=probe_token,
+            )
             self._health_monitor.record_call(
                 market,
                 source_name,
@@ -522,14 +556,19 @@ class FallbackRouter:
         detail: str = "empty data",
         probe_token: Optional[int] = None,
     ) -> str:
-        """空结果的熔断与健康监控口径（逐标的豁免 / 批量与快照域计失败）。
+        """空结果的熔断与健康监控口径（逐标的和 A 股公司行动豁免）。
 
-        返回 fetch_source 的 status："no_data"（逐标的，未计熔断失败）或
+        返回 fetch_source 的 status："no_data"（无事件，未计熔断失败）或
         "failed"（全市场批量或不区分标的的快照域，已按真失败计）。
         """
-        is_batch = symbol == "__all__" or domain in _SYMBOL_INDEPENDENT_DOMAINS
+        # 公司行动按自然日扫描，整个窗口没有除权除息也属正常。网络与格式异常另行上报。
+        sparse_window = _is_cn_corporate_actions(market, domain)
+        is_batch = not sparse_window and (symbol == "__all__" or domain in _SYMBOL_INDEPENDENT_DOMAINS)
         if is_batch:
-            self._circuit.record_failure(source_name, domain=domain, market=market)
+            self._circuit.record_failure(
+                source_name, domain=domain, market=market,
+                probe_token=probe_token,
+            )
         else:
             self._circuit.record_failure(
                 source_name,
@@ -559,7 +598,13 @@ class FallbackRouter:
         end: str,
         exchange: str = "SSE",
         market: str = "",
+        *,
+        request_runner=None,
     ):
+        if request_runner is not None:
+            return await provider.get_corporate_actions(
+                symbol=symbol, start_date=start, end_date=end, request_runner=request_runner,
+            )
         # 带 symbol 参数的方法一律用关键字传参：具体 Provider 的签名可能在
         # symbol 之后插入自己的参数（如 get_dragon_tiger 的 trade_date），
         # 位置传参会把 start 绑到错位的形参上。

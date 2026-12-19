@@ -1,9 +1,12 @@
 """Tushare CN Provider — 调用 api/ 子模块获取原始数据。"""
 
+import asyncio
 import logging
 
 import pandas as pd
 
+from app.data.sources.base.error_codes import DataErrorCode
+from app.data.sources.base.exceptions import DataSourceError, DataSourceUnavailableError
 from app.data.sources.base.provider import BaseProvider
 
 logger = logging.getLogger(__name__)
@@ -143,6 +146,44 @@ class TushareCNProvider(BaseProvider):
         from .api.adj_factors import fetch_adj_factors_by_date
 
         return await fetch_adj_factors_by_date(self._get_conn(), trade_date)
+
+    async def get_corporate_actions(
+        self,
+        symbol: str = None,
+        start_date: str = None,
+        end_date: str = None,
+        **kwargs,
+    ) -> pd.DataFrame:
+        """A 股已实施公司行动（Tushare dividend）。
+
+        symbol 为 None / "__all__" 时走批量（按 ex_date 逐日），否则转为
+        ts_code 单股拉取；as_of 透传为可见性截止日。
+        """
+        from .api.corporate_actions import fetch_corporate_actions
+
+        raw_symbol = str(symbol).strip() if symbol is not None else ""
+        if symbol is None or not raw_symbol or raw_symbol == "__all__":
+            ts_code = None
+        else:
+            ts_code = self._to_ts_code(symbol)
+        # 首次获取连接会同步试探上游。配置缺失可跳过，已配置但试探失败必须报告。
+        conn = await asyncio.to_thread(self._get_conn)
+        if not conn.is_available():
+            if not conn.token_source:
+                raise DataSourceError(
+                    DataErrorCode.NOT_SUPPORTED, self.name, "corporate_actions",
+                    "本地未启用 Tushare 公司行动接口",
+                )
+            if not await conn.connect():
+                raise DataSourceUnavailableError(self.name, "corporate_actions", "Tushare 连接失败")
+        return await fetch_corporate_actions(
+            conn,
+            ts_code,
+            start_date,
+            end_date,
+            as_of=kwargs.get("as_of"),
+            request_runner=kwargs.get("request_runner"),
+        )
 
     async def get_news(
         self, symbol: str, start_date: str, end_date: str, **kwargs

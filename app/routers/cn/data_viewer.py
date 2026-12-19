@@ -8,13 +8,40 @@ daily_indicators/money_flow 降序），查看器路由若直接按列表头部�
 方案：分页前按域的排序键统一降序（最新在前），排序键复用
 Reader._LATEST_SORT_FIELDS 的既有映射（trade_date/report_period/
 updated_at 等），与 read_latest 的"最新一条"语义一致；无排序键的
-记录排尾部，保持稳定输出。
+记录排尾部，保持稳定输出。单条字典记录只出现在第 1 页，后续页为空，
+避免翻页重复返回同一条记录。
 """
 
 import logging
-from typing import Any, Dict, List
+from datetime import datetime
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
+
+
+def parse_iso_date(value: Optional[str], field: str) -> Optional[str]:
+    """校验查询日期参数：空值视为未提供，非空须为有效的 YYYY-MM-DD 日历日。
+
+    只接受真实日历日，紧凑日、斜杠写法、带时间部分与非 10 位文本一律拒绝；
+    通过时返回去空白后的原值。
+    """
+    if value is None:
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if (
+        len(text) != 10
+        or text[4] != "-"
+        or text[7] != "-"
+        or not (text[:4].isdigit() and text[5:7].isdigit() and text[8:].isdigit())
+    ):
+        raise ValueError(f"{field} 须为有效的 YYYY-MM-DD 日期")
+    try:
+        datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"{field} 须为有效的 YYYY-MM-DD 日期") from exc
+    return text
 
 
 def _sort_records_desc(records: List[Dict], sort_field: str) -> List[Dict]:
@@ -56,7 +83,9 @@ def paginate_domain_items(
         total = len(ordered)
         start = (page - 1) * page_size
         return {"total": total, "items": ordered[start:start + page_size]}
-    return {"total": 1, "items": [data] if data else []}
+    if isinstance(data, dict) and data:
+        return {"total": 1, "items": [data] if page == 1 else []}
+    return {"total": 0, "items": []}
 
 
-__all__ = ["paginate_domain_items"]
+__all__ = ["paginate_domain_items", "parse_iso_date"]

@@ -248,6 +248,34 @@ class AKShareCNProvider(BaseProvider):
             end_date=end_date or None,
         )
 
+    async def get_corporate_actions(
+        self,
+        symbol: str = None,
+        start_date: str = None,
+        end_date: str = None,
+        **kwargs,
+    ) -> pd.DataFrame:
+        """A 股已实施公司行动（巨潮实施明细 + 全市场候选名单）。
+
+        symbol 为 None / "__all__" 时走批量发现候选后逐只读取巨潮明细；
+        否则只按该代码读取巨潮明细，不走全市场。as_of 透传为可见性截止日。
+        """
+        from .api.corporate_actions import fetch_corporate_actions
+
+        raw_symbol = str(symbol).strip() if symbol is not None else ""
+        target = (
+            None
+            if symbol is None or not raw_symbol or raw_symbol == "__all__"
+            else raw_symbol
+        )
+        return await fetch_corporate_actions(
+            target,
+            start_date,
+            end_date,
+            as_of=kwargs.get("as_of"),
+            request_runner=kwargs.get("request_runner"),
+        )
+
     async def get_shareholder(
         self, symbol: str = "__all__", start_date: str = "", end_date: str = "",
         **kwargs,

@@ -57,6 +57,9 @@ CN:
     rule_type: trading_day_after_close
     threshold_minutes: 60
     reference_time: "15:00"
+  corporate_actions:
+    rule_type: time_window
+    threshold_hours: 24
   sector_quotes:
     rule_type: trading_day_after_close
     threshold_minutes: 60

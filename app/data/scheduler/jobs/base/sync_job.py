@@ -77,6 +77,8 @@ class BaseSyncJob(ABC):
         self._checkpoint = CheckpointManager()
         self._metadata = MetadataRepo()
         self._candidate: Optional[tuple[str, dict]] = None
+        # 作业的分布式锁与运行预算必须使用同一租期（秒）。
+        self.lock_ttl_seconds = int(getattr(settings, "SYNC_LOCK_TTL_SECONDS", 3600))
 
     async def execute(self) -> dict:
         """执行同步任务（跨进程分布式互斥，避免 Web/Worker 多实例重复同步）。"""
@@ -84,7 +86,7 @@ class BaseSyncJob(ABC):
 
         lock = DistributedLock(
             f"lock:sync:{self.market}:{self.domain}",
-            ttl=int(getattr(settings, "SYNC_LOCK_TTL_SECONDS", 3600)),
+            ttl=self.lock_ttl_seconds,
         )
         if not await lock.acquire():
             logger.info(f"⏭️ 跳过 {self.market}/{self.domain}：同类同步任务正在其他实例执行")
@@ -458,6 +460,11 @@ class BaseSyncJob(ABC):
             preferred_sources=preferred_sources,
         )
 
+        if self.market == "CN" and self.domain == DataDomain.CORPORATE_ACTIONS.value:
+            if result.no_data:
+                return {"count": 0, "data_source": result.source}
+            if result.validation_errors:
+                raise ValueError("公司行动存在不完整事件，保留原检查点")
         if result.success and result.records:
             count = await self._write_records(result.records)
             outcome = {"count": count, "data_source": result.source}
