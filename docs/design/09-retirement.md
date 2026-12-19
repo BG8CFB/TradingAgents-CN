@@ -31,3 +31,9 @@
 
 - 前端 14 文件共增 16、删 464 行。删除未渲染的 `MultiMarketStockSearch`、全局组件注册表、`types/config.ts` 转导、筛选恒假块，以及 `api/{stocks,analysis,stockSync,agentConfigs,config,knowledge,news,skills}.ts` 十个无消费包装和六个专有类型。API 路由不变。工作台局部注册 `MarketSelector`，固定桌面宽度 120px，手机独占一行。[手机实测](../research/screenshots/process-retire-mobile.png)。
 - `cd frontend` 下 `node --test tests/*.test.ts` 143 个通过，`npm run type-check`、ESLint 检查和 `npm run build` 通过。1440 和 375 宽均验证一个选择器三个选项、转市场清空、000001 跳转的 CN 参数。两端都用 2026-11-09 收盘价和 MA20 过滤，600519、300750、000001 返回 1444.99、248.64、11.89，验证入口按日期和 600519 预填，桌面 CSV 及结构化导出均为三条。未采集港美行情。统计卡片日期与总数问题另行核对。
+
+### 后端清单
+
+从 `30b48709` 的父链可取回完整原件。`git grep` 与模块引用图均确认 `app/core/rate_limiter.py` 只有其专属测试依赖，`app/services/analysis_service.py` 没有入口，`app/scripts/init_providers.py` 未注册且与现行配置不兼容。删除这三份实现和旧三源单例专属测试，去掉包入口的六个私有转导。登录限流与多源回退入口不变。测试索引改用真实收集命令，不再引用不存在的测试目录或固定通过率。
+
+主控用 `python -m pytest tests/analysis tests/integration/test_llm_config_thinking.py tests/llm/test_provider_protocol.py tests/services/test_analysis_result_fields.py tests/services/test_analysis_execution_ownership.py tests/engine/test_event_progress_bridge.py tests/data/test_fallback_router*.py -m "not ai"`（在 Windows 将末项展开为三个文件）实跑 104 项通过。Ruff 应用检查及四条依赖契约通过。真实配额另表，未把旧单例的断言计入现行限流通过数。
