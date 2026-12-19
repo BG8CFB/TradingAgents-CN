@@ -14,19 +14,22 @@
       <span class="meta-rule">{{ ruleSummary }}</span>
     </div>
     <div v-if="dataStatus && dataStatus.length" class="meta-row">
-      <span class="meta-label">数据新鲜度</span>
+      <span class="meta-label">数据状态</span>
+      <span class="meta-note">
+        以下为筛选时各类数据在本地库的最新记录。单只股票的日期和来源可能不同。
+      </span>
       <el-tooltip
         v-for="d in dataStatus"
         :key="d.domain"
         placement="top"
-        :content="`${d.domain}：${d.freshness || '无时效说明'}`"
+        :content="entryTooltip(d)"
       >
         <el-tag
           size="small"
           effect="plain"
-          :type="d.latest_date ? 'success' : 'warning'"
+          :type="tagType(d)"
         >
-          {{ domainLabel(d.domain) }} {{ d.latest_date || '无数据' }}
+          {{ domainLabel(d.domain) }} {{ statusLabel(d) }}
         </el-tag>
       </el-tooltip>
     </div>
@@ -34,7 +37,7 @@
 </template>
 
 <script setup lang="ts">
-// 筛选结果统一说明条：排除规则计数（ST/停牌/新股/缺失字段）+ 各数据域新鲜度/最新日期
+// 筛选结果统一说明条：排除规则计数（ST/停牌/新股/缺失字段）+ 各数据域库内最新记录状态
 import { computed } from 'vue'
 import { QuestionFilled } from '@element-plus/icons-vue'
 import type { DataStatusEntry, ScreeningExclusions } from '@/api/screening'
@@ -49,6 +52,52 @@ const props = defineProps<{
     exclude_new_days?: number
   } | null
 }>()
+
+type ResolvedStatus = 'available' | 'undated' | 'empty' | 'error' | 'legacy_unknown'
+
+/** 旧运行记录没有 status 字段：有日期按 available，否则标为旧记录未知状态 */
+const resolveStatus = (entry: DataStatusEntry): ResolvedStatus => {
+  if (entry.status) return entry.status
+  return entry.latest_date ? 'available' : 'legacy_unknown'
+}
+
+const sourceSuffix = (entry: DataStatusEntry): string =>
+  entry.data_source ? `（${entry.data_source}）` : ''
+
+const statusLabel = (entry: DataStatusEntry): string => {
+  switch (resolveStatus(entry)) {
+    case 'available':
+      return `${entry.latest_date || ''}${sourceSuffix(entry)}`
+    case 'undated':
+      return `有记录但无日期${sourceSuffix(entry)}`
+    case 'empty':
+      return '无记录'
+    case 'error':
+      return '读取失败'
+    default:
+      return '旧记录状态未知'
+  }
+}
+
+const tagType = (entry: DataStatusEntry): 'info' | 'warning' | 'danger' => {
+  const status = resolveStatus(entry)
+  if (status === 'error') return 'danger'
+  if (status === 'available') return 'info'
+  return 'warning'
+}
+
+const entryTooltip = (entry: DataStatusEntry): string => {
+  const status = resolveStatus(entry)
+  const parts = [`${domainLabel(entry.domain)}：${statusLabel(entry)}`]
+  if (status === 'legacy_unknown') {
+    parts.push('旧运行记录未区分有记录但无日期与空库')
+  }
+  if (entry.data_source) {
+    parts.push(`样本来源为 ${entry.data_source}，仅代表该类数据的最新一条记录`)
+  }
+  if (entry.freshness) parts.push(`时效说明：${entry.freshness}`)
+  return parts.join('。')
+}
 
 const ruleSummary = computed(() => {
   const flags = props.ruleFlags
@@ -91,6 +140,12 @@ const ruleTip =
   font-size: 13px;
   font-weight: 600;
   color: var(--el-text-color-primary);
+  margin-right: 4px;
+}
+
+.meta-note {
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
   margin-right: 4px;
 }
 

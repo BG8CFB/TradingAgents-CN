@@ -408,8 +408,10 @@ class DataInterface:
         sort: Optional[List] = None,
         skip: int = 0,
         limit: int = 100,
+        *,
+        include_total: bool = True,
     ) -> Dict:
-        """单阶段筛选查询（委托 ScreeningQueryService，返回 {"items", "total"}）。"""
+        """返回单阶段筛选的 items 与 total。只需样本时可关闭计数，total 返回 None。"""
         from app.data.query.screening_query import ScreeningQueryService
 
         return await ScreeningQueryService().screen(
@@ -419,6 +421,7 @@ class DataInterface:
             sort=sort,
             skip=skip,
             limit=limit,
+            include_total=include_total,
         )
 
     # ── 数据刷新 ──

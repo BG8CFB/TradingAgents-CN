@@ -192,5 +192,12 @@ async def test_data_interface_screen(screening_db):
                                 skip=1, limit=1, sort=[("symbol", 1)])
         assert len(paged["items"]) == 1
         assert paged["items"][0]["symbol"] == "TEST0002"
+
+        # 只取一条状态样本时不遍历整个结果集，未知总数以 None 表达。
+        latest = await di.screen(
+            "CN", "basic_info", filters={"symbol": {"$in": SYMS}},
+            projection={"symbol": 1}, sort=[("symbol", -1)], limit=1, include_total=False,
+        )
+        assert latest == {"items": [{"symbol": "TEST0002"}], "total": None}
     finally:
         DataInterface.reset_instance()

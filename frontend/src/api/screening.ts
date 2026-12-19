@@ -65,10 +65,16 @@ export interface ScreeningExclusions {
   missing: number
 }
 
+export type DataStatus = 'available' | 'undated' | 'empty' | 'error'
+
 export interface DataStatusEntry {
   domain: string
   freshness: string
   latest_date: string | null
+  /** 旧运行记录可能没有该字段 */
+  status?: DataStatus
+  /** 该域库内最新一条真实记录的 data_source，非每只股票时点/实际命中股票来源 */
+  data_source?: string | null
 }
 
 export interface ScreeningRunItem {

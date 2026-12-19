@@ -300,8 +300,10 @@ class ScreeningQueryService:
         sort: Optional[List[Tuple[str, int]]] = None,
         skip: int = 0,
         limit: int = 100,
+        *,
+        include_total: bool = True,
     ) -> Dict:
-        """单阶段通用筛选查询（DataInterface.screen 的底层实现）。"""
+        """单阶段查询。状态探针只需要最近一条记录，可关闭全量计数并返回 total=None。"""
         db = get_motor_db()
         coll = db[get_collection_name(stage, market)]
 
@@ -319,7 +321,7 @@ class ScreeningQueryService:
             cursor = cursor.limit(limit)
 
         items = await cursor.to_list(length=None)
-        total = await coll.count_documents(query)
+        total = await coll.count_documents(query) if include_total else None
         return {"items": items, "total": total}
 
     async def _resolve_preferred_source(self, market: str = "CN") -> str:

@@ -33,17 +33,7 @@
             <div class="card-header">
               <div style="display: flex; align-items: center; gap: 12px;">
                 <span>筛选条件</span>
-                <el-tag v-if="currentDataSource" type="info" size="small" effect="plain">
-                  <el-icon style="vertical-align: middle; margin-right: 4px;"><Connection /></el-icon>
-                  当前数据源: {{ currentDataSource.name }}
-                  <span v-if="currentDataSource.token_source_display" style="margin-left: 4px; opacity: 0.8;">
-                    ({{ currentDataSource.token_source_display }})
-                  </span>
-                </el-tag>
-                <el-tag v-else type="warning" size="small">
-                  <el-icon style="vertical-align: middle; margin-right: 4px;"><Warning /></el-icon>
-                  无可用数据源
-                </el-tag>
+                <el-tag type="info" size="small" effect="plain">数据来自本地标准库</el-tag>
               </div>
               <div class="header-actions">
                 <el-button link @click="resetFilters">
@@ -462,7 +452,7 @@
 
                 <el-table-column prop="industry" label="行业" width="120" />
 
-                <el-table-column prop="close" label="当前价格" width="100" align="right">
+                <el-table-column prop="close" label="行情价" width="100" align="right">
                   <template #default="{ row }">
                     <span v-if="row.close">¥{{ row.close?.toFixed(2) }}</span>
                     <span v-else class="text-gray">-</span>
@@ -616,7 +606,7 @@ import { ref, computed, reactive, onMounted, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
-  Search, Refresh, TrendCharts, Download, Star, Connection, Warning, QuestionFilled
+  Search, Refresh, TrendCharts, Download, Star, QuestionFilled
 } from '@element-plus/icons-vue'
 import type { StockInfo } from '@/types/analysis'
 import {
@@ -634,7 +624,6 @@ import {
   type ScreeningRunResp
 } from '@/api/screening'
 import { useFavoritesStore } from '@/stores/favorites'
-import { getSourceConfig } from '@/api/marketData'
 import { normalizeMarketForAnalysis, exchangeCodeToMarket, getMarketByStockCode } from '@/utils/market'
 import {
   builderToConditionTree,
@@ -698,15 +687,6 @@ const router = useRouter()
 const favoritesStore = useFavoritesStore()
 const favoriteSet = ref<Set<string>>(new Set())
 
-// 当前数据源
-const currentDataSource = ref<{
-  name: string
-  priority: number
-  description: string
-  token_source?: 'database' | 'env'
-  token_source_display?: string
-} | null>(null)
-
 // 字段配置
 const fieldConfig = ref<FieldConfigResponse | null>(null)
 const fieldsMap = computed<Record<string, FieldInfo>>(() => fieldConfig.value?.fields || {})
@@ -769,7 +749,7 @@ const mobileColumns = [
   { prop: 'name', label: '名称' },
   { prop: 'pct_chg', label: '涨跌幅', skip: true },
   { prop: 'industry', label: '行业' },
-  { prop: 'close', label: '价格', formatter: (r: StockInfo) => r.close ? `¥${Number(r.close).toFixed(2)}` : '-' },
+  { prop: 'close', label: '行情价', formatter: (r: StockInfo) => r.close ? `¥${Number(r.close).toFixed(2)}` : '-' },
   { prop: 'total_mv', label: '市值', formatter: (r: StockInfo) => formatMarketCap(r.total_mv as number) },
   { prop: 'pe', label: '市盈率', formatter: (r: StockInfo) => r.pe ? Number(r.pe).toFixed(2) : '-' },
   { prop: 'pb', label: '市净率', formatter: (r: StockInfo) => r.pb ? Number(r.pb).toFixed(2) : '-' },
@@ -1189,7 +1169,7 @@ const loadIndustries = async () => {
     industryOptions.value = loaded
 
     if (loaded.length === 0) {
-      console.warn('行业列表为空，可能尚未同步基础数据或当前数据源不支持行业分类')
+      console.warn('行业列表为空，可能尚未同步基础数据或后端未提供行业分类')
     }
   } catch (error) {
     console.error('加载行业列表失败:', error)
@@ -1214,27 +1194,6 @@ const loadFavorites = async () => {
   }
 }
 
-// 获取当前数据源
-const loadCurrentDataSource = async () => {
-  try {
-    const response = await getSourceConfig('cn')
-    if (response.success && response.data?.priorities) {
-      const priorities = response.data.priorities
-      const firstDomain = Object.keys(priorities)[0]
-      const firstSource = firstDomain ? priorities[firstDomain]?.[0] : undefined
-      if (firstSource) {
-        currentDataSource.value = {
-          name: firstSource,
-          priority: 1,
-          description: firstSource.toUpperCase(),
-        }
-      }
-    }
-  } catch (e) {
-    console.warn('获取当前数据源失败', e)
-  }
-}
-
 // 生命周期
 let lastLoadedAt = 0
 
@@ -1245,13 +1204,11 @@ const loadPageData = () => {
   loadIndustries()
   // 初始化自选状态
   loadFavorites()
-  // 加载当前数据源
-  loadCurrentDataSource()
 }
 
 onMounted(loadPageData)
 
-// keep-alive 复活新鲜度：距上次加载超过 60s 才重新拉数据（自选集/数据源状态可能已变化）
+// keep-alive 复活新鲜度：距上次加载超过 60s 才重新拉数据（字段配置/行业列表/自选状态可能已变化）
 onActivated(() => {
   if (Date.now() - lastLoadedAt > 60 * 1000) {
     loadPageData()

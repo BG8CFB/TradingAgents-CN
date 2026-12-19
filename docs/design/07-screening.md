@@ -118,3 +118,15 @@
 | 导出与下游入口 | 筛选页的 `exportResults`、`goVerify` 及验证页预填 | 单条件 CSV 3 行、JSON 3 项，都包含首行 000001。点击验证，股票与 A 股市场均预填，未自动提交 |
 
 运行 `cd frontend` 后执行 `npm run type-check`、`npx --no-install eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts`、`npm run build` 均通过。浏览器各动作无控制台错误或失败请求。筛选结果的时效标识另行核查。
+
+### 筛选结果数据状态（2026-12-19）
+
+原页面取配置中首个数据域的第一优先级当作实际来源。真实样本全由 AKShare 写入，页面却展示 Tushare，且把有记录但缺更新时间的基础资料标成无数据。新实现仅说明各域在筛选时的库内最新记录，不能据此推断任一只股票的数据来源或新鲜程度。
+
+| 范围 | 实现与兼容 | 验收 |
+| --- | --- | --- |
+| 标准库查询 | `app/data/core/interface.py::screen` 与 `app/data/query/screening_query.py::screen` 默认返回总数，状态查询指定 `include_total=False` 后不做全量计数，`total=None` | `tests/data/test_screening_query.py` 检查兼容、排序和关闭计数 |
+| 结果快照 | `app/services/screening/status_service.py` 保留 domain、freshness、latest_date，增加同一行的 data_source 和 status。日线按交易日取，状态区分 available、undated、empty、error | `tests/services/test_screening_status.py` 以实际 MongoDB 读写检查四种状态、日期顺序和单域故障 |
+| 结果与历史 | `frontend/src/api/screening.ts`、`components/Screening/ScreeningResultMeta.vue`、`views/Screening/index.vue` | 无日期的旧记录显示状态未知。价格列用「行情价」，不把历史日线误认为盘中价格。[手机](../research/screenshots/screen-mobile-status.png) / [桌面及命中证据](../research/screenshots/screen-nested-results.png) |
+
+隔离库执行 `python -m pytest tests/data/test_screening_query.py tests/services/test_screening_status.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/services/test_strategy_service.py -q` 共 52 项通过。前端 29 项测试、类型检查、ESLint、构建通过。实际最新日线为 2026-12-17，基础资料有记录但无日期，其余四域无记录。
