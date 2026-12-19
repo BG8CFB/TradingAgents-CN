@@ -1,12 +1,9 @@
 """三市场数据源配置与质量检查，以及港美库存查看路由。"""
 
-import logging
-
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 
 from app.core.response import fail, ok, safe_error_message
-from app.data.config import load_yaml
 from app.data.core.domain_meta import get_domain_meta_map
 from app.data.core.interface import DataInterface, database_reads_only
 from app.data.core.registry.capability import CapabilityRegistry
@@ -15,8 +12,6 @@ from app.routers.auth_db import get_current_user, require_admin
 from app.routers.cn.data_viewer import paginate_domain_items
 from app.services.data_dashboard_service import get_dashboard_payload
 from app.services.data_quality_service import check_domain_quality, get_quality_overview as quality_overview
-
-logger = logging.getLogger(__name__)
 
 
 class PriorityUpdateRequest(BaseModel):
@@ -51,14 +46,15 @@ def register_market_data_routes(router: APIRouter, market: str) -> None:
     async def update_priority_config(domain: str, request: PriorityUpdateRequest, user: dict = Depends(require_admin)):
         """持久化指定域的数据源优先级（需管理员权限）。"""
         try:
-            registry = CapabilityRegistry()
+            di = DataInterface.get_instance()
+            registry = di.get_capability_registry()
             if not registry.get_available_sources(domain, market=market):
                 return fail(message=f"不支持的数据域: {domain}")
             for source in request.priority:
                 if not registry.is_supported(market, domain, source):
                     return fail(message=f"数据源 {source} 不支持域 {domain}")
 
-            if not await DataInterface.get_instance().update_config(market, domain, request.priority):
+            if not await di.update_config(market, domain, request.priority):
                 return fail(message=f"域 {domain} 优先级持久化失败，未生效，请重试", code=500)
             return ok(
                 message=f"域 {domain} 数据源优先级已更新并持久化",
@@ -70,26 +66,15 @@ def register_market_data_routes(router: APIRouter, market: str) -> None:
     @router.get("/source-config")
     async def get_source_config(user: dict = Depends(get_current_user)):
         """展示当前市场的能力矩阵、已保存优先级和支持同步的域。"""
-        defaults = load_yaml("default_priorities.yaml").get(market, {})
-        matrix = CapabilityRegistry().get_matrix_summary(market=market)
-        di = DataInterface.get_instance()
-        priorities = {}
-        for domain in matrix:
-            try:
-                config = await di.get_config(market, domain) or {}
-                # 仓储采用 value.sources，旧文档的 sources 直接位于顶层。
-                value = config.get("value", config)
-                saved = value.get("sources") if isinstance(value, dict) else None
-            except Exception as exc:
-                logger.debug("加载 %s/%s 优先级失败: %s", market, domain, exc)
-                saved = None
-            priorities[domain] = saved if isinstance(saved, list) and saved else defaults.get(domain, [])
+        try:
+            config = await DataInterface.get_instance().get_source_config(market)
+        except Exception as exc:
+            return fail(message=safe_error_message(exc, "读取数据源配置失败"), code=500)
         return ok(
             data={
-                "capability_matrix": matrix,
-                "priorities": priorities,
+                **config,
                 "syncable_domains": registered_domains(market),
-                "domain_meta": get_domain_meta_map(matrix.keys()),
+                "domain_meta": get_domain_meta_map(config["capability_matrix"].keys()),
             }
         )
 

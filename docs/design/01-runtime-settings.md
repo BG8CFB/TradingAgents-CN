@@ -63,3 +63,11 @@
 | 并发与状态 | `app/data/scheduler/engine.py`、`tests/data/test_disabled_market_jobs.py` 与 `test_scheduler_distributed_lock.py` | 以 Redis 实锁和应用的日线、复权任务替换固定成功的记录器。验证同域拦截、跨域放行到休市检查、同名不同市场锁并存、停用市场无执行事件 |
 
 主控在独立开发库完成 308 项调度相关检查，补市场日期后执行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_scheduler_distributed_lock.py tests/data/test_sync_checkpoint_fix.py tests/data/test_freshness_patrol.py tests/data/test_scheduler_engine.py tests/data/test_scheduler_schedule_phases.py tests/data/test_sync_job_integrity.py tests/data/test_scheduler_compute_job.py -m "not ai"` 共 133 项通过，范围有重叠。Ruff 和四项导入契约通过。未改 YAML、市场总开关或生产数据。若自行按旧 APScheduler 数字语义配置过星期，更新前宜改用星期名。回退本提交会恢复旧触发偏差。
+
+### 数据源优先级的读写一致性
+
+先前管理页逐域读取顶层 `sources`，而执行只识别 `value.sources`。现在 `app/routers/market_data.py` 通过 `DataInterface.get_source_config` 一次取本市场能力域。`MetadataRepo.get_priority_configs` 只选同市场、同域且键为 default、缺省或 null 的记录。优先显式 default，再按 UTC 更新时间和文档标识排序。保留 ISO 时间的微秒精度，不把不同时间折算到同一毫秒。无需迁移旧数据。
+
+`app/data/core/registry/priority.py` 由页面和回退路由共用。嵌套来源优先，保存空列表恢复 YAML，不能复活旧顶层值。保存时清该域缓存。管理页强制读库并回填 30 秒进程缓存。数据库异常对页面返回失败，执行端仅本次使用默认顺序，不缓存失败。不同进程的旧缓存最迟在自然到期后更新。已移除测试内存集合专用的计数分支，统计仍按 MongoDB 元数据估算。
+
+`tests/routers/test_sync_market_routes.py` 的实库回归先失败 5 项，另复现毫秒内两条 ISO 时间排序错误。测试专用索引的访问计数显示，在本次能力表下 CN 24、HK 11、US 10 个域各用一次查询，紧接着逐域取优先级没有增加查询。数量仅为本次样本，停用来源后可变。主控运行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_database_reads_only.py tests/data/test_data_interface.py tests/data/test_scheduler_engine.py tests/data/test_freshness_patrol.py tests/data/test_market_overview_readonly.py tests/routers/test_sync_market_routes.py tests/security/test_router_auth.py tests/lint/test_router_conventions.py tests/data/test_sync_event_pagination.py tests/data/test_quality_check.py tests/routers/test_cn_corporate_actions.py tests/routers/test_cn_sync_history_days.py tests/routers/test_cn_daily_gaps.py tests/data/test_consumer_read_boundaries.py tests/data/test_scheduler_distributed_lock.py tests/data/test_scheduler_compute_job.py tests/data/test_sync_job_integrity.py -m "not ai"`，243 项通过，包括 000001 强制刷新入口的返回契约。该断言只验证刷新请求与返回类型，不保证外部数据完整。Ruff 和四项导入契约通过。回退还原配置读路径即可，风险是旧版页面和执行顺序再次不一致。

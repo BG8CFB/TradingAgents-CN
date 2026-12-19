@@ -7,7 +7,9 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from app.core.config import settings
+from app.data.config import load_yaml
 from app.data.core.interface import DataInterface
+from app.data.core.registry.priority import PriorityConfig
 from app.data.scheduler.engine import SchedulerEngine
 from app.data.scheduler.jobs.hk import register_hk_jobs
 from app.data.scheduler.monitors import SchedulerMonitor
@@ -128,19 +130,37 @@ async def test_stock_and_freshness_are_read_only(user_client, isolated_mongo_db,
     assert await isolated_mongo_db.sync_events.count_documents({}) == 0
 
 
+@pytest.fixture
+def priority_config():
+    """执行侧跨实例共享缓存，切换临时数据库时隔离三市场。"""
+    config = PriorityConfig()
+    markets = ("CN", "HK", "US")
+    for market in markets:
+        config.invalidate_cache(market)
+    try:
+        yield config
+    finally:
+        for market in markets:
+            config.invalidate_cache(market)
+
+
 @pytest.mark.parametrize("market", ["CN", "HK", "US"])
-async def test_saved_priority_is_visible_in_source_config(admin_client, isolated_mongo_db, market):
+async def test_saved_priority_is_visible_in_source_config(admin_client, isolated_mongo_db, priority_config, market):
     """写入独立库的优先级应覆盖同市场默认值，保留可同步能力清单。"""
     from app.data.core.registry.capability import CapabilityRegistry
     from app.data.scheduler.jobs import registered_domains
 
     base = f"/api/{market.lower()}/data"
     domain = "daily_quotes"
-    sources = CapabilityRegistry().get_available_sources(domain, market=market)
+    registry = CapabilityRegistry()
+    sources = registry.get_available_sources(domain, market=market)
     assert sources
     priority = [sources[-1]]
     before = (await admin_client.get(f"{base}/source-config")).json()["data"]
     assert before["priorities"][domain] != priority
+    default = load_yaml("default_priorities.yaml")[market][domain]
+    assert before["priorities"][domain] == default
+    assert await priority_config.get_priority(market, domain) == default
     # 旧文档顶层的 sources 仍可查看，再保存后以 value.sources 为准。
     legacy = [sources[0]]
     assert legacy != priority
@@ -155,8 +175,15 @@ async def test_saved_priority_is_visible_in_source_config(admin_client, isolated
     )
     old = (await admin_client.get(f"{base}/source-config")).json()["data"]
     assert old["priorities"][domain] == legacy
+    assert await priority_config.get_priority(market, domain) == legacy
     response = await admin_client.put(f"{base}/config/priority/{domain}", json={"priority": priority})
     assert response.json()["success"] is True
+    # 不经过管理页二次读库，直接验证 FallbackRouter 使用的优先级和排序。
+    effective = await priority_config.get_priority(market, domain)
+    assert effective == priority
+    assert registry.get_ordered_sources(market, domain, user_priority=effective)[0] == priority[0]
+    effective.clear()
+    assert await PriorityConfig().get_priority(market, domain) == priority
     stored = await isolated_mongo_db.system_configs.find_one(
         {"config_type": "data_source_priority", "market": market, "domain": domain}
     )
@@ -164,6 +191,72 @@ async def test_saved_priority_is_visible_in_source_config(admin_client, isolated
     saved = (await admin_client.get(f"{base}/source-config")).json()["data"]
     assert saved["syncable_domains"] == registered_domains(market)
     assert saved["priorities"][domain] == priority
+    reset = await admin_client.put(f"{base}/config/priority/{domain}", json={"priority": []})
+    assert reset.json()["success"] is True
+    assert await priority_config.get_priority(market, domain) == default
+    current = (await admin_client.get(f"{base}/source-config")).json()["data"]
+    assert current["priorities"][domain] == default
+
+
+async def test_priority_key_date_and_market_precedence(admin_client, isolated_mongo_db, priority_config):
+    """旧记录按时间取最新，显式 default 先于旧键，其他配置不参与排序。"""
+    domain = "daily_quotes"
+    cn = {"config_type": "data_source_priority", "domain": domain, "market": "CN"}
+    hk = {**cn, "market": "HK"}
+    older = "2025-01-01T08:00:00+08:00"
+    newer = datetime(2025, 1, 1, 1, tzinfo=timezone.utc)
+    await isolated_mongo_db.system_configs.insert_many(
+        [
+            {**cn, "config_key": "custom", "sources": ["baostock"]},
+            {**cn, "updated_at": "2026-01-01", "sources": ["tushare"]},
+            {**cn, "config_key": "default", "updated_at": newer, "value": {"sources": ["akshare"]}},
+            {**cn, "config_key": "default", "updated_at": older, "sources": ["baostock"]},
+            {**cn, "domain": "basic_info", "updated_at": "2025-01-01T01:00:00.555999Z", "sources": ["akshare"]},
+            {**cn, "domain": "basic_info", "updated_at": "2025-01-01T01:00:00.555001Z", "sources": ["baostock"]},
+            {**hk, "updated_at": newer, "sources": ["yfinance_hk"]},
+            {**hk, "config_key": None, "updated_at": "2025-01-01T10:00:00.123456+08:00", "sources": ["akshare_hk"]},
+            {**cn, "market": "US", "config_key": "custom", "sources": ["finnhub"]},
+        ]
+    )
+    di = DataInterface.get_instance()
+    assert (await di.get_config("CN", domain))["value"]["sources"] == ["akshare"]
+    # ISO 旧记录可相差不到一毫秒，不能截成 BSON 毫秒后按插入顺序取值。
+    assert (await di.get_config("CN", "basic_info"))["sources"] == ["akshare"]
+    assert (await di.get_config("HK", domain))["sources"] == ["akshare_hk"]
+    assert await di.get_config("US", domain) is None
+    expected = {"CN": ["akshare"], "HK": ["akshare_hk"], "US": load_yaml("default_priorities.yaml")["US"][domain]}
+    for market, sources in expected.items():
+        assert await priority_config.get_priority(market, domain) == sources
+        result = (await admin_client.get(f"/api/{market.lower()}/data/source-config")).json()["data"]
+        assert result["priorities"][domain] == sources
+        assert set(result["priorities"]) == set(result["capability_matrix"])
+    # 写入新格式的显式重置后，不能重新读到仍存在的旧键。
+    reset = await admin_client.put(f"/api/hk/data/config/priority/{domain}", json={"priority": []})
+    assert reset.json()["success"] is True
+    assert await priority_config.get_priority("HK", domain) == load_yaml("default_priorities.yaml")["HK"][domain]
+    assert await priority_config.get_priority("CN", domain) == expected["CN"]
+
+
+async def test_priority_read_failure_is_not_cached_as_configuration(admin_client, isolated_mongo_db, priority_config):
+    """真实 MongoDB 视图转换失败后，管理页报错，执行侧降级且恢复后立即重读。"""
+    domain = "daily_quotes"
+    row = {"config_type": "data_source_priority", "market": "CN", "domain": domain}
+    await isolated_mongo_db.imports.insert_one({**row, "date": "invalid-date", "sources": ["akshare"]})
+    await isolated_mongo_db.create_collection(
+        "system_configs",
+        viewOn="imports",
+        pipeline=[{"$match": {"$expr": {"$ne": [{"$toDate": "$date"}, None]}}}],
+    )
+    body = (await admin_client.get("/api/cn/data/source-config")).json()
+    assert body["success"] is False and body["code"] == 500 and body["data"] is None
+    assert await priority_config.get_priority("CN", domain) == load_yaml("default_priorities.yaml")["CN"][domain]
+    await isolated_mongo_db.imports.update_one(row, {"$set": {"date": "2025-01-01"}})
+    assert await priority_config.get_priority("CN", domain) == ["akshare"]
+    await isolated_mongo_db.imports.update_one(row, {"$set": {"sources": ["baostock"]}})
+    assert await PriorityConfig().get_priority("CN", domain) == ["akshare"]
+    current = (await admin_client.get("/api/cn/data/source-config")).json()["data"]
+    assert current["priorities"][domain] == ["baostock"]
+    assert await priority_config.get_priority("CN", domain) == ["baostock"]
 
 
 @pytest.mark.parametrize(("market", "symbol"), [("CN", "000001"), ("HK", "00700"), ("US", "AAPL")])

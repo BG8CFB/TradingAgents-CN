@@ -62,19 +62,6 @@ def _normalize_market(market: str) -> str:
     return m
 
 
-async def _estimated_count(coll) -> int:
-    """集合总行数：优先元数据计数（千万级集合避免全表扫描）。
-
-    集合实现没有 estimated_document_count（如测试内存模拟集合）时回退
-    count_documents({})——否则属性缺失被上层宽 except 吞掉，看板会把
-    该域记成 records: 0。
-    """
-    fn = getattr(coll, "estimated_document_count", None)
-    if fn is not None:
-        return await fn()
-    return await coll.count_documents({})
-
-
 class DataInterface:
     """数据平台统一接口（单例门面）。
 
@@ -811,11 +798,18 @@ class DataInterface:
 
     # ── 配置管理 ──
 
+    async def get_source_config(self, market: str) -> Dict[str, Dict]:
+        """读取本市场能力矩阵及各域的生效优先级，管理页需要看到真实读取错误。"""
+        matrix = self._registry.get_matrix_summary(market=market)
+        return {
+            "capability_matrix": matrix,
+            "priorities": await self._priority.load_priorities(market, matrix),
+        }
+
     async def get_config(self, market: str, domain: str) -> Optional[Dict]:
-        """获取数据源优先级配置。"""
-        return await self._metadata_repo.get_config(
-            "data_source_priority", market, domain
-        )
+        """获取选中的原始优先级配置，未保存时返回 None。"""
+        configs = await self._metadata_repo.get_priority_configs(market, [domain])
+        return configs.get(domain)
 
     async def update_config(
         self, market: str, domain: str, sources: List[str], updated_by: str = "user"
@@ -853,7 +847,7 @@ class DataInterface:
                 coll = db[get_collection_name(domain, market)]
                 # 用元数据计数：千万级集合 count_documents({}) 要 4s+ 全表扫描，
                 # 看板场景可接受轻微偏差（异常宕机后可能略有出入）
-                count = await _estimated_count(coll)
+                count = await coll.estimated_document_count()
                 last_doc = await coll.find_one(
                     {},
                     {"updated_at": 1},
@@ -880,7 +874,7 @@ class DataInterface:
         db = get_motor_db()
         coll = db[get_collection_name("daily_quotes", market)]
         # 元数据计数（同 get_domain_stats：避免千万级全表扫描）
-        total_records = await _estimated_count(coll)
+        total_records = await coll.estimated_document_count()
         pipeline = [{"$group": {"_id": "$symbol"}}, {"$count": "n"}]
         cursor = coll.aggregate(pipeline)
         agg = await cursor.to_list(length=1)
@@ -910,7 +904,7 @@ class DataInterface:
                 # 全表扫描，属已知遗留成本。完整率分母口径：missing == 0 时
                 # 无需精确化（estimated 即可）；missing > 0 说明 schema 已破损，
                 # 此时再取精确总数做分母，避免「精确分子 / 元数据近似分母」混用
-                total = await _estimated_count(coll)
+                total = await coll.estimated_document_count()
                 missing_symbol = await coll.count_documents(
                     {"symbol": {"$exists": False}}
                 )
@@ -965,7 +959,7 @@ class DataInterface:
 
         db = get_motor_db()
         coll = db[get_collection_name(domain, market)]
-        total = await _estimated_count(coll)
+        total = await coll.estimated_document_count()
         stats: Dict = {"total_records": total, "issues": []}
 
         if total == 0:

@@ -382,21 +382,28 @@ class MetadataRepo:
 
     # ── system_configs ──
 
-    async def get_config(
-        self,
-        config_type: str,
-        market: str,
-        domain: Optional[str] = None,
-        config_key: Optional[str] = None,
-    ) -> Optional[Dict]:
-        db = get_motor_db()
-        coll = db["system_configs"]
-        query = {"config_type": config_type, "market": market}
-        if domain:
-            query["domain"] = domain
-        if config_key:
-            query["config_key"] = config_key
-        return await coll.find_one(query, {"_id": 0})
+    async def get_priority_configs(self, market: str, domains: List[str]) -> Dict[str, Dict]:
+        """一次取回各域生效的默认配置原文。显式 default 优先，兼容缺键或 null 的旧记录。"""
+        if not domains:
+            return {}
+        query = {
+            "config_type": "data_source_priority",
+            "market": market,
+            "domain": {"$in": domains},
+            "config_key": {"$in": [None, "default"]},
+        }
+        # BSON 日期只精确到毫秒。逐域归并可保留 ISO 微秒，且只保留每域一份原文。
+        configs, ranks = {}, {}
+        oldest = datetime.min.replace(tzinfo=timezone.utc)
+        async for doc in get_motor_db()["system_configs"].find(query):
+            domain, key = doc["domain"], doc.get("config_key")
+            # MongoDB 的标量查询也能命中数组元素，拒绝这类无效身份。
+            if not isinstance(domain, str) or key not in (None, "default") or doc["market"] != market:
+                continue
+            rank = (key == "default", _as_utc_datetime(doc.get("updated_at")) or oldest, str(doc.pop("_id")))
+            if domain not in ranks or rank > ranks[domain]:
+                configs[domain], ranks[domain] = doc, rank
+        return configs
 
     async def upsert_config(
         self,
