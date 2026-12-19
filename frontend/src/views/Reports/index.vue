@@ -50,7 +50,7 @@
         
         <el-col :span="8">
           <div class="action-buttons">
-            <el-button @click="exportSelected" :disabled="selectedReports.length === 0">
+            <el-button @click="exportSelected" :disabled="selectedReports.length === 0 || exporting" :loading="exporting">
               <el-icon><Download /></el-icon>
               批量导出
             </el-button>
@@ -135,7 +135,7 @@
               trigger="click"
               @command="(format) => downloadReport(row, format)"
             >
-              <el-button link size="small">
+              <el-button link size="small" :loading="isDownloading(row.id)" :disabled="isDownloading(row.id)">
                 下载 <el-icon class="el-icon--right"><arrow-down /></el-icon>
               </el-button>
               <template #dropdown>
@@ -195,6 +195,7 @@ import {
   ArrowDown
 } from '@element-plus/icons-vue'
 import { reportsApi, type ReportItem } from '@/api/reports'
+import { downloadReportFile, getReportFormatName } from '@/utils/reportDownload'
 
 // 使用路由
 const router = useRouter()
@@ -210,6 +211,8 @@ const pageSize = ref(20)
 const totalReports = ref(0)
 
 const reports = ref<ReportItem[]>([])
+const downloadingIds = ref<Record<string, boolean>>({})
+const exporting = ref(false)
 
 // 计算属性
 const filteredReports = computed(() => {
@@ -278,60 +281,38 @@ const viewReport = (report: any) => {
   router.push(`/reports/view/${report.id}`)
 }
 
-const downloadReport = async (report: any, format: string = 'markdown') => {
+const isDownloading = (reportId: string): boolean => !!downloadingIds.value[reportId]
+
+const setDownloading = (reportId: string, busy: boolean) => {
+  const next = { ...downloadingIds.value }
+  if (busy) next[reportId] = true
+  else delete next[reportId]
+  downloadingIds.value = next
+}
+
+const downloadReport = async (report: ReportItem, format: string = 'markdown') => {
+  const reportId = report.id
+  if (!reportId || isDownloading(reportId)) return
+  const code = report.stock_code || report.symbol || report.id
+  const analysisDate = report.analysis_date
+  const formatName = getReportFormatName(format)
+  setDownloading(reportId, true)
+  const loadingMsg = ElMessage({
+    message: `正在生成${formatName}格式报告...`,
+    type: 'info',
+    duration: 0
+  })
   try {
-    // 显示加载提示
-    const loadingMsg = ElMessage({
-      message: `正在生成${getFormatName(format)}格式报告...`,
-      type: 'info',
-      duration: 0
-    })
-
-    const blob = await reportsApi.download(report.id, format)
-
-    loadingMsg.close()
-
-    const url = window.URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-
-    // 根据格式设置文件扩展名
-    const ext = getFileExtension(format)
-    a.download = `${report.stock_code}_分析报告_${report.analysis_date}.${ext}`
-
-    document.body.appendChild(a)
-    a.click()
-    window.URL.revokeObjectURL(url)
-    document.body.removeChild(a)
-
-    ElMessage.success(`${getFormatName(format)}报告下载成功`)
+    await downloadReportFile({ reportId, code, analysisDate, format })
+    ElMessage.success(`${formatName}报告下载成功`)
   } catch (error: any) {
     console.error('下载报告失败:', error)
     // reportsApi.download 已把后端返回的文案（如缺少哪个导出依赖）解析进 error.message
-    ElMessage.error(`下载报告失败: ${error.message || '未知错误'}`)
+    ElMessage.error(`下载报告失败: ${error?.message || '未知错误'}`)
+  } finally {
+    loadingMsg.close()
+    setDownloading(reportId, false)
   }
-}
-
-// 辅助函数：获取格式名称
-const getFormatName = (format: string): string => {
-  const names: Record<string, string> = {
-    'markdown': 'Markdown',
-    'docx': 'Word',
-    'pdf': 'PDF',
-    'json': 'JSON'
-  }
-  return names[format] || format
-}
-
-// 辅助函数：获取文件扩展名
-const getFileExtension = (format: string): string => {
-  const extensions: Record<string, string> = {
-    'markdown': 'md',
-    'docx': 'docx',
-    'pdf': 'pdf',
-    'json': 'json'
-  }
-  return extensions[format] || 'txt'
 }
 
 const deleteReport = async (report: any) => {
@@ -364,33 +345,36 @@ const deleteReport = async (report: any) => {
 }
 
 const exportSelected = async () => {
-  if (selectedReports.value.length === 0) return
+  if (selectedReports.value.length === 0 || exporting.value) return
+  const targets = [...selectedReports.value]
+  exporting.value = true
   const loadingMsg = ElMessage({
-    message: `正在导出 ${selectedReports.value.length} 份报告...`,
+    message: `正在导出 ${targets.length} 份报告...`,
     type: 'info',
     duration: 0
   })
   let successCount = 0
   const failures: string[] = []
-  for (const report of selectedReports.value) {
-    try {
-      const blob = await reportsApi.download(report.id, 'markdown')
-      const url = window.URL.createObjectURL(blob)
-      const a = document.createElement('a')
-      a.href = url
-      a.download = `${report.stock_code || report.symbol || report.id}_分析报告_${report.analysis_date || ''}.md`
-      document.body.appendChild(a)
-      a.click()
-      window.URL.revokeObjectURL(url)
-      document.body.removeChild(a)
-      successCount += 1
-    } catch (error: any) {
-      failures.push(`${report.stock_code || report.id}: ${error?.message || '未知错误'}`)
+  try {
+    for (const report of targets) {
+      try {
+        await downloadReportFile({
+          reportId: report.id,
+          code: report.stock_code || report.symbol || report.id,
+          analysisDate: report.analysis_date,
+          format: 'markdown'
+        })
+        successCount += 1
+      } catch (error: any) {
+        failures.push(`${report.stock_code || report.id}: ${error?.message || '未知错误'}`)
+      }
+      // 连续触发浏览器下载需要间隔，否则部分浏览器会忽略后续下载
+      await new Promise((resolve) => setTimeout(resolve, 200))
     }
-    // 连续触发浏览器下载需要间隔，否则部分浏览器会忽略后续下载
-    await new Promise((resolve) => setTimeout(resolve, 200))
+  } finally {
+    loadingMsg.close()
+    exporting.value = false
   }
-  loadingMsg.close()
   if (successCount > 0) {
     ElMessage.success(`已导出 ${successCount} 份报告`)
   }

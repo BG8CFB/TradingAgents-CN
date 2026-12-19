@@ -43,7 +43,7 @@
           
           <div class="action-section">
             <el-dropdown trigger="click" @command="downloadReport">
-              <el-button type="primary">
+              <el-button type="primary" :loading="downloading" :disabled="downloading">
                 <el-icon><Download /></el-icon>
                 下载报告
                 <el-icon class="el-icon--right"><arrow-down /></el-icon>
@@ -437,6 +437,7 @@ import {
   ArrowDown
 } from '@element-plus/icons-vue'
 import { reportsApi } from '@/api/reports'
+import { downloadReportFile, getReportFormatName } from '@/utils/reportDownload'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { analysisIntegrity, readableReport } from '@/utils/analysisIntegrity'
@@ -490,6 +491,7 @@ interface ReportData {
 
 // 响应式数据
 const loading = ref(true)
+const downloading = ref(false)
 const report = ref<ReportData | null>(null)
 const activeModule = ref('')
 const llmConfigs = ref<LLMConfig[]>([]) // 存储所有模型配置
@@ -794,60 +796,29 @@ const fetchReportDetail = async () => {
 
 // 下载报告
 const downloadReport = async (format: string = 'markdown') => {
-  if (!report.value) return
+  if (!report.value || downloading.value) return
+  // 一次性拍下报告标识、代码、日期与格式，避免等待响应期间切换页面导致文件名串用
+  const reportId = report.value.id
+  const code = report.value.stock_symbol || 'report'
+  const analysisDate = report.value.analysis_date
+  const formatName = getReportFormatName(format)
+  downloading.value = true
+  const loadingMsg = ElMessage({
+    message: `正在生成${formatName}格式报告...`,
+    type: 'info',
+    duration: 0
+  })
   try {
-    // 显示加载提示
-    const loadingMsg = ElMessage({
-      message: `正在生成${getFormatName(format)}格式报告...`,
-      type: 'info',
-      duration: 0
-    })
-
-    const blob = await reportsApi.download(report.value.id, format)
-
-    loadingMsg.close()
-
-    const url = window.URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-
-    // 根据格式设置文件扩展名
-    const ext = getFileExtension(format)
-    a.download = `${report.value.stock_symbol || 'report'}_分析报告_${report.value.analysis_date || new Date().toISOString().slice(0,10)}.${ext}`
-
-    document.body.appendChild(a)
-    a.click()
-    window.URL.revokeObjectURL(url)
-    document.body.removeChild(a)
-
-    ElMessage.success(`${getFormatName(format)}报告下载成功`)
+    await downloadReportFile({ reportId, code, analysisDate, format })
+    ElMessage.success(`${formatName}报告下载成功`)
   } catch (error: any) {
     console.error('下载报告失败:', error)
     // reportsApi.download 已把后端返回的文案（如缺少哪个导出依赖）解析进 error.message
-    ElMessage.error(`下载报告失败: ${error.message || '未知错误'}`)
+    ElMessage.error(`下载报告失败: ${error?.message || '未知错误'}`)
+  } finally {
+    loadingMsg.close()
+    downloading.value = false
   }
-}
-
-// 辅助函数：获取格式名称
-const getFormatName = (format: string): string => {
-  const names: Record<string, string> = {
-    'markdown': 'Markdown',
-    'docx': 'Word',
-    'pdf': 'PDF',
-    'json': 'JSON'
-  }
-  return names[format] || format
-}
-
-// 辅助函数：获取文件扩展名
-const getFileExtension = (format: string): string => {
-  const extensions: Record<string, string> = {
-    'markdown': 'md',
-    'docx': 'docx',
-    'pdf': 'pdf',
-    'json': 'json'
-  }
-  return extensions[format] || 'txt'
 }
 
 // 返回列表
@@ -1074,6 +1045,9 @@ onMounted(() => {
         align-items: flex-start;
 
         .title-section {
+          flex: 1;
+          min-width: 0;
+
           .report-title {
             display: flex;
             align-items: center;
@@ -1082,6 +1056,7 @@ onMounted(() => {
             font-weight: 600;
             color: var(--el-text-color-primary);
             margin: 0 0 12px 0;
+            overflow-wrap: anywhere;
           }
 
           .report-meta {
@@ -1104,6 +1079,7 @@ onMounted(() => {
 
         .action-section {
           display: flex;
+          flex-shrink: 0;
           gap: 8px;
         }
       }
@@ -1657,6 +1633,74 @@ onMounted(() => {
 
   .error-container {
     padding: 48px 24px;
+  }
+
+  /* 窄屏：标题与元数据占满整行，下载与返回另起一行同排，留在视口内 */
+  @media (max-width: 768px) {
+    .report-content {
+      .report-header {
+        margin-bottom: 16px;
+
+        :deep(.el-card__body) {
+          padding: 14px;
+        }
+
+        .header-content {
+          flex-direction: column;
+          align-items: stretch;
+          gap: 12px;
+        }
+
+        .header-content .title-section {
+          min-width: 0;
+          width: 100%;
+
+          .report-title {
+            flex-wrap: wrap;
+            margin-bottom: 8px;
+            font-size: 20px;
+            line-height: 1.4;
+          }
+
+          .report-meta {
+            gap: 8px 10px;
+
+            .meta-item {
+              max-width: 100%;
+              line-height: 1.5;
+
+              > span {
+                min-width: 0;
+                max-width: 100%;
+              }
+            }
+
+            :deep(.el-tag) {
+              max-width: 100%;
+              height: auto;
+              min-height: 24px;
+              padding-top: 2px;
+              padding-bottom: 2px;
+              line-height: 1.4;
+              white-space: normal;
+              overflow-wrap: anywhere;
+              word-break: break-word;
+            }
+          }
+        }
+
+        .header-content .action-section {
+          flex-wrap: wrap;
+          width: 100%;
+          justify-content: flex-start;
+
+          :deep(.el-button) {
+            margin-left: 0;
+            white-space: nowrap;
+          }
+        }
+      }
+    }
   }
 }
 </style>

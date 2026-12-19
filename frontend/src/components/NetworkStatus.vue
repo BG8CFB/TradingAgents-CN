@@ -99,4 +99,39 @@ onUnmounted(() => {
   align-items: center;
   justify-content: space-between;
 }
+
+/* 窄屏避开顶部反馈区与底部导航，提示本身仍可点击重试 */
+@media (max-width: 768px) {
+  .network-status {
+    top: auto;
+    right: 12px;
+    bottom: calc(68px + env(safe-area-inset-bottom, 0px));
+    left: 12px;
+    max-width: none;
+    pointer-events: none;
+  }
+
+  .network-status :deep(.el-alert) {
+    margin-bottom: 0;
+    pointer-events: auto;
+  }
+
+  .network-status :deep(.el-alert__content) {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+
+  .network-status :deep(.el-alert__description) {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px 10px;
+    line-height: 1.5;
+  }
+
+  .network-status :deep(.el-alert__description .el-button) {
+    margin-left: 0 !important;
+  }
+}
 </style>

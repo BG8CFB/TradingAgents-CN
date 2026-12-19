@@ -141,7 +141,8 @@
               <el-button
                 class="card-btn"
                 type="primary"
-                :disabled="task.status !== 'completed'"
+                :disabled="task.status !== 'completed' || isDownloadingTask(task.task_id) || downloadingAll"
+                :loading="isDownloadingTask(task.task_id)"
                 @click="downloadOne(task)"
               >
                 下载报告
@@ -160,7 +161,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
 import { analysisApi, type TaskStatusData } from '@/api/analysis'
-import { reportsApi } from '@/api/reports'
+import { downloadReportFile } from '@/utils/reportDownload'
 import { request } from '@/api/request'
 
 /**
@@ -253,6 +254,7 @@ const tasks = ref<BatchTask[]>([])
 const polling = ref(false)
 const downloadingAll = ref(false)
 const cancellingIds = ref<Record<string, boolean>>({})
+const downloadingTaskIds = ref<Record<string, boolean>>({})
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -309,6 +311,17 @@ function isSavingTask(task: BatchTask): boolean {
 
 function isCancelling(taskId: string): boolean {
   return !!cancellingIds.value[taskId]
+}
+
+function isDownloadingTask(taskId: string): boolean {
+  return !!downloadingTaskIds.value[taskId]
+}
+
+function setDownloadingTask(taskId: string, busy: boolean): void {
+  const next = { ...downloadingTaskIds.value }
+  if (busy) next[taskId] = true
+  else delete next[taskId]
+  downloadingTaskIds.value = next
 }
 
 function setCancelling(taskId: string, busy: boolean): void {
@@ -561,6 +574,7 @@ async function init() {
   const seq = ++loadSeq
   lastKnownTasks.clear()
   cancellingIds.value = {}
+  downloadingTaskIds.value = {}
   batch.value = null
   tasks.value = []
   loading.value = true
@@ -588,22 +602,16 @@ function goTaskDetail(taskId: string) {
   void router.push({ name: 'AnalysisTaskDetail', params: { taskId } })
 }
 
-/** 单任务下载（blob → 触发浏览器保存），逻辑与 TaskReportPanel.download 一致 */
+/** 单任务下载：批次任务无单独分析日期，文件名沿用下载当日 */
 async function downloadReport(task: BatchTask, format = 'markdown'): Promise<void> {
-  const blob = (await reportsApi.download(task.task_id, format)) as Blob
-  const url = window.URL.createObjectURL(blob)
-  const a = document.createElement('a')
-  a.href = url
-  const dateStr = new Date().toISOString().slice(0, 10)
-  a.download = `${symbolText(task)}_分析报告_${dateStr}.md`
-  document.body.appendChild(a)
-  a.click()
-  window.URL.revokeObjectURL(url)
-  document.body.removeChild(a)
+  const reportId = task.task_id
+  const code = symbolText(task)
+  await downloadReportFile({ reportId, code, format })
 }
 
 async function downloadOne(task: BatchTask) {
-  if (task.status !== 'completed') return
+  if (task.status !== 'completed' || downloadingAll.value || isDownloadingTask(task.task_id)) return
+  setDownloadingTask(task.task_id, true)
   try {
     await downloadReport(task)
     ElMessage.success(`已下载 ${symbolText(task)} 的分析报告`)
@@ -612,6 +620,8 @@ async function downloadOne(task: BatchTask) {
     // reportsApi.download 已把后端返回的文案（如缺少哪个导出依赖）解析进 err.message
     const reason = err instanceof Error ? err.message : '未知错误'
     ElMessage.error(`下载报告失败: ${symbolText(task)}（${reason}）`)
+  } finally {
+    setDownloadingTask(task.task_id, false)
   }
 }
 
@@ -627,11 +637,14 @@ async function downloadAll() {
   let ok = 0
   try {
     for (const task of targets) {
+      setDownloadingTask(task.task_id, true)
       try {
         await downloadReport(task)
         ok += 1
       } catch (err: unknown) {
         console.error('下载报告出错:', err, task.task_id)
+      } finally {
+        setDownloadingTask(task.task_id, false)
       }
     }
     if (ok === targets.length) {

@@ -417,4 +417,5 @@ AKShare 修复提交 `5227ccae`。
 | 一、三 | 指数行情与证据归属 | 修正个股与指数撞码，统一基准映射并截断历史窗口 | Claude Code、主控 | [指数路由](design/03-index-tool-routing.md) | 130 passed、实库 5 组各 7 日、与三指数概览一致 | 通过 | fe3ee9c9 |
 | 二、三 | 任务中心和详情取消 | 二次确认、等待时间、活跃任务保护、折叠筛选和首屏 | Claude Code、主控 | [浏览器与数据库](design/02-analysis-lifecycle.md) | 69 passed、类型、ESLint、构建通过，双端确认取消与数据库互证 | 通过 | 15c81995 |
 | 四、五 | 复盘价格与计分 | 条件观察位不计目标，按原快照复核旧价 | Claude Code、主控 | [价格与重评 v1.0](design/04-verification-price.md) | 116 passed，实库重评、三格式、手机确认与桌面重载，审核后快照不变 | 通过，演示非真人盲评 | abf9736d |
-| 一、三 | 报告离线证据 | 统一 Markdown、Word 和 PDF 正文、预取说明、截止声明与快照附录 | Claude Code、主控 | [导出 v1.4](design/03-evidence-order.md) | 95 passed、真实文件复读与 PDF 渲染、Ruff 及依赖检查通过 | 通过 | 待登记 |
+| 一、三 | 报告离线证据 | 统一 Markdown、Word 和 PDF 正文、预取说明、截止声明与快照附录 | Claude Code、主控 | [导出 v1.4](design/03-evidence-order.md) | 95 passed、真实文件复读与 PDF 渲染、Ruff 及依赖检查通过 | 通过 | 4b9b176c |
+| 二、三 | 报告下载与窄屏 | 四入口复用，离线反馈与恢复，标题操作分行 | Claude Code、主控 | [双端断网验收](design/03-evidence-order.md) | 69 passed，类型、ESLint 与构建通过，320/375/1440 真下载与重试 | 通过 | 待登记 |

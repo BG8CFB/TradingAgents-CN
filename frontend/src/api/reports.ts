@@ -32,6 +32,30 @@ export interface ReportDetail extends ReportItem {
   [key: string]: any
 }
 
+const HTTP_STATUS_MESSAGES: Record<number, string> = {
+  400: '下载参数有误，请检查后重试',
+  401: '登录已过期，请重新登录',
+  403: '权限不足，无法下载该报告',
+  404: '报告或下载资源不存在',
+  408: '请求超时，请检查网络连接',
+  409: '报告状态已变化，请稍后重试',
+  422: '下载参数无效，请检查后重试',
+  429: '请求过于频繁，请稍后重试',
+  500: '服务器内部错误，请稍后重试',
+  502: '服务暂时不可用，请稍后重试',
+  503: '服务暂时不可用，请稍后重试',
+  504: '服务暂时不可用，请稍后重试'
+}
+
+const HTML_MESSAGE_PATTERN = /^\s*<|<(?:!doctype\s+html|html|head|body)\b|<\/(?:html|head|body)\s*>/i
+
+function toDisplayMessage(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const trimmed = value.trim()
+  if (!trimmed || HTML_MESSAGE_PATTERN.test(trimmed)) return null
+  return trimmed
+}
+
 /**
  * 从下载请求的错误中提取后端返回的文案。
  *
@@ -39,25 +63,49 @@ export interface ReportDetail extends ReportItem {
  * 也是 Blob——axios 的 error.message 只有「Request failed with status code 400」，
  * 必须读出 Blob 文本并解析 JSON detail，调用方才能拿到真实原因。
  *
- * 只采用后端 JSON 里的 detail / message：反向代理返回的 502 / 504 错误页是
- * 整页 HTML，原样当提示会刷出一大段源码，这种情况回退到 axios 的通用文案。
+ * 只采用 JSON 中可展示的 detail 或 message，HTML 错误页按状态码提示。
  */
 async function extractDownloadErrorMessage(err: unknown): Promise<string> {
-  const anyErr = err as { message?: string; response?: { data?: unknown } }
-  const fallback = anyErr?.message || '未知错误'
+  const anyErr = err as {
+    message?: unknown
+    code?: unknown
+    response?: { status?: unknown; data?: unknown }
+  }
   const data = anyErr?.response?.data
   if (data instanceof Blob) {
     try {
-      const parsed = JSON.parse(await data.text()) as { detail?: string; message?: string }
-      const detail = parsed.detail ?? parsed.message
-      if (typeof detail === 'string' && detail) {
+      const parsed = JSON.parse(await data.text()) as { detail?: unknown; message?: unknown }
+      const detail = toDisplayMessage(parsed.detail) ?? toDisplayMessage(parsed.message)
+      if (detail) {
         return detail
       }
     } catch {
-      // 响应体不是 JSON（如网关的 HTML 错误页）：用通用文案
+      // 响应体不是 JSON（如网关的 HTML 错误页）：继续使用通用文案
     }
   }
-  return fallback
+
+  const status = anyErr?.response?.status
+  if (typeof status === 'number') {
+    const message = HTTP_STATUS_MESSAGES[status] ?? `下载失败（HTTP ${status}），请稍后重试`
+    return message
+  }
+
+  const code = typeof anyErr?.code === 'string' ? anyErr.code : ''
+  const rawMessage = typeof anyErr?.message === 'string' ? anyErr.message : ''
+  if (code === 'ECONNABORTED' || code === 'ETIMEDOUT' || /timeout/i.test(rawMessage)) {
+    return '请求超时，请检查网络连接'
+  }
+  if (
+    code === 'ERR_NETWORK' ||
+    code === 'ECONNRESET' ||
+    rawMessage === 'Network Error' ||
+    rawMessage.includes('Failed to fetch') ||
+    rawMessage.includes('NetworkError')
+  ) {
+    return '网络连接失败，请检查网络设置'
+  }
+
+  return toDisplayMessage(rawMessage) ?? '下载报告失败，请稍后重试'
 }
 
 export const reportsApi = {
@@ -95,18 +143,17 @@ export const reportsApi = {
    *
    * - 使用底层 request 而非 ApiClient：需要 responseType: 'blob' 且不需要
    *   ApiResponse 包装（响应拦截器对 blob 直接透传）。
-   * - skipErrorHandler：拦截器对 Blob 错误体取不到 detail，只会弹通用
-   *   「Request failed...」；关掉它，由这里解析出后端文案后抛 Error，
-   *   调用方统一用 error.message 展示。
+   * - 下载错误由本方法解析，调用方展示一次。网络重试与身份校验沿用拦截器。
    */
-  async download(reportId: string, format: string = 'markdown'): Promise<any> {
+  async download(reportId: string, format: string = 'markdown'): Promise<Blob> {
     try {
       const config: RequestConfig = {
         params: { format },
         responseType: 'blob',
         skipErrorHandler: true
       }
-      return await request.get(`/api/reports/${reportId}/download`, config)
+      // 响应拦截器对 blob 直接返回 response.data
+      return await request.get<Blob, Blob>(`/api/reports/${reportId}/download`, config)
     } catch (err) {
       throw new Error(await extractDownloadErrorMessage(err))
     }

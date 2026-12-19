@@ -219,7 +219,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { analysisApi } from '@/api/analysis'
-import { reportsApi } from '@/api/reports'
+import { downloadReportFile, getReportFormatName } from '@/utils/reportDownload'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
@@ -533,19 +533,6 @@ const emptyDescription = computed(() =>
 )
 
 // ── 下载（迁移自 SingleAnalysis downloadReport；reportId = taskId，供 TaskDetail 顶栏 dropdown 调用） ──
-const FORMAT_NAMES: Record<string, string> = {
-  markdown: 'Markdown',
-  docx: 'Word',
-  pdf: 'PDF',
-  json: 'JSON',
-}
-const FORMAT_EXTS: Record<string, string> = {
-  markdown: 'md',
-  docx: 'docx',
-  pdf: 'pdf',
-  json: 'json',
-}
-
 /** 从错误中提取可展示文案（reportsApi.download 已把后端 detail 解析进 Error.message） */
 function errorMessageOf(err: unknown): string {
   return err instanceof Error ? err.message : String(err || '未知错误')
@@ -559,39 +546,29 @@ async function download(format: string = 'markdown') {
     return
   }
   if (downloading.value) return
+  // 一次性拍下任务号、代码、日期与格式，避免等待期间切换任务导致文件名串用
+  const reportId = props.taskId
+  const code =
+    (result.value.stock_symbol as string) ||
+    (result.value.stock_code as string) ||
+    String(result.value.symbol ?? '') ||
+    'stock'
+  const analysisDate = result.value.analysis_date
+  const formatName = getReportFormatName(format)
   downloading.value = true
   const loadingMsg = ElMessage({
-    message: `正在生成${FORMAT_NAMES[format] || format}格式报告...`,
+    message: `正在生成${formatName}格式报告...`,
     type: 'info',
     duration: 0,
   })
   try {
-    const blob = (await reportsApi.download(props.taskId, format)) as Blob
-    loadingMsg.close()
-
-    const url = window.URL.createObjectURL(blob)
-    const a = document.createElement('a')
-    a.href = url
-    const code =
-      (result.value?.stock_symbol as string) ||
-      (result.value?.stock_code as string) ||
-      String(result.value?.symbol ?? '') ||
-      'stock'
-    const dateStr = result.value?.analysis_date || new Date().toISOString().slice(0, 10)
-    const ext = FORMAT_EXTS[format] || 'txt'
-    a.download = `${String(code)}_分析报告_${String(dateStr).slice(0, 10)}.${ext}`
-
-    document.body.appendChild(a)
-    a.click()
-    window.URL.revokeObjectURL(url)
-    document.body.removeChild(a)
-
-    ElMessage.success(`${FORMAT_NAMES[format] || format}报告下载成功`)
+    await downloadReportFile({ reportId, code: String(code), analysisDate, format })
+    ElMessage.success(`${formatName}报告下载成功`)
   } catch (err: unknown) {
-    loadingMsg.close()
     console.error('下载报告出错:', err)
     ElMessage.error(`下载报告失败: ${errorMessageOf(err)}`)
   } finally {
+    loadingMsg.close()
     downloading.value = false
   }
 }

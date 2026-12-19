@@ -68,3 +68,17 @@ lint-imports
 ```
 
 隔离历史报告 300750_20261219_061658，五条归属对应四份快照。实际输出 Markdown 41296 字节、Word 34829 字节、PDF 269567 字节共 13 页。逐份解析正文均有四个编号和四个完整指纹。参见 [PDF 首页](../research/screenshots/evidence-sheet-qa3-01.png)、[PDF 末页](../research/screenshots/evidence-sheet-qa3-13.png)。以上数字仅指 v1.4 渲染样本，后续展示变更不以文件大小为契约。回退导出器、路由和预取规范化模块即可，不改存量报告。
+
+### 下载入口与移动端实测
+
+| 契约 | 代码 | 验证 |
+|---|---|---|
+| 文件名与资源回收 | `frontend/src/utils/reportDownload.ts`，`views/Reports/{index,ReportDetail}.vue`、`components/Analysis/TaskReportPanel.vue`、`views/Analysis/BatchDetail.vue` | 请求前保存标的和日期，临时链接及 URL 在 finally 中释放，批量串行 |
+| 错误信息 | `frontend/src/api/reports.ts`、`api/request.ts` | 仅下载方明确承接的 Blob 消息交由调用方展示，保留会话与网络重试处理 |
+| 小屏按钮与离线状态 | `frontend/src/views/Reports/ReportDetail.vue`、`components/NetworkStatus.vue` | 标题、操作分行，网络状态避开顶部消息与底部导航 |
+
+2026-12-19 浏览器使用隔离用户和真实报告 000001_20261219_064611，通过 [桌面菜单](../research/screenshots/report-download-000001-20261219-064611.png) 与 [手机菜单](../research/screenshots/report-download-000001-20261219-064611-fix-mobile.png) 实际下载三份文件。文件名使用 2026-11-10 而非下载日期。该次服务加载版本下，Markdown 34381 字节、Word 30433 字节、PDF 236628 字节，重读各有 4 个编号和 4 个完整指纹。后端加统一学习提示后的复验见上表与自动化用例。
+
+先断网发现错误出现后仍残留一个永久生成提示。修复后，浏览器断网产生预期网络错误日志，界面仅一条中文下载错误，永久生成提示 0 条，恢复网络直接重试并取得 `000001_分析报告_2026-11-10.md`。[375px](../research/screenshots/report-offline-000001-20261219-064611-fix-mobile.png) 卡片内宽和滚动宽均 349，提示底边 56，网络状态顶边 687。[320px](../research/screenshots/report-offline-000001-20261219-064611-fix-tiny-mobile.png) 对应 294、68、551。两按钮均在卡片内可触达。底部状态提示仅在断网时浮在内容上方，恢复联网后消失。下载成功场景无控制台异常。
+
+前端目录执行 `node --test tests/*.test.ts` 69 passed、`npm run type-check`、只读 ESLint 和 `npm run build`（built in 16.73s），均通过。无需数据迁移，回退时四个调用方和下载工具需一起还原。
