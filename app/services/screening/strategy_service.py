@@ -11,6 +11,7 @@ import re
 import uuid
 from typing import Any, Dict, List, Optional
 
+from app.data.core.domain import daily_quote_rows
 from app.data.core.interface import DataInterface
 from app.data.factors.strategy_config import get_strategies
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
@@ -323,26 +324,12 @@ class StrategyService:
     def _apply_universe(rows: List[Dict], universe: Optional[Dict[str, Any]]) -> List[Dict]:
         if not universe:
             return rows
-        out = rows
-        symbols = universe.get("symbols")
-        if symbols:
-            if isinstance(symbols, str):
-                symbols = [symbols]
-            from app.data.core.symbols import normalize_symbol
-            norm = set()
-            for s in symbols:
-                try:
-                    norm.add(normalize_symbol(str(s), "CN"))
-                except Exception:
-                    norm.add(str(s).zfill(6))
-            out = [r for r in out if str(r.get("symbol")) in norm]
-        industries = universe.get("industries")
-        if industries:
-            if isinstance(industries, str):
-                industries = [industries]
-            inds = set(industries)
-            out = [r for r in out if r.get("industry") in inds]
-        return out
+        symbols = dsl.universe_symbols(universe)
+        return [
+            row for row in rows
+            if (not symbols or row.get("symbol") in symbols)
+            and dsl.matches_universe_metadata(row, universe)
+        ]
 
     @staticmethod
     async def _load_suspension_quotes(syms: List[str], as_of: str) -> Dict[str, Dict]:
@@ -353,12 +340,12 @@ class StrategyService:
             res = await DataInterface.get_instance().screen(
                 "CN", "daily_quotes",
                 filters={"symbol": {"$in": syms}, "trade_date": as_of,
-                         "period": "daily"},
-                projection={"symbol": 1, "trade_date": 1, "volume": 1,
-                            "suspended": 1, "status": 1},
+                         "period": {"$in": [None, "daily"]}},
+                projection={"symbol": 1, "trade_date": 1, "period": 1, "volume": 1,
+                            "last_volume": 1, "suspended": 1, "status": 1},
                 limit=0,
             )
-            for q in res.get("items", []):
+            for q in daily_quote_rows(res.get("items", [])):
                 s = q.get("symbol")
                 if s in missing and q.get("trade_date") == as_of:
                     quote_map[s] = q

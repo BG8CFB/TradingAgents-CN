@@ -519,24 +519,75 @@ def is_suspended_quote(quote: Any) -> bool:
     return False
 
 
-def matches_universe_metadata(doc: Dict[str, Any],
-                      universe: Optional[Dict[str, Any]]) -> bool:
-    """在基础资料投影后应用资产池条件，避免用未来可变字段筛选历史。"""
+_CN_BOARDS = ("主板", "中小板", "创业板", "科创板", "北交所")
+
+
+def resolve_screening_board(
+    doc: Dict[str, Any], *, as_of: Optional[str] = None,
+) -> Optional[str]:
+    """识别已投影的 A 股基础资料或单日因子记录的板块。未知时不推定为主板。
+
+    基础资料传投影截止日，因子记录按自身 trade_date 识别。代码段只能分类，
+    不据此推定证券已上市。旧北交所代码与新三板重叠，须有可见的板块证据。
+    """
+    board = doc.get("board")
+    if board in _CN_BOARDS:
+        return board
+    market = doc.get("market")
+    if market in _CN_BOARDS:
+        # 时点投影会保留市场标识，但混在该字段中的旧板块须有可见更新时间。
+        if not as_of or doc.get("updated_at"):
+            return market
+    elif market not in (None, "", "CN", "A股"):
+        return None
+
+    code = doc.get("symbol")
+    if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
+        return None
+    day = as_of or doc.get("trade_date")
+    # 上交所证券代码段分配指南第 6 类。689 为存托凭证。
+    if code.startswith(("600", "601", "603", "605")):
+        return "主板"
+    if code.startswith("688") and (not day or day >= "2019-07-22"):
+        return "科创板"
+    # 深交所证券代码区间表及深证上〔2021〕339号。001 号段普通股从 001200 起。
+    if "000001" <= code <= "000999" or "001200" <= code <= "004999":
+        if day and code >= "002001" and day < "2021-04-06":
+            # 深证会〔2019〕21号公布扩展号段，003816 的上市早于 003000。
+            first = "2004-06-25" if code <= "002999" else "2019-01-11"
+            return "中小板" if day >= first else None
+        return "主板"
+    if "300000" <= code <= "309799" and (not day or day >= "2009-10-30"):
+        return "创业板"
+    if code.startswith("920") and (not day or day >= "2024-04-22"):
+        return "北交所"
+    return None
+
+
+def _universe_values(value: Any) -> Iterable[str]:
+    return [value] if isinstance(value, str) else value or ()
+
+
+def universe_symbols(universe: Optional[Dict[str, Any]], market: str = "CN") -> set[str]:
+    """将请求中的证券代码归一为集合，供查询下推及因子截面筛选。"""
+    from app.data.core.symbols import normalize_symbol
+
+    return {normalize_symbol(s, market) for s in _universe_values((universe or {}).get("symbols"))}
+
+
+def matches_universe_metadata(
+    doc: Dict[str, Any], universe: Optional[Dict[str, Any]], *, as_of: Optional[str] = None,
+) -> bool:
+    """行业和板块分别取并集，再求交集。基础资料须先按截止日投影并解析板块。"""
     if not universe:
         return True
-    industries = universe.get("industries")
-    if industries:
-        if isinstance(industries, str):
-            industries = [industries]
-        if doc.get("industry") not in list(industries):
-            return False
-    mk = universe.get("market")
-    if mk:
-        vals = [mk] if isinstance(mk, str) else list(mk)
-        vals = [v for v in vals if v and str(v).upper() not in ("CN", "A股", "ALL")]
-        if vals and doc.get("market") not in vals:
-            return False
-    return True
+    industries = _universe_values(universe.get("industries"))
+    if industries and doc.get("industry") not in industries:
+        return False
+    boards = [v for v in _universe_values(universe.get("market"))
+              if v and v.upper() not in ("CN", "A股", "ALL")]
+    return not boards or resolve_screening_board(doc, as_of=as_of) in boards
+
 
 def validate_screening_date(value: Optional[str]) -> Optional[str]:
     """显式筛选日须为已到达的公历日期，空字符串等无效输入不能回退到最新数据。"""

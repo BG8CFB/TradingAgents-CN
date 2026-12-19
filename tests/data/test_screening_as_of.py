@@ -191,6 +191,129 @@ def _base_flags():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("optimized", [True, False])
+async def test_board_universe_uses_only_visible_basic_info(threaded_mongo_db, optimized):
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    rows = [
+        {"symbol": "300001", "board": "主板", "industry": "银行", "exchange": "SZSE"},
+        {"symbol": "300002", "list_date": "2026-01-16"},
+        {"symbol": "830001", "market": "北交所"},
+        {"symbol": "830002", "board": "北交所"},
+        {"symbol": "830003", "market": "北交所", "updated_at": "2026-01-14"},
+    ]
+    await threaded_mongo_db.stock_basic_info.insert_many(
+        [{"market": "CN", "updated_at": "2026-01-16", **row} for row in rows]
+    )
+
+    async def select(market, industries=None):
+        params = dict(date="2026-01-15", universe={"market": market, "industries": industries},
+                      exclude_st=False, exclude_suspended=False, exclude_new_days=0)
+        if optimized:
+            result = await ScreeningQueryService().query_stocks(**params)
+        else:
+            result = await asyncio.to_thread(ScreeningService().run, None, ScreeningParams(**params))
+        for item in result["items"]:
+            assert item["board"] == market
+            if item["symbol"] == "300001":
+                assert item["exchange"] == "SZSE"
+                assert item.get("industry") is None
+        return {item["symbol"] for item in result["items"]}
+
+    assert await select("创业板") == {"300001"}
+    assert await select("创业板", ["银行"]) == set()
+    assert await select("主板") == set()
+    assert await select("北交所") == {"830003"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optimized", [True, False])
+async def test_daily_period_wins_without_mixing_or_counting_other_rows(threaded_mongo_db, optimized):
+    """同日显式日线整行优先，未标周期可用，周月线不得改变最新日或涨跌幅。"""
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    day, cutoff = "2026-01-15", "2026-01-16"
+    await threaded_mongo_db.stock_basic_info.insert_many(
+        [{"symbol": symbol, "market": "CN"} for symbol in ("300001", "300002", "300003")]
+    )
+    await threaded_mongo_db.stock_daily_quotes.insert_many([
+        {"symbol": "300001", "trade_date": "2026-01-14", "close": 10},
+        {"symbol": "300001", "trade_date": day, "period": None, "close": 30, "amount": 555},
+        {"symbol": "300001", "trade_date": day, "period": "daily", "close": 11},
+        {"symbol": "300001", "trade_date": day, "period": "weekly", "close": 40},
+        {"symbol": "300001", "trade_date": cutoff, "period": "weekly", "close": 50},
+        {"symbol": "300002", "trade_date": day, "close": 12},
+        {"symbol": "300003", "trade_date": day, "period": "monthly", "close": 60},
+    ])
+    cond = {"field": "close", "operator": ">", "value": 0}
+    params = dict(date=cutoff, exclude_st=False, exclude_suspended=False, exclude_new_days=60)
+    if optimized:
+        result = await ScreeningQueryService().query_stocks(conditions=cond, **params)
+    else:
+        result = await asyncio.to_thread(ScreeningService().run, cond, ScreeningParams(**params))
+    items = {item["symbol"]: item for item in result["items"]}
+    assert {k: (v["trade_date"], v["close"]) for k, v in items.items()} == {
+        "300001": (day, 11), "300002": (day, 12),
+    }
+    assert items["300001"]["amount"] is None
+    assert result["exclusions"]["new"] == 0
+    if not optimized:
+        assert items["300001"]["pct_chg"] == pytest.approx(10)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optimized", [True, False])
+async def test_daily_period_volume_condition_without_price_filter(threaded_mongo_db, optimized):
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    day = "2026-01-15"
+    await threaded_mongo_db.stock_basic_info.insert_one({"symbol": "300001", "market": "CN"})
+    await threaded_mongo_db.stock_daily_quotes.insert_many([
+        {"symbol": "300001", "trade_date": day, "volume": 0},
+        {"symbol": "300001", "trade_date": day, "period": "daily", "volume": 100},
+        {"symbol": "300001", "trade_date": day, "period": "weekly", "volume": 500},
+    ])
+    cond = {"field": "volume", "operator": "==", "value": 100}
+    params = dict(date=day, exclude_st=False, exclude_suspended=True, exclude_new_days=0)
+    if optimized:
+        result = await ScreeningQueryService().query_stocks(conditions=cond, **params)
+    else:
+        result = await asyncio.to_thread(ScreeningService().run, cond, ScreeningParams(**params))
+    assert [(v["symbol"], v["volume"]) for v in result["items"]] == [("300001", 100)]
+
+
+@pytest.mark.asyncio
+async def test_daily_period_calendar_does_not_fall_back_to_weekly(isolated_mongo_db):
+    await isolated_mongo_db.stock_daily_quotes.insert_one(
+        {"symbol": "300001", "trade_date": "2026-01-16", "period": "weekly", "close": 15}
+    )
+    service = ScreeningQueryService()
+    assert await service.get_latest_trade_date() is None
+    assert await service.get_trade_dates() == []
+
+
+@pytest.mark.asyncio
+async def test_daily_period_empty_and_sparse_universe(isolated_mongo_db):
+    """无行情、未来行情与上一个交易日不能挤走最近一条未标周期日线。"""
+    day, prior = "2026-01-15", "2026-01-14"
+    await isolated_mongo_db.stock_basic_info.insert_many([
+        {"symbol": symbol, "market": "CN"} for symbol in ("300001", "300002", "300003")
+    ])
+    await isolated_mongo_db.stock_daily_quotes.insert_many([
+        {"symbol": "300001", "trade_date": day, "close": 21},
+        {"symbol": "300001", "trade_date": prior, "period": "daily", "close": 11},
+        {"symbol": "300002", "trade_date": "2026-01-16", "period": "daily", "close": 100},
+    ])
+    service = ScreeningQueryService()
+    empty = await service.query_stocks(date=day, universe={"symbols": ["600000"]})
+    assert empty["total"] == 0 and empty["items"] == []
+    result = await service.query_stocks(date=day, exclude_new_days=0)
+    assert {item["symbol"]: item["close"] for item in result["items"]} == {
+        "300001": 21, "300002": None, "300003": None,
+    }
+
+
+@pytest.mark.asyncio
 async def test_as_of_two_dates_no_future_leak(screening_db):
     svc = ScreeningQueryService()
     q15 = await svc.query_stocks(

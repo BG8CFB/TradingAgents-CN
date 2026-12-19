@@ -27,7 +27,7 @@ from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
 from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
 from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
-from app.models.screening_dsl import is_st_name
+from app.models.screening_dsl import is_st_name, resolve_screening_board
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -231,11 +231,13 @@ class FactorScoreEngine:
         collection = get_motor_db()[get_collection_name("basic_info", market)]
         rows = await collection.find({}, {
             "_id": 0, "symbol": 1, "name": 1, "industry": 1, "list_date": 1, "updated_at": 1,
+            "market": 1, "board": 1,
         }).to_list(length=None)
         basic = pd.DataFrame.from_records([
-            row for row in project_basic_info_for_as_of(rows, trade_date)
+            {**row, "board": resolve_screening_board(row, as_of=trade_date) if market == "CN" else None}
+            for row in project_basic_info_for_as_of(rows, trade_date)
             if row.get("symbol") and not is_st_name(row.get("name"), symbol=row["symbol"])
-        ], columns=["symbol", "name", "industry"])
+        ], columns=["symbol", "name", "industry", "board"])
         if basic.empty:
             return pd.DataFrame()
         # 空白行业不能组成一个有行业分位的虚构组。
@@ -528,7 +530,7 @@ class FactorScoreEngine:
 
     def _to_records(self, df: pd.DataFrame, market: str) -> List[Dict]:
         now = now_tz().isoformat()
-        keep = ["symbol", "trade_date", "name", "industry"] + FACTOR_FIELDS + SCORE_FIELDS
+        keep = ["symbol", "trade_date", "name", "industry", "board"] + FACTOR_FIELDS + SCORE_FIELDS
         recs = []
         for row in df[keep].to_dict("records"):
             # 仓储按主键 $set，缺值必须显式覆盖，否则同日重算会残留上次的行业或分数。

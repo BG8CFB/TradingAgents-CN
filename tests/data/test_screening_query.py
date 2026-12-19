@@ -4,12 +4,76 @@
 重点断言：筛选条件、结果合并、排序分页、字段统计、DataInterface.screen 通用查询。
 """
 
+import asyncio
+
 import pytest
 
 from app.data.query.screening_query import ScreeningQueryService
 from app.services.database_screening_service import get_database_screening_service
 
 SYMS = ["TEST0001", "TEST0002"]
+
+
+@pytest.mark.parametrize(("day", "board", "codes"), [
+    (None, "主板", "000001 001200 002001 004999 600000 601001 603001 605001"),
+    (None, None, "000000 001000 001001 001199 005000 309800 399001 689009 830001 430001 921001"),
+    (None, None, "BAD 123 00000X ０００００１ 6000000"),
+    ("2009-10-29", None, "300001"),
+    ("2009-10-30", "创业板", "300001 301001 309799"),
+    ("2019-07-21", None, "688001"),
+    ("2019-07-22", "科创板", "688001"),
+    ("2018-01-01", None, "003000 004999"),
+    ("2019-08-26", "中小板", "003816"),
+    ("2021-04-05", "中小板", "002001 003000 004999"),
+    ("2021-04-06", "主板", "002001 003000 004999"),
+    ("2024-04-21", None, "920001"),
+    ("2024-04-22", "北交所", "920001"),
+])
+def test_board_universe_code_ranges_and_dates(day, board, codes):
+    """代码段只用于板块识别，存托凭证、指数与老新三板代码不能据此认定。"""
+    from app.models.screening_dsl import resolve_screening_board
+
+    for code in codes.split():
+        assert resolve_screening_board({"market": "CN", "symbol": code}, as_of=day) == board, code
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("optimized", [True, False])
+async def test_board_universe_intersects_symbols_and_industry(threaded_mongo_db, optimized):
+    """两种筛选均按明确板块、旧字段、普通股代码顺序识别，未知代码不默认为主板。"""
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    rows = [
+        {"symbol": "300001"},
+        {"symbol": "300002", "industry": "医药"},
+        {"symbol": "300003"},
+        {"symbol": "688001"},
+        {"symbol": "600000"},
+        {"symbol": "600001", "market": "创业板"},
+        {"symbol": "600002", "market": "主板", "board": "创业板"},
+        {"symbol": "830001", "board": "北交所"},
+        {"symbol": "830002"},
+        {"symbol": "UNKNOWN"},
+    ]
+    await threaded_mongo_db.stock_basic_info.insert_many(
+        [{"market": "CN", "industry": "软件", **row} for row in rows]
+    )
+
+    async def select(universe):
+        params = dict(universe=universe, exclude_st=False, exclude_suspended=False, exclude_new_days=0)
+        if optimized:
+            result = await ScreeningQueryService().query_stocks(**params)
+        else:
+            result = await asyncio.to_thread(ScreeningService().run, None, ScreeningParams(**params))
+        return {item["symbol"] for item in result["items"]}
+
+    assert await select({
+        "symbols": ["300001.SZ", "300002", "sh688001", "600000", "600001", "600002"],
+        "industries": ["软件", "银行"], "market": ["CN", "创业板", "科创板"],
+    }) == {"300001", "688001", "600001", "600002"}
+    assert await select({"market": "主板"}) == {"600000"}
+    assert await select({"market": "北交所"}) == {"830001"}
+    assert await select({"market": ["cn", "A股", "all"]}) == {row["symbol"] for row in rows}
 
 
 async def _insert_fixtures(db):

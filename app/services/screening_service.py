@@ -5,27 +5,24 @@
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
 from datetime import datetime, timedelta
-from app.utils.timezone import now_utc
+from typing import Any, Dict, List, Optional
 
 import pandas as pd
 
-# 统一指标库
-from app.utils.indicators import IndicatorSpec, compute_many
-# 统一多数据源DF接口（按优先级降级）
+from app.core.async_utils import run_async
 from app.data.core.adjusted import read_daily_quotes_adjusted
-
+from app.data.query.screening_query import ScreeningQueryService
+from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.models import screening_dsl as dsl
 from app.models.screening import BASIC_FIELDS_INFO
-from app.data.schema.domains.factor_scores import FACTOR_FIELDS
-from app.services.screening.eval_utils import (
-    collect_fields_from_conditions as _collect_fields_from_conditions_util,
-    evaluate_conditions_detail as _evaluate_conditions_detail_util,
-    evaluate_fund_conditions as _evaluate_fund_conditions_util,
-    safe_float as _safe_float_util,
-)
+from app.services.screening.eval_utils import evaluate_conditions_detail, safe_float
+from app.utils.indicators import IndicatorSpec, compute_many
+from app.utils.timezone import now_utc
+
+logger = logging.getLogger(__name__)
 
 # --- DSL 约束 ---
 ALLOWED_FIELDS = {
@@ -48,7 +45,7 @@ ALLOWED_FIELDS = {
     *FACTOR_FIELDS,
 }
 
-# 分类：基础行情字段、技术指标字段、基本面字段
+# 分类：基础行情字段、技术指标字段
 BASE_FIELDS = {"open", "high", "low", "close", "vol", "amount", "pct_chg"}
 TECH_FIELDS = {
     "ma5", "ma10", "ma20", "ma60",
@@ -59,7 +56,6 @@ TECH_FIELDS = {
     "atr14",
     "kdj_k", "kdj_d", "kdj_j",
 }
-FUND_FIELDS = {"pe", "pb", "roe", "market_cap"}
 
 ALLOWED_OPS = {
     ">", "<", ">=", "<=", "==", "!=", "between",
@@ -84,10 +80,6 @@ class ScreeningParams:
     universe: Optional[Dict[str, Any]] = None
 
 
-import logging  # noqa: E402 (intentional late import)
-logger = logging.getLogger("agents")
-
-
 class ScreeningService:
     def __init__(self):
         # 数据源通过统一DF接口获取，不直接绑定具体源
@@ -99,8 +91,9 @@ class ScreeningService:
         dsl.validate_screening_date(params.date)
         if params.market.upper() != "CN":
             raise dsl.ScreeningDSLError("技术指标路径仅支持 CN 市场")
-        universe_docs = self._get_universe_docs(params.universe, as_of=params.date)
-        codes = [d.get("symbol") for d in universe_docs if d.get("symbol")]
+        query = ScreeningQueryService()
+        universe_docs = run_async(query.fetch_universe(params.universe, as_of=params.date))
+        codes = list(universe_docs)
 
         if params.date:
             end_date = datetime.strptime(params.date, "%Y-%m-%d")
@@ -121,57 +114,31 @@ class ScreeningService:
             dsl.resolve_field(leaf.get("target_field")) in BASE_FIELDS | TECH_FIELDS
             for leaf in dsl.leaves(tree) if leaf.get("target_field")
         )
-        # 非 K 线字段：基础信息取自 universe 文档，其余走数据层批量合并值
-        non_df_fields = [
-            f for f in all_fields
-            if f not in BASE_FIELDS and f not in TECH_FIELDS
-            and f not in _BASIC_DOC_FIELDS and f != "volume"
-        ]
+        # 无需 K 线时，成交量条件和停牌判断共用同一笔行情，避免重复读取。
+        non_df_fields = all_fields - BASE_FIELDS - TECH_FIELDS - _BASIC_DOC_FIELDS
+        if need_base:
+            non_df_fields.discard("volume")
+        elif params.exclude_suspended:
+            non_df_fields.update(("volume", "trade_date"))
         extra_map: Dict[str, Dict[str, Any]] = {}
         if non_df_fields and codes:
-            from app.core.async_utils import run_async
-            from app.data.query.screening_query import ScreeningQueryService
             try:
                 extra_map = run_async(
-                    ScreeningQueryService().fetch_field_values_for_symbols(
-                        codes, non_df_fields, market=params.market, date=params.date
+                    query.fetch_field_values_for_symbols(
+                        codes, sorted(non_df_fields), market=params.market, date=params.date
                     )
                 )
             except Exception as e:
                 logger.warning("传统路径批量读取非K线字段失败: %s", e)
 
-        # 停牌判断在非 K 线路径需要行情成交量
-        vol_map: Dict[str, Any] = {}
-        if params.exclude_suspended and not need_base and codes:
-            from app.core.async_utils import run_async
-            from app.data.query.screening_query import ScreeningQueryService
-            try:
-                vals = run_async(
-                    ScreeningQueryService().fetch_field_values_for_symbols(
-                        codes, ["volume", "trade_date"], market=params.market, date=params.date
-                    )
-                )
-                vol_map = {
-                    s: v.get("volume") for s, v in vals.items()
-                    if not params.date or dsl.normalize_date(v.get("trade_date")) == params.date
-                }
-            except Exception as e:
-                logger.debug("读取成交量失败: %s", e)
-
         # 交易日列表（新股规则）
         trade_dates: List[str] = []
         as_of_cutoff = dsl.normalize_date(params.date) if params.date else None
         if params.exclude_new_days > 0:
-            from app.core.async_utils import run_async
-            from app.data.query.screening_query import ScreeningQueryService
             try:
                 if as_of_cutoff is None:
-                    as_of_cutoff = run_async(
-                        ScreeningQueryService().get_latest_trade_date(params.market)
-                    )
-                trade_dates = run_async(
-                    ScreeningQueryService().get_trade_dates(params.market, end=as_of_cutoff)
-                )
+                    as_of_cutoff = run_async(query.get_latest_trade_date(params.market))
+                trade_dates = run_async(query.get_trade_dates(params.market, end=as_of_cutoff))
             except Exception as e:
                 logger.debug("读取交易日历失败: %s", e)
 
@@ -179,10 +146,7 @@ class ScreeningService:
         exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
         results: List[Dict[str, Any]] = []
 
-        for doc in universe_docs:
-            code = doc.get("symbol")
-            if not code:
-                continue
+        for code, doc in universe_docs.items():
             try:
                 # 规则顺序 st → suspended → new，先命中先归类
                 if params.exclude_st and dsl.is_st_name(doc.get("name"), symbol=code):
@@ -192,7 +156,6 @@ class ScreeningService:
                 dfc = None
                 last = None
                 if need_base:
-                    from app.core.async_utils import run_async
                     rows = run_async(
                         read_daily_quotes_adjusted(
                             "CN", code, start_date=start_s, end_date=end_s
@@ -259,9 +222,10 @@ class ScreeningService:
                         if isinstance(vol, (int, float)) and vol <= 0:
                             exclusions["suspended"] += 1
                             continue
-                    elif params.exclude_suspended and not need_base:
-                        vol = vol_map.get(code)
-                        if isinstance(vol, (int, float)) and vol <= 0:
+                    elif not need_base:
+                        quote = extra_map.get(code, {})
+                        same_day = not params.date or dsl.normalize_date(quote.get("trade_date")) == params.date
+                        if same_day and dsl.is_suspended_quote(quote):
                             exclusions["suspended"] += 1
                             continue
 
@@ -278,7 +242,7 @@ class ScreeningService:
                 extra_values.setdefault("code", code)
                 extra_values.update(extra_map.get(code, {}))
 
-                detail = _evaluate_conditions_detail_util(
+                detail = evaluate_conditions_detail(
                     dfc, tree, allowed_fields, ALLOWED_OPS, extra_values
                 ) if tree else {"matched": True, "hits": [], "missing_fields": []}
                 if not detail["matched"]:
@@ -287,35 +251,25 @@ class ScreeningService:
                     continue
 
                 item: Dict[str, Any] = {"symbol": code}
-                if doc.get("name") is not None:
-                    item["name"] = doc.get("name")
-                if doc.get("industry") is not None:
-                    item["industry"] = doc.get("industry")
+                for field in ("name", "industry", "board", "exchange"):
+                    if doc.get(field) is not None:
+                        item[field] = doc[field]
                 if last is not None:
                     item["trade_date"] = dsl.normalize_date(last.get("trade_date"))
                     # 来源随实际使用的日线走，避免将最新基础资料的来源当作历史行情来源。
                     quote_source = last.get("data_source")
                     if isinstance(quote_source, str) and quote_source.strip():
                         item["data_source"] = quote_source.strip()
-                    item.update({
-                        "close": self._safe_float(last.get("close")),
-                        "pct_chg": self._safe_float(last.get("pct_chg")),
-                        "amount": self._safe_float(last.get("amount")),
-                        "ma20": self._safe_float(last.get("ma20")) if need_tech else None,
-                        "rsi14": self._safe_float(last.get("rsi14")) if need_tech else None,
-                        "kdj_k": self._safe_float(last.get("kdj_k")) if need_tech else None,
-                        "kdj_d": self._safe_float(last.get("kdj_d")) if need_tech else None,
-                        "kdj_j": self._safe_float(last.get("kdj_j")) if need_tech else None,
-                        "dif": self._safe_float(last.get("dif")) if need_tech else None,
-                        "dea": self._safe_float(last.get("dea")) if need_tech else None,
-                        "macd_hist": self._safe_float(last.get("macd_hist")) if need_tech else None,
-                    })
+                    for field in ("close", "pct_chg", "amount"):
+                        item[field] = safe_float(last.get(field))
+                    for field in ("ma20", "rsi14", "kdj_k", "kdj_d", "kdj_j", "dif", "dea", "macd_hist"):
+                        item[field] = safe_float(last.get(field)) if need_tech else None
                 # 条件/排序涉及的额外字段（因子、指标等）
                 for f in all_fields:
                     if f not in item:
                         val = extra_values.get(f)
                         if val is None and last is not None and f in dfc.columns:
-                            val = self._safe_float(last.get(f))
+                            val = safe_float(last.get(f))
                         item[f] = val
                 item["hits"] = detail["hits"]
                 item["missing_fields"] = detail["missing_fields"]
@@ -341,105 +295,3 @@ class ScreeningService:
             "source": "api",
             "optimization_used": "traditional",
         }
-
-    def _evaluate_fund_conditions(self, snap: Dict[str, Any], node: Dict[str, Any]) -> bool:
-        """Delegate fundamental condition evaluation to utils to keep service slim."""
-        return _evaluate_fund_conditions_util(snap, node, FUND_FIELDS)
-
-    def _collect_fields_from_conditions(self, node: Dict[str, Any]) -> List[str]:
-        """Delegate field collection to utils."""
-        return _collect_fields_from_conditions_util(node, ALLOWED_FIELDS)
-
-    # --- 内部：DSL 评估 ---
-    def _evaluate_conditions(self, df: pd.DataFrame, node: Dict[str, Any]) -> bool:
-        """Delegate technical/base condition evaluation to utils."""
-        return _evaluate_conditions_detail_util(
-            df, node, ALLOWED_FIELDS, ALLOWED_OPS
-        )["matched"]
-
-    # --- 工具 ---
-    def _safe_float(self, v: Any) -> Optional[float]:
-        """Delegate numeric coercion to utils."""
-        return _safe_float_util(v)
-
-    def _get_universe(self) -> List[str]:
-        """获取A股代码集合（经 DataInterface 读取 basic_info 域）"""
-        return [d["symbol"] for d in self._get_universe_docs(None) if d.get("symbol")]
-
-    def _get_universe_docs(
-        self, universe: Optional[Dict[str, Any]], *, as_of: Optional[str] = None,
-    ) -> List[Dict[str, Any]]:
-        """获取 A 股基础信息文档列表（支持 universe 过滤）。"""
-        try:
-            from app.core.async_utils import run_async
-            from app.data.core.as_of import project_basic_info_for_as_of
-            from app.data.core.interface import DataInterface
-            base_filter: Dict[str, Any] = {
-                "$or": [
-                    {"market_info.market": "CN"},
-                    {"category": "stock_cn"},
-                    {"market": "CN"},
-                    {"market": {"$in": ["主板", "创业板", "科创板", "北交所"]}},
-                ]
-            }
-            clauses: List[Dict[str, Any]] = [base_filter]
-            if universe:
-                if universe.get("symbols"):
-                    syms = universe["symbols"]
-                    if isinstance(syms, str):
-                        syms = [syms]
-                    from app.data.core.symbols import normalize_symbol
-                    norm = []
-                    for s in syms:
-                        try:
-                            norm.append(normalize_symbol(str(s), "CN"))
-                        except Exception:
-                            norm.append(str(s))
-                    clauses.append({"symbol": {"$in": norm}})
-                if not as_of and universe.get("industries"):
-                    inds = universe["industries"]
-                    if isinstance(inds, str):
-                        inds = [inds]
-                    clauses.append({"industry": {"$in": list(inds)}})
-                mk = universe.get("market")
-                if not as_of and mk:
-                    vals = [mk] if isinstance(mk, str) else list(mk)
-                    vals = [v for v in vals
-                            if v and str(v).upper() not in ("CN", "A股", "ALL")]
-                    if vals:
-                        clauses.append({"market": {"$in": vals}})
-            filters = clauses[0] if len(clauses) == 1 else {"$and": clauses}
-            result = run_async(
-                DataInterface.get_instance().screen(
-                    "CN",
-                    "basic_info",
-                    filters=filters,
-                    projection={
-                        "symbol": 1, "name": 1, "industry": 1, "area": 1,
-                        "list_date": 1, "market": 1, "updated_at": 1,
-                    },
-                    limit=0,
-                )
-            )
-            items = result.get("items", []) or []
-            if as_of:
-                items = [
-                    doc for doc in project_basic_info_for_as_of(items, as_of)
-                    if dsl.matches_universe_metadata(doc, universe)
-                ]
-            seen = set()
-            docs = []
-            for doc in items:
-                sym = doc.get("symbol")
-                if sym and sym not in seen:
-                    seen.add(sym)
-                    docs.append({k: v for k, v in doc.items() if k != "_id"})
-            if docs:
-                logger.info(f"📊 从数据层获取到 {len(docs)} 只A股股票")
-            else:
-                logger.warning("⚠️ 数据库中未找到股票数据，请先执行数据同步")
-            return docs
-
-        except Exception as e:
-            logger.error(f"❌ 从数据层获取股票列表失败: {e}", exc_info=True)
-            return []

@@ -71,6 +71,36 @@ async def test_run_strategy_extra_industry_filter(real_mongo_db):
     await _cleanup()
 
 
+async def test_board_universe_uses_factor_day_and_intersects_conditions(isolated_mongo_db):
+    day = "2021-04-02"
+    base = dict(trade_date=day, industry="软件", bias_ma20=3.0, turnover_amp=2.0,
+                macd_golden_days=3, main_inflow_5d=1e8, score_short_term=90.0)
+    rows = [
+        {"symbol": "300001"}, {"symbol": "300002", "industry": "医药"},
+        {"symbol": "300003"}, {"symbol": "600000"}, {"symbol": "002001"},
+        {"symbol": "600001", "market": "科创板"},
+        {"symbol": "600002", "market": "主板", "board": "创业板"},
+        {"symbol": "UNKNOWN"},
+    ]
+    await FactorScoresRepo().upsert_many([{**base, **row} for row in rows], market="CN")
+
+    async def select(universe):
+        result = await StrategyService().run_strategy(
+            "volume_breakout", universe=universe, date="2021-04-06",
+            exclude_st=False, exclude_suspended=False, exclude_new_days=0,
+        )
+        assert result["as_of"] == day
+        return {item["symbol"] for item in result["items"]}
+
+    assert await select({
+        "symbols": ["300001.SZ", "300002", "600000", "600001", "600002"],
+        "industries": ["软件", "银行"], "market": ["创业板", "科创板"],
+    }) == {"300001", "600001", "600002"}
+    assert await select({"market": "主板"}) == {"600000"}
+    assert await select({"market": "中小板"}) == {"002001"}
+    assert await select({"market": ["cn", "A股", "ALL"]}) == {row["symbol"] for row in rows}
+
+
 async def test_generate_daily_recommendations_persists(real_mongo_db):
     await _seed_factors()
     summary = await StrategyService().generate_daily_recommendations()
@@ -159,6 +189,25 @@ async def test_run_strategy_suspension_uses_as_of_day_quotes(real_mongo_db):
         assert result["exclusions"]["suspended"] == 2
     finally:
         await _cleanup_testq()
+
+
+async def test_daily_period_legacy_suspension_before_realtime_fallback(isolated_mongo_db):
+    day = "2026-01-15"
+    await isolated_mongo_db.stock_daily_quotes.insert_many([
+        {"symbol": "300001", "trade_date": day, "volume": 0},
+        {"symbol": "300002", "trade_date": day, "period": None, "volume": 0},
+        {"symbol": "300002", "trade_date": day, "period": "daily", "volume": 100},
+        {"symbol": "300003", "trade_date": day, "period": "weekly", "volume": 0},
+    ])
+    await isolated_mongo_db.market_quotes.insert_many([
+        {"symbol": symbol, "trade_date": day, "volume": 200} for symbol in ("300001", "300003")
+    ])
+    rows = [{"symbol": symbol} for symbol in ("300001", "300002", "300003")]
+    kept, exclusions = await StrategyService()._apply_exclusion_rules(
+        rows, exclude_st=False, exclude_suspended=True, exclude_new_days=0, as_of=day,
+    )
+    assert [r["symbol"] for r in kept] == ["300002", "300003"]
+    assert exclusions["suspended"] == 1
 
 
 async def test_apply_exclusion_rules_without_as_of_keeps_legacy(real_mongo_db):

@@ -44,6 +44,7 @@ class FactorScoresSchema(CommonFields):
     trade_date: Optional[str] = None
     name: Optional[str] = None
     industry: Optional[str] = None
+    board: Optional[str] = None  # 截面可见板块或该日可判定的 A 股代码段，独立于市场标识。
 
     # 动量
     ret_5d: Optional[float] = None            # 5 日收益 %

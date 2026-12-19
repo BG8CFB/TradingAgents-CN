@@ -23,9 +23,13 @@ async def test_recompute_clears_unavailable_industry_and_style_scores(seed_facto
     db, dates = seed_factor_inputs["db"], seed_factor_inputs["dates"]
     key = {"symbol": "TESTF001", "trade_date": dates[-2]}
     scores = db[get_collection_name("factor_scores", "CN")]
+    await db[get_collection_name("basic_info", "CN")].update_one(
+        {"symbol": key["symbol"]}, {"$set": {"board": "主板"}},
+    )
     engine = FactorScoreEngine()
     assert (await engine.compute_and_store("CN", as_of=dates[-2]))["status"] == "ok"
     before = await scores.find_one(key)
+    assert before["board"] == "主板"
     assert before["industry"] == "银行" and all(before[col] is not None for col in SCORE_FIELDS)
     await db[get_collection_name("basic_info", "CN")].update_one(
         {"symbol": key["symbol"]},
@@ -34,6 +38,7 @@ async def test_recompute_clears_unavailable_industry_and_style_scores(seed_facto
     assert (await engine.compute_and_store("CN", as_of=dates[-2]))["status"] == "ok"
     after = await scores.find_one(key)
     assert after["_id"] == before["_id"] and await scores.count_documents(key) == 1
+    assert after["board"] is None
     assert after["industry"] is None and all(after[col] is None for col in SCORE_FIELDS)
     assert after["name"] == key["symbol"] and after["ret_5d"] == before["ret_5d"]
 

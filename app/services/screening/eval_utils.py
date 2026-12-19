@@ -1,6 +1,4 @@
-"""
-Utility functions for screening evaluation and DSL parsing.
-Extracted from ScreeningService to separate concerns while keeping API unchanged.
+"""技术筛选的条件求值、缺失字段与命中解释。
 
 支持条件树嵌套 AND/OR/NOT（NOT = 子节点全不满足，与 MongoDB $nor 等价）、
 字段-字段比较（right_field/target_field）、缺失字段标注与命中解释。
@@ -19,49 +17,6 @@ logger = logging.getLogger(__name__)
 
 # DataFrame 列名与统一字段名差异
 _DF_FIELD_ALIASES = {"volume": "vol"}
-
-
-def collect_fields_from_conditions(node: Dict[str, Any], allowed_fields: Iterable[str]) -> List[str]:
-    if not node:
-        return []
-    try:
-        canonical = dsl.normalize_tree(node)
-    except Exception:
-        return []
-    allowed = set(allowed_fields)
-    return [f for f in dsl.collect_fields(canonical) if f in allowed]
-
-
-def evaluate_fund_conditions(snap: Dict[str, Any], node: Dict[str, Any], fund_fields: Iterable[str]) -> bool:
-    if not node:
-        return True
-    try:
-        canonical = dsl.normalize_tree(node)
-    except Exception:
-        return False
-    if not canonical:
-        return True
-    fund = set(fund_fields)
-
-    def evaluate(n: Dict[str, Any]) -> bool:
-        if dsl.is_group(n):
-            logic = n.get("logic", "AND")
-            flags = [evaluate(c) for c in n.get("children", [])]
-            if logic == "OR":
-                return any(flags)
-            if logic == "NOT":
-                return not any(flags)
-            return all(flags)
-        field = n.get("field")
-        if field not in fund:
-            return True  # 非基本面字段在纯基本面路径中跳过
-        actual = snap.get(field)
-        if n.get("target_field") is not None:
-            return dsl.compare_values(actual, n["operator"], snap.get(n["target_field"]),
-                                      is_field_compare=True)
-        return dsl.compare_values(actual, n["operator"], n.get("value"))
-
-    return evaluate(canonical)
 
 
 def _is_missing(value: Any) -> bool:
@@ -209,18 +164,6 @@ def evaluate_conditions_detail(
                 "missing_fields": missing}
 
     return evaluate(canonical)
-
-
-def evaluate_conditions(
-    df: pd.DataFrame,
-    node: Dict[str, Any],
-    allowed_fields: Iterable[str],
-    allowed_ops: Iterable[str],
-    extra_values: Optional[Dict[str, Any]] = None,
-) -> bool:
-    return bool(evaluate_conditions_detail(
-        df, node, allowed_fields, allowed_ops, extra_values
-    )["matched"])
 
 
 def safe_float(v: Any) -> Optional[float]:

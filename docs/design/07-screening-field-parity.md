@@ -46,3 +46,19 @@
 五日资金流按最近五个市场日的有效主力净流入求和，各日只算一笔。任一天缺失就不显示五日总和，金额缺日或五日成交额分母非正时不算占比。估值分位、量比和股息率须有该股截面当日指标，不借用前日值。由 `FactorScoreEngine._compute_flow`、`_compute_valuation` 实施，以 `tests/data/factors/test_factor_engine.py` 缺日和缺值样本对照。
 
 验收采用独立 MongoDB 和代码可核算的日线、未标周期、周线、错位资料及缺失字段。显式日线与旧记录同日重复时，修正前五日动量 340%，实算约 2.2321%；修正后只取显式日线整行，资金占比从 10% 回到 20%。再去掉一日资金字段，旧结果 4000 万、16%，修正后两项均为空。另一只仅缺一日成交额，仍保留五日净额。主控运行 `python -m pytest tests/data/factors tests/data/test_factor_score_job.py tests/services/test_strategy_service.py tests/services/test_insight_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/data/test_indicator_calendar_consumers.py -m "not ai"`，75 项通过，Ruff 与四条导入契约通过。此批仅验证因子生成，板块范围另列。
+
+### 板块、行业和日线的交集
+
+同一项多选取并集，代码、板块、行业之间须同时满足。历史日期先遮蔽晚更新的可变资料。没有可用板块时，按当日有效的普通股号段识别，不能据此推定上市或退市日期。旧北交所代码与其他市场存在重叠，缺乏当时可见的板块证据时留空。2021 年 4 月 6 日前的原中小板按当时分类。新生成的因子记录携带板块，同日重算覆盖过期值，旧记录读取时仍能按代码分类。
+
+- [上交所证券交易业务指南第 4 号，2026 年第 4 次修订，附件代码表第 6 类](https://www.sse.com.cn/lawandrules/guide2025/stock/jyglywznylc/zn/c/c_20261217_10841120.shtml)将主板 600、601、603、605 和科创板 688 与 689 存托凭证区分。
+- [深交所证券代码区间表，2024 年 12 月修订，第 1 页及创业板代码段](https://www.szse.cn/marketServices/technicalservice/doc/P020241212550140892927.pdf#page=1)区分 001200 起的主板股票和 300000–309799 创业板股票。[深证会〔2019〕21 号](https://www.szse.cn/disclosure/notice/general/t20190111_564048.html)、[深证上〔2021〕339 号第二条](https://www.szse.cn/disclosure/notice/general/t20210331_585343.html)以及 [003816 上市公告第 1 页](https://disc.static.szse.cn/disc/disk02/finalpage/2019-08-26/d0cf1692-ab6b-427b-a695-63b8c4b766e6.PDF#page=1)为合板前的区间提供依据。
+- [北交所 920 号段启用公告](https://www.bse.cn/important_news/200021629.html)和[新旧代码表](https://www.bse.cn/service/code_mapping.html)用于区分 2024 年 4 月 22 日以后的新代码与旧代码。
+
+| 验证范围 | 代码与实测 |
+|---|---|
+| 三种入口 | `resolve_screening_board`、`ScreeningQueryService.fetch_universe`、`StrategyService._apply_universe`、`ScreeningService.run`。去除旧条件分支。技术路径沿用同一投影，回传板块、交易所。新增输出断言先复现 `KeyError: 'board'`，两条路径均已通过。 |
+| 取价和成交量 | `_daily_quote_lookup` 和 `_fetch_quotes` 在截止日内选同一整行，日线优先于无周期，不用周线替代。隔离库按现有索引构造 5,600 只、163,520 条记录，4,480 只应命中，1,120 只不得返回。实际逐股核对一致，执行计划使用 `symbol_1_trade_date_-1_period_1`，读取 8,960 条文档，集合扫描 0 次。 |
+| 用户路径 | [手机真实筛选](../research/screenshots/board-screen-mobile.png)。1440 和 375 两种视口按 20 日均线大于零查询，返回 600519、300750、000001，桌面展开解释，CSV 和 JSON 各三行，跳转验证页后股票和市场一致，未触发额外模型任务。 |
+
+主控执行 `python -m pytest tests/data/factors tests/data/test_factor_score_job.py tests/services/test_strategy_service.py tests/services/test_insight_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/data/test_indicator_calendar_consumers.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/models/test_models_screening.py tests/data/test_adjusted_quotes.py -m "not ai"`，191 项通过。Ruff 与四条导入契约通过。该次现场基于 5,583 条资料、三只有足够行情的隔离库，首轮界面耗时 8.3–8.9 秒，须继续消除逐股往返。撤回本提交即可恢复旧查询，历史样本和用户配置均无需改写。
