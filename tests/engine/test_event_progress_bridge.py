@@ -1,34 +1,26 @@
-"""进度单通道桥测试（计数式重构后）
-
-契约：pipeline 发射结构化 progress 事件（completed/total/percent/step_text）；
-progress 经 on_progress 通道转发给服务层落盘（payload 为 dict），同时走
-on_event 实时通道下发 WS（前端实时消费），但不进 Mongo 落库缓冲。
-"""
+"""进度经实时和结构化回调传递，只有可回放事件持久化。"""
 
 import asyncio
+import inspect
+from uuid import uuid4
 
-from app.llm.events import Event, EventSink
+import pytest
 
-
-class Recorder:
-    """捕获 on_progress / on_event 调用的替身（真实签名）"""
-
-    def __init__(self):
-        self.progress = []
-        self.events = []
-        self.persisted = []
-
-    def on_progress(self, payload: dict):
-        self.progress.append(payload)
-
-    def on_event(self, ev: Event):
-        self.events.append(ev)
-
-    def on_persist(self, batch):
-        self.persisted.extend(batch)
+from app.llm.events import EventSink
+from app.services.analysis_events import load_events, persist_events
 
 
-async def _emit(sink: EventSink):
+@pytest.mark.asyncio
+async def test_progress_forwards_structured_payload(isolated_mongo_db):
+    """两个独立队列接收进度与实时事件，回放从当前独立 MongoDB 读取。"""
+    task_id = uuid4().hex
+    progress = asyncio.Queue()
+    realtime = asyncio.Queue()
+
+    async def persist(batch):
+        return await persist_events([event.to_dict() for event in batch])
+
+    sink = EventSink(task_id=task_id, on_event=realtime.put, on_persist=persist, on_progress=progress.put)
     await sink.emit(
         "progress", agent_key="market", phase="analysts",
         completed=1, total=8, percent=5, step_text="📈 市场分析师",
@@ -36,28 +28,17 @@ async def _emit(sink: EventSink):
     await sink.emit("agent_start", agent_key="market", phase="analysts", name="市场分析师")
     await sink.flush()
 
-
-def test_progress_forwards_structured_payload():
-    rec = Recorder()
-    sink = EventSink(task_id="t1", on_event=rec.on_event, on_persist=rec.on_persist, on_progress=rec.on_progress)
-    asyncio.run(_emit(sink))
-
-    # on_progress 通道收到完整结构化 payload（服务层据此写 progress_tracker）
-    assert rec.progress == [
-        {"completed": 1, "total": 8, "percent": 5, "step_text": "📈 市场分析师"}
-    ]
-    # progress 也走 on_event 实时通道（WS agent_event 帧，前端实时进度来源）
-    assert [e.event_type for e in rec.events] == ["progress", "agent_start"]
-    # progress 不落库；agent_start 正常落库
-    assert [e.event_type for e in rec.persisted] == ["agent_start"]
+    assert progress.get_nowait() == {"completed": 1, "total": 8, "percent": 5, "step_text": "📈 市场分析师"}
+    assert progress.empty()
+    assert [realtime.get_nowait().event_type for _ in range(2)] == ["progress", "agent_start"]
+    assert realtime.empty()
+    assert [event["event_type"] for event in await load_events(task_id)] == ["agent_start"]
 
 
 def test_pipeline_wraps_bare_callback_into_sink():
-    """run_pipeline 无 event_sink 但有 progress_callback 时自动构造轻量 sink"""
+    """保留管道的独立进度回调、事件汇聚点与进度范围入口。"""
     from app.engine.orchestrator.pipeline import run_pipeline
-    import inspect
 
-    # 仅验证函数签名兼容（progress_callback 参数保留为兼容入口）
     sig = inspect.signature(run_pipeline)
     assert "progress_callback" in sig.parameters
     assert "event_sink" in sig.parameters

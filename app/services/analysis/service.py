@@ -26,7 +26,6 @@ from app.services.analysis.prefetch import PrefetchMixin
 from app.services.analysis.reports import ReportsMixin
 from app.services.analysis.tasks import TasksMixin
 from app.services.memory_state_manager import get_memory_state_manager
-from app.services.progress.tracker import RedisProgressTracker
 from app.services.queue_service import QueueService
 from app.services.usage_statistics_service import UsageStatisticsService
 from app.services.websocket_manager import get_websocket_manager
@@ -63,7 +62,6 @@ class AnalysisService(TasksMixin, ReportsMixin, PrefetchMixin, ExecutorMixin):
         # 初始化组件
         self._trading_graph_cache = {}
         self.memory_manager = get_memory_state_manager()
-        self._progress_trackers: Dict[str, RedisProgressTracker] = {}
         # 有界 LRU 缓存（防止高频查询任务下内存无限增长）
         from app.core.lru_cache import BoundedLRUCache
 

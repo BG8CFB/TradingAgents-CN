@@ -28,10 +28,6 @@ from app.services.analysis.providers import (
     get_provider_and_url_by_model_sync,
 )
 from app.services.memory_state_manager import TaskStatus
-from app.services.progress.log_handler import (
-    register_analysis_tracker,
-    unregister_analysis_tracker,
-)
 from app.services.progress.tracker import RedisProgressTracker
 from app.services.websocket_manager import get_websocket_manager
 from app.utils.dataflow_utils import get_trading_date_range
@@ -207,10 +203,9 @@ class ExecutorMixin:
         request: SingleAnalysisRequest,
         run_id: str,
     ) -> bool:
-        """执行已由当前 run_id 认领的任务，负责状态流转、取消传播与 Tracker 清理。"""
+        """执行当前 run_id 认领的任务，按执行归属更新进度、传播取消并写入终态。"""
         stock_code = request.get_symbol()
         progress_tracker = None
-        tracker_registered = False
         halt_event = threading.Event()
         try:
             logger.info(f"🚀 开始后台执行分析任务: {task_id}")
@@ -303,9 +298,6 @@ class ExecutorMixin:
                 )
 
             progress_tracker = await asyncio.to_thread(create_progress_tracker)
-            self._progress_trackers[task_id] = progress_tracker
-            tracker_registered = True
-            register_analysis_tracker(task_id, progress_tracker)
 
             # 更新初始状态：仅当前执行者仍持有 processing 任务时写入并发布
             updated = await asyncio.to_thread(
@@ -372,11 +364,6 @@ class ExecutorMixin:
             logger.error("后台分析任务 %s 失败", task_id, exc_info=True)
             await self._close_failed_run(task_id, run_id, _SAFE_FAILURE_MESSAGE, progress_tracker)
             return False
-        finally:
-            if tracker_registered:
-                if self._progress_trackers.get(task_id) is progress_tracker:
-                    del self._progress_trackers[task_id]
-                unregister_analysis_tracker(task_id)
 
     async def _persist_and_publish(
         self,

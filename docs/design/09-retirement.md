@@ -23,6 +23,7 @@
 | 进度与统计 | 用绑定任务的事件及生命周期进度替代根据全局日志关键字猜任务。用量页按所选筛选条件一次请求取汇总与分组，禁止用无过滤重复查询覆盖图表。保留原有后端查询协议。 |
 | 用量口径 | `/api/usage-statistics` 的明细、统计、每日费用统一为普通用户本人，管理员全量。保留 days 滚动时间窗，statistics 允许可选 ISO end_date 对齐明细，按上海日历日归组。时间无效返回 4xx，读取失败交路由报告。币种独立展示，历史总额仅兼容读取。合并重复分组代码，不改现存账目。 |
 | 统计入口 | `/reports/token` 和管理员 `/settings/usage` 共用一份视图。保留后者 7 天默认值、明细任务号精确查询与只在管理员设置可见的 90 天清理确认，前者默认 30 天。任务归组最多列最近 200，超限不得当作精确总量；缓存读占比须有明确分母。清理仅验取消，验收不删除数据。 |
+| 任务结果 | `GET /api/analysis/tasks/{id}/result` 保留响应结构和已归属的历史正文，优先已归档报告，其次同归属任务结果。禁止从仅同标的同日的目录猜测报告。旧状态报告还原方式收敛至 `ReportsMixin._extract_reports_from_state`，去掉固定假日期、无效二次解析和原始决策日志。 |
 | 工作台 | 今日任务与任务列表均按本人、创建时间的上海自然日查询，可按市场筛选。完成率分母为已完成和失败，暂无结果留空，不按历史分析日或报告创建日替代。旧任务保留可读。 |
 
 ### 实测补充与契约冻结
@@ -60,3 +61,8 @@
 - `app/routers/analysis.py` 的 `/stats` 和 `/user/history` 始终以当前用户查询，管理员的个人工作台也同此。服务 `get_analysis_stats` 一次聚合计数、有效完成耗时均值（秒）、日期（最近 30 个有记录日）、市场与前五股票。任务没有可核算的同币种成本或调用量，旧成本与 Token 字段保留为 null，调用账目走使用统计。
 - `frontend/src/api/analysis.ts`、`Dashboard/index.vue` 和 `utils/dashboardTasks.ts` 对齐实际响应，上海跨日重查。今日总数包含进行中与取消，执行成功率只用完成数除以完成和失败数之和。最近 5 条允许跨日，完成后进报告，其他状态进具体任务。此指标不衡量预测命中。
 - `python -m pytest tests/routers/test_analysis_task_stats.py tests/analysis tests/features/test_analysis_tasks.py tests/integration/test_task_overview_api.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_lifecycle.py tests/services/test_analysis_snapshot.py tests/routers/test_middleware.py -m "not ai" -q --show-capture=no` 97 项通过，批量持久化的两处 `dict` 改为 `model_dump` 后无警告。前端 150 项、类型、ESLint、构建和全仓 Ruff、4 条依赖契约通过。上海 12 月 20 日新账号实测初始 0/—，启动 000001 历史分析后 1/—，完成后 [手机 1/100%](../research/screenshots/process-dash-done-mobile.png)；桌面、手机均进入 `40f51aed-d23e-4ef1-882e-765b4a600679` 的报告。17 项计算成功，11 条事件，无交易决策，无结算。回退只需恢复对应代码，无数据迁移。
+
+### 进度归属
+
+- 旧 `app/services/progress/log_handler.py` 把来自第二个任务的“生成报告”日志记到第一个活跃任务。删除整个 184 行处理器、导出、注册与清理分支和 `AnalysisService._progress_trackers`。实际路径为 `app/services/analysis/executor.py` 创建带任务号的 `create_event_sink`，经 `graph_progress_callback` 更新，持久化继续检查执行轮次。可回放事件与瞬时进度分别验证。六个文件净减 144 行。
+- 主控 `python -m pytest tests/engine/test_event_progress_bridge.py tests/services/test_redis_progress_tracker.py tests/services/test_analysis_execution_ownership.py -q --show-capture=no`，使用独立 Redis 10 及单次进程 `REDIS_ENABLED=false` 的文件回退，分别 20 项通过（51.46 秒、40.55 秒）。任务一、二的进度各为 25%、75%，另一执行轮次写入被拒。任务一失败后迟到更新无效，任务二到 92%。未变更历史进度文档。
