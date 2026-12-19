@@ -21,6 +21,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
 from pydantic import ValidationError
+from pymongo import ReturnDocument
+from pymongo.errors import DuplicateKeyError
 
 from app.core.database import get_mongo_db
 from app.models.knowledge_entry import (
@@ -153,16 +155,29 @@ def _fmt_num(value: Any) -> str:
     return str(value)
 
 
-def _determine_verdict(review: Dict[str, Any], prelim: Dict[str, Any]) -> str:
-    v = review.get("verdict")
-    if v in REVIEW_VERDICTS:
-        return v
-    hit = prelim.get("direction_hit")
-    if hit is True:
-        return "accurate"
-    if hit is False:
-        return "inaccurate"
-    return "partial"
+def _confirmed_revision(doc: Dict[str, Any]) -> str:
+    """按已确认的审核快照生成稳定版本，不能把机器方向分数当成人工判定。"""
+    review = doc.get("review") or {}
+    if (
+        doc.get("status") not in ("scored", "reviewed")
+        or not isinstance(review, dict)
+        or review.get("review_status") != "reviewed"
+        or review.get("verdict") not in REVIEW_VERDICTS
+    ):
+        raise ReviewStateError("请先在预测验证中选择判定并确认复核，再生成复盘。")
+    snapshot = {
+        "verification_id": doc["task_id"],
+        "analysis_task_id": doc.get("analysis_task_id"),
+        "review": {
+            field: review.get(field)
+            for field in (
+                "verdict", "reason", "controllable_factors", "uncontrollable_factors",
+                "reviewer", "reviewed_at",
+            )
+        },
+    }
+    canonical = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def _build_draft_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
@@ -172,7 +187,7 @@ def _build_draft_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
     prelim = doc.get("prelim_score") if isinstance(doc.get("prelim_score"), dict) else {}
     decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
 
-    verdict = _determine_verdict(review, prelim)
+    verdict = review["verdict"]
     direction_hit = prelim.get("direction_hit")
     range_hit = prelim.get("range_hit")
     calibrated = prelim.get("confidence_calibrated")
@@ -360,30 +375,47 @@ class ReviewService:
 
     # ── 复盘记录：由验证任务生成 ───────────────────────────────────────
 
+    async def _confirmed_source(self, verification_id: str) -> tuple[dict, str]:
+        source = await self._verification_coll().find_one({"task_id": verification_id})
+        if not source:
+            raise ReviewNotFoundError(f"验证任务不存在: verification_id={verification_id}")
+        return source, _confirmed_revision(source)
+
+    async def _check_source(self, record: dict) -> None:
+        """旧记录缺少确认版本时只保留查阅和编辑，不沿用无法复核的结论。"""
+        if verification_id := record.get("verification_id"):
+            _, version = await self._confirmed_source(verification_id)
+            if record.get("source_review_version") != version:
+                raise ReviewStateError("验证任务的确认版本已变化或原版本不可核对，请从已确认的验证重新生成复盘。")
+
+    async def _write_record(self, doc: dict, updates: dict) -> dict:
+        """只更新读取时的同一状态及修订，避免覆盖已确认或他人刚保存的内容。"""
+        before = {key: doc.get(key) for key in ("record_id", "status", "updated_at", "updated_ts")}
+        saved = await self._coll().find_one_and_update(
+            before, {"$set": updates}, return_document=ReturnDocument.AFTER
+        )
+        if not saved:
+            raise ReviewStateError("复盘记录已发生变化，请刷新后核对再操作。")
+        return _public(saved)
+
     async def create_from_verification(
         self, verification_id: str, actor: Optional[str] = None
     ) -> Dict[str, Any]:
-        """由验证任务生成复盘草稿（幂等：已存在则返回既有记录）。"""
+        """由人工确认版本生成复盘。同版重试只取已存内容，不覆盖后续编辑。"""
         await self._ensure_indexes()
         vid = str(verification_id or "").strip()
         if not vid:
             raise ReviewValidationError("verification_id 不能为空")
-        existing = await self._coll().find_one(
-            {"verification_id": vid}, sort=[("created_ts", 1)]
-        )
-        if existing:
-            return _public(existing)
-
-        vdoc = await self._verification_coll().find_one({"task_id": vid})
-        if not vdoc:
-            raise ReviewNotFoundError(f"验证任务不存在: verification_id={vid}")
-
+        vdoc, version = await self._confirmed_source(vid)
         draft = _build_draft_fields(vdoc)
         now = _now_iso()
-        record_id = f"rr-{uuid.uuid4().hex[:16]}"
+        confirmed_at = vdoc["review"].get("reviewed_at")
+        record_id = f"rr-v-{version}"
         doc: Dict[str, Any] = {
             "record_id": record_id,
             "verification_id": vid,
+            "source_review_version": version,
+            "source_reviewed_at": confirmed_at.isoformat() if isinstance(confirmed_at, datetime) else confirmed_at,
             "task_id": draft["task_id"],
             "symbol": vdoc.get("symbol"),
             "market": vdoc.get("market"),
@@ -404,8 +436,18 @@ class ReviewService:
             "created_ts": _now_ts(),
             "updated_ts": _now_ts(),
         }
-        await self._coll().insert_one(doc)
-        return _public(doc)
+        # 固定 _id 使多进程首次生成也只插入一条，不依赖索引初始化顺序。
+        selector = {"_id": record_id}
+        try:
+            record = await self._coll().find_one_and_update(
+                selector, {"$setOnInsert": doc}, upsert=True, return_document=ReturnDocument.AFTER,
+            )
+        except DuplicateKeyError:
+            record = await self._coll().find_one(selector)
+            if record is None:
+                raise
+        await self._check_source(record)
+        return _public(record)
 
     async def create_review_record(
         self, payload: Any, actor: Optional[str] = None
@@ -529,8 +571,7 @@ class ReviewService:
             return _public(doc)
         updates["updated_at"] = _now_iso()
         updates["updated_ts"] = _now_ts()
-        await self._coll().update_one({"record_id": record_id}, {"$set": updates})
-        return _public({**doc, **updates})
+        return await self._write_record(doc, updates)
 
     async def submit_review_record(self, record_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
         """提交审核：draft → submitted。"""
@@ -540,10 +581,10 @@ class ReviewService:
             raise ReviewStateError(
                 f"复盘记录 {record_id} 当前状态 {doc.get('status')}，仅 draft 可提交"
             )
+        await self._check_source(doc)
         now = _now_iso()
         updates = {"status": "submitted", "updated_at": now, "updated_ts": _now_ts()}
-        await self._coll().update_one({"record_id": record_id}, {"$set": updates})
-        return _public({**doc, **updates})
+        return await self._write_record(doc, updates)
 
     async def approve_review_record(self, record_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
         """审核通过：submitted → approved。"""
@@ -553,10 +594,10 @@ class ReviewService:
             raise ReviewStateError(
                 f"复盘记录 {record_id} 当前状态 {doc.get('status')}，仅 submitted 可审核通过"
             )
+        await self._check_source(doc)
         now = _now_iso()
         updates = {"status": "approved", "updated_at": now, "updated_ts": _now_ts()}
-        await self._coll().update_one({"record_id": record_id}, {"$set": updates})
-        return _public({**doc, **updates})
+        return await self._write_record(doc, updates)
 
     # ── 改进动作 ─────────────────────────────────────────────────────
 
@@ -640,6 +681,7 @@ class ReviewService:
         """由复盘记录生成知识条目（pending_review）并回填 knowledge_entry_ids。"""
         await self._ensure_indexes()
         record = await self._load_record(record_id)
+        await self._check_source(record)
         if payload is None:
             req = PromoteRequest()
         elif isinstance(payload, PromoteRequest):

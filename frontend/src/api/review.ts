@@ -8,6 +8,10 @@ import type { KnowledgeEntry } from './knowledgeEntries'
 export interface ReviewRecord {
   record_id: string
   verification_id?: string | null
+  /** 验证任务中已确认的人工判定及审核内容的稳定摘要，旧记录可能没有版本。 */
+  source_review_version?: string | null
+  /** 本次来源确认时间，带 UTC 偏移的 ISO 时间。 */
+  source_reviewed_at?: string | null
   task_id?: string | null
   symbol?: string | null
   market?: string | null
@@ -53,7 +57,7 @@ export interface ReviewRecordPage {
 export function createReviewFromVerification(
   verificationId: string
 ): Promise<ApiResponse<ReviewRecord>> {
-  return ApiClient.post<ReviewRecord>(`/api/review/records/from-verification/${verificationId}`, {})
+  return ApiClient.post<ReviewRecord>(`/api/review/records/from-verification/${encodeURIComponent(verificationId)}`, {})
 }
 
 export function listReviewRecords(

@@ -162,6 +162,32 @@ class TestReviewAuthAndFlow:
             assert r.status_code == 200
             assert r.json()["data"]["status"] == "approved"
 
+    async def test_both_ingresses_require_an_explicitly_confirmed_review(self, review_api_env):
+        env = review_api_env
+        vt = f"vt-api-{uuid.uuid4().hex}"
+        await _seed_verification(env["db"], vt, f"at-{vt}")
+        await env["db"].verification_tasks.update_one(
+            {"task_id": vt}, {"$set": {"review.review_status": "pending"}}
+        )
+        headers = _headers(env, "normal")
+        async with AsyncClient(transport=ASGITransport(app=env["app"]), base_url="http://test") as client:
+            endpoint = f"/api/review/records/from-verification/{vt}"
+            for route, body in ((endpoint, {}), ("/api/review/records", {"verification_id": vt})):
+                response = await client.post(route, headers=headers, json=body)
+                assert response.status_code == 409
+                assert "确认" in response.text
+            assert await env["db"].review_records.count_documents({"verification_id": vt}) == 0
+            await env["db"].verification_tasks.update_one(
+                {"task_id": vt}, {"$set": {"review.review_status": "reviewed"}}
+            )
+            generated = await client.post(endpoint, headers=headers)
+            assert generated.status_code == 200
+            data = generated.json()["data"]
+            assert data["source_reviewed_at"] is None
+            assert len(data["source_review_version"]) == 64
+            # 外层仍为 scored 的旧记录也尊重内层已确认判定。
+            assert data["verdict"] == "inaccurate"
+
     async def test_from_verification_draft_idempotent_and_crud(self, review_api_env):
         env = review_api_env
         db = env["db"]

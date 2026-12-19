@@ -68,6 +68,8 @@ class ReviewRecord(BaseModel):
 
     record_id: str
     verification_id: Optional[str] = None
+    source_review_version: Optional[str] = None
+    source_reviewed_at: Optional[str] = None
     task_id: Optional[str] = None
     symbol: Optional[str] = None
     market: Optional[str] = None

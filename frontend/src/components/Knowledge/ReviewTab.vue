@@ -13,7 +13,7 @@
               <el-option v-for="(label, key) in VERDICT_LABELS" :key="key" :label="label" :value="key" />
             </el-select>
             <el-button @click="load">刷新</el-button>
-            <el-button type="primary" @click="createFromVerificationVisible = true">从验证任务生成</el-button>
+            <el-button type="primary" :disabled="!!openingId || busy" @click="openGeneration()">从验证任务生成</el-button>
           </div>
         </div>
       </template>
@@ -47,7 +47,12 @@
         </el-table-column>
         <el-table-column label="操作" width="120" fixed="right">
           <template #default="{ row }">
-            <el-button link type="primary" size="small" @click="openDetail(row.record_id)">详情</el-button>
+            <el-button
+              link type="primary" size="small"
+              :loading="openingId === row.record_id"
+              :disabled="!!openingId || busy"
+              @click="openDetail(row.record_id)"
+            >详情</el-button>
           </template>
         </el-table-column>
       </el-table>
@@ -67,28 +72,62 @@
     </el-card>
 
     <!-- 从验证任务生成草稿 -->
-    <el-dialog v-model="createFromVerificationVisible" title="从验证任务生成复盘草稿" width="min(480px, 92vw)">
-      <el-form label-width="110px">
+    <el-dialog
+      v-model="createFromVerificationVisible" title="从验证任务生成复盘草稿" width="min(480px, 92vw)"
+      :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy"
+    >
+      <p class="source-help">
+        仅限已完成人工判定并确认复核的验证任务。同一确认版本会打开已有复盘，重新确认后可生成新版。
+      </p>
+      <el-form label-position="top" @submit.prevent="createFromVerification">
         <el-form-item label="验证任务 ID" required>
-          <el-input v-model="verifyIdInput" placeholder="verification_id" />
+          <el-input
+            v-model="verifyIdInput" :disabled="busy" placeholder="verification_id"
+            @input="generationError = ''"
+          />
         </el-form-item>
       </el-form>
+      <el-alert v-if="generationError" type="error" :closable="false" :title="generationError" show-icon />
       <template #footer>
-        <el-button @click="createFromVerificationVisible = false">取消</el-button>
-        <el-button type="primary" :loading="busy" @click="createFromVerification">生成草稿</el-button>
+        <el-button :disabled="busy" @click="createFromVerificationVisible = false">取消</el-button>
+        <el-button
+          type="primary" :disabled="!verifyIdInput.trim() || busy"
+          :loading="busy" @click="createFromVerification"
+        >生成草稿</el-button>
       </template>
     </el-dialog>
 
     <!-- 详情 -->
-    <el-dialog v-model="detailVisible" title="复盘详情" width="min(820px, 92vw)" destroy-on-close>
+    <el-dialog
+      v-model="detailVisible" title="复盘详情" width="min(820px, 92vw)" destroy-on-close
+      :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy"
+    >
       <template v-if="detail">
         <el-descriptions :column="width < 640 ? 1 : 3" border size="small" class="mb-12 detail-desc">
           <el-descriptions-item label="标的">{{ detail.symbol || '—' }} {{ detail.market || '' }}</el-descriptions-item>
           <el-descriptions-item label="时点">{{ detail.as_of_date || '—' }} {{ detail.horizon || '' }}</el-descriptions-item>
           <el-descriptions-item label="状态">{{ STATUS_LABELS[detail.status || ''] || detail.status }}</el-descriptions-item>
+          <template v-if="source">
+            <el-descriptions-item label="验证任务" :span="width < 640 ? 1 : 3">
+              <code class="source-id">{{ source.id }}</code>
+            </el-descriptions-item>
+            <el-descriptions-item label="来源版本">
+              <code v-if="source.version">{{ source.version }}</code><span v-else>未记录</span>
+            </el-descriptions-item>
+            <el-descriptions-item label="来源确认时间" :span="width < 640 ? 1 : 2">
+              <span class="source-id">{{ source.reviewedAt || '未记录' }}</span>
+            </el-descriptions-item>
+          </template>
         </el-descriptions>
+        <el-alert
+          v-if="legacySource" type="warning" :closable="false" class="mb-12"
+          title="旧复盘缺少可核对的确认版本。历史记录和关联知识保留，继续流转请从已确认的验证任务重新生成。"
+        />
 
-        <el-form :model="form" label-width="100px" :disabled="detail.status === 'approved'">
+        <el-form
+          :model="form" label-width="100px" :label-position="width < 640 ? 'top' : 'right'"
+          :disabled="detail.status === 'approved' || busy"
+        >
           <el-form-item label="结论">
             <el-radio-group v-model="form.verdict">
               <el-radio-button value="accurate">准确</el-radio-button>
@@ -123,11 +162,29 @@
           </el-form-item>
         </el-form>
 
+        <el-alert v-if="detailError" :title="detailError" class="mb-12" type="error" :closable="false" show-icon />
+        <p v-if="unsaved" class="source-help">复盘内容有修改，请先保存。</p>
         <div class="detail-actions">
-          <el-button v-if="detail.status !== 'approved'" type="primary" :loading="busy" @click="saveDetail">保存</el-button>
-          <el-button v-if="detail.status === 'draft'" type="warning" :loading="busy" @click="submitDetail">提交审核</el-button>
-          <el-button v-if="detail.status === 'submitted'" type="success" :loading="busy" @click="approveDetail">通过</el-button>
-          <el-button v-if="detail.status === 'approved'" type="primary" plain :loading="busy" @click="promoteDetail">晋升为知识条目</el-button>
+          <el-button
+            v-if="detail.status !== 'approved'" type="primary"
+            :disabled="!form.verdict || busy" :loading="writing === 'save'" @click="writeDetail('save')"
+          >保存</el-button>
+          <el-button
+            v-if="detail.status === 'draft'" type="warning"
+            :disabled="!canAdvance" :loading="writing === 'submit'" @click="writeDetail('submit')"
+          >提交审核</el-button>
+          <el-button
+            v-if="detail.status === 'submitted'" type="success"
+            :disabled="!canAdvance" :loading="writing === 'approve'" @click="writeDetail('approve')"
+          >通过</el-button>
+          <el-button
+            v-if="detail.status === 'approved'" type="primary" plain
+            :disabled="!canAdvance" :loading="writing === 'promote'" @click="writeDetail('promote')"
+          >晋升为知识条目</el-button>
+          <el-button
+            v-if="legacySource && source" :disabled="busy || unsaved"
+            @click="openGeneration(source.id)"
+          >从已确认任务重新生成</el-button>
           <span v-if="(detail.knowledge_entry_ids || []).length" class="muted">已关联知识条目：{{ (detail.knowledge_entry_ids || []).join(', ') }}</span>
         </div>
 
@@ -196,7 +253,8 @@
 </template>
 
 <script setup lang="ts">
-import { onMounted, reactive, ref, watch } from 'vue'
+import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { reviewErrorMessage, reviewSourceInfo, reviewVerdict, sameReviewSource } from '@/utils/reviewSource'
 import { useRoute, useRouter } from 'vue-router'
 import { useWindowSize } from '@vueuse/core'
 import { ElMessage } from 'element-plus'
@@ -253,6 +311,7 @@ const page = ref(1)
 const pageSize = ref(20)
 const loading = ref(false)
 const busy = ref(false)
+const openingId = ref('')
 const filters = reactive({ symbol: '', status: '', verdict: '' })
 
 const load = async () => {
@@ -279,14 +338,25 @@ const route = useRoute()
 const router = useRouter()
 const createFromVerificationVisible = ref(false)
 const verifyIdInput = ref('')
+const generationError = ref('')
+const detailVisible = ref(false)
+const detail = ref<ReviewRecord | null>(null)
+const detailError = ref('')
 
-// 只预填，必须由用户点击生成草稿。读后移除来源编号，避免刷新时再次弹出。
+const openGeneration = (id = '') => {
+  if (busy.value || openingId.value) return
+  detailVisible.value = false
+  verifyIdInput.value = id
+  generationError.value = ''
+  createFromVerificationVisible.value = true
+}
+
+// 只预填，必须由用户主动生成。读后移除来源编号，避免刷新时再次弹出。
 watch(
   () => route.query.verification_id,
   (value) => {
     if (typeof value !== 'string' || !value.trim()) return
-    verifyIdInput.value = value.trim()
-    createFromVerificationVisible.value = true
+    openGeneration(value.trim())
     const nextQuery = { ...route.query }
     delete nextQuery.verification_id
     void router.replace({ query: nextQuery })
@@ -295,36 +365,43 @@ watch(
 )
 
 const createFromVerification = async () => {
-  if (!verifyIdInput.value.trim()) {
-    ElMessage.warning('请输入验证任务 ID')
-    return
-  }
+  const verificationId = verifyIdInput.value.trim()
+  if (busy.value || !verificationId) return
   busy.value = true
+  generationError.value = ''
   try {
-    const res = await createReviewFromVerification(verifyIdInput.value.trim())
-    ElMessage.success('复盘草稿已生成')
+    const { success, data } = await createReviewFromVerification(verificationId)
+    if (!success || !data?.record_id || data.verification_id !== verificationId) {
+      throw new Error('未能核对返回的复盘来源，请刷新列表后重试')
+    }
+    // 同一确认版本可能已有已提交或通过的记录，详情应显示原状态与改进动作。
+    await showRecord(data.record_id, data)
     createFromVerificationVisible.value = false
-    verifyIdInput.value = ''
+    ElMessage.success('已打开复盘记录')
     await load()
-    if (res.data?.record_id) await openDetail(res.data.record_id)
   } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '生成失败')
+    generationError.value = reviewErrorMessage(e, '生成失败，请核对验证任务')
   } finally {
     busy.value = false
   }
 }
 
 // ── 详情 ──
-const detailVisible = ref(false)
-const detail = ref<ReviewRecord | null>(null)
-const form = reactive({
-  verdict: 'partial' as 'accurate' | 'partial' | 'inaccurate',
-  why_right: '',
-  why_wrong: '',
-  controllable_factors: [] as string[],
-  uncontrollable_factors: [] as string[],
-  summary: ''
+type WriteAction = 'save' | 'submit' | 'approve' | 'promote'
+const writing = ref<WriteAction | null>(null)
+const source = computed(() => reviewSourceInfo(detail.value))
+const legacySource = computed(() => !!source.value && !source.value.version)
+const recordForm = (record?: ReviewRecord) => ({
+  verdict: reviewVerdict(record?.verdict),
+  why_right: record?.why_right || '',
+  why_wrong: record?.why_wrong || '',
+  controllable_factors: [...(record?.controllable_factors || [])],
+  uncontrollable_factors: [...(record?.uncontrollable_factors || [])],
+  summary: record?.summary || ''
 })
+const form = reactive(recordForm())
+const unsaved = computed(() => !!detail.value && JSON.stringify(form) !== JSON.stringify(recordForm(detail.value)))
+const canAdvance = computed(() => !busy.value && !legacySource.value && !unsaved.value && !!form.verdict)
 const newAction = reactive({ type: 'rule', target: '', description: '', acceptance: '' })
 
 interface ActionDraft {
@@ -406,91 +483,74 @@ const formatVerifiedAt = (value?: string | null) => {
   return Number.isNaN(date.getTime()) ? value : date.toLocaleString()
 }
 
-const openDetail = async (recordId: string) => {
+const showRecord = async (id: string, generated?: ReviewRecord) => {
+  const { success, data } = await getReviewRecord(id)
+  if (!success || data?.record_id !== id) throw new Error('未能核对复盘详情，请刷新列表')
+  if (generated && !sameReviewSource(generated, data)) {
+    throw new Error('复盘来源已变化，请重新核对验证任务')
+  }
   resetActionEditor()
-  statusSaving.value = null
-  try {
-    const res = await getReviewRecord(recordId)
-    const d = res.data
-    detail.value = d
-    resetActionEditor()
-    form.verdict = d.verdict || 'partial'
-    form.why_right = d.why_right || ''
-    form.why_wrong = d.why_wrong || ''
-    form.controllable_factors = [...(d.controllable_factors || [])]
-    form.uncontrollable_factors = [...(d.uncontrollable_factors || [])]
-    form.summary = d.summary || ''
-    detailVisible.value = true
-  } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '加载详情失败')
-  }
+  detailError.value = ''
+  detail.value = data
+  Object.assign(form, recordForm(data))
+  detailVisible.value = true
 }
 
-const saveDetail = async () => {
-  if (!detail.value) return
-  busy.value = true
+const openDetail = async (recordId: string) => {
+  if (busy.value || openingId.value) return
+  openingId.value = recordId
   try {
-    const res = await updateReviewRecord(detail.value.record_id, { ...form })
-    detail.value = { ...detail.value, ...res.data }
-    ElMessage.success('已保存')
-    await load()
+    await showRecord(recordId)
   } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '保存失败')
+    ElMessage.error(reviewErrorMessage(e, '加载详情失败'))
   } finally {
-    busy.value = false
+    openingId.value = ''
   }
 }
 
-const submitDetail = async () => {
-  if (!detail.value) return
+const writeDetail = async (action: WriteAction) => {
+  const current = detail.value
+  if (busy.value || !current || !form.verdict) return
+  if (action === 'save' ? current.status === 'approved' : !canAdvance.value) return
+  const id = current.record_id
   busy.value = true
+  writing.value = action
+  detailError.value = ''
   try {
-    const res = await submitReviewRecord(detail.value.record_id)
-    detail.value = { ...detail.value, ...res.data }
-    ElMessage.success('已提交')
-    await load()
-  } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '提交失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-const approveDetail = async () => {
-  if (!detail.value) return
-  busy.value = true
-  try {
-    const res = await approveReviewRecord(detail.value.record_id)
-    detail.value = { ...detail.value, ...res.data }
-    ElMessage.success('已通过')
-    await load()
-  } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '操作失败')
-  } finally {
-    busy.value = false
-  }
-}
-
-const promoteDetail = async () => {
-  if (!detail.value) return
-  busy.value = true
-  try {
-    const id = detail.value.record_id
-    const { data } = await promoteReviewRecord(id)
-    if (detail.value?.record_id === id) {
-      detail.value = { ...detail.value, ...data.review_record }
+    let record: ReviewRecord
+    let notice: string
+    if (action === 'promote') {
+      const { success, data } = await promoteReviewRecord(id)
+      if (!success || !data?.entry || !data.review_record) throw new Error('未能确认知识关联，请刷新列表')
+      record = data.review_record
+      notice = data.entry.review_status === 'pending_review' ? '已关联知识条目，等待审核' : '已关联现有知识条目'
+    } else {
+      const response = action === 'save'
+        ? await updateReviewRecord(id, { ...form })
+        : action === 'submit' ? await submitReviewRecord(id) : await approveReviewRecord(id)
+      if (!response.success || !response.data) throw new Error('未收到更新后的复盘记录，请刷新列表')
+      record = response.data
+      notice = { save: '已保存', submit: '已提交', approve: '已通过' }[action]
     }
-    ElMessage.success(data.entry.review_status === 'pending_review' ? '已关联知识条目，等待审核' : '已关联现有知识条目')
+    const expected = action === 'save' ? current.status : action === 'submit' ? 'submitted' : 'approved'
+    if (record.status !== expected || !sameReviewSource(current, record)) {
+      throw new Error('复盘状态或来源已变化，请重新打开详情核对')
+    }
+    if (detail.value?.record_id !== id) return
+    detail.value = { ...detail.value, ...record }
+    Object.assign(form, recordForm(detail.value))
+    ElMessage.success(notice)
     await load()
   } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '晋升失败')
+    detailError.value = reviewErrorMessage(e, '操作失败，请核对复盘状态')
   } finally {
+    writing.value = null
     busy.value = false
   }
 }
 
 const addAction = async () => {
-  if (!detail.value) return
+  if (busy.value || !detail.value) return
   if (!newAction.description.trim()) {
     ElMessage.warning('请填写动作描述')
     return
@@ -584,6 +644,16 @@ onMounted(() => {
   color: var(--el-text-color-secondary);
   font-size: 12px;
 }
+.source-help {
+  margin: 0 0 12px;
+  color: var(--el-text-color-regular);
+  font-size: 14px;
+  line-height: 1.6;
+}
+.source-id,
+.detail-actions .muted {
+  overflow-wrap: anywhere;
+}
 .clamp {
   display: -webkit-box;
   -webkit-line-clamp: 2;
@@ -656,8 +726,8 @@ onMounted(() => {
   .add-action :deep(.el-select) {
     width: 100% !important;
   }
-  .detail-actions .muted {
-    overflow-wrap: anywhere;
+  .detail-actions :deep(.el-button + .el-button) {
+    margin-left: 0;
   }
   .detail-desc :deep(.el-descriptions__label) {
     white-space: nowrap;

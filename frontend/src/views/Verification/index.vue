@@ -400,31 +400,40 @@
         <div v-else class="muted mt-12">暂无评分。</div>
 
         <h4 class="sub-title">人工审核</h4>
-        <template v-if="canReviewDetail">
+        <template v-if="reviewState.allowed">
           <div class="review-toolbar">
             <el-button
-              v-if="isConfirmedReview && !reEditingReview"
+              v-if="reviewState.locked"
               size="small"
               type="primary"
-              :disabled="!canGenerateReview"
+              :disabled="!reviewState.canGenerate"
               @click="goGenerateReview"
             >生成复盘</el-button>
             <el-button
-              v-if="isConfirmedReview && !reEditingReview"
+              v-if="reviewState.locked"
               size="small"
               :disabled="loadingDetail || submittingReview || confirmingReview"
               @click="startReviewEdit"
             >重新编辑</el-button>
-            <span v-if="reEditingReview" class="muted">重新编辑并保存后，任务将回到待复核状态，需再次确认复核</span>
-            <span v-else-if="isConfirmedReview" class="muted">审核已确认，内容已锁定，点击「重新编辑」可修改</span>
+            <span v-if="reEditingReview" class="muted">重新保存后需再次确认复核，确认后可生成新版复盘。</span>
+            <span v-else-if="reviewState.confirmed" class="muted">审核已确认，内容已锁定，点击「重新编辑」可修改</span>
           </div>
-          <el-form :model="reviewForm" label-width="96px" class="review-form" :disabled="reviewFormDisabled">
+          <el-form
+            :model="reviewForm"
+            label-width="96px"
+            :label-position="detailColumns === 1 ? 'top' : 'right'"
+            class="review-form"
+            :disabled="reviewBusy || reviewState.locked"
+          >
             <el-form-item label="判定" required>
-              <el-radio-group v-model="reviewForm.verdict">
+              <el-radio-group v-model="reviewForm.verdict" aria-label="人工判定">
                 <el-radio-button value="accurate">准确</el-radio-button>
                 <el-radio-button value="partial">部分准确</el-radio-button>
                 <el-radio-button value="inaccurate">不准确</el-radio-button>
               </el-radio-group>
+              <div v-if="!reviewForm.verdict" class="verdict-hint" role="status">
+                请先选择人工判定，填写理由后保存，再确认复核。
+              </div>
             </el-form-item>
             <el-form-item label="理由" required>
               <el-input
@@ -459,16 +468,16 @@
               <el-button
                 type="primary"
                 :loading="submittingReview"
-                :disabled="saveReviewDisabled"
+                :disabled="!reviewState.canSave"
                 @click="submitReview"
               >保存待复核</el-button>
               <el-button
-                :disabled="confirmReviewDisabled"
+                :disabled="!reviewState.canConfirm"
                 :loading="confirmingReview"
                 @click="confirmReview"
               >确认复核</el-button>
-              <span v-if="isReviewDirty" class="muted ml-8">有未保存修改，请先保存</span>
-              <span v-else-if="hasPendingReview" class="muted ml-8">待确认复核</span>
+              <span v-if="reviewForm.verdict && isReviewDirty" class="muted ml-8">有未保存修改，请先保存</span>
+              <span v-else-if="reviewState.pending" class="muted ml-8">待确认复核</span>
               <span v-if="detail.review?.reviewer" class="muted ml-8">
                 审核人：{{ detail.review.reviewer }} {{ detail.review.reviewed_at || '' }}
               </span>
@@ -509,8 +518,10 @@ import {
   type VerificationOutcome,
   type VerificationParameters,
   type VerificationStatistics,
-  type VerificationTask
+  type VerificationTask,
+  type VerificationVerdict
 } from '@/api/verification'
+import { reviewVerdict, verificationReviewState } from '@/utils/reviewSource'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import WindowEvents from './WindowEvents.vue'
 import WindowQuotesChart from './WindowQuotesChart.vue'
@@ -675,14 +686,14 @@ const submittingReview = ref(false)
 const confirmingReview = ref(false)
 const reEditingReview = ref(false)
 const reviewForm = reactive({
-  verdict: 'accurate' as 'accurate' | 'partial' | 'inaccurate',
+  verdict: '' as VerificationVerdict | '',
   reason: '',
   controllable_factors: [] as string[],
   uncontrollable_factors: [] as string[]
 })
 
 const applyReviewToForm = (rv: VerificationTask['review']) => {
-  reviewForm.verdict = (rv?.verdict as 'accurate' | 'partial' | 'inaccurate') || 'accurate'
+  reviewForm.verdict = reviewVerdict(rv?.verdict)
   reviewForm.reason = rv?.reason || ''
   reviewForm.controllable_factors = [...(rv?.controllable_factors || [])]
   reviewForm.uncontrollable_factors = [...(rv?.uncontrollable_factors || [])]
@@ -695,38 +706,6 @@ const sameFactorSet = (a: string[], b: string[]) => {
   return sortedA.every((v, i) => v === sortedB[i])
 }
 
-const isConfirmedReview = computed(() => {
-  const d = detail.value
-  return !!d && (d.status === 'reviewed' || d.review?.review_status === 'reviewed')
-})
-
-const canGenerateReview = computed(() => {
-  const d = detail.value
-  return (
-    !!d &&
-    isConfirmedReview.value &&
-    !reEditingReview.value &&
-    !loadingDetail.value &&
-    !detailLoadError.value &&
-    typeof d.task_id === 'string' &&
-    d.task_id.trim() !== ''
-  )
-})
-
-const goGenerateReview = () => {
-  if (!canGenerateReview.value || !detail.value) return
-  const id = String(detail.value.task_id).trim()
-  if (!id) return
-  router.push({ path: '/knowledge', query: { tab: 'review', verification_id: id } })
-}
-
-const reviewLocked = computed(() => isConfirmedReview.value && !reEditingReview.value)
-
-const canReviewDetail = computed(() => {
-  const d = detail.value
-  return !!d && !!d.prelim_score && (d.status === 'scored' || d.status === 'reviewed')
-})
-
 const reviewUnavailableHint = computed(() => {
   const d = detail.value
   if (!d) return ''
@@ -734,45 +713,30 @@ const reviewUnavailableHint = computed(() => {
   return '当前状态暂不可人工审核，需先完成对照评分'
 })
 
-const hasPendingReview = computed(
-  () => !!detail.value?.review?.verdict && detail.value?.review?.review_status === 'pending'
-)
-
 const isReviewDirty = computed(() => {
   const rv = detail.value?.review
   return (
-    reviewForm.verdict !== (rv?.verdict || 'accurate') ||
+    reviewForm.verdict !== reviewVerdict(rv?.verdict) ||
     reviewForm.reason.trim() !== (rv?.reason || '').trim() ||
     !sameFactorSet(reviewForm.controllable_factors, rv?.controllable_factors || []) ||
     !sameFactorSet(reviewForm.uncontrollable_factors, rv?.uncontrollable_factors || [])
   )
 })
 
-const reviewFormDisabled = computed(
-  () => loadingDetail.value || submittingReview.value || confirmingReview.value || reviewLocked.value
+const reviewBusy = computed(
+  () => loadingDetail.value || !!detailLoadError.value || submittingReview.value || confirmingReview.value
 )
+const reviewState = computed(() => verificationReviewState(detail.value, {
+  verdict: reviewForm.verdict,
+  dirty: isReviewDirty.value,
+  reEditing: reEditingReview.value,
+  busy: reviewBusy.value
+}))
 
-const saveReviewDisabled = computed(
-  () =>
-    loadingDetail.value ||
-    !detail.value ||
-    !canReviewDetail.value ||
-    submittingReview.value ||
-    confirmingReview.value ||
-    reviewLocked.value
-)
-
-const confirmReviewDisabled = computed(
-  () =>
-    loadingDetail.value ||
-    !detail.value ||
-    !canReviewDetail.value ||
-    submittingReview.value ||
-    confirmingReview.value ||
-    reviewLocked.value ||
-    !hasPendingReview.value ||
-    isReviewDirty.value
-)
+const goGenerateReview = () => {
+  if (!reviewState.value.canGenerate || !detail.value) return
+  router.push({ path: '/knowledge', query: { tab: 'review', verification_id: detail.value.task_id.trim() } })
+}
 
 const narrowMedia = window.matchMedia('(max-width: 600px)')
 const detailColumns = ref(narrowMedia.matches ? 1 : 2)
@@ -783,15 +747,12 @@ narrowMedia.addEventListener('change', syncDetailColumns)
 onBeforeUnmount(() => narrowMedia.removeEventListener('change', syncDetailColumns))
 
 const resetReviewForm = () => {
-  reviewForm.verdict = 'accurate'
-  reviewForm.reason = ''
-  reviewForm.controllable_factors = []
-  reviewForm.uncontrollable_factors = []
+  applyReviewToForm(undefined)
   reEditingReview.value = false
 }
 
 const startReviewEdit = () => {
-  if (!isConfirmedReview.value || loadingDetail.value || submittingReview.value || confirmingReview.value) return
+  if (!reviewState.value.locked || reviewBusy.value) return
   reEditingReview.value = true
 }
 
@@ -835,15 +796,8 @@ const handleDetailClosed = () => {
 }
 
 const submitReview = async () => {
-  if (
-    !detail.value ||
-    loadingDetail.value ||
-    detailLoadError.value ||
-    !canReviewDetail.value ||
-    submittingReview.value ||
-    confirmingReview.value ||
-    reviewLocked.value
-  ) return
+  const verdict = reviewVerdict(reviewForm.verdict)
+  if (!detail.value || !reviewState.value.canSave || !verdict) return
   const taskId = detail.value.task_id
   const seq = detailRequestSeq
   const wasReEditing = reEditingReview.value
@@ -855,13 +809,17 @@ const submitReview = async () => {
   submittingReview.value = true
   try {
     const res = await reviewVerificationTask(taskId, {
-      verdict: reviewForm.verdict,
+      verdict,
       reason,
       controllable_factors: [...reviewForm.controllable_factors],
       uncontrollable_factors: [...reviewForm.uncontrollable_factors],
       review_status: 'pending'
     })
-    if (seq === detailRequestSeq && detail.value?.task_id === taskId && res.data) {
+    if (!res.success || res.data?.task_id !== taskId || res.data.review?.review_status !== 'pending' ||
+        res.data.review.verdict !== verdict) {
+      throw new Error('未能核对已保存的判定，请刷新验证详情')
+    }
+    if (seq === detailRequestSeq && detail.value?.task_id === taskId) {
       detail.value = res.data
       applyReviewToForm(res.data.review)
       reEditingReview.value = false
@@ -876,37 +834,20 @@ const submitReview = async () => {
 }
 
 const confirmReview = async () => {
-  if (
-    !detail.value ||
-    loadingDetail.value ||
-    detailLoadError.value ||
-    !canReviewDetail.value ||
-    confirmingReview.value ||
-    submittingReview.value ||
-    reviewLocked.value
-  ) return
-  if (!detail.value.review?.verdict) {
-    ElMessage.warning('请先保存审核')
-    return
-  }
-  if (isReviewDirty.value) {
-    ElMessage.warning('有未保存修改，请先保存审核')
-    return
-  }
-  if (!hasPendingReview.value) {
-    ElMessage.warning('当前没有待确认复核的审核记录，请先保存为待复核')
-    return
-  }
+  if (!detail.value || !reviewState.value.canConfirm) return
+  const verdict = reviewForm.verdict
   const taskId = detail.value.task_id
   const seq = detailRequestSeq
   confirmingReview.value = true
   try {
     const res = await confirmVerificationReview(taskId)
+    if (!res.success || res.data?.task_id !== taskId || res.data.review?.review_status !== 'reviewed' ||
+        res.data.review.verdict !== verdict) {
+      throw new Error('审核状态或判定已变化，请刷新验证详情后核对')
+    }
     if (seq === detailRequestSeq && detail.value?.task_id === taskId) {
-      if (res.data) {
-        detail.value = res.data
-        applyReviewToForm(res.data.review)
-      }
+      detail.value = res.data
+      applyReviewToForm(res.data.review)
       reEditingReview.value = false
     }
     ElMessage.success('复核已确认')
@@ -1148,6 +1089,13 @@ onMounted(() => {
 }
 .review-form {
   margin-top: 8px;
+}
+.verdict-hint {
+  flex-basis: 100%;
+  margin-top: 4px;
+  color: var(--el-text-color-regular);
+  font-size: 13px;
+  line-height: 1.5;
 }
 .value-nowrap {
   white-space: nowrap;
