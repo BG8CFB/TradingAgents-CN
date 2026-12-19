@@ -23,3 +23,12 @@
 两处设置页均在 320、375、768、1440 像素下逐次比较 `document.documentElement.scrollWidth` 与 `innerWidth`，四档相等。宽度相等仍可能存在裁切，所以另检查顶栏所有按钮的矩形边界、抽屉底部命中元素和实际截图。
 
 前端目录下执行 `node --test tests/*.test.ts`、`npm run type-check`、`npx --no-install eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts` 与 `npm run build`。首轮 16 项测试通过，类型检查、只读 ESLint 和构建通过。最后调整的抽屉层级另在开发服务器实测。复现时用 `npm run preview` 预览，按以上视口和路由逐项核对。
+
+## 报告正文与失败提示（375 像素）
+
+实测 `frontend/src/styles/mobile.scss` 将统计卡片的 `.metric-value` 统一设为 22 像素，分析意见整段也被放大。同一份 600519 报告在 [调整前](screenshots/report-integrity-mobile.png) 只能显示很少的正文，[调整后](screenshots/report-integrity-mobile-after.png) 按 16 像素排版。该样本的风险与价格内容均为留存的模型输出，仅用于界面核查。
+
+| 文档—代码对应 | 实现 | 验收 |
+|---|---|---|
+| 统计数字与分析段落分离，失败提示与指标分开 | `frontend/src/views/Reports/ReportDetail.vue` 的 `.recommendation-value`、`.analysis-integrity` | 正文用独立字号，风险提示只保留一个图标，原风险说明与数值不变 |
+| 详情与任务面板识别旧报告失败 | `frontend/src/utils/analysisIntegrity.ts`、`frontend/src/components/Analysis/TaskReportPanel.vue` | 用 375 像素 Chromium 打开报告并滚动到关键指标，页面宽度保持 375，无控制台错误。前端 19 项测试、类型、ESLint 与构建通过 |

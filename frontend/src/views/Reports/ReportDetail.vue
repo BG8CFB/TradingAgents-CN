@@ -82,9 +82,8 @@
         >
           <template #title>
             <div class="disclaimer-content">
-              <el-icon class="disclaimer-icon"><WarningFilled /></el-icon>
               <div class="disclaimer-text">
-                <p style="margin: 0 0 8px 0;"><strong>⚠️ 重要风险提示与免责声明</strong></p>
+                <p style="margin: 0 0 8px 0;"><strong>重要风险提示与免责声明</strong></p>
                 <ul style="margin: 0; padding-left: 20px; line-height: 1.8;">
                   <li><strong>学习工具：</strong>本系统为股票分析学习研究工具，使用AI技术对公开市场数据进行分析，不具备证券投资咨询资质，不提供证券投资顾问服务。</li>
                   <li><strong>非投资建议：</strong>所有分析结果、评分、建议均由 AI 自动生成，仅供学习研究与技术交流，不构成任何买卖建议或投资决策依据。</li>
@@ -128,7 +127,7 @@
                     <el-icon style="margin-left: 4px; cursor: help; font-size: 14px;"><QuestionFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div class="metric-value recommendation-value markdown-content" v-html="renderSafeMarkdown(integrity.fallback ? '暂无汇总结论' : report.recommendation || '暂无')"></div>
+                <div class="recommendation-value markdown-content" v-html="renderSafeMarkdown(integrity.fallback ? '暂无汇总结论' : report.recommendation || '暂无')"></div>
                 <div style="margin-top: 8px;">
                   <el-tag type="info" size="small">仅供参考</el-tag>
                 </div>
@@ -404,7 +403,6 @@ import {
   InfoFilled,
   TrendCharts,
   Files,
-  WarningFilled,
   DataAnalysis,
   Warning,
   StarFilled,
@@ -960,6 +958,10 @@ onMounted(() => {
     }
 
     /* 风险提示样式 */
+    .analysis-integrity {
+      margin-bottom: 16px;
+    }
+
     .risk-disclaimer {
       margin-bottom: 24px;
       animation: fadeInDown 0.5s ease-out;
@@ -986,13 +988,6 @@ onMounted(() => {
       line-height: 1.6;
     }
 
-    .disclaimer-icon {
-      font-size: 24px;
-      color: #ff6b00;
-      flex-shrink: 0;
-      animation: pulse 2s ease-in-out infinite;
-    }
-
     .disclaimer-text {
       color: #856404;
       flex: 1;
@@ -1002,17 +997,6 @@ onMounted(() => {
       color: #d63031;
       font-size: 16px;
       font-weight: 700;
-    }
-
-    @keyframes pulse {
-      0%, 100% {
-        transform: scale(1);
-        opacity: 1;
-      }
-      50% {
-        transform: scale(1.1);
-        opacity: 0.8;
-      }
     }
 
     @keyframes fadeInDown {
@@ -1119,6 +1103,7 @@ onMounted(() => {
 
         .recommendation-value {
           font-size: 16px;
+          font-weight: 500;
           line-height: 1.6;
           color: var(--el-text-color-primary);
           flex: 1;
