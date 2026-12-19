@@ -83,11 +83,11 @@ class DatabaseScreeningService:
 
     async def fetch_field_values_for_symbols(
         self, symbols: List[str], fields: List[str], market: str = "CN",
-        source: Optional[str] = None,
+        source: Optional[str] = None, date: Optional[str] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """批量取指定字段合并值（委托 ScreeningQueryService）。"""
         return await self._query.fetch_field_values_for_symbols(
-            symbols, fields, market=market, source=source
+            symbols, fields, market=market, source=source, date=date
         )
 
 

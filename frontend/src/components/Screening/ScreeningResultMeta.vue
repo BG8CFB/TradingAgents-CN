@@ -1,5 +1,18 @@
 <template>
-  <div v-if="exclusions || (dataStatus && dataStatus.length)" class="result-meta">
+  <div v-if="historicalDate || exclusions || (dataStatus && dataStatus.length)" class="result-meta">
+    <el-alert
+      v-if="historicalDate"
+      type="warning"
+      :closable="false"
+      show-icon
+      class="history-alert"
+      :title="`历史筛选（截止 ${historicalDate}）`"
+    >
+      <div class="history-note">
+        仅限当前标准库可追溯的标的：无法重建历史成分、历史板块与 ST 沿革，可能缺少已退市标的；
+        行情使用未复权原价，技术指标按窗口末日对齐，缺少复权因子时相关计算可能有偏差。
+      </div>
+    </el-alert>
     <div v-if="exclusions" class="meta-row">
       <span class="meta-label">排除统计</span>
       <el-tag size="small" type="info" effect="plain">ST/*ST {{ exclusions.st }}</el-tag>
@@ -16,7 +29,9 @@
     <div v-if="dataStatus && dataStatus.length" class="meta-row">
       <span class="meta-label">数据状态</span>
       <span class="meta-note">
-        以下为筛选时各类数据在本地库的最新记录。单只股票的日期和来源可能不同。
+        {{ historicalDate
+          ? `以下为截至 ${historicalDate} 各数据域可追溯的最近记录（不展示最新基础资料与实时快照，财报按公告日不晚于截止日）；单只股票的日期和来源可能不同。`
+          : '以下为筛选时各类数据在本地库的最新记录。单只股票的日期和来源可能不同。' }}
       </span>
       <el-tooltip
         v-for="d in dataStatus"
@@ -44,6 +59,8 @@ import type { DataStatusEntry, ScreeningExclusions } from '@/api/screening'
 import { domainLabel } from '@/constants/screening'
 
 const props = defineProps<{
+  /** 历史筛选的截止日（结果快照日期）；缺省/null 表示最新数据 */
+  historicalDate?: string | null
   exclusions?: ScreeningExclusions | null
   dataStatus?: DataStatusEntry[] | null
   ruleFlags?: {
@@ -127,6 +144,16 @@ const ruleTip =
   margin-bottom: 12px;
   background: var(--el-fill-color-lighter);
   border-radius: 6px;
+}
+
+.history-alert {
+  margin: 0;
+}
+
+.history-note {
+  font-size: 12px;
+  line-height: 1.6;
+  word-break: break-word;
 }
 
 .meta-row {

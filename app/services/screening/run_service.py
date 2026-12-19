@@ -20,7 +20,7 @@ from app.utils.timezone import now_tz
 logger = logging.getLogger(__name__)
 
 _MAX_STORED_ITEMS = 500
-_META_COLUMNS = ["run_id", "created_at", "conditions_summary", "strategy_id", "total"]
+_META_COLUMNS = ["run_id", "created_at", "conditions_summary", "strategy_id", "total", "date", "as_of"]
 _PREFERRED_ITEM_COLUMNS = [
     "symbol", "code", "name", "industry", "score", "close", "pct_chg",
     "amount", "total_mv", "pe", "pb", "pe_ttm", "roe", "hits", "missing_fields",
@@ -127,6 +127,10 @@ def _export_payload(doc: Dict[str, Any]) -> Dict[str, Any]:
         "data_status": doc.get("data_status"),
         "total": doc.get("total"),
         "as_of": doc.get("as_of"),
+        "date": doc.get("date"),
+        "market": doc.get("market"),
+        "adj": doc.get("adj"),
+        "score_style": doc.get("score_style"),
         "items": doc.get("items", []),
     }
 
@@ -146,7 +150,7 @@ def render_csv(doc: Dict[str, Any]) -> str:
     for it in items:
         if isinstance(it, dict):
             for k in it.keys():
-                if k not in item_keys:
+                if k not in item_keys and k not in _META_COLUMNS:
                     item_keys.append(k)
     ordered_item_keys = [k for k in _PREFERRED_ITEM_COLUMNS if k in item_keys]
     ordered_item_keys += [k for k in item_keys if k not in ordered_item_keys]
@@ -156,13 +160,7 @@ def render_csv(doc: Dict[str, Any]) -> str:
     writer = csv.writer(buf, lineterminator="\n")
     writer.writerow(columns)
 
-    meta_defaults = {
-        "run_id": doc.get("run_id"),
-        "created_at": doc.get("created_at"),
-        "conditions_summary": doc.get("conditions_summary"),
-        "strategy_id": doc.get("strategy_id"),
-        "total": doc.get("total"),
-    }
+    meta_defaults = {key: doc.get(key) for key in _META_COLUMNS}
     if not items:
         writer.writerow([_csv_cell(meta_defaults.get(c)) for c in _META_COLUMNS])
     else:

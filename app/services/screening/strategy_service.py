@@ -15,7 +15,6 @@ from typing import Any, Dict, List, Optional
 from app.data.core.interface import DataInterface
 from app.data.factors.strategy_config import get_strategies
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
-from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
 from app.data.storage.mongo.repositories.screening_recommendations_repo import (
     ScreeningRecommendationsRepo,
 )
@@ -23,7 +22,7 @@ from app.data.storage.mongo.repositories.screening_strategy_templates_repo impor
     ScreeningStrategyTemplatesRepo,
 )
 from app.models import screening_dsl as dsl
-from app.services.screening.status_service import get_data_status
+from app.services.screening.status_service import get_data_status, screening_date_filter
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -244,9 +243,9 @@ class StrategyService:
         return score_style
 
     async def enrich_items_with_factor_scores(
-        self, items: List[Dict[str, Any]], score_style: str
+        self, items: List[Dict[str, Any]], score_style: str, *, date: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """为自定义条件筛选结果补齐因子得分（读最新 factor_scores，与策略路径同源）。
+        """为自定义条件筛选结果补齐因子得分（按截止日读取同一截面，与策略路径同源）。
 
         字段口径对齐策略结果项：score 取 ``score_<score_style>``，同时带三风格
         分组分与关键因子子集。无因子行或该风格覆盖不足时 score 置 None 并在
@@ -256,8 +255,9 @@ class StrategyService:
         self.validate_score_style(score_style)
         symbols = sorted({str(it.get("symbol")) for it in items if it.get("symbol")})
         score_map: Dict[str, Dict[str, Any]] = {}
+        dsl.validate_screening_date(date)
         if symbols:
-            trade_date = await FactorScoresRepo().get_latest_trade_date("CN")
+            trade_date = await self.resolve_factor_date(date)
             if trade_date:
                 res = await DataInterface.get_instance().screen(
                     "CN", "factor_scores",
@@ -283,6 +283,7 @@ class StrategyService:
         out.setdefault("code", out.get("symbol"))
         row = factor_row or {}
         out["score"] = row.get(f"score_{score_style}")
+        out["factor_date"] = row.get("trade_date")
         out["score_short_term"] = row.get("score_short_term")
         out["score_balanced"] = row.get("score_balanced")
         out["score_value"] = row.get("score_value")
@@ -306,8 +307,18 @@ class StrategyService:
             return self._public_template(doc)
         raise StrategyNotFoundError(f"未知策略模板: {strategy_id}")
 
-    async def _load_latest_factors(self) -> tuple:
-        trade_date = await FactorScoresRepo().get_latest_trade_date("CN")
+    @staticmethod
+    async def resolve_factor_date(date: Optional[str]) -> Optional[str]:
+        """同榜使用同一个因子交易日，防止把不同截面的分数混排。"""
+        result = await DataInterface.get_instance().screen(
+            "CN", "factor_scores", filters=screening_date_filter("trade_date", date),
+            projection={"trade_date": 1}, sort=[("trade_date", -1)], limit=1, include_total=False,
+        )
+        rows = result.get("items") or []
+        return rows[0].get("trade_date") if rows else None
+
+    async def _load_latest_factors(self, date: Optional[str] = None) -> tuple:
+        trade_date = await self.resolve_factor_date(date)
         if not trade_date:
             return []
         result = await DataInterface.get_instance().screen(
@@ -493,7 +504,10 @@ class StrategyService:
                            exclude_suspended: bool = True,
                            exclude_new_days: int = 60,
                            universe: Optional[Dict[str, Any]] = None,
-                           score_style: Optional[str] = None) -> Dict[str, Any]:
+                           score_style: Optional[str] = None,
+                           date: Optional[str] = None) -> Dict[str, Any]:
+        """按同日因子运行模板，历史请求只使用不晚于截止日的最新截面。"""
+        dsl.validate_screening_date(date)
         strategy = await self._resolve_strategy(strategy_id)
         style = strategy["style"]
         scoring_style = score_style or strategy.get("score_style") or style
@@ -502,7 +516,7 @@ class StrategyService:
         order_norm = self._normalize_strategy_order_by(order_by)
         exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
 
-        loaded = await self._load_latest_factors()
+        loaded = await self._load_latest_factors(date)
         if not loaded:
             return {
                 "total": 0, "items": [], "as_of": None,
@@ -510,7 +524,7 @@ class StrategyService:
                 "score_style": scoring_style,
                 "strategy_name": strategy.get("name"),
                 "exclusions": exclusions,
-                "data_status": await get_data_status("CN"),
+                "data_status": await get_data_status("CN", as_of=date),
             }
         items, trade_date = loaded
 
@@ -607,7 +621,7 @@ class StrategyService:
             "score_style": scoring_style,
             "strategy_name": strategy.get("name"),
             "exclusions": exclusions,
-            "data_status": await get_data_status("CN"),
+            "data_status": await get_data_status("CN", as_of=date),
         }
 
     async def get_daily(self, strategy_id: Optional[str] = None) -> Dict[str, Any]:
@@ -696,6 +710,7 @@ class StrategyService:
             "name": r.get("name"),
             "industry": r.get("industry"),
             "score": r.get(f"score_{score_style}"),
+            "factor_date": r.get("trade_date"),
             "score_short_term": r.get("score_short_term"),
             "score_balanced": r.get("score_balanced"),
             "score_value": r.get("score_value"),

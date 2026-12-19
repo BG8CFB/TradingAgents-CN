@@ -74,7 +74,7 @@ _BASIC_DOC_FIELDS = {"symbol", "code", "name", "industry", "area", "market", "li
 class ScreeningParams:
     market: str = "CN"
     date: Optional[str] = None  # YYYY-MM-DD，None=最近交易日
-    adj: str = "qfq"  # 预留参数，当前实现使用Tdx数据，不区分复权
+    adj: str = "qfq"  # 单日价格取原价，技术序列按末日因子对齐
     limit: int = 50
     offset: int = 0
     order_by: Optional[List[Dict[str, str]]] = None  # [{field, direction}]
@@ -96,7 +96,8 @@ class ScreeningService:
     # --- 公共入口 ---
     def run(self, conditions: Dict[str, Any], params: ScreeningParams) -> Dict[str, Any]:
         tree = dsl.normalize_tree(conditions)
-        universe_docs = self._get_universe_docs(params.universe)
+        dsl.validate_screening_date(params.date)
+        universe_docs = self._get_universe_docs(params.universe, as_of=params.date)
         codes = [d.get("symbol") for d in universe_docs if d.get("symbol")]
 
         if params.date:
@@ -131,7 +132,7 @@ class ScreeningService:
             try:
                 extra_map = run_async(
                     ScreeningQueryService().fetch_field_values_for_symbols(
-                        codes, non_df_fields, market=params.market
+                        codes, non_df_fields, market=params.market, date=params.date
                     )
                 )
             except Exception as e:
@@ -145,10 +146,13 @@ class ScreeningService:
             try:
                 vals = run_async(
                     ScreeningQueryService().fetch_field_values_for_symbols(
-                        codes, ["volume"], market=params.market
+                        codes, ["volume", "trade_date"], market=params.market, date=params.date
                     )
                 )
-                vol_map = {s: v.get("volume") for s, v in vals.items()}
+                vol_map = {
+                    s: v.get("volume") for s, v in vals.items()
+                    if not params.date or dsl.normalize_date(v.get("trade_date")) == params.date
+                }
             except Exception as e:
                 logger.debug("读取成交量失败: %s", e)
 
@@ -179,7 +183,7 @@ class ScreeningService:
                 continue
             try:
                 # 规则顺序 st → suspended → new，先命中先归类
-                if params.exclude_st and dsl.is_st_name(doc.get("name")):
+                if params.exclude_st and dsl.is_st_name(doc.get("name"), symbol=code):
                     exclusions["st"] += 1
                     continue
 
@@ -244,7 +248,9 @@ class ScreeningService:
                     last = dfc.iloc[-1]
 
                 if params.exclude_suspended:
-                    if last is not None:
+                    if last is not None and (
+                        not params.date or dsl.normalize_date(last.get("trade_date")) == params.date
+                    ):
                         vol = last.get("vol")
                         if vol is None:
                             vol = last.get("volume")
@@ -284,6 +290,7 @@ class ScreeningService:
                 if doc.get("industry") is not None:
                     item["industry"] = doc.get("industry")
                 if last is not None:
+                    item["trade_date"] = dsl.normalize_date(last.get("trade_date"))
                     item.update({
                         "close": self._safe_float(last.get("close")),
                         "pct_chg": self._safe_float(last.get("pct_chg")),
@@ -353,10 +360,13 @@ class ScreeningService:
         """获取A股代码集合（经 DataInterface 读取 basic_info 域）"""
         return [d["symbol"] for d in self._get_universe_docs(None) if d.get("symbol")]
 
-    def _get_universe_docs(self, universe: Optional[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    def _get_universe_docs(
+        self, universe: Optional[Dict[str, Any]], *, as_of: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
         """获取 A 股基础信息文档列表（支持 universe 过滤）。"""
         try:
             from app.core.async_utils import run_async
+            from app.data.core.as_of import project_basic_info_for_as_of
             from app.data.core.interface import DataInterface
             base_filter: Dict[str, Any] = {
                 "$or": [
@@ -380,13 +390,13 @@ class ScreeningService:
                         except Exception:
                             norm.append(str(s))
                     clauses.append({"symbol": {"$in": norm}})
-                if universe.get("industries"):
+                if not as_of and universe.get("industries"):
                     inds = universe["industries"]
                     if isinstance(inds, str):
                         inds = [inds]
                     clauses.append({"industry": {"$in": list(inds)}})
                 mk = universe.get("market")
-                if mk:
+                if not as_of and mk:
                     vals = [mk] if isinstance(mk, str) else list(mk)
                     vals = [v for v in vals
                             if v and str(v).upper() not in ("CN", "A股", "ALL")]
@@ -400,12 +410,17 @@ class ScreeningService:
                     filters=filters,
                     projection={
                         "symbol": 1, "name": 1, "industry": 1, "area": 1,
-                        "list_date": 1, "market": 1,
+                        "list_date": 1, "market": 1, "updated_at": 1,
                     },
                     limit=0,
                 )
             )
             items = result.get("items", []) or []
+            if as_of:
+                items = [
+                    doc for doc in project_basic_info_for_as_of(items, as_of)
+                    if dsl.matches_universe_metadata(doc, universe)
+                ]
             seen = set()
             docs = []
             for doc in items:

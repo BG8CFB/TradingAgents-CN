@@ -51,6 +51,7 @@ class EnhancedScreeningService:
         """智能股票筛选（条件树 DSL，自动选择 DB 四阶段路径或传统 K 线路径）。"""
         start_time = time.time()
         try:
+            dsl.validate_screening_date(date)
             node = dsl.parse_and_validate(conditions)
             order_norm = self._normalize_order_by(order_by)
             needs_traditional = self._needs_traditional(node)
@@ -91,8 +92,8 @@ class EnhancedScreeningService:
             optimization_used = stub.get("optimization_used", "database")
             source = stub.get("source", "mongodb")
 
-            # 数据库路径：缺失行情时从 daily_quotes 补齐（避免请求时外部调用）
-            if source == "mongodb" and items:
+            # 历史筛选已经按截止日合并日线。最新批量接口无时点参数，缺失值必须保留。
+            if date is None and source == "mongodb" and items:
                 missing_quote = [
                     it for it in items
                     if it.get("pct_chg") is None or it.get("close") is None
@@ -122,7 +123,7 @@ class EnhancedScreeningService:
                         logger.warning(f"daily_quotes 回补失败（已忽略）: {dq_err}")
 
             took_ms = int((time.time() - start_time) * 1000)
-            data_status = await get_data_status(market)
+            data_status = await get_data_status(market, as_of=date)
             return {
                 "total": total,
                 "items": items,

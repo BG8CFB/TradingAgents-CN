@@ -21,6 +21,12 @@ import logging
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.data.core.as_of import (
+    as_of_day,
+    is_record_visible,
+    mongo_as_of_filter,
+    project_basic_info_for_as_of,
+)
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
@@ -128,35 +134,53 @@ class ScreeningQueryService:
         exclude_new_days: int = 60,
         universe: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
-        """筛选主入口：返回 {items, total, exclusions, source, optimization_used}。"""
+        """筛选主入口：返回 {items, total, exclusions, source, optimization_used}。
+
+        传入 date 时按该日收盘时点过滤数据，只读取截至当日可见的记录；
+        省略时保持当前行为。
+        """
         try:
             db = get_motor_db()
-            if not source:
-                source = await self._resolve_preferred_source(market)
-            logger.info(f"[database_screening] 使用数据源: {source}")
+            # 标准库可能由不同供应商分域补齐。用户未限定来源时不按上游优先级过滤。
 
             tree = dsl.normalize_tree(conditions) if conditions else None
             if tree is not None:
                 dsl.validate_tree(tree)
 
+            as_of = dsl.validate_screening_date(date)
+            historical = as_of is not None
+
             basic_coll = db[get_collection_name("basic_info", market)]
             indicator_coll = db[get_collection_name("daily_indicators", market)]
-            quotes_coll = db[get_collection_name("market_quotes", market)]
+            quotes_coll = db[get_collection_name(
+                "daily_quotes" if historical else "market_quotes", market
+            )]
             financial_coll = db[get_collection_name("financial_data", market)]
             factor_coll = db[get_collection_name("factor_scores", market)]
 
             # ── 候选池：basic_info（含 universe 过滤）──
-            basic_filter = self._build_basic_filter(source, universe, market)
-            basic_map = await self._fetch_basic_info(basic_coll, basic_filter, market)
+            basic_filter = self._build_basic_filter(
+                source, universe, market, as_of=as_of
+            )
+            basic_map = await self._fetch_basic_info(
+                basic_coll, basic_filter, market, as_of=as_of
+            )
+            if historical:
+                basic_map = {
+                    sym: doc for sym, doc in basic_map.items()
+                    if dsl.matches_universe_metadata(doc, universe)
+                }
             candidates = list(basic_map.keys())
 
-            # ── 拉取各数据集最新值 ──
+            # ── 拉取各数据集最新值（历史模式按 as_of 截断）──
             indicators_map = await self._fetch_latest_indicators(
-                indicator_coll, candidates, source
+                indicator_coll, candidates, source, as_of=as_of
             )
-            quotes_map = await self._fetch_quotes(quotes_coll, candidates)
+            quotes_map = await self._fetch_quotes(
+                quotes_coll, candidates, as_of=as_of
+            )
             financial_map = await self._fetch_latest_financial(
-                financial_coll, candidates, source
+                financial_coll, candidates, source, as_of=as_of
             )
             ref_fields = dsl.collect_fields(tree)
             order_fields = [dsl.resolve_field(o.get("field", ""))
@@ -168,12 +192,14 @@ class ScreeningQueryService:
                      for f in list(ref_fields) + order_fields)
             factor_map: Dict[str, Dict] = {}
             if need_factor and candidates:
-                factor_map = await self._fetch_latest_factors(factor_coll, candidates)
+                factor_map = await self._fetch_latest_factors(
+                    factor_coll, candidates, as_of=as_of
+                )
 
             # ── 排除规则（st → suspended → new 顺序，先命中先归类）──
             exclusions = {"st": 0, "suspended": 0, "new": 0, "missing": 0}
             trade_dates: Optional[List[str]] = None
-            as_of_cutoff = self._normalize_date(date) if date else None
+            as_of_cutoff = as_of
             if exclude_new_days > 0:
                 if as_of_cutoff is None:
                     as_of_cutoff = await self.get_latest_trade_date(market)
@@ -182,10 +208,10 @@ class ScreeningQueryService:
             for sym in candidates:
                 bi = basic_map.get(sym, {})
                 qd = quotes_map.get(sym, {})
-                if exclude_st and self._is_st(bi.get("name")):
+                if exclude_st and dsl.is_st_name(bi.get("name"), symbol=sym):
                     exclusions["st"] += 1
                     continue
-                if exclude_suspended and self._is_suspended(qd):
+                if exclude_suspended and self._is_suspended_at(qd, as_of):
                     exclusions["suspended"] += 1
                     continue
                 if (exclude_new_days > 0
@@ -200,11 +226,14 @@ class ScreeningQueryService:
             for sym in eligible:
                 values_map[sym] = self._build_values(
                     sym, basic_map, indicators_map, quotes_map,
-                    financial_map, factor_map,
+                    financial_map, factor_map, historical=historical,
                 )
 
-            # ── 条件求值 ──
-            push_dataset = self._single_pushdown_dataset(tree) if tree else None
+            # ── 条件求值（历史模式禁用数据库下推，确保先投影再匹配）──
+            push_dataset = (
+                None if historical or tree is None
+                else self._single_pushdown_dataset(tree)
+            )
             matched_set: Optional[set] = None
             if tree is not None and eligible and push_dataset is not None:
                 matched_set = await self._push_query_expression(
@@ -237,11 +266,8 @@ class ScreeningQueryService:
                             if f not in ("symbol", "code")]
             items: List[Dict[str, Any]] = []
             for sym in matched_symbols:
-                item = self._build_item(
-                    sym, basic_map, indicators_map, quotes_map,
-                    financial_map, factor_map, source,
-                )
                 values = values_map[sym]
+                item = self._build_item(sym, basic_map, indicators_map, quotes_map, values, source)
                 for f in extra_fields:
                     if f not in item:
                         item[f] = values.get(f)
@@ -283,11 +309,12 @@ class ScreeningQueryService:
         offset: int = 0,
         order_by: Optional[List[Dict[str, str]]] = None,
         source: Optional[str] = None,
+        date: Optional[str] = None,
     ) -> Tuple[List[Dict[str, Any]], int]:
         """兼容入口：返回 (page_items, total_count)。"""
         result = await self.query_stocks(
             conditions=conditions, limit=limit, offset=offset,
-            order_by=order_by, source=source,
+            order_by=order_by, source=source, date=date,
         )
         return result["items"], result["total"]
 
@@ -324,12 +351,6 @@ class ScreeningQueryService:
         total = await coll.count_documents(query) if include_total else None
         return {"items": items, "total": total}
 
-    async def _resolve_preferred_source(self, market: str = "CN") -> str:
-        from app.data.core.registry.priority import PriorityConfig
-        pc = PriorityConfig()
-        enabled_sources = await pc.get_priority(market, "basic_info")
-        return enabled_sources[0] if enabled_sources else "tushare"
-
     async def can_handle_conditions(self, conditions: Any) -> bool:
         tree = dsl.normalize_tree(conditions)
         for leaf in dsl.leaves(tree):
@@ -346,13 +367,33 @@ class ScreeningQueryService:
 
     # ── 数据集抓取 ──────────────────────────────────────
 
+    @staticmethod
+    def _is_suspended_at(quote: Dict[str, Any], as_of: Optional[str]) -> bool:
+        """历史模式只认截止日当天的行情记录，未知或旧日记录不推断停牌。"""
+        if as_of is None:
+            return ScreeningQueryService._is_suspended(quote)
+        if not quote:
+            return False
+        trade_day = dsl.normalize_date(quote.get("trade_date"))
+        if trade_day is None or trade_day != as_of_day(as_of):
+            return False
+        return ScreeningQueryService._is_suspended(quote)
+
     def _build_basic_filter(self, source: Optional[str],
                             universe: Optional[Dict[str, Any]],
-                            market: str) -> Dict[str, Any]:
+                            market: str,
+                            as_of: Optional[str] = None) -> Dict[str, Any]:
         clauses: List[Dict[str, Any]] = []
         if source:
             clauses.append({"data_source": source})
-        clauses.extend(self._universe_clauses(universe, market))
+        if as_of:
+            # 历史模式仅下推代码身份，行业/板块等可变字段在投影后由 Python 判定
+            if universe and universe.get("symbols"):
+                clauses.extend(
+                    self._universe_clauses({"symbols": universe["symbols"]}, market)
+                )
+        else:
+            clauses.extend(self._universe_clauses(universe, market))
         if not clauses:
             return {}
         if len(clauses) == 1:
@@ -391,27 +432,40 @@ class ScreeningQueryService:
         return clauses
 
     async def _fetch_basic_info(
-        self, coll, query: Dict[str, Any], market: str
+        self, coll, query: Dict[str, Any], market: str,
+        as_of: Optional[str] = None,
     ) -> Dict[str, Dict]:
         result_map: Dict[str, Dict] = {}
         cursor = coll.find(query, {"_id": 0})
         async for doc in cursor:
+            if as_of:
+                projected = project_basic_info_for_as_of(doc, as_of)
+                if not isinstance(projected, dict):
+                    continue
+                doc = projected
             s = doc.get("symbol")
             if s:
                 result_map[str(s)] = doc
         return result_map
 
     async def _fetch_latest_indicators(
-        self, coll, symbols: Optional[List[str]], source: str
+        self, coll, symbols: Optional[List[str]], source: Optional[str],
+        as_of: Optional[str] = None,
     ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
-        match_stage: Dict[str, Any] = {"data_source": source}
+        match_stage: Dict[str, Any] = {"data_source": source} if source else {}
         if symbols is not None:
             match_stage["symbol"] = {"$in": symbols}
+        if as_of:
+            visibility = mongo_as_of_filter("daily_indicators", as_of)
+            if visibility:
+                match_stage = {"$and": [match_stage, visibility]}
         group_doc: Dict[str, Any] = {"_id": "$symbol"}
         for f in _INDICATOR_GROUP_FIELDS:
             group_doc[f] = {"$first": f"${f}"}
+        if as_of:
+            group_doc["trade_date"] = {"$first": "$trade_date"}
         pipeline = [
             {"$match": match_stage},
             {"$sort": {"symbol": 1, "trade_date": -1}},
@@ -419,6 +473,8 @@ class ScreeningQueryService:
         ]
         result_map: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
+            if as_of and not is_record_visible("daily_indicators", doc, as_of):
+                continue
             s = doc.get("_id")
             if s:
                 result_map[str(s)] = {f: doc.get(f) for f in _INDICATOR_GROUP_FIELDS}
@@ -426,13 +482,58 @@ class ScreeningQueryService:
 
     async def _fetch_quotes(
         self, coll, symbols: Optional[List[str]],
+        as_of: Optional[str] = None,
     ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
+        if as_of:
+            # 历史模式只读 daily_quotes：先按截止日过滤，再逐股取最近一条
+            clauses: List[Dict[str, Any]] = [{"period": {"$in": [None, "daily"]}}]
+            if symbols is not None:
+                clauses.append({"symbol": {"$in": symbols}})
+            visibility = mongo_as_of_filter("daily_quotes", as_of)
+            if visibility:
+                clauses.append(visibility)
+            match_stage = clauses[0] if len(clauses) == 1 else {"$and": clauses}
+            pipeline = [
+                {"$match": match_stage},
+                {"$sort": {"symbol": 1, "trade_date": -1}},
+                {"$group": {
+                    "_id": "$symbol",
+                    "close": {"$first": "$close"},
+                    "last_price": {"$first": "$last_price"},
+                    "pct_chg": {"$first": "$pct_chg"},
+                    "amount": {"$first": "$amount"},
+                    "volume": {"$first": "$volume"},
+                    "last_volume": {"$first": "$last_volume"},
+                    "trade_date": {"$first": "$trade_date"},
+                    "suspended": {"$first": "$suspended"},
+                    "status": {"$first": "$status"},
+                }},
+            ]
+            quotes_map: Dict[str, Dict] = {}
+            async for doc in coll.aggregate(pipeline):
+                if not is_record_visible("daily_quotes", doc, as_of):
+                    continue
+                s = doc.get("_id")
+                if not s:
+                    continue
+                quotes_map[str(s)] = {
+                    "close": doc.get("close") if doc.get("close") is not None
+                    else doc.get("last_price"),
+                    "pct_chg": doc.get("pct_chg"),
+                    "amount": doc.get("amount"),
+                    "volume": doc.get("volume") if doc.get("volume") is not None
+                    else doc.get("last_volume"),
+                    "trade_date": doc.get("trade_date"),
+                    "suspended": doc.get("suspended"),
+                    "status": doc.get("status"),
+                }
+            return quotes_map
         query: Dict[str, Any] = {}
         if symbols is not None:
             query["symbol"] = {"$in": symbols}
-        quotes_map: Dict[str, Dict] = {}
+        quotes_map = {}
         cursor = coll.find(query, {"_id": 0})
         async for doc in cursor:
             s = doc.get("symbol")
@@ -451,7 +552,8 @@ class ScreeningQueryService:
         return quotes_map
 
     async def _fetch_latest_financial(
-        self, coll, symbols: Optional[List[str]], source: Optional[str]
+        self, coll, symbols: Optional[List[str]], source: Optional[str],
+        as_of: Optional[str] = None,
     ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
@@ -460,19 +562,36 @@ class ScreeningQueryService:
             match_stage["symbol"] = {"$in": symbols}
         if source:
             match_stage["data_source"] = source
+        group_doc: Dict[str, Any] = {
+            "_id": "$symbol",
+            "roe": {"$first": "$roe"},
+            "gross_margin": {"$first": "$gross_margin"},
+            "debt_ratio": {"$first": "$debt_ratio"},
+            "report_period": {"$first": "$report_period"},
+        }
+        if as_of:
+            day = as_of_day(as_of)
+            visibility = mongo_as_of_filter("financial_data", as_of)
+            strict_announce = {
+                "announce_date": {
+                    "$exists": True, "$nin": [None, ""], "$lte": day,
+                }
+            }
+            clauses = [match_stage]
+            if visibility:
+                clauses.append(visibility)
+            clauses.append(strict_announce)
+            match_stage = {"$and": clauses}
+            group_doc["announce_date"] = {"$first": "$announce_date"}
         pipeline = [
             {"$match": match_stage},
             {"$sort": {"symbol": 1, "report_period": -1}},
-            {"$group": {
-                "_id": "$symbol",
-                "roe": {"$first": "$roe"},
-                "gross_margin": {"$first": "$gross_margin"},
-                "debt_ratio": {"$first": "$debt_ratio"},
-                "report_period": {"$first": "$report_period"},
-            }},
+            {"$group": group_doc},
         ]
         result_map: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
+            if as_of and not is_record_visible("financial_data", doc, as_of):
+                continue
             s = doc.get("_id")
             if s:
                 result_map[str(s)] = {
@@ -484,10 +603,40 @@ class ScreeningQueryService:
         return result_map
 
     async def _fetch_latest_factors(
-        self, coll, symbols: Optional[List[str]]
+        self, coll, symbols: Optional[List[str]],
+        as_of: Optional[str] = None,
     ) -> Dict[str, Dict]:
         if symbols is not None and not symbols:
             return {}
+        if as_of:
+            clauses: List[Dict[str, Any]] = []
+            if symbols is not None:
+                clauses.append({"symbol": {"$in": symbols}})
+            visibility = mongo_as_of_filter("factor_scores", as_of)
+            if visibility:
+                clauses.append(visibility)
+            match_stage = (
+                clauses[0] if len(clauses) == 1
+                else {"$and": clauses} if clauses else {}
+            )
+            pipeline = [
+                {"$match": match_stage},
+                {"$sort": {"symbol": 1, "trade_date": -1}},
+                {"$group": {"_id": "$symbol", "doc": {"$first": "$$ROOT"}}},
+            ]
+            result_map: Dict[str, Dict] = {}
+            async for group in coll.aggregate(pipeline):
+                doc = group.get("doc")
+                if not isinstance(doc, dict):
+                    continue
+                if not is_record_visible("factor_scores", doc, as_of):
+                    continue
+                s = group.get("_id")
+                if s:
+                    result_map[str(s)] = {
+                        k: v for k, v in doc.items() if k != "_id"
+                    }
+            return result_map
         latest = await coll.find_one({}, {"trade_date": 1}, sort=[("trade_date", -1)])
         if not latest or not latest.get("trade_date"):
             return {}
@@ -495,7 +644,7 @@ class ScreeningQueryService:
         query: Dict[str, Any] = {"trade_date": trade_date}
         if symbols is not None:
             query["symbol"] = {"$in": symbols}
-        result_map: Dict[str, Dict] = {}
+        result_map = {}
         async for doc in coll.find(query, {"_id": 0}):
             s = doc.get("symbol")
             if s:
@@ -505,33 +654,48 @@ class ScreeningQueryService:
     async def fetch_field_values_for_symbols(
         self, symbols: List[str], fields: List[str], market: str = "CN",
         source: Optional[str] = None,
+        date: Optional[str] = None,
     ) -> Dict[str, Dict[str, Any]]:
-        """批量取指定字段的合并值（传统路径复用；不应用排除规则）。"""
+        """批量取指定字段的合并值（传统路径复用；不应用排除规则）。
+
+        传入 date 时按该日收盘时点取可见数据，不读取实时快照或未来记录。
+        """
         if not symbols or not fields:
             return {}
+        as_of = dsl.validate_screening_date(date)
+        historical = as_of is not None
         db = get_motor_db()
-        if not source:
-            source = await self._resolve_preferred_source(market)
         basic_coll = db[get_collection_name("basic_info", market)]
         indicator_coll = db[get_collection_name("daily_indicators", market)]
-        quotes_coll = db[get_collection_name("market_quotes", market)]
+        quotes_coll = db[get_collection_name(
+            "daily_quotes" if historical else "market_quotes", market
+        )]
         financial_coll = db[get_collection_name("financial_data", market)]
         factor_coll = db[get_collection_name("factor_scores", market)]
         basic_map = await self._fetch_basic_info(
-            basic_coll, {"symbol": {"$in": symbols}}, market
+            basic_coll, {"symbol": {"$in": symbols}}, market, as_of=as_of
         )
-        indicators_map = await self._fetch_latest_indicators(indicator_coll, symbols, source)
-        quotes_map = await self._fetch_quotes(quotes_coll, symbols)
-        financial_map = await self._fetch_latest_financial(financial_coll, symbols, source)
+        indicators_map = await self._fetch_latest_indicators(
+            indicator_coll, symbols, source, as_of=as_of
+        )
+        quotes_map = await self._fetch_quotes(quotes_coll, symbols, as_of=as_of)
+        financial_map = await self._fetch_latest_financial(
+            financial_coll, symbols, source, as_of=as_of
+        )
         field_set = set(fields)
         factor_map: Dict[str, Dict] = {}
         if fields and any(f in _FACTOR_FIELDS for f in field_set):
-            factor_map = await self._fetch_latest_factors(factor_coll, symbols)
+            factor_map = await self._fetch_latest_factors(
+                factor_coll, symbols, as_of=as_of
+            )
         out: Dict[str, Dict[str, Any]] = {}
         for sym in symbols:
+            if historical and sym not in basic_map:
+                out[sym] = {field: None for field in fields}
+                continue
             values = self._build_values(
                 sym, basic_map, indicators_map, quotes_map,
-                financial_map, factor_map,
+                financial_map, factor_map, historical=historical,
             )
             out[sym] = {f: values.get(f) for f in fields}
         return out
@@ -552,6 +716,8 @@ class ScreeningQueryService:
         quotes_map: Dict[str, Dict],
         financial_map: Dict[str, Dict],
         factor_map: Dict[str, Dict],
+        *,
+        historical: bool = False,
     ) -> Dict[str, Any]:
         bi = basic_map.get(sym, {})
         ind = indicators_map.get(sym, {})
@@ -565,16 +731,18 @@ class ScreeningQueryService:
         circ_mv = raw_circ / 1e8 if isinstance(raw_circ, (int, float)) else None
 
         roe = fin.get("roe")
-        if roe is None:
-            roe = ind.get("roe")
-        if roe is None:
-            roe = fac.get("roe")
         gross_margin = fin.get("gross_margin")
-        if gross_margin is None:
-            gross_margin = fac.get("gross_margin")
         debt_ratio = fin.get("debt_ratio")
-        if debt_ratio is None:
-            debt_ratio = fac.get("debt_ratio")
+        # 日指标和因子记录中的财务副本缺公告时间，不能据此认定当时已披露。
+        if not historical:
+            if roe is None:
+                roe = ind.get("roe")
+            if roe is None:
+                roe = fac.get("roe")
+            if gross_margin is None:
+                gross_margin = fac.get("gross_margin")
+            if debt_ratio is None:
+                debt_ratio = fac.get("debt_ratio")
 
         values: Dict[str, Any] = {
             "symbol": sym,
@@ -600,6 +768,7 @@ class ScreeningQueryService:
             "pct_chg": qd.get("pct_chg"),
             "amount": qd.get("amount"),
             "volume": qd.get("volume"),
+            "trade_date": qd.get("trade_date"),
             "ma20": None, "rsi14": None,
             "kdj_k": None, "kdj_d": None, "kdj_j": None,
             "dif": None, "dea": None, "macd_hist": None,
@@ -618,16 +787,12 @@ class ScreeningQueryService:
         basic_map: Dict[str, Dict],
         indicators_map: Dict[str, Dict],
         quotes_map: Dict[str, Dict],
-        financial_map: Dict[str, Dict],
-        factor_map: Dict[str, Dict],
-        source: str,
+        values: Dict[str, Any],
+        source: Optional[str],
     ) -> Dict[str, Any]:
         bi = basic_map.get(sym, {})
         ind = indicators_map.get(sym, {})
         qd = quotes_map.get(sym, {})
-        values = self._build_values(
-            sym, basic_map, indicators_map, quotes_map, financial_map, factor_map
-        )
         raw_total = ind.get("total_mv")
         raw_circ = ind.get("circ_mv")
         total_mv_yi = round(raw_total / 1e8, 2) if isinstance(raw_total, (int, float)) else None
@@ -656,20 +821,17 @@ class ScreeningQueryService:
             "pct_chg": qd.get("pct_chg"),
             "amount": qd.get("amount"),
             "volume": qd.get("volume"),
+            "trade_date": qd.get("trade_date"),
 
             "ma20": None, "rsi14": None,
             "kdj_k": None, "kdj_d": None, "kdj_j": None,
             "dif": None, "dea": None, "macd_hist": None,
 
-            "data_source": source,
+            "data_source": bi.get("data_source") or source,
             "updated_at": bi.get("updated_at"),
         }
 
     # ── 排除规则 ────────────────────────────────────────
-
-    @staticmethod
-    def _is_st(name: Any) -> bool:
-        return isinstance(name, str) and "ST" in name.upper()
 
     @staticmethod
     def _is_suspended(quote: Dict[str, Any]) -> bool:
@@ -842,7 +1004,7 @@ class ScreeningQueryService:
         dataset: str,
         tree: Dict[str, Any],
         symbols: List[str],
-        source: str,
+        source: Optional[str],
         date: Optional[str],
         basic_coll,
         indicator_coll,
@@ -854,8 +1016,9 @@ class ScreeningQueryService:
             return set()
         mongo_filter = self.translate_tree_to_mongo(tree, dataset)
         sym_clause = {"symbol": {"$in": symbols}}
+        base_match = {**sym_clause, "data_source": source} if source else sym_clause
         if dataset == "basic":
-            clauses = [{"data_source": source}, sym_clause, mongo_filter]
+            clauses = [base_match, mongo_filter]
             docs = await basic_coll.find({"$and": clauses}, {"symbol": 1}).to_list(length=None)
             return {str(d.get("symbol")) for d in docs if d.get("symbol")}
         if dataset == "quote":
@@ -867,7 +1030,7 @@ class ScreeningQueryService:
             for f in _INDICATOR_GROUP_FIELDS:
                 group_doc[f] = {"$first": f"${f}"}
             pipeline = [
-                {"$match": {"$and": [{"data_source": source}, sym_clause]}},
+                {"$match": base_match},
                 {"$sort": {"symbol": 1, "trade_date": -1}},
                 {"$group": group_doc},
                 {"$match": mongo_filter},
@@ -877,7 +1040,7 @@ class ScreeningQueryService:
                     if d.get("symbol")}
         if dataset == "financial":
             pipeline = [
-                {"$match": {"$and": [{"data_source": source}, sym_clause]}},
+                {"$match": base_match},
                 {"$sort": {"symbol": 1, "report_period": -1}},
                 {"$group": {
                     "_id": "$symbol",

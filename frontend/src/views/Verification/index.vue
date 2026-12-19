@@ -967,10 +967,20 @@ const route = useRoute()
 const router = useRouter()
 
 onMounted(() => {
-  // 从筛选页「验证」入口带入股票与市场，直接预填创建表单
+  // 显式历史跳转必须沿用结果快照的日期；无效日期置空，不能静默改成昨天。
   const qSymbol = typeof route.query.symbol === 'string' ? route.query.symbol.trim() : ''
   const qMarket = typeof route.query.market === 'string' ? route.query.market.toUpperCase() : ''
   if (qSymbol) createForm.symbol = qSymbol
+  if (route.query.as_of_date != null) {
+    const day = typeof route.query.as_of_date === 'string' ? route.query.as_of_date : ''
+    const parsed = new Date(day + 'T00:00:00')
+    if (day && formatLocalDate(parsed) === day && !disabledFutureDate(parsed)) {
+      createForm.as_of_date = day
+    } else {
+      createForm.as_of_date = ''
+      ElMessage.warning('筛选截止日无效，请重新选择历史日期')
+    }
+  }
   if (qMarket === 'CN' || qMarket === 'HK' || qMarket === 'US') createForm.market = qMarket
   loadTasks()
 })

@@ -16,10 +16,12 @@
 from __future__ import annotations
 
 import json
+from datetime import date
 from functools import cmp_to_key
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
 from app.models.screening import FIELD_SYNONYMS, ALL_DSL_FIELDS, OperatorType
+from app.utils.timezone import now_tz
 
 
 class ScreeningDSLError(ValueError):
@@ -496,8 +498,9 @@ def conditions_digest(node: Optional[Dict[str, Any]]) -> str:
 # 排除规则纯函数（DB 路径 / 传统路径 / 策略路径共用）
 # ---------------------------------------------------------------------------
 
-def is_st_name(name: Any) -> bool:
-    return isinstance(name, str) and "ST" in name.upper()
+def is_st_name(name: Any, *, symbol: Optional[str] = None) -> bool:
+    """只检查可用的证券简称，历史投影用代码占位时不会据此排除标的。"""
+    return isinstance(name, str) and name != symbol and "ST" in name.upper()
 
 
 def is_suspended_quote(quote: Any) -> bool:
@@ -514,6 +517,40 @@ def is_suspended_quote(quote: Any) -> bool:
     if isinstance(volume, (int, float)) and volume <= 0:
         return True
     return False
+
+
+def matches_universe_metadata(doc: Dict[str, Any],
+                      universe: Optional[Dict[str, Any]]) -> bool:
+    """在基础资料投影后应用资产池条件，避免用未来可变字段筛选历史。"""
+    if not universe:
+        return True
+    industries = universe.get("industries")
+    if industries:
+        if isinstance(industries, str):
+            industries = [industries]
+        if doc.get("industry") not in list(industries):
+            return False
+    mk = universe.get("market")
+    if mk:
+        vals = [mk] if isinstance(mk, str) else list(mk)
+        vals = [v for v in vals if v and str(v).upper() not in ("CN", "A股", "ALL")]
+        if vals and doc.get("market") not in vals:
+            return False
+    return True
+
+def validate_screening_date(value: Optional[str]) -> Optional[str]:
+    """显式筛选日须为已到达的公历日期，空字符串等无效输入不能回退到最新数据。"""
+    if value is None:
+        return None
+    try:
+        parsed = date.fromisoformat(value)
+    except (TypeError, ValueError) as exc:
+        raise ScreeningDSLError("筛选截止日须为有效的 YYYY-MM-DD 日期") from exc
+    if parsed.isoformat() != value:
+        raise ScreeningDSLError("筛选截止日须使用 YYYY-MM-DD 格式")
+    if parsed > now_tz().date():
+        raise ScreeningDSLError("筛选截止日不能晚于今天")
+    return value
 
 
 def normalize_date(value: Any) -> Optional[str]:

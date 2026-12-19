@@ -5,7 +5,7 @@
 - 手动路径：按钮触发，按 (user_id, 自然日) 配额限制，失败不扣配额但落审计
 - 每日自动路径：system_settings 开关 screening_daily_insight_enabled（默认关），
   调度天然每日至多 1 次，写 screening_recommendations 条目级 insight
-- 前端只传 symbols；服务端按 symbols+最新 trade_date 从 factor_scores 重取因子，
+- 前端传 symbols 和可选截面日期；服务端按 symbol 和指定交易日从 factor_scores 重取因子，
   不信任前端传入的因子值
 """
 
@@ -15,7 +15,8 @@ import re
 from typing import Any, Dict, List, Optional
 
 from app.data.core.interface import DataInterface
-from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
+from app.models.screening_dsl import validate_screening_date
+from app.services.screening.strategy_service import StrategyService
 from app.data.storage.mongo.repositories.screening_insights_repo import (
     ScreeningInsightsRepo,
 )
@@ -85,7 +86,10 @@ class ScreeningInsightService:
 
     async def generate_manual(self, symbols: List[str], user_id: str,
                               strategy_id: Optional[str] = None,
-                              conditions_digest: Optional[str] = None) -> Dict[str, Any]:
+                              conditions_digest: Optional[str] = None,
+                              factor_date: Optional[str] = None) -> Dict[str, Any]:
+        """只研判所选榜单的同日因子，未指定截面时使用库内最近交易日。"""
+        validate_screening_date(factor_date)
         symbols = [s for s in symbols if s][:MAX_SYMBOLS_PER_CALL]
         if not symbols:
             raise ValueError("symbols 不能为空")
@@ -105,9 +109,9 @@ class ScreeningInsightService:
             "tokens_used": None, "status": "pending",
         }
         try:
-            rows, trade_date = await self._fetch_factor_rows(symbols)
+            rows, trade_date = await self._fetch_factor_rows(symbols, factor_date)
             if not rows:
-                raise ValueError("factor_scores 中无这些 symbol 的最新因子数据")
+                raise ValueError("factor_scores 中无这些 symbol 在指定截面的因子数据")
             prompt = self._build_prompt(rows)
             text, usage = await self._call_llm(prompt, settings)
             insights = self._parse_json_insights(text, symbols)
@@ -150,7 +154,9 @@ class ScreeningInsightService:
             return {"status": "skipped", "reason": "no_recommendations"}
         symbols = [it["symbol"] for it in doc["items"][:20]]
         try:
-            rows, _ = await self._fetch_factor_rows(symbols)
+            rows, _ = await self._fetch_factor_rows(symbols, doc.get("trade_date"))
+            if not rows:
+                return {"status": "skipped", "reason": "no_factor_snapshot"}
             prompt = self._build_prompt(rows)
             text, usage = await self._call_llm(prompt, settings)
             insights = self._parse_json_insights(text, symbols)
@@ -172,8 +178,8 @@ class ScreeningInsightService:
 
     # ── 内部 ────────────────────────────────────────────────
 
-    async def _fetch_factor_rows(self, symbols: List[str]):
-        trade_date = await FactorScoresRepo().get_latest_trade_date("CN")
+    async def _fetch_factor_rows(self, symbols: List[str], factor_date: Optional[str] = None):
+        trade_date = factor_date or await StrategyService.resolve_factor_date(None)
         if not trade_date:
             return [], None
         result = await DataInterface.get_instance().screen(
@@ -184,7 +190,10 @@ class ScreeningInsightService:
 
     @staticmethod
     def _build_prompt(rows: List[Dict]) -> str:
-        lines = ["以下是通过多因子策略初筛的候选股因子摘要（数据截至最新交易日）："]
+        day = rows[0].get("trade_date") if rows else None
+        if not day or any(row.get("trade_date") != day for row in rows):
+            raise ValueError("研判因子须来自同一指定交易日")
+        lines = [f"以下候选股因子截至 {day}，仅根据给出的同日截面研判，禁止引入后续信息。"]
         for r in rows:
             parts = [f"股票 {r.get('symbol')} {r.get('name') or ''} "
                      f"行业:{r.get('industry') or '未知'} "

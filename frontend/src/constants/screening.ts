@@ -10,6 +10,24 @@ import type {
   StrategyFilter
 } from '@/api/screening'
 
+function localDay(day: Date): string {
+  return [day.getFullYear(), String(day.getMonth() + 1).padStart(2, '0'), String(day.getDate()).padStart(2, '0')].join('-')
+}
+
+/** 两种筛选入口都禁止选择本地日历的未来日期。服务器按项目时区再次校验。 */
+export function isFutureDate(value: Date): boolean {
+  return localDay(value) > localDay(new Date())
+}
+
+/** null 代表最新截面。严格检查实际日历，拒绝自动进位的 2 月 30 日等日期。 */
+export function isValidScreeningDate(value: string | null): boolean {
+  if (value === null) return true
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith('0000')) return false
+  const parsed = new Date(value + 'T00:00:00Z')
+  return Number.isFinite(parsed.getTime()) && parsed.toISOString().slice(0, 10) === value &&
+    value <= localDay(new Date())
+}
+
 // 策略选股/每日推荐共享的因子与信号中文映射。
 // FACTOR_LABELS 键集与后端 app/data/schema/domains/factor_scores.py 的
 // FACTOR_FIELDS 对齐（19 因子），后端增删因子时需同步此表。
@@ -532,7 +550,7 @@ export function downloadJsonFile(data: unknown, filename: string): void {
   triggerBlobDownload(blob, filename)
 }
 
-const EXPORT_META_COLUMNS = ['run_id', 'created_at', 'conditions_summary', 'strategy_id', 'total']
+const EXPORT_META_COLUMNS = ['run_id', 'created_at', 'conditions_summary', 'strategy_id', 'total', 'date', 'as_of']
 const EXPORT_PREFERRED_COLUMNS = [
   'symbol', 'code', 'name', 'industry', 'score', 'close', 'pct_chg',
   'amount', 'total_mv', 'pe', 'pb', 'pe_ttm', 'roe', 'hits', 'missing_fields'
@@ -557,7 +575,7 @@ export function buildScreeningCsv(
   const itemKeys: string[] = []
   for (const item of items) {
     for (const key of Object.keys(item)) {
-      if (!itemKeys.includes(key)) itemKeys.push(key)
+      if (!EXPORT_META_COLUMNS.includes(key) && !itemKeys.includes(key)) itemKeys.push(key)
     }
   }
   const orderedKeys = EXPORT_PREFERRED_COLUMNS.filter(k => itemKeys.includes(k))
@@ -577,6 +595,10 @@ export function buildScreeningCsv(
 }
 
 export interface ResultExportMeta {
+  date?: string | null
+  market?: string | null
+  adj?: string | null
+  score_style?: string | null
   run_id?: string | null
   kind?: string
   strategy_id?: string | null
@@ -612,6 +634,10 @@ export function buildScreeningExportPayload(
     data_status: meta.data_status ?? [],
     total: meta.total ?? items.length,
     as_of: meta.as_of ?? null,
+    date: meta.date ?? null,
+    market: meta.market ?? null,
+    adj: meta.adj ?? null,
+    score_style: meta.score_style ?? null,
     items
   }
 }

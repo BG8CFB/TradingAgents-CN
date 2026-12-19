@@ -5,7 +5,24 @@
       <template #header>
         <div class="card-header">
           <span>内置策略模板（{{ strategies.length }} 个）</span>
-          <span v-if="asOf" class="as-of">数据截至 {{ asOf }}</span>
+          <div class="date-control">
+            <span class="date-label">截止日期</span>
+            <el-date-picker
+              v-model="asOfDate"
+              type="date"
+              size="small"
+              placeholder="最新（默认）"
+              value-format="YYYY-MM-DD"
+              format="YYYY-MM-DD"
+              clearable
+              :editable="false"
+              :disabled-date="isFutureDate"
+              class="as-of-picker"
+              @change="onDateChange"
+            />
+            <span v-if="asOf" class="as-of">因子截至 {{ asOf }}</span>
+            <span v-if="resultDate" class="as-of">· 历史截止 {{ resultDate }}</span>
+          </div>
         </div>
       </template>
 
@@ -146,6 +163,8 @@
           <span>
             策略结果（共 {{ total }} 只，当前显示 {{ items.length }} 只）
             <template v-if="currentStrategy"> · {{ currentStrategy.name }}</template>
+            <template v-if="resultDate"> · 历史截止 {{ resultDate }}</template>
+            <template v-else> · 最新数据</template>
           </span>
           <div class="header-actions">
             <el-button type="primary" :loading="runLoading" @click="runSelected">
@@ -197,11 +216,12 @@
         :title="`策略运行失败：${runError}`"
         class="block-gap"
       >
-        <el-button size="small" @click="runSelected">重试</el-button>
+        <el-button size="small" @click="retryRun">重试</el-button>
       </el-alert>
 
       <ScreeningResultMeta
         v-if="hasRun && !runError"
+        :historical-date="resultDate"
         :exclusions="exclusions"
         :data-status="dataStatus"
       />
@@ -225,7 +245,7 @@
             show-icon
             :title="`相关经验加载失败：${knowledgeError}`"
           >
-            <el-button size="small" @click="loadKnowledge">重试</el-button>
+            <el-button size="small" @click="retryKnowledge">重试</el-button>
           </el-alert>
           <div v-else-if="knowledgeEntries.length === 0 && !knowledgeLoading" class="knowledge-empty">
             知识库暂无已审核的复盘经验；在验证任务完成人工复盘并沉淀知识条目后，这里会自动展示相关教训。
@@ -248,7 +268,7 @@
         :image-size="160"
       >
         <template #description>
-          <p class="empty-title">该策略今日无入选股票（因子数据可能尚未批算）</p>
+          <p class="empty-title">{{ resultDate ? `该策略在 ${resultDate} 无入选股票（因子数据可能尚未批算）` : '该策略今日无入选股票（因子数据可能尚未批算）' }}</p>
           <p v-if="currentStrategy?.description" class="empty-desc">
             策略依赖：{{ currentStrategy.description }}
           </p>
@@ -280,6 +300,15 @@
               </div>
               <div v-if="row.signals.length || row.signal_items?.length" class="expand-signals">
                 入选信号：{{ formatSignals(row.signal_items, row.signals) }}
+              </div>
+              <div v-if="row.factor_date || row.trade_date" class="expand-signals">
+                <span class="expand-label">截面日期：</span>
+                <el-tag v-if="row.factor_date" size="small" type="info" effect="plain" class="factor-tag">
+                  因子 {{ row.factor_date }}
+                </el-tag>
+                <el-tag v-if="row.trade_date" size="small" type="info" effect="plain" class="factor-tag">
+                  行情 {{ row.trade_date }}
+                </el-tag>
               </div>
               <div v-if="row.hits && row.hits.length" class="expand-signals">
                 <span class="expand-label">命中解释：</span>
@@ -477,6 +506,8 @@ import {
   FACTOR_LABELS,
   buildScreeningCsv,
   buildScreeningExportPayload,
+  isFutureDate,
+  isValidScreeningDate,
   builderToConditionTree,
   conditionToBuilder,
   createBuilderGroup,
@@ -510,11 +541,16 @@ const selectedStrategyId = ref<string>('')
 const items = ref<StrategyRunItem[]>([])
 const total = ref(0)
 const asOf = ref<string | null>(null)
+const resultScoreStyle = ref<string | null>(null)
 const runId = ref<string>('')
 const exclusions = ref<ScreeningExclusions | null>(null)
 const dataStatus = ref<DataStatusEntry[]>([])
 const runLoading = ref(false)
 const runError = ref('')
+// 历史筛选：编辑框截止日（null=最新）、最近一次成功结果对应的请求截止日（响应 date）、最近一次请求的截止日（供重试）
+const asOfDate = ref('')
+const resultDate = ref<string | null>(null)
+const lastRequestDate = ref<string | null>(null)
 const selectedRows = ref<StrategyRunItem[]>([])
 // 是否已完成过一次运行（区分「未运行」与「运行后空结果」两种空表展示）
 const hasRun = ref(false)
@@ -594,47 +630,112 @@ const strategyConditionText = (s: StrategyInfo): string => {
   return formatStrategyFilters(s.filters, fields.value)
 }
 
-const loadKnowledge = async () => {
+// 知识检索绑定当前结果快照：strategy_id + as_of（实际因子截面，缺省退回请求截止日）
+interface KnowledgeQuery { strategyId: string; asOf: string | null }
+const knowledgeQuery = ref<KnowledgeQuery | null>(null)
+let knowledgeSeq = 0
+
+const clearKnowledge = () => {
+  knowledgeSeq++
+  knowledgeLoading.value = false
+  knowledgeError.value = ''
+  knowledgeEntries.value = []
+  knowledgeFallback.value = false
+  knowledgeQuery.value = null
+}
+
+const loadKnowledge = async (query?: KnowledgeQuery) => {
+  const target = query ?? knowledgeQuery.value
+  if (!target) return
+  const seq = ++knowledgeSeq
+  knowledgeQuery.value = target
   knowledgeLoading.value = true
   knowledgeError.value = ''
   try {
     const res = await screeningApi.getKnowledge({
-      strategy_id: selectedStrategyId.value || undefined,
+      strategy_id: target.strategyId || undefined,
       market: 'CN',
-      limit: 5
+      limit: 5,
+      ...(target.asOf ? { as_of: target.asOf } : {})
     })
+    if (seq !== knowledgeSeq) return
     const data = unwrapScreeningData<ScreeningKnowledgeResp>(res)
     knowledgeEntries.value = data?.entries || []
     knowledgeFallback.value = Boolean(data?.fallback)
   } catch (e) {
+    if (seq !== knowledgeSeq) return
     knowledgeError.value = extractApiErrorMessage(e)
     knowledgeEntries.value = []
     knowledgeFallback.value = false
   } finally {
-    knowledgeLoading.value = false
+    if (seq === knowledgeSeq) knowledgeLoading.value = false
   }
+}
+
+const retryKnowledge = () => {
+  void loadKnowledge()
+}
+
+let runSeq = 0 // 竞态保护：丢弃过期策略运行响应
+
+/** 清空当前展示的榜单与知识面板，切换策略/日期后不把旧结果当成新快照 */
+const clearStrategyResult = () => {
+  runSeq++
+  knowledgeSeq++
+  runLoading.value = false
+  runError.value = ''
+  items.value = []
+  total.value = 0
+  asOf.value = null
+  resultDate.value = null
+  runId.value = ''
+  exclusions.value = null
+  dataStatus.value = []
+  selectedRows.value = []
+  hasRun.value = false
+  knowledgeLoading.value = false
+  knowledgeError.value = ''
+  knowledgeEntries.value = []
+  knowledgeFallback.value = false
+  knowledgeQuery.value = null
+}
+
+const onDateChange = () => {
+  clearStrategyResult()
 }
 
 const selectStrategy = (s: StrategyInfo) => {
   const key = strategyKey(s)
   selectedStrategyId.value = key
+  clearStrategyResult()
   runSelected()
 }
 
-let runSeq = 0 // 竞态保护：丢弃过期策略运行响应
-
-const runSelected = async () => {
+/**
+ * 按指定的截止日运行策略（null=最新）。运行、重试都传入明确快照日期，不读取编辑框。
+ */
+const runStrategySnapshot = async (requestDate: string | null) => {
   if (!selectedStrategyId.value) return
+  if (!isValidScreeningDate(requestDate)) {
+    runError.value = '截止日期格式须为 YYYY-MM-DD 且不晚于今天'
+    return
+  }
   const target = currentStrategy.value
   if (!target) {
     runError.value = '未找到选中的策略模板'
     return
   }
+  const strategyId = selectedStrategyId.value
+  lastRequestDate.value = requestDate
   const seq = ++runSeq
+  insights.value = {}
+  selectedRows.value = []
+  clearKnowledge()
   runLoading.value = true
   runError.value = ''
   try {
-    const res = await screeningApi.runStrategy(selectedStrategyId.value, {
+    const res = await screeningApi.runStrategy(strategyId, {
+      date: requestDate,
       limit: target.top_n || 30,
       offset: 0
     })
@@ -643,6 +744,8 @@ const runSelected = async () => {
       total?: number
       items?: StrategyRunItem[]
       as_of?: string | null
+      score_style?: string | null
+      date?: string | null
       run_id?: string | null
       exclusions?: ScreeningExclusions | null
       data_status?: DataStatusEntry[]
@@ -650,23 +753,40 @@ const runSelected = async () => {
     items.value = data?.items || []
     total.value = data?.total ?? items.value.length
     asOf.value = data?.as_of || null
+    resultScoreStyle.value = data?.score_style ?? null
+    // 结果绑定实际请求快照：以响应 date 为准（旧后端缺字段时退回请求日）
+    resultDate.value = data?.date !== undefined ? (data.date ?? null) : requestDate
     runId.value = data?.run_id || ''
     exclusions.value = data?.exclusions || null
     dataStatus.value = data?.data_status || []
     hasRun.value = true
-    void loadKnowledge()
+    const knowledgeAsOf = asOf.value || resultDate.value
+    void loadKnowledge({ strategyId, asOf: knowledgeAsOf })
   } catch (e) {
     if (seq !== runSeq) return
     runError.value = extractApiErrorMessage(e)
     items.value = []
     total.value = 0
+    asOf.value = null
+    resultDate.value = null
     runId.value = ''
     exclusions.value = null
     dataStatus.value = []
+    clearKnowledge()
     hasRun.value = true
   } finally {
     if (seq === runSeq) runLoading.value = false
   }
+}
+
+/** 重新运行：使用编辑框当前选择的截止日 */
+const runSelected = async () => {
+  await runStrategySnapshot(asOfDate.value || null)
+}
+
+/** 重试失败请求：沿用上次请求的快照日期 */
+const retryRun = async () => {
+  await runStrategySnapshot(lastRequestDate.value)
 }
 
 const onSelectionChange = (rows: StrategyRunItem[]) => {
@@ -675,7 +795,14 @@ const onSelectionChange = (rows: StrategyRunItem[]) => {
 
 /** AI 研判确认框：明确告知消耗 token，用户确认后才调用 */
 const confirmInsight = async () => {
-  if (selectedRows.value.length === 0) return
+  if (selectedRows.value.length === 0 || runLoading.value) return
+  const seq = runSeq
+  const symbols = selectedRows.value.map(r => r.symbol).slice(0, 30)
+  const day = asOf.value
+  if (!day) {
+    ElMessage.warning('当前榜单缺少因子日期，请重新运行策略')
+    return
+  }
   if (quotaRemaining.value !== null && quotaRemaining.value <= 0) {
     ElMessage.warning('今日 AI 研判配额已用完')
     return
@@ -695,11 +822,11 @@ const confirmInsight = async () => {
     return // 用户取消
   }
 
+  if (seq !== runSeq) return
   insightLoading.value = true
   try {
-    const symbols = selectedRows.value.map(r => r.symbol).slice(0, 30)
-    const res = await screeningApi.postInsights(
-      symbols, selectedStrategyId.value)
+    const res = await screeningApi.postInsights(symbols, selectedStrategyId.value, undefined, day)
+    if (seq !== runSeq) return
     const data = unwrapScreeningData<{ insights?: Record<string, string>; quota_remaining?: number }>(res)
     if (data?.insights) {
       insights.value = { ...insights.value, ...data.insights }
@@ -709,7 +836,7 @@ const confirmInsight = async () => {
     }
     ElMessage.success('AI 研判完成，可在列表「AI 研判」列查看')
   } catch (e) {
-    ElMessage.error(e instanceof Error ? e.message : 'AI 研判失败（失败不扣配额）')
+    if (seq === runSeq) ElMessage.error(e instanceof Error ? e.message : 'AI 研判失败（失败不扣配额）')
   } finally {
     insightLoading.value = false
   }
@@ -910,12 +1037,7 @@ const removeCustom = async (s: StrategyInfo) => {
     ElMessage.success('自定义策略已删除')
     if (selectedStrategyId.value === strategyKey(s)) {
       selectedStrategyId.value = ''
-      items.value = []
-      total.value = 0
-      hasRun.value = false
-      runId.value = ''
-      exclusions.value = null
-      dataStatus.value = []
+      clearStrategyResult()
     }
     await loadCustomStrategies()
   } catch (e) {
@@ -943,6 +1065,10 @@ const exportResult = async (format: 'csv' | 'json') => {
       exclusions: exclusions.value,
       data_status: dataStatus.value,
       total: total.value,
+      date: resultDate.value,
+      market: 'CN',
+      adj: resultDate.value ? 'none' : 'qfq',
+      score_style: resultScoreStyle.value,
       as_of: asOf.value
     }
     const rawItems = items.value as unknown as Array<Record<string, unknown>>
@@ -988,6 +1114,26 @@ onMounted(async () => {
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.date-control {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-width: 100%;
+}
+
+.date-label {
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+}
+
+.as-of-picker {
+  width: 150px;
+  max-width: 100%;
 }
 
 .as-of {

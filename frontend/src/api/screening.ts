@@ -84,11 +84,17 @@ export interface ScreeningRunItem {
   industry?: string | null
   hits: ScreeningHit[]
   missing_fields: string[]
+  /** 多因子打分时命中的因子截面日期（未打分/无因子行时为 null） */
+  factor_date?: string | null
+  /** 结果对应的行情交易日（历史截止日下不晚于截止日） */
+  trade_date?: string | null
   [key: string]: unknown
 }
 
 export interface ScreeningRunResp {
   total: number
+  /** 本次请求的截止日；未指定时为 null（最新） */
+  date?: string | null
   items: ScreeningRunItem[]
   took_ms?: number | null
   optimization_used?: string | null
@@ -170,12 +176,19 @@ export interface StrategyRunItem {
   insight?: string | null
   hits?: ScreeningHit[]
   missing_fields?: string[]
+  /** 因子截面日期（策略打分所用 factor_scores.trade_date） */
+  factor_date?: string | null
+  /** 行情交易日（不晚于请求截止日） */
+  trade_date?: string | null
 }
 
 export interface StrategyRunResp {
   total: number
   items: StrategyRunItem[]
+  /** 策略实际使用的因子截面日期（不晚于请求截止日；无因子数据时为 null） */
   as_of: string | null
+  /** 本次请求的截止日；未指定时为 null（最新） */
+  date?: string | null
   strategy: string
   strategy_name?: string | null
   style: ScreeningStyle
@@ -250,6 +263,10 @@ export interface ScreeningRunsResp {
 }
 
 export interface ScreeningRunExport {
+  date?: string | null
+  market?: string | null
+  adj?: string | null
+  score_style?: string | null
   run_id?: string | null
   kind?: string
   strategy_id?: string | null
@@ -377,6 +394,8 @@ async function fetchBlob(url: string, params?: Record<string, unknown>): Promise
 }
 
 export interface StrategyRunOptions {
+  /** 历史截止日 YYYY-MM-DD；null/缺省为最新 */
+  date?: string | null
   limit?: number
   offset?: number
   conditions?: ScreeningConditionNode | Record<string, unknown> | null
@@ -428,6 +447,8 @@ export const screeningApi = {
     ApiClient.post<StrategyRunResp>('/api/screening/run', {
       strategy_id: strategyId,
       conditions: options?.conditions ?? {},
+      ...(options?.date !== undefined ? { date: options.date } : {}),
+      ...(options?.date ? { adj: 'none' } : {}),
       limit: options?.limit ?? 30,
       offset: options?.offset ?? 0,
       ...(options?.score_style ? { score_style: options.score_style } : {}),
@@ -464,15 +485,16 @@ export const screeningApi = {
     return unwrapScreeningData<DailyExportResp>(res)
   },
   // L1 快速研判（消耗 token，用户显式触发）
-  postInsights: (symbols: string[], strategyId?: string, conditionsDigest?: string) =>
+  postInsights: (symbols: string[], strategyId?: string, conditionsDigest?: string, factorDate?: string | null) =>
     ApiClient.post<InsightResp>('/api/screening/insights', {
       symbols,
       strategy_id: strategyId ?? null,
-      conditions_digest: conditionsDigest ?? null
+      conditions_digest: conditionsDigest ?? null,
+      factor_date: factorDate ?? null
     }),
   getInsightQuota: () =>
     ApiClient.get<InsightQuotaResp>('/api/screening/insights/quota'),
-  // 知识库→筛选：检索与策略相关的已审核复盘经验
-  getKnowledge: (params: { strategy_id?: string; q?: string; market?: string; limit?: number }) =>
+  // 知识库→筛选：检索与策略相关的已审核复盘经验；as_of 限定历史截止日防前视
+  getKnowledge: (params: { strategy_id?: string; q?: string; market?: string; limit?: number; as_of?: string }) =>
     ApiClient.get<ScreeningKnowledgeResp>('/api/screening/knowledge', params)
 }

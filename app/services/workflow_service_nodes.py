@@ -43,6 +43,7 @@ async def screening_run_handler(request: Dict[str, Any]) -> Dict[str, Any]:
             exclude_new_days=exclude_new_days,
             universe=universe,
             score_style=params.get("score_style"),
+            date=params.get("date"),
         )
         kind = "strategy"
     else:

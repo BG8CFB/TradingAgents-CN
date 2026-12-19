@@ -39,17 +39,32 @@ def _source_part(value: Any) -> Optional[str]:
     return s or None
 
 
-async def get_data_status(market: str = "CN") -> List[Dict[str, Any]]:
+def screening_date_filter(field: str, as_of: Optional[str]) -> Dict[str, Any]:
+    """按标准库日期字段裁剪候选范围，空日期和非标准字符串不参与历史排序。"""
+    if as_of is None:
+        return {}
+    return {field: {"$regex": r"^\d{4}-\d{2}-\d{2}$", "$lte": as_of}}
+
+
+async def get_data_status(
+    market: str = "CN", *, as_of: Optional[str] = None,
+) -> List[Dict[str, Any]]:
     """返回各数据域的库内最新记录状态。
 
     每项字段：domain、freshness、latest_date、status、data_source。
     status 取值：available（有日期）、undated（有记录但无日期）、
     empty（无记录）、error（读取失败）。data_source 只取该域最新一条
     真实记录的 data_source，不代表筛选命中股票的实际来源。
+    历史查询不展示当前快照或最新基础资料；财报截止于公告日。
     """
     di = DataInterface.get_instance()
     entries: List[Dict[str, Any]] = []
     for domain, date_field in _SCREENING_DOMAINS:
+        if as_of is not None:
+            if domain in ("basic_info", "market_quotes"):
+                continue
+            if domain == "financial_data":
+                date_field = "announce_date"
         latest: Optional[str] = None
         data_source: Optional[str] = None
         status = "error"
@@ -58,7 +73,7 @@ async def get_data_status(market: str = "CN") -> List[Dict[str, Any]]:
             if domain == "market_quotes":
                 projection["updated_at"] = 1
             res = await di.screen(
-                market, domain, filters={}, projection=projection,
+                market, domain, filters=screening_date_filter(date_field, as_of), projection=projection,
                 sort=[(date_field, -1)], limit=1, include_total=False,
             )
             items = res.get("items") or []

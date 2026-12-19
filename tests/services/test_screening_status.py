@@ -38,8 +38,12 @@ async def status_db():
         yield isolated, batch
     finally:
         try:
-            for name in _COLLECTIONS:
-                await isolated[name].delete_many({"_test_batch": batch})
+            # 只清理由此用例独占、初始为空且没有其他写入者的临时集合。
+            for name in set(await isolated.list_collection_names()).intersection(_COLLECTIONS):
+                coll = isolated[name]
+                await coll.delete_many({"_test_batch": batch})
+                if isolated.name == db_name and not await coll.find_one({}, {"_id": 1}):
+                    await coll.drop()
         finally:
             reset_client()
             await db_module.db_manager.close_connections()

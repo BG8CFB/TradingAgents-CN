@@ -401,6 +401,13 @@ async def test_db_vs_traditional_path_equivalence(screening_db):
         ]},
     ]}
     universe = {"symbols": ["TESTSX01", "TESTSX02", "TESTSX03", "TESTSX07"]}
+    # 基础资料没有可核查的时点时，只允许行情条件命中，代码中的 ST 也不是风险警示标志。
+    incomplete = await _run(cond, universe=universe, date="2026-12-17")
+    assert [row["symbol"] for row in incomplete["items"]] == ["TESTSX02"]
+    assert incomplete["items"][0].get("industry") is None
+    await screening_db.stock_basic_info.update_one(
+        {"symbol": "TESTSX03"}, {"$set": {"updated_at": "2026-12-17T08:00:00+00:00"}}
+    )
     db_result = await _run(cond, universe=universe, date="2026-12-17")
 
     from app.core.async_utils import set_main_loop

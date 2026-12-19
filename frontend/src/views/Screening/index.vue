@@ -61,6 +61,31 @@
               </el-col>
             </el-row>
 
+            <!-- 截止日期：留空按最新数据；选择后按该日收盘为上限（未复权） -->
+            <el-row :gutter="24">
+              <el-col :xs="24" :sm="12" :md="8">
+                <el-form-item label="截止日期">
+                  <el-date-picker
+                    v-model="asOfDate"
+                    type="date"
+                    placeholder="最新（默认）"
+                    value-format="YYYY-MM-DD"
+                    format="YYYY-MM-DD"
+                    clearable
+                    :editable="false"
+                    :disabled-date="isFutureDate"
+                    class="as-of-picker"
+                    @change="onCustomDateChange"
+                  />
+                </el-form-item>
+              </el-col>
+              <el-col :xs="24" :sm="12" :md="16">
+                <div class="as-of-hint">
+                  留空按最新数据筛选；选择日期后按该日收盘为上限，使用未复权日线，财务数据按公告日不晚于截止日。
+                </div>
+              </el-col>
+            </el-row>
+
             <!-- 简单条件表单（兼容既有交互） -->
             <template v-if="conditionMode === 'simple'">
               <el-row :gutter="24">
@@ -381,10 +406,15 @@
                 <el-tag v-if="lastOptimization" size="small" effect="plain">
                   {{ optimizationText }}
                 </el-tag>
+                <el-tag v-if="resultDate" type="warning" size="small" effect="plain">
+                  历史截止日 {{ resultDate }}
+                </el-tag>
+                <el-tag v-else type="info" size="small" effect="plain">最新数据</el-tag>
                 <span v-if="lastRunId" class="run-id">运行 ID: {{ lastRunId.slice(0, 10) }}…</span>
               </div>
 
               <ScreeningResultMeta
+                :historical-date="resultDate"
                 :exclusions="lastExclusions"
                 :data-status="lastDataStatus"
                 :rule-flags="lastRuleFlags"
@@ -419,6 +449,15 @@
                           </el-tag>
                         </template>
                         <span v-else class="text-gray">无附加条件命中解释（未设置条件）</span>
+                      </div>
+                      <div v-if="row.factor_date || row.trade_date" class="expand-section">
+                        <span class="expand-label">截面日期：</span>
+                        <el-tag v-if="row.factor_date" size="small" effect="plain" class="hit-tag">
+                          因子 {{ row.factor_date }}
+                        </el-tag>
+                        <el-tag v-if="row.trade_date" size="small" effect="plain" class="hit-tag">
+                          行情 {{ row.trade_date }}
+                        </el-tag>
                       </div>
                       <div class="expand-section">
                         <span class="expand-label">缺失字段：</span>
@@ -638,6 +677,8 @@ import {
   validateBuilder,
   buildScreeningCsv,
   buildScreeningExportPayload,
+  isFutureDate,
+  isValidScreeningDate,
   type BuilderGroup
 } from '@/constants/screening'
 import StrategyTab from './StrategyTab.vue'
@@ -651,6 +692,8 @@ type ScreeningResultRow = StockInfo & {
   hits: ScreeningHit[]
   missing_fields: string[]
   score?: number | null
+  factor_date?: string
+  trade_date?: string
 }
 
 // 四 Tab 状态：默认落在今日推荐（AI），策略选股/自定义条件/运行历史按需进入
@@ -681,6 +724,10 @@ const lastRuleFlags = ref<{
   exclude_new_days?: number
 } | null>(null)
 const lastPayload = ref<ScreeningRunReq | null>(null)
+// 历史筛选：编辑框中的截止日（null=最新）与最近一次成功结果实际对应的截止日（响应 date，null=最新）
+// 选择器值：空串/null 均表示最新；运行时清除可能写回 null
+const asOfDate = ref('')
+const resultDate = ref<string | null>(null)
 
 // 路由 & 自选集
 const router = useRouter()
@@ -804,7 +851,9 @@ const mapResultRow = (item: ScreeningRunItem): ScreeningResultRow => {
     macd_hist: toNumber(raw.macd_hist),
     hits: Array.isArray(raw.hits) ? raw.hits as ScreeningHit[] : [],
     missing_fields: Array.isArray(raw.missing_fields) ? raw.missing_fields as string[] : [],
-    score: toNumber(raw.score)
+    score: toNumber(raw.score),
+    factor_date: toStringOrUndef(raw.factor_date),
+    trade_date: toStringOrUndef(raw.trade_date)
   }
   return result
 }
@@ -864,38 +913,46 @@ const buildConditionPayload = (): ScreeningConditionNode | null => {
   return buildSimpleConditions()
 }
 
-const runQuery = async () => {
-  let conditions: ScreeningConditionNode | null
-  if (conditionMode.value === 'builder') {
-    const validationError = validateBuilder(builderRoot.value, fieldsMap.value)
-    if (validationError) {
-      ElMessage.warning(`条件有误：${validationError}`)
-      return
-    }
-  }
-  conditions = buildConditionPayload()
+/** 清空当前展示的结果与元信息，避免旧快照被当成新日期或新条件的结果 */
+const clearCustomResult = () => {
+  screeningSeq++
+  screeningLoading.value = false
+  screeningResults.value = []
+  rawResultItems.value = []
+  screeningTotal.value = 0
+  screeningError.value = ''
+  selectedStocks.value = []
+  hasSearched.value = false
+  currentPage.value = 1
+  resultDate.value = null
+  lastRunId.value = ''
+  lastTookMs.value = null
+  lastOptimization.value = ''
+  lastExclusions.value = null
+  lastDataStatus.value = []
+  lastRuleFlags.value = null
+  lastPayload.value = null
+}
 
-  const payload: ScreeningRunReq = {
-    market: 'CN',
-    adj: 'qfq',
-    conditions,
-    order_by: queryOptions.sortField
-      ? [{ field: queryOptions.sortField, direction: queryOptions.sortDirection }]
-      : undefined,
+const onCustomDateChange = () => {
+  clearCustomResult()
+}
+
+/** 翻页和重试只改变分页参数，沿用点击筛选时的条件、数据范围和排序。 */
+const runQuery = async (snapshot: ScreeningRunReq | null) => {
+  if (!snapshot) return
+  const payload = {
+    ...snapshot,
     limit: pageSize.value,
-    offset: (currentPage.value - 1) * pageSize.value,
-    exclude_st: queryOptions.exclude_st,
-    exclude_suspended: queryOptions.exclude_suspended,
-    exclude_new_days: queryOptions.exclude_new_days,
-    score_style: queryOptions.score_style || undefined
+    offset: (currentPage.value - 1) * pageSize.value
   }
+  const requestDate = payload.date ?? null
   lastPayload.value = payload
   lastRuleFlags.value = {
-    exclude_st: queryOptions.exclude_st,
-    exclude_suspended: queryOptions.exclude_suspended,
-    exclude_new_days: queryOptions.exclude_new_days
+    exclude_st: payload.exclude_st,
+    exclude_suspended: payload.exclude_suspended,
+    exclude_new_days: payload.exclude_new_days
   }
-
   const seq = ++screeningSeq
   screeningLoading.value = true
   hasSearched.value = true
@@ -909,6 +966,8 @@ const runQuery = async () => {
     rawResultItems.value = items
     screeningResults.value = items.map(mapResultRow)
     screeningTotal.value = data?.total ?? screeningResults.value.length
+    // 结果绑定实际请求快照：以响应 date 为准（旧后端缺字段时退回请求日）
+    resultDate.value = data?.date !== undefined ? (data.date ?? null) : requestDate
     lastRunId.value = data?.run_id || ''
     lastTookMs.value = typeof data?.took_ms === 'number' ? data.took_ms : null
     lastOptimization.value = data?.optimization_used || ''
@@ -923,6 +982,7 @@ const runQuery = async () => {
     screeningResults.value = []
     rawResultItems.value = []
     screeningTotal.value = 0
+    resultDate.value = null
     lastRunId.value = ''
     lastExclusions.value = null
     lastDataStatus.value = []
@@ -934,12 +994,36 @@ const runQuery = async () => {
 }
 
 const performScreening = async () => {
+  const requestDate = asOfDate.value || null
+  if (!isValidScreeningDate(requestDate)) {
+    ElMessage.warning('截止日期格式须为 YYYY-MM-DD 且不晚于今天')
+    return
+  }
+  if (conditionMode.value === 'builder') {
+    const validationError = validateBuilder(builderRoot.value, fieldsMap.value)
+    if (validationError) {
+      ElMessage.warning(`条件有误：${validationError}`)
+      return
+    }
+  }
   currentPage.value = 1
-  await runQuery()
+  await runQuery({
+    market: 'CN',
+    date: requestDate,
+    adj: requestDate ? 'none' : 'qfq',
+    conditions: buildConditionPayload(),
+    order_by: queryOptions.sortField
+      ? [{ field: queryOptions.sortField, direction: queryOptions.sortDirection }]
+      : undefined,
+    exclude_st: queryOptions.exclude_st,
+    exclude_suspended: queryOptions.exclude_suspended,
+    exclude_new_days: queryOptions.exclude_new_days,
+    score_style: queryOptions.score_style || undefined
+  })
 }
 
 const retryScreening = async () => {
-  await runQuery()
+  await runQuery(lastPayload.value)
 }
 
 const resetFilters = () => {
@@ -961,22 +1045,9 @@ const resetFilters = () => {
     exclude_suspended: true,
     exclude_new_days: 60
   })
+  asOfDate.value = ''
   builderRoot.value = createBuilderGroup('AND')
-
-  screeningResults.value = []
-  rawResultItems.value = []
-  screeningTotal.value = 0
-  screeningError.value = ''
-  selectedStocks.value = []
-  hasSearched.value = false
-  currentPage.value = 1
-  lastRunId.value = ''
-  lastTookMs.value = null
-  lastOptimization.value = ''
-  lastExclusions.value = null
-  lastDataStatus.value = []
-  lastRuleFlags.value = null
-  lastPayload.value = null
+  clearCustomResult()
 }
 
 const handleSelectionChange = (selection: ScreeningResultRow[]) => {
@@ -1025,10 +1096,15 @@ const analyzeSingle = (stock: StockInfo) => {
 
 const goVerify = (stock: StockInfo) => {
   const code = normalizeMarketCode(stock.market || filters.market) || 'CN'
-  router.push({
-    path: '/verification',
-    query: { symbol: stock.symbol || stock.code, market: code }
-  })
+  // 历史结果跳转验证时带上结果快照的截止日，供验证页预填 as_of_date
+  const symbol = stock.symbol || stock.code
+  if (!symbol) {
+    ElMessage.warning('该结果缺少股票代码，无法发起验证')
+    return
+  }
+  const query: Record<string, string> = { symbol, market: code }
+  if (resultDate.value) query.as_of_date = resultDate.value
+  router.push({ path: '/verification', query })
 }
 
 const viewStockDetail = (stock: StockInfo) => {
@@ -1097,6 +1173,10 @@ const exportResults = async (format: 'csv' | 'json') => {
       const meta = {
         run_id: null,
         kind: 'screen',
+        date: resultDate.value,
+        market: payload?.market,
+        adj: payload?.adj,
+        score_style: payload?.score_style,
         created_at: new Date().toISOString(),
         conditions: payload?.conditions ?? null,
         conditions_summary: describeConditionNode(payload?.conditions, fieldsMap.value) || '自定义筛选',
@@ -1141,12 +1221,13 @@ const formatMarketCap = (marketCap?: number) => {
 const handleSizeChange = (size: number) => {
   pageSize.value = size
   currentPage.value = 1
-  if (hasSearched.value && !screeningError.value) runQuery()
+  // 重新计算页数时，仍沿用上次实际提交的查询。
+  if (hasSearched.value && !screeningError.value) runQuery(lastPayload.value)
 }
 
 const handleCurrentChange = (page: number) => {
   currentPage.value = page
-  if (hasSearched.value && !screeningError.value) runQuery()
+  if (hasSearched.value && !screeningError.value) runQuery(lastPayload.value)
 }
 
 // 获取字段配置
@@ -1271,6 +1352,22 @@ onActivated(() => {
     .mode-tip {
       font-size: 12px;
       color: var(--el-text-color-secondary);
+    }
+
+    .as-of-picker {
+      width: 100%;
+      max-width: 100%;
+    }
+
+    .as-of-hint {
+      display: flex;
+      align-items: center;
+      min-height: 32px;
+      padding-bottom: 18px;
+      font-size: 12px;
+      line-height: 1.5;
+      color: var(--el-text-color-secondary);
+      word-break: break-word;
     }
 
     .builder-section {

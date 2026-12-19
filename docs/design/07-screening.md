@@ -130,3 +130,32 @@
 | 结果与历史 | `frontend/src/api/screening.ts`、`components/Screening/ScreeningResultMeta.vue`、`views/Screening/index.vue` | 无日期的旧记录显示状态未知。价格列用「行情价」，不把历史日线误认为盘中价格。[手机](../research/screenshots/screen-mobile-status.png) / [桌面及命中证据](../research/screenshots/screen-nested-results.png) |
 
 隔离库执行 `python -m pytest tests/data/test_screening_query.py tests/services/test_screening_status.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/services/test_strategy_service.py -q` 共 52 项通过。前端 29 项测试、类型检查、ESLint、构建通过。实际最新日线为 2026-12-17，基础资料有记录但无日期，其余四域无记录。
+
+### 历史筛选契约 v1.1（2026-12-19）
+
+- `date` 省略时使用当前数据。传入合法且不晚于今天的 YYYY-MM-DD 后，所有路径都以该日为上限，单日价格采用未复权日线，技术指标窗口按末日因子对齐，缺复权因子可能导致偏差。逐股取当日或此前最近一条行情、日指标及因子，财务数据须满足公告日已知且不晚于截止日，停牌和新股判定也服从同一截止日。缺失保持缺失，禁止用实时快照、最新资料或未来日线填空。
+- 基础资料复用历史投影，未来上市剔除，无法证明当日已知的易变字段不展示，也不用于筛选。资产池只代表当前标准库可追溯的股票。无法重建全部退市样本、历史板块和 ST 沿革，结果需显式披露此限制。
+- 简单条件、表达式、批量补值、因子排名和验证跳转共用此截止日。单一因子排行榜与自定义加分使用不晚于截止日的最近同日截面，快速研判严格复用该截面，关联知识以上述截面日为上限，缺截面时退回请求日。显式日期路径只有在等价时才允许数据库下推。历史筛选状态不能拿全库最新日期冒充实际数据日期。
+
+#### 文档—代码对应及隔离测试
+
+| 设计 | 位置 | 可复现验收 |
+| --- | --- | --- |
+| 日期格式与未来日期在入口和服务层拒绝 | `app/models/screening_dsl.py::validate_screening_date`、`app/routers/screening.py::ScreeningRequest` | 非法日、紧凑格式、空文本和未来日期均报错。空选传 null，保持当前筛选 |
+| 查询优先使用已有标准库数据，兼容调用方显式指定数据源 | `app/data/query/screening_query.py::query_stocks, fetch_field_values_for_symbols` 与 `app/services/database_screening_service.py` | 旧逻辑按优先级第一来源过滤所有域，免费源独有样本会消失。现在未限定来源时，基础资料、指标和行情可来自不同上游，由标准字段合并。日期路径禁止无时点条件下推 |
+| 批量值、技术指标、排序与展示 | `app/services/{enhanced_screening_service,screening_service}.py` 和 `app/services/screening/status_service.py` | 不用即时快照回填，不用无公告日期的日指标或因子副本补财报。仅用当日成交量判定停牌。基础资料不可证时用代码显示，不把代码中的 ST 当作证券简称 |
+| 因子榜、快速研判及服务节点 | `app/services/screening/{strategy_service,insight_service}.py`、`app/services/workflow_service_nodes.py`、`app/routers/screening.py` | 新增可选 `date` 和研判 `factor_date`，按实际因子日重取，无当天分数时不换用最新分数。结果、运行记录和 JSON 导出可比对请求日与因子日 |
+| 真实 MongoDB 回归 | `tests/data/test_screening_as_of.py`、`tests/services/{test_screening_dsl,test_screening_status}.py` | 同一股票跨日交换排名，检查晚公告、未来上市、当日停牌、嵌套条件、跨来源、跨日补值、两种查询路径和旧日研判输入。时间变更不涉及存量数据迁移 |
+
+#### 页面、下载与验证入口
+
+| 使用环节 | 文档—代码对应 | 浏览器证据 |
+|---|---|---|
+| 自定义条件、换页和重试 | `frontend/src/views/Screening/index.vue` 的 `performScreening`、`runQuery`。查询使用一次提交的快照，翻页只改分页参数，切换日期清空旧结果 | [桌面 1440](../research/screenshots/screen-history-status.png)、[手机 375](../research/screenshots/screen-history-mobile-status.png)。选择 2026-11-09，MA20 大于 0，关闭三项排除，得到 000001、300750、600519，当日收盘 11.89、248.64、1444.99 |
+| 策略模板、检索和风险说明 | `frontend/src/views/Screening/StrategyTab.vue` 的 `runStrategySnapshot`、`loadKnowledge`，`components/Screening/ScreeningResultMeta.vue` | [放量突破模板](../research/screenshots/screen-strategy-result.png)。隔离库无该日因子，返回 0 票。知识检索按请求日 2026-11-09 返回 200，无 12 月入库经验。两个视口均无页面横向滚动 |
+| 传递股票和日期 | `frontend/src/views/Verification/index.vue` 挂载时校验路由日期，无效输入清空并提示，须手动发起验证 | [验证表单](../research/screenshots/screen-history-mobile-prefill.png)同时显示 000001 与 2026-11-09，未额外发起分析 |
+| 导出历史上下文 | `app/services/screening/run_service.py::_export_payload`、`render_csv`，`frontend/src/constants/screening.ts` 和 `api/screening.ts` | 复现过记录有日期、JSON 缺日期。修复后读取真实下载流，CSV 和 JSON 各 3 条。CSV 保持前五列，追加 date、as_of。JSON 同时给出市场、请求复权参数及打分风格 |
+
+`date` 是请求的上界，`as_of` 是策略的实际因子日，两者可能不同，个股仍以 `trade_date`、`factor_date` 为准。无记录用空值，不能推测成今天。旧记录的 `adj` 仅反映请求参数，页面历史行情使用原价，当前两种历史入口显式发送 `none`。本次回放用实际行情验证价格与时间边界，股票池只含三只，不代表全市场历史成分。已退市样本、历史 ST 和行业变更无法从现有库完整复原。无协议破坏或旧数据回填。
+
+服务端在独立测试库执行 `python -m pytest tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/services/test_screening_dsl.py tests/services/test_strategy_service.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/services/test_screening_status.py tests/engine/workflow/test_service_workflow_nodes.py tests/routers/test_screening_knowledge_api.py tests/data/test_screening_repos.py tests/models/test_models_screening.py tests/services/test_insight_service.py -m "not ai" -q`，116 项通过。前端目录执行 `node --test tests/*.test.ts`，32 项通过，另通过类型检查、只读 ESLint 和生产构建。浏览器两种视口各运行自定义和模板两条路径，均无脚本或 API 报错。

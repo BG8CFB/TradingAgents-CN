@@ -1,7 +1,7 @@
 
 import logging
 from fastapi import APIRouter, HTTPException, Depends, Query, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 from typing import List, Optional, Dict, Any
 from app.routers.auth_db import get_current_user
 from app.core.response import ok, safe_error_message
@@ -56,6 +56,12 @@ class ScreeningRequest(BaseModel):
     exclude_new_days: int = Field(60, ge=0, le=1000, description="上市不足 N 交易日剔除")
     score_style: Optional[str] = Field(None, description="策略评分风格覆盖")
 
+    @field_validator("date")
+    @classmethod
+    def validate_cutoff(cls, value: Optional[str]) -> Optional[str]:
+        """拒绝无效截止日，禁止历史请求意外筛选最新市场。"""
+        return dsl.validate_screening_date(value)
+
 
 class ScreeningResponse(BaseModel):
     total: int
@@ -63,7 +69,8 @@ class ScreeningResponse(BaseModel):
 
 
 class InsightRequest(BaseModel):
-    """L1 手动研判请求：只传 symbols，因子由服务端从 factor_scores 重取。"""
+    """服务端按标的与榜单因子日重取数据，禁止前端提供任意因子值。"""
+    factor_date: Optional[str] = Field(None, description="榜单所用的实际因子截面日，省略取最近交易日")
     symbols: List[str] = Field(..., min_length=1, max_length=30)
     strategy_id: Optional[str] = None
     conditions_digest: Optional[str] = Field(None, max_length=200,
@@ -289,6 +296,7 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
                 exclude_new_days=req.exclude_new_days,
                 universe=universe,
                 score_style=req.score_style,
+                date=req.date,
             )
             run_id = await persist_run(
                 user_id=user_id, kind="strategy",
@@ -307,6 +315,7 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
             return ok({
                 "total": result["total"],
                 "items": result["items"],
+                "date": req.date,
                 "as_of": result["as_of"],
                 "strategy": result["strategy"],
                 "strategy_name": result.get("strategy_name"),
@@ -354,7 +363,7 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
                     limit=result["total"], offset=0, **query_kwargs
                 )
                 scored = await svc.enrich_items_with_factor_scores(
-                    full["items"], score_style
+                    full["items"], score_style, date=req.date
                 )
                 scored = dsl.sort_records(
                     scored, [{"field": "score", "direction": "desc"}]
@@ -362,7 +371,7 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
                 result["items"] = scored[req.offset: req.offset + limit]
             else:
                 scored = await svc.enrich_items_with_factor_scores(
-                    result["items"], score_style
+                    result["items"], score_style, date=req.date
                 )
                 if order is None:
                     scored = dsl.sort_records(
@@ -388,6 +397,7 @@ async def run_screening(req: ScreeningRequest, user: dict = Depends(get_current_
         )
 
         payload = {
+            "date": req.date,
             "total": result["total"],
             "items": result["items"],
             "took_ms": result.get("took_ms"),
@@ -624,7 +634,7 @@ async def generate_insights(req: InsightRequest, user: dict = Depends(get_curren
         result = await svc.generate_manual(
             symbols=req.symbols, user_id=str(user["id"]),
             strategy_id=req.strategy_id,
-            conditions_digest=req.conditions_digest)
+            conditions_digest=req.conditions_digest, factor_date=req.factor_date)
         return ok(result)
     except QuotaExceededError as e:
         raise HTTPException(status_code=429, detail=str(e))
