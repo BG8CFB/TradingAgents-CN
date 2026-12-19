@@ -110,3 +110,52 @@ async def test_learning_needs_a_real_decision_when_summary_failed(real_mongo_db)
         assert set(ids[1:]) <= seen
     finally:
         await db["verification_tasks"].delete_many({"task_id": {"$in": ids}})
+
+
+@pytest.mark.asyncio
+async def test_injection_coverage_distinguishes_logs_ids_results_and_missing_directions(real_mongo_db):
+    """同一报告向两个角色注入。同一验证与分析 ID 只能计作一个结果。"""
+    db = real_mongo_db
+    svc = KnowledgeEntryService()
+    entry = "kb-" + uuid4().hex
+    task, analysis, waiting, plain = [uuid4().hex for _ in range(4)]
+    day = "2026-11-20"
+    ts = parse_publish_ts("2026-11-19 19:00:00")
+    resolved = datetime(2026, 11, 19, 11, tzinfo=timezone.utc)
+    ids = [task, analysis, waiting, plain]
+    try:
+        baseline = await svc.get_eval(day)
+        await db.verification_tasks.insert_one({
+            "task_id": task, "analysis_task_id": analysis, "symbol": "000001",
+            "status": "reviewed", "as_of_date": "2026-11-10", "scored_at": resolved,
+            "decision": {"signal": "Hold"}, "outcome": {"exit_date": "2026-11-19", "return_pct": 1.78},
+            "prelim_score": {"direction_hit": None},
+        })
+        await db.decision_settlements.insert_one({
+            "task_id": plain, "status": "settled", "decision_date": "2026-11-09", "exit_date": "2026-11-18",
+            "settled_at": resolved, "channel": "online", "symbol": "600519", "return_pct": 0.31,
+        })
+        before = await svc.get_eval(day)
+        assert before["not_injected"]["n"] == baseline["not_injected"]["n"] + 2
+        await db.knowledge_injection_logs.insert_many([
+            {"task_id": task, "entry_ids": [entry, entry], "created_ts": ts},
+            {"task_id": analysis, "entry_ids": [entry], "created_ts": ts},
+            {"task_id": waiting, "entry_ids": [entry], "created_ts": ts},
+            {"task_id": plain, "entry_ids": [], "created_ts": ts},
+            {"task_id": plain, "entry_ids": [entry], "created_ts": ts + 86400 * 3},
+        ])
+        result = await svc.get_eval(day)
+        assert result["injected_task_n"] == baseline["injected_task_n"] + 3
+        assert result["unmatched_task_n"] == baseline["unmatched_task_n"] + 1
+        assert result["log_count"] == baseline["log_count"] + 3
+        assert result["not_injected"]["n"] == baseline["not_injected"]["n"] + 1
+        assert result["injected"]["n"] == baseline["injected"]["n"] + 1
+        item = next(row for row in result["entries"] if row["entry_id"] == entry)
+        assert item["injection_count"] == 3
+        assert item["task_n"] == item["return_n"] == 1
+        assert item["hit_denominator"] == 0 and item["hit_rate"] is None
+        assert item["avg_return_pct"] == 1.78
+    finally:
+        await db.knowledge_injection_logs.delete_many({"task_id": {"$in": ids}})
+        await db.verification_tasks.delete_one({"task_id": task})
+        await db.decision_settlements.delete_one({"task_id": plain})

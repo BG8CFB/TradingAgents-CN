@@ -11,7 +11,7 @@
             </span>
             知识库
           </h1>
-          <p class="hero-subtitle">新闻语料向量化检索 — 分析师预注入与报告引用追溯</p>
+          <p class="hero-subtitle">检索新闻语料，管理复盘经验，核对经验注入后的预测表现。</p>
         </div>
         <div class="embedding-chip" :class="{ off: !overview?.embedding?.configured }">
           <el-icon :size="14"><Cpu /></el-icon>
@@ -223,16 +223,19 @@
       <el-tab-pane label="复盘与改进" name="review">
         <ReviewTab v-if="activeTab === 'review'" />
       </el-tab-pane>
+      <el-tab-pane label="效果对照" name="effect">
+        <EffectTab v-if="activeTab === 'effect'" />
+      </el-tab-pane>
     </el-tabs>
   </div>
 </template>
 
 <script setup lang="ts">
 /**
- * 知识库页 — 五个 tab：语料概览 / 索引状态 / 检索测试 / 经验条目 / 复盘与改进。
+ * 知识库页管理新闻语料和复盘经验，按标签挂载独立的查询视图。
  *
  * 前三个是 stock_news 语料的向量索引运维与检索验证（/api/knowledge/*）；
- * 经验条目与复盘对应方向五的 /api/knowledge/entries 与 /api/review/*。
+ * 经验条目、复盘、效果对照分别使用 /api/knowledge/entries、/api/review/* 与 /api/knowledge/eval。
  */
 import { onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
@@ -241,12 +244,13 @@ import { Collection, Cpu, RefreshRight, Delete } from '@element-plus/icons-vue'
 import { knowledgeApi, type KbOverview, type KbSearchResult } from '@/api/knowledge'
 import EntriesTab from '@/components/Knowledge/EntriesTab.vue'
 import ReviewTab from '@/components/Knowledge/ReviewTab.vue'
+import EffectTab from '@/components/Knowledge/EffectTab.vue'
 import { marketLabel } from '@/constants/market'
 
 const route = useRoute()
 const router = useRouter()
 
-const VALID_TABS = ['overview', 'index', 'search', 'entries', 'review'] as const
+const VALID_TABS = ['overview', 'index', 'search', 'entries', 'review', 'effect'] as const
 type KbTab = typeof VALID_TABS[number]
 
 const activeTab = ref<KbTab>('overview')

@@ -56,7 +56,14 @@
           </template>
         </el-table-column>
         <el-table-column prop="version" label="版本" width="64" />
-        <el-table-column prop="citation_count" label="引用" width="64" />
+        <el-table-column prop="citation_count" label="注入次数" width="98">
+          <template #header>
+            <el-tooltip content="提供给智能体的次数。正文是否引用请查看报告证据。" placement="top">
+              <span>注入次数</span>
+            </el-tooltip>
+          </template>
+          <template #default="{ row }">{{ row.citation_count ?? '—' }}</template>
+        </el-table-column>
         <el-table-column label="操作" width="300" fixed="right">
           <template #default="{ row }">
             <el-button link size="small" @click="openEdit(row)">编辑</el-button>

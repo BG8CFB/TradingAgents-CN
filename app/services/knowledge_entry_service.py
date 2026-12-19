@@ -16,6 +16,7 @@
 import asyncio
 import hashlib
 import logging
+import math
 import time
 import uuid
 from datetime import date, datetime, timezone
@@ -902,7 +903,8 @@ class KnowledgeEntryService:
         rets = [
             float(i["return_pct"])
             for i in items
-            if isinstance(i.get("return_pct"), (int, float)) and not isinstance(i.get("return_pct"), bool)
+            if isinstance(i.get("return_pct"), (int, float))
+            and not isinstance(i["return_pct"], bool) and math.isfinite(i["return_pct"])
         ]
         return {
             "n": n,
@@ -934,7 +936,13 @@ class KnowledgeEntryService:
                 {"scored_at": available},
                 {"scored_at": {"$exists": False}, "updated_at": available},
             ]
-        async for doc in db["verification_tasks"].find(vquery, {"_id": 0}):
+        # 评估只需要结果和来源，不读取长报告、事件列表或审核意见。
+        verification_fields = {
+            "_id": 0, "task_id": 1, "analysis_task_id": 1, "as_of_date": 1,
+            "decision.summary_fallback": 1, "decision.signal_source": 1, "decision.signal": 1,
+            "prelim_score.direction_hit": 1, "outcome.exit_date": 1, "outcome.return_pct": 1,
+        }
+        async for doc in db["verification_tasks"].find(vquery, verification_fields):
             decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
             # 兼容未记录标记的旧任务。明确为占位摘要时只认可独立交易决策。
             if decision.get("summary_fallback") is True and (
@@ -969,7 +977,11 @@ class KnowledgeEntryService:
             squery["decision_date"] = {"$lte": cutoff_date}
             squery["exit_date"] = {"$lte": cutoff_date}
             squery["settled_at"] = {"$lte": datetime.fromtimestamp(cutoff, timezone.utc)}
-        async for doc in db["decision_settlements"].find(squery, {"_id": 0}):
+        settlement_fields = {
+            "_id": 0, "task_id": 1, "decision_date": 1, "exit_date": 1,
+            "direction_hit": 1, "return_pct": 1,
+        }
+        async for doc in db["decision_settlements"].find(squery, settlement_fields):
             if cutoff is not None and not _resolved_by(doc.get("decision_date"), doc.get("exit_date"), cutoff):
                 continue
             task_id = str(doc.get("task_id") or "")
@@ -996,29 +1008,30 @@ class KnowledgeEntryService:
         # 列表接口最多返回 1000 条。评估须遍历全部台账，否则早期注入任务会被误归为对照组。
         query = {"created_ts": {"$lte": cutoff_ts}} if cutoff_ts is not None else {}
         logs = self._logs_coll().find(query, {"task_id": 1, "entry_ids": 1, "_id": 0})
-        empty_stats = self._group_stats([])
         base = {
             "has_data": False,
             "note": "",
             "as_of": as_of,
             "log_count": 0,
-            "injected": empty_stats,
-            "not_injected": dict(empty_stats),
-            "lift": {"hit_rate_diff": None, "avg_return_diff": None},
-            "entries": [],
         }
         log_task_ids = set()
         entry_inj_count: Dict[str, int] = {}
         entry_tasks: Dict[str, set] = {}
         async for log in logs:
+            ids = log.get("entry_ids")
+            if not isinstance(ids, list):
+                continue
+            unique = {value.strip() for value in ids if isinstance(value, str) and value.strip()}
+            if not unique:
+                continue
             base["log_count"] += 1
-            tid = str(log.get("task_id") or "")
+            tid = str(log.get("task_id") or "").strip()
             if tid:
                 log_task_ids.add(tid)
-            for eid in log.get("entry_ids") or []:
-                eid = str(eid)
+            for eid in unique:
                 entry_inj_count[eid] = entry_inj_count.get(eid, 0) + 1
-                entry_tasks.setdefault(eid, set()).add(tid)
+                if tid:
+                    entry_tasks.setdefault(eid, set()).add(tid)
 
         if not base["log_count"]:
             base["note"] = (
@@ -1026,12 +1039,16 @@ class KnowledgeEntryService:
                 if as_of
                 else "暂无知识注入记录，无法评估知识注入效果（请先执行带经验注入的分析/验证任务）"
             )
-            return base
         outcomes = await self._load_outcomes(as_of)
         injected_group: List[Dict[str, Any]] = []
         not_injected_group: List[Dict[str, Any]] = []
-        for item in outcomes:
-            if any(t in log_task_ids for t in item["task_ids"]):
+        # 记录原始标识覆盖率，同时将验证号、关联分析号映射到同一条结果。
+        results_by_id: dict[str, set[int]] = {}
+        for index, item in enumerate(outcomes):
+            matched_ids = log_task_ids.intersection(item["task_ids"])
+            if matched_ids:
+                for task_id in matched_ids:
+                    results_by_id.setdefault(task_id, set()).add(index)
                 injected_group.append(item)
             else:
                 not_injected_group.append(item)
@@ -1046,7 +1063,7 @@ class KnowledgeEntryService:
         if injected_stats["avg_return_pct"] is not None and not_injected_stats["avg_return_pct"] is not None:
             ret_diff = round(injected_stats["avg_return_pct"] - not_injected_stats["avg_return_pct"], 4)
 
-        # 条目统计：注入次数 / 被引用次数 / 命中率
+        # citation_count 是历史注入计数；无法据此断言正文实际引用。
         entries_map: Dict[str, Dict[str, Any]] = {}
         if entry_inj_count:
             entry_filter: Dict[str, Any] = {"entry_id": {"$in": list(entry_inj_count)}}
@@ -1058,17 +1075,13 @@ class KnowledgeEntryService:
             ):
                 entries_map[str(doc["entry_id"])] = doc
 
-        outcome_by_task: Dict[str, Dict[str, Any]] = {}
-        for item in outcomes:
-            for t in item["task_ids"]:
-                outcome_by_task[t] = item
         entry_stats: List[Dict[str, Any]] = []
         for eid, count in sorted(entry_inj_count.items(), key=lambda kv: (-kv[1], kv[0])):
             doc = entries_map.get(eid) or {}
             lesson = str(doc.get("lesson") or "")
             task_ids = entry_tasks.get(eid) or set()
-            matched = [outcome_by_task[t] for t in task_ids if t in outcome_by_task]
-            stats = self._group_stats(matched)
+            indices = {i for task_id in task_ids for i in results_by_id.get(task_id, ())}
+            stats = self._group_stats([outcomes[i] for i in sorted(indices)])
             entry_stats.append(
                 {
                     "entry_id": eid,
@@ -1077,19 +1090,21 @@ class KnowledgeEntryService:
                     "cited_count": count if cutoff_ts is not None else int(doc.get("citation_count") or 0),
                     "review_status": doc.get("review_status"),
                     "task_n": stats["n"],
+                    "hit_denominator": stats["hit_denominator"],
+                    "return_n": stats["return_n"],
                     "hit_n": stats["hit_n"],
                     "hit_rate": stats["hit_rate"],
                     "avg_return_pct": stats["avg_return_pct"],
                 }
             )
 
-        note = ""
-        if not outcomes:
-            note = "已有知识注入记录，但暂无已结算的验证任务/分析任务结果可对照"
+        if base["log_count"] and not injected_group:
+            base["note"] = "已有注入记录，但尚无可匹配的已评分验证或已结算分析结果。"
         base.update(
             {
-                "has_data": True,
-                "note": note,
+                "has_data": base["log_count"] > 0,
+                "injected_task_n": len(log_task_ids),
+                "unmatched_task_n": len(log_task_ids - results_by_id.keys()),
                 "injected": injected_stats,
                 "not_injected": not_injected_stats,
                 "lift": {"hit_rate_diff": hit_diff, "avg_return_diff": ret_diff},

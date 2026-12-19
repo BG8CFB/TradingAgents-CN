@@ -88,8 +88,39 @@ export interface KnowledgeSearchResult {
   injected_chars?: number
 }
 
+/** 可判定方向与有收益数据的样本可能不同。旧版逐条统计未提供两个分母。 */
+export interface KnowledgeEffectMetrics {
+  hit_n: number
+  hit_denominator?: number
+  hit_rate: number | null
+  return_n?: number
+  avg_return_pct: number | null
+}
+
+export interface KnowledgeEffectGroup extends KnowledgeEffectMetrics {
+  n: number
+}
+
+export interface KnowledgeEffectEntry extends KnowledgeEffectMetrics {
+  entry_id: string
+  lesson_preview?: string | null
+  review_status?: KnowledgeReviewStatus | null
+  injection_count: number
+  task_n: number
+}
+
+/** 台账只能证明注入。命中率及其差值用比值，收益及其差值已用百分数表示。 */
 export interface KnowledgeEvalResult {
-  [k: string]: unknown
+  has_data: boolean
+  note: string
+  as_of: string | null
+  log_count: number
+  injected_task_n?: number
+  unmatched_task_n?: number
+  injected: KnowledgeEffectGroup
+  not_injected: KnowledgeEffectGroup
+  lift: { hit_rate_diff: number | null; avg_return_diff: number | null }
+  entries: KnowledgeEffectEntry[]
 }
 
 export function listKnowledgeEntries(
@@ -163,8 +194,9 @@ export function searchKnowledgeEntries(
   return ApiClient.post<KnowledgeSearchResult>('/api/knowledge/entries/search', payload)
 }
 
+/** 查询可知结果的组间对照。截止日按上海自然日计算，省略则返回当前可见数据。 */
 export function getKnowledgeEval(
-  params?: Record<string, unknown>
+  params?: { as_of: string }
 ): Promise<ApiResponse<KnowledgeEvalResult>> {
-  return ApiClient.get<KnowledgeEvalResult>('/api/knowledge/eval', params)
+  return ApiClient.get<KnowledgeEvalResult>('/api/knowledge/eval', params, { skipErrorHandler: true })
 }
