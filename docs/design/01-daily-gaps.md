@@ -26,3 +26,12 @@ POST /api/cn/data/daily-gaps/{symbol} 管理员，JSON {start_date,end_date,repa
 * 日历字段接受布尔值以及旧库的整数 0、1。字符串、浮点数和其他整数视为未知，避免将缺少日历误判为休市。锁最多等 5 秒，获得后的有效期 45 秒，抓取预算 30 秒。写入以标准唯一键和 $setOnInsert 保护已有记录。
 * 隔离库用 2026-12-01 至 12-11 的 11 个测试日历记录检验 600519，9 个开市日均缺失。默认优先级首次超时，未写入。仅在隔离库将 AKShare 调到首位，实网补入 9 条。再次检查、再次补采和最终复读均返回 complete，新增 0 条。日历是测试输入，此实验没有验证外部日历服务。
 * 浏览器直接加载实际 Vue 组件，空表单提交应提示三个字段，未发出补采请求。修复前错误行与下一标签重叠 2 像素，改为随内容撑开后，手机端间距 12 像素。见[375 像素](../research/screenshots/47-daily-gaps-375.png)和[1366 像素](../research/screenshots/48-daily-gaps-1366.png)。本轮浏览器未登录，接口权限和结果由真实数据库的 ASGI 请求独立验证。
+
+### 整页登录与公开源联调
+
+隔离库优先使用 AKShare，沿正式数据路由取回 SSE 日历和 600519 日线。先写入 2026-05-01 至 12-17 覆盖的 231 个自然日和 146 条行情，刻意留空 12-01 至 12-11 的行情。使用隔离管理员正常登录数据中心的「同步管理」，检查发现 9 个开市日缺失，点击补采后显示新增 9 条、缺口 0 天。核对存储后总数为 155，区间外原有 146 条文档（包含标识和更新时间）的序列化校验值在操作前后相同。
+
+| 操作 | 代码位置 | 实测证据 |
+|---|---|---|
+| 登录后检查与补采 | `frontend/src/components/Data/DailyGaps.vue`、`app/routers/cn/sync.py` | 1440 像素下的[补采前](../research/screenshots/49-daily-before-1440.png)和[补采后](../research/screenshots/50-daily-after-1440.png) |
+| 重新登录，检查相同区间 | `DataInterface` 的日线缺口检查、`DailyQuotesRepo.insert_missing` | [375 像素手机核验](../research/screenshots/51-daily-after-375.png)，9 个交易日均已覆盖，两种视口均无横向溢出或页面错误 |
