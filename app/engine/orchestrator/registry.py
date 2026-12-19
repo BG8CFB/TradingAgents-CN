@@ -1,21 +1,9 @@
-"""Agent 身份注册表（单一权威来源）。
+"""工作流的智能体身份注册表。
 
-收敛身份映射的六处硬编码副本：
-- pipeline.py 四张表（_NODE_SLUG_MAP / _NODE_DISPLAY_FALLBACK / _NODE_EVENT_KEYS / _SLUG_ALIAS）
-- prompts/builder.py report_display_names() 与 stage_2/trader.py 的复制副本
-- services/report_titles.py _REPORT_KEY_SLUG_ALIAS（5 条，缺 risk_manager_decision）
-- app/services/analysis/ 包 known_report_titles 固定清单（原单文件已拆分）
-- dynamic_analyst.py _get_non_analyst_mappings 进度文案
-- 前端 agentDisplayNames.ts REPORT_KEY_SLUG_ALIAS（经 /api/registry/display-names 下发替代）
-
-数据分两段：
-- 内置静态段：9 个非分析师节点（Stage 2-4），字段从上述旧表与 phase2/3 YAML 誊抄；
-  report_keys 取三处旧别名表并集（补齐 report_titles.py 缺的 risk_manager_decision）
-- 动态段：分析师，从 phase1 YAML（DynamicAnalystFactory.get_all_agents）派生
-
-行为约束（P1 等价保证）：各查询函数与被替代的旧函数输出逐项相等；本模块不改变
-任何调用方的控制流。缓存与 DynamicAnalystFactory.clear_cache() 通过
-clear_registry_cache() 联动（agent_configs 保存配置后调用）。
+静态段维护九个内置节点的执行名、事件键、历史报告别名和进度文案。
+动态段从第一阶段智能体库派生分析师身份。显示名来自 agent_specs，
+库不可用或尚未初始化时由工作流存储层降级读取种子。
+智能体配置更新后需同时失效存储层缓存和注册表缓存。
 """
 
 import logging
@@ -40,16 +28,15 @@ _ANALYST_SUFFIX_RE = re.compile(r"-analyst$")
 class AgentIdentity:
     """单个智能体的身份标识（六标识 + 进度文案）。
 
-    slug: 配置权威 slug（summary 无 YAML 配置，用固定 "summary"）
+    slug: 配置权威 slug（summary 无独立配置，用固定 "summary"）
     node_name: 旧英文执行节点名（"Bull Researcher"）——node_timings/进度/golden 锚
     internal_key: 状态/报告键前缀（分析师：slug 去 -analyst、- 转 _；非分析师 = event_key）
-    name: 中文显示名（运行时从 YAML 解析；summary 固定「报告总结」，解析失败为空）
+    name: 中文显示名（运行时从智能体库解析；summary 固定「报告总结」，解析失败为空）
     icon: 展示图标（分析师由 _get_analyst_icon 派生）
     event_key: 事件流 agent_key（与各节点 run_conversation 内事件对齐）
     report_keys: 归属本节点的报告键全集（含历史别名，标题解析用）
     kind: analyst | debater | judge | trader | summarizer
-    progress_name: 进度文案（非分析师为 icon+进度文案的另一套固定中文，与旧
-        _get_non_analyst_mappings 逐字一致）
+    progress_name: 进度文案（内置节点使用固定标签，分析师使用图标和名称）
     """
 
     slug: str
@@ -143,13 +130,13 @@ _STATIC_ROWS: Tuple[Tuple, ...] = (
 # Summary 无 slug 配置的固定显示名（旧 _NODE_DISPLAY_FALLBACK 唯一条目）
 _SUMMARY_FALLBACK_NAME = "报告总结"
 
-# 进程内缓存：配置文件运行期不变化，首次查询后固化；clear_registry_cache() 失效
+# 进程内缓存由 clear_registry_cache() 在配置更新后失效
 _identities_cache: Optional[List[AgentIdentity]] = None
 _slug_name_cache: Dict[str, str] = {}
 
 
 def _load_display_name(slug: str) -> str:
-    """slug → YAML 中文名（带进程缓存；未命中返回空串）。
+    """slug → 配置中文名（带进程缓存；未命中返回空串）。
 
     覆盖旧 load_agent_display_name 的每次直读行为：结果等价，I/O 收敛为一次。
     """
@@ -167,7 +154,7 @@ def _load_display_name(slug: str) -> str:
 
 
 def _build_static_identities() -> List[AgentIdentity]:
-    """静态段 → AgentIdentity 列表（name 从 YAML 解析，summary 用固定 fallback）"""
+    """静态段 → AgentIdentity 列表（name 从智能体库解析，summary 用固定 fallback）"""
     rows = []
     for slug, node_name, event_key, icon, report_keys, kind, progress_name in _STATIC_ROWS:
         if kind == KIND_SUMMARIZER:
@@ -236,7 +223,7 @@ def load_identities() -> List[AgentIdentity]:
 
 
 def clear_registry_cache() -> None:
-    """配置更新后失效全部缓存（与 DynamicAnalystFactory.clear_cache 联动调用）"""
+    """失效本进程的身份与显示名缓存。调用方另行失效智能体库的读取缓存。"""
     global _identities_cache
     _identities_cache = None
     _slug_name_cache.clear()
@@ -299,7 +286,7 @@ def report_title(report_key: str, display_name: str = "") -> str:
     """report_key → 展示标题（旧 pipeline._report_display_title 解析链等价）。
 
     解析链：去 _report 后缀 → 别名索引命中 slug（未命中走 slug 化兜底）
-    → YAML 中文名双候选探测（slug、slug-analyst）→ display_name → report_key 原样。
+    → 配置中文名双候选探测（slug、slug-analyst）→ display_name → report_key 原样。
     """
     base = report_key[: -len(_REPORT_SUFFIX)] if report_key.endswith(_REPORT_SUFFIX) else report_key
     slug = _report_key_slug_index().get(base, base.replace("_", "-"))
@@ -321,7 +308,7 @@ def analyst_report_display_names() -> Dict[str, str]:
 
 
 def progress_text(node_name: str) -> Optional[str]:
-    """节点名 → 进度文案（旧 build_node_mapping 查询等价；None = 调用方回退节点名）"""
+    """返回执行节点的进度文案。未知或辅助节点返回 None，由执行器回退节点名。"""
     identity = get_identity_by_node(node_name)
     if identity is None:
         # 旧映射对 tools_*/Msg Clear* 等辅助节点显式置 None（跳过/回退），此处同样返回 None
@@ -332,12 +319,12 @@ def progress_text(node_name: str) -> Optional[str]:
 
 
 def builtin_progress_texts() -> Dict[str, str]:
-    """内置 9 非分析师节点的进度文案（旧 _get_non_analyst_mappings 等价）"""
+    """返回九个内置非分析师节点的进度文案。"""
     return {i.node_name: i.progress_name for i in load_identities() if not i.is_analyst}
 
 
 def names_by_slug() -> Dict[str, str]:
-    """slug → YAML 中文名（旧 report_titles._load_slug_names 三文件全量等价：静态 9 + phase1 全部）"""
+    """返回内置节点和动态分析师的 slug 到显示名映射。"""
     return {i.slug: i.name for i in load_identities() if i.name}
 
 
@@ -346,7 +333,7 @@ def all_display_keys() -> Dict[str, str]:
 
     键集合 = 前端 agentDisplayNames.ts 本地构建四类键（slug / base / base_report /
     base_analyst）的超集，外加：全部 report_keys（trader 3 别名、judge 2 别名等历史
-    键）与 event_key。值为裸 YAML 中文名（前端现状语义，不带「报告」后缀）。
+    键）与 event_key。值为裸 配置中文名（前端现状语义，不带「报告」后缀）。
     """
     keys: Dict[str, str] = {}
     for identity in load_identities():

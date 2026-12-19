@@ -83,24 +83,3 @@ def _get_us_news_sync(symbol):
     except Exception as e:
         logger.debug(f"获取美股新闻数据失败: {e}")
     return None
-
-
-def _get_us_daily_quotes_sync(symbol, start_date=None, end_date=None):
-    """同步获取美股日线数据，返回 DataFrame 字符串。"""
-    try:
-        di = DataInterface.get_instance()
-        result = _run_async(
-            di.read(
-                "US",
-                "daily_quotes",
-                symbol=symbol.upper(),
-                start_date=start_date,
-                end_date=end_date,
-            )
-        )
-        data = result.get("data")
-        if data:
-            return pd.DataFrame(data).to_string()
-    except Exception as e:
-        logger.debug(f"获取美股日线数据失败: {e}")
-    return None

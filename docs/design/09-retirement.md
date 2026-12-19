@@ -66,3 +66,8 @@
 
 - 旧 `app/services/progress/log_handler.py` 把来自第二个任务的“生成报告”日志记到第一个活跃任务。删除整个 184 行处理器、导出、注册与清理分支和 `AnalysisService._progress_trackers`。实际路径为 `app/services/analysis/executor.py` 创建带任务号的 `create_event_sink`，经 `graph_progress_callback` 更新，持久化继续检查执行轮次。可回放事件与瞬时进度分别验证。六个文件净减 144 行。
 - 主控 `python -m pytest tests/engine/test_event_progress_bridge.py tests/services/test_redis_progress_tracker.py tests/services/test_analysis_execution_ownership.py -q --show-capture=no`，使用独立 Redis 10 及单次进程 `REDIS_ENABLED=false` 的文件回退，分别 20 项通过（51.46 秒、40.55 秒）。任务一、二的进度各为 25%、75%，另一执行轮次写入被拒。任务一失败后迟到更新无效，任务二到 92%。未变更历史进度文档。
+
+### 节点身份表
+
+- 移除 `DynamicAnalystFactory.build_node_mapping` 和 `_get_non_analyst_mappings`。旧映射 27 个键核对通过，运行时由 `app/engine/orchestrator/workflow/executor.py` 使用 `registry.py::progress_text`。固定身份与动态种子分开验收，分配到本例的同步库与异步库同名。去掉 `toolkit_helpers.py::_get_us_daily_quotes_sync`，现有读取入口仍在 `toolkit_market.py`。五文件净减 84 行。
+- `python -m pytest tests/engine/test_engine_dynamic_analyst.py tests/engine/test_registry.py tests/engine/test_engine_toolkit.py tests/engine/workflow/test_golden_equivalence.py tests/engine/workflow/test_stage_selection.py -m "not ai" -q --show-capture=no`，主控最终重跑 82 项通过，旧函数引用为零。黄金事件序列采用既有固定输入回放，只证明编排结构。实际模型相关验收见工作台与报告完成契约。

@@ -7,18 +7,17 @@
 import pytest
 
 from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
+from app.engine.orchestrator import registry
 
 pytestmark = pytest.mark.requires_db
 
 
 @pytest.fixture
-def sample_config(mongodb_available):
-    """向 agent_specs(phase=1) 注入测试条目；返回 None（config_path 参数已无效果，仅签名兼容）"""
-    from app.engine.orchestrator.registry import clear_registry_cache
+def sample_config(isolated_mongo_db):
+    """让工作流的同步客户端只读写本用例的真实临时库。"""
+    from app.core import database
     from app.engine.orchestrator.workflow import store
 
-    # registry 身份表进程内固化（首次查询后缓存）：注入前失效，确保本 fixture 读到测试条目
-    clear_registry_cache()
     entries = [
         {
             "slug": "market-analyst",
@@ -26,18 +25,19 @@ def sample_config(mongodb_available):
             "roleDefinition": "分析市场技术指标",
             "data_tools": ["daily_quotes"],
         },
-        {"slug": "news-analyst", "name": "新闻分析师", "roleDefinition": "分析新闻舆情"},
+        {"slug": "news-analyst", "name": "新闻分析师", "roleDefinition": "分析新闻舆情", "icon": "📣"},
         {"slug": "fundamentals-analyst", "name": "基本面分析师", "roleDefinition": "分析基本面数据"},
     ]
-    store.replace_phase_agent_specs(1, entries)
-    yield None
-    # 清整个集合（非仅 phase1）：store 降级判据是「集合整空」——只清单 phase 会留下
-    # 「phase1 空、集合非空」状态导致降级不触发、其他用例读到空分析师库
-    store._db()[store.AGENT_SPECS_COLLECTION].delete_many({})
-    store.invalidate_store_cache()
-    # 注入期间触发的查询会把测试条目固化进 registry 进程缓存（_identities_cache /
-    # _slug_name_cache），只清 DB+store 缓存会让后续 registry 测试读到污染数据
-    clear_registry_cache()
+    previous = database.get_mongo_db_sync()
+    database._sync_mongo_db = previous.client[isolated_mongo_db.name]
+    try:
+        registry.clear_registry_cache()
+        store.replace_phase_agent_specs(1, entries)
+        yield None  # config_path 仅为签名兼容，加载实际走 agent_specs。
+    finally:
+        database._sync_mongo_db = previous
+        store.invalidate_store_cache()
+        registry.clear_registry_cache()
 
 
 class TestBuildLookupMap:
@@ -59,23 +59,21 @@ class TestBuildLookupMap:
         assert "fundamentals-analyst" in lookup
 
 
-class TestBuildNodeMapping:
-    def test_mapping_has_analyst_entries(self, sample_config):
-        mapping = DynamicAnalystFactory.build_node_mapping(sample_config)
-        assert len(mapping) > 0
+class TestAnalystProgress:
+    def test_registry_loads_all_configured_nodes(self, sample_config):
+        nodes = {identity.node_name for identity in registry.load_identities() if identity.is_analyst}
+        assert nodes == {"Market Analyst", "News Analyst", "Fundamentals Analyst"}
 
-    def test_analyst_mapping_values_are_display_names(self, sample_config):
-        mapping = DynamicAnalystFactory.build_node_mapping(sample_config)
-        for key, display_name in mapping.items():
-            if display_name is None:
-                continue
-            assert isinstance(display_name, str)
-            assert len(display_name) > 0
+    def test_progress_uses_configured_icon_or_default(self, sample_config):
+        assert registry.progress_text("Market Analyst") == "📊 市场技术分析师"
+        assert registry.progress_text("News Analyst") == "📣 新闻分析师"
+        assert registry.progress_text("Fundamentals Analyst") == "💼 基本面分析师"
+        assert all(isinstance(i.progress_name, str) and i.progress_name for i in registry.load_identities())
 
-    def test_tool_nodes_have_none_mapping(self, sample_config):
-        mapping = DynamicAnalystFactory.build_node_mapping(sample_config)
-        none_keys = [k for k, v in mapping.items() if v is None]
-        assert len(none_keys) > 0
+    def test_auxiliary_nodes_have_no_progress_label(self, sample_config):
+        for key in ("market", "news", "fundamentals"):
+            assert registry.progress_text(f"tools_{key}") is None
+            assert registry.progress_text(f"Msg Clear {key.title()}") is None
 
 
 class TestInferToolKey:

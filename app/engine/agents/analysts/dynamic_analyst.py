@@ -9,7 +9,7 @@ class DynamicAnalystFactory:
     """
     动态分析师工厂工具类
 
-    提供配置加载、查找、映射等工具函数，被 SimpleAgentFactory 使用。
+    提供配置加载与多标识查找，执行节点及进度文案由工作流注册表管理。
     """
 
     # 迁移期剥离的冗余键（引擎零消费；DB 条目入库时已归一化，此为旧库残留防御）
@@ -246,57 +246,6 @@ class DynamicAnalystFactory:
             return "📊"
         else:
             return "🤖"
-
-    @classmethod
-    def build_node_mapping(cls, config_path: str = None) -> Dict[str, Optional[str]]:
-        """
-        动态构建节点名称映射表，用于进度更新
-
-        映射 LangGraph 节点名称到中文显示名称
-
-        Returns:
-            Dict[str, Optional[str]] - key 为节点名称，value 为中文显示名称（None 表示跳过）
-        """
-        agents = cls.get_all_agents(config_path)
-        node_mapping = {}
-
-        for agent in agents:
-            slug = agent.get("slug", "")
-            name = agent.get("name", "")
-
-            if not slug:
-                continue
-
-            # 生成 internal_key（去除 -analyst 后缀，替换 - 为 _）
-            internal_key = slug.replace("-analyst", "").replace("-", "_")
-
-            # 生成节点名称（首字母大写，如 "China_Market Analyst"）
-            formatted_name = internal_key.replace("_", " ").title().replace(" ", "_")
-            analyst_node_name = f"{formatted_name} Analyst"
-
-            # 获取图标（优先从配置读取）
-            icon = cls._get_analyst_icon(slug, name, agent_config=agent)
-
-            # 添加分析师节点映射
-            node_mapping[analyst_node_name] = f"{icon} {name}"
-
-            # 添加工具节点映射（跳过）
-            node_mapping[f"tools_{internal_key}"] = None
-
-            # 添加消息清理节点映射（跳过）
-            node_mapping[f"Msg Clear {formatted_name}"] = None
-
-        # 合并非分析师阶段的固定节点映射
-        node_mapping.update(cls._get_non_analyst_mappings())
-
-        return node_mapping
-
-    @classmethod
-    def _get_non_analyst_mappings(cls) -> Dict[str, str]:
-        """获取非分析师阶段（Stage 2/3/4）的固定节点映射——registry 单一权威表"""
-        from app.engine.orchestrator.registry import builtin_progress_texts
-
-        return builtin_progress_texts()
 
     @classmethod
     def clear_cache(cls):

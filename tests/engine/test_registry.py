@@ -1,11 +1,7 @@
 """AgentRegistry 等价性测试（P1 验收载体）。
 
-旧四张身份表以字面量誊抄为 golden 期望（誊抄自删除前的 pipeline.py），断言
-registry 查询函数与旧表逐项相等——「搬家无漂移」的硬证明。另对照尚未/已切换
-的旧实现（builder.report_display_names、_get_non_analyst_mappings）做实时等价
-断言：切换前后该对照恒成立。
-
-只读仓库内 YAML 配置，无 Mongo/Redis 依赖。
+以移除前的静态身份表和进度文案为独立期望。动态分析师依照当前智能体库
+及其种子降级结果核对显示名、图标和节点名。
 """
 
 import pytest
@@ -143,27 +139,34 @@ class TestAnalystReportDisplayNames:
 
 
 class TestProgressTextEquivalence:
-    """progress_text ≡ 旧 build_node_mapping 查询（非分析师段实时对照）"""
+    """进度文案与历史节点名、智能体配置及辅助节点回退行为保持一致。"""
 
-    def test_matches_non_analyst_mappings(self):
-        from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
-
-        old_mappings = DynamicAnalystFactory._get_non_analyst_mappings()
-        for node_name, expected in old_mappings.items():
-            assert registry.progress_text(node_name) == expected
-
-    def test_analyst_nodes_match_node_mapping(self):
-        from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
-
-        mapping = DynamicAnalystFactory.build_node_mapping()
-        analyst_entries = {
-            k: v
-            for k, v in mapping.items()
-            if k.endswith(" Analyst") and v  # 分析师节点（排除 None 的辅助节点）
+    def test_builtin_progress_labels(self):
+        expected = {
+            "Bull Researcher": "🐂 看涨研究员",
+            "Bear Researcher": "🐻 看跌研究员",
+            "Research Manager": "👔 研究经理",
+            "Trader": "💼 交易员决策",
+            "Risky Analyst": "🔥 激进风险评估",
+            "Safe Analyst": "🛡️ 保守风险评估",
+            "Neutral Analyst": "⚖️ 中性风险评估",
+            "Risk Judge": "🎯 风险经理",
+            "Summary Agent": "📊 生成报告",
         }
-        assert analyst_entries, "phase1 配置下应存在分析师节点"
-        for node_name, expected in analyst_entries.items():
-            assert registry.progress_text(node_name) == expected
+        assert registry.builtin_progress_texts() == expected
+        for node_name, label in expected.items():
+            assert registry.progress_text(node_name) == label
+
+    def test_analyst_nodes_match_current_agent_specs(self):
+        from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
+
+        agents = DynamicAnalystFactory.get_all_agents()
+        assert agents, "phase1 配置下应存在分析师节点"
+        for agent in agents:
+            slug, name = agent["slug"], agent["name"]
+            node = slug.removesuffix("-analyst").replace("-", "_").title() + " Analyst"
+            icon = DynamicAnalystFactory._get_analyst_icon(slug, name, agent_config=agent)
+            assert registry.progress_text(node) == f"{icon} {name}"
 
     def test_auxiliary_nodes_return_none(self):
         # 工具/消息清理辅助节点在旧映射显式置 None → 调用方回退节点名
