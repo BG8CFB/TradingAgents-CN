@@ -60,7 +60,7 @@
           :max-depth="maxDepth"
           :disabled="disabled"
           removable
-          @update:model-value="onGroupUpdate(idx)"
+          @update:model-value="replaceChild(idx, $event)"
           @remove="removeChild(idx)"
         />
         <ConditionLeafRow
@@ -69,7 +69,7 @@
           :fields="fields"
           :categories="categories"
           :disabled="disabled"
-          @update:model-value="onLeafUpdate(idx)"
+          @update:model-value="replaceChild(idx, $event)"
           @remove="removeChild(idx)"
         />
       </template>
@@ -89,7 +89,6 @@ import {
   createBuilderLeaf,
   isBuilderGroup,
   type BuilderGroup,
-  type BuilderLeaf,
   type BuilderNode
 } from '@/constants/screening'
 import ConditionLeafRow from './ConditionLeafRow.vue'
@@ -147,9 +146,6 @@ const removeChild = (index: number) => {
   const children = props.modelValue.children.filter((_, i) => i !== index)
   commit({ ...props.modelValue, children })
 }
-
-const onGroupUpdate = (index: number) => (value: BuilderGroup) => replaceChild(index, value)
-const onLeafUpdate = (index: number) => (value: BuilderLeaf) => replaceChild(index, value)
 </script>
 
 <style scoped>

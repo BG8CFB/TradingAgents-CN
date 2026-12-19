@@ -106,3 +106,15 @@
 | 步骤 | 文档对应代码 | 可复现验收 |
 |---|---|---|
 | 确定因子日、排除停牌、汇总计数 | `app/services/screening/strategy_service.py::StrategyService.run_strategy`、`_apply_exclusion_rules`、`_load_suspension_quotes` | `python -m pytest tests/services/test_strategy_service.py -q`，验证同日冲突、跨日、回退和无日期快照 |
+
+### 高级筛选条件的真实交互验收（2026-12-19）
+
+隔离开发库内有 AKShare A 股名单中的 000001、300750、600519 和截至 2026-12-17 每只 155 条日线。打开「股票筛选 → 自定义条件 → 高级条件构造器」，取消剔除 ST、停牌，上市天数设为 0。此处仅核查输入和输出是否一致，样本不代表全市场。
+
+| 验收点 | 实现 | 真实页面结果 |
+| --- | --- | --- |
+| 普通条件与嵌套组向父级传值 | `frontend/src/components/Screening/ConditionBuilder.vue` 将事件值交给 `replaceChild` | 原先选择 20 日均线后仍为收盘价。[修复前](../research/screenshots/screen-condition-before.png) / [修复后](../research/screenshots/screen-condition-after.png)。提交 `ma20 > 0` 后展示 3 条，390 像素手机显示 3 张卡片，横向溢出 0 像素 |
+| 条件树与命中解释 | 同一组件递归，提交由 `frontend/src/views/Screening/index.vue` 负责 | 再加[嵌套组](../research/screenshots/screen-nested-form.png) `AND (close > 100)`，请求中的内层组和两个阈值均保留。仅 300750、600519 命中，前者显示均线 211.023 和收盘 206.73 |
+| 导出与下游入口 | 筛选页的 `exportResults`、`goVerify` 及验证页预填 | 单条件 CSV 3 行、JSON 3 项，都包含首行 000001。点击验证，股票与 A 股市场均预填，未自动提交 |
+
+运行 `cd frontend` 后执行 `npm run type-check`、`npx --no-install eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts`、`npm run build` 均通过。浏览器各动作无控制台错误或失败请求。筛选结果的时效标识另行核查。
