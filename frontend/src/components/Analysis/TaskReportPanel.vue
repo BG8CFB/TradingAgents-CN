@@ -223,7 +223,7 @@ import { reportsApi } from '@/api/reports'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
-import { analysisIntegrity } from '@/utils/analysisIntegrity'
+import { analysisIntegrity, readableReport } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'
@@ -493,7 +493,7 @@ const reportEntries = computed<ReportEntry[]>(() => {
       title,
       icon: REPORT_ICON[key] || '📊',
       description: '详细分析报告',
-      html: formatReportContent(reportsData[key]),
+      html: formatReportContent(readableReport(reportsData[key])),
     }
   })
 })

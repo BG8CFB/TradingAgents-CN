@@ -35,3 +35,13 @@
 | 来源和日期 | 真实预载行情截至 11 月 9 日，末行收盘 1444.99，编号 `[D2786453d]`。两份正文都没有引用。两个提供记录对应一个相同的原文快照，界面合并后显示「仅提供未引用」，不生成外链。[桌面截图](screenshots/report-600519-20261219-020139-proof.png) |
 | 手机可读性 | 375 像素视口下页面本身无溢出，原来的指纹占 422 像素，超出 299 像素的资料区。改为可收缩网格和指纹换行后内层宽度为 299/299，只有行情表保留横向滚动。[改前](screenshots/proof-digest-before.png) / [改后](screenshots/report-600519-20261219-020139-proof-mobile.png) |
 | 复核标准 | 应先排除伪调用、错误占位、没有实际结论的正文，再做七维评分。引用状态由真实输入和正文决定，不允许为通过评审而补填。 |
+
+### 对上述失败的处理及复查
+
+| 边界 | 代码 | 验证 |
+| --- | --- | --- |
+| 模型返回了未执行的调用文本 | `app/llm/runner.py::has_tool_markup`、`app/engine/orchestrator/invoker.py` | 不解释或运行标记，与空回复共用一次纠正机会，耗尽、截断及收敛返回无效正文时给出停止原因 `invalid_tool_markup` |
+| 提交与消费 | `app/engine/orchestrator/workflow/submission.py`、`app/engine/agents/stage_4/summary_agent.py` | 含此类正文的提交被拒绝，历史无效输入归入失败项。[评审量表](../design/03-analysis-quality-rubric.md)把正文有效性列为评分前置检查 |
+| 旧报告可读性 | `frontend/src/utils/analysisIntegrity.ts`、`ReportDetail.vue` 和 `TaskReportPanel.vue` | 同一旧记录的两个无效节点展示为未形成有效报告，原始数据保留。[桌面](screenshots/report-600519-20261219-020139-invalid.png)和[手机](screenshots/report-600519-20261219-020139-invalid-mobile.png)提示均列明市场和短线资金两项缺失，正文不再暴露伪调用 |
+
+复查运行 `python -m pytest tests/llm/test_tool_markup.py tests/llm/test_runner_max_turns.py tests/engine/workflow tests/engine/test_engine_summary_agent.py tests/services/test_verification_service.py tests/engine/test_engine_signal_processing.py -m "not ai" -q`，374 项通过，2 项未选中。前端 `node --test tests/*.test.ts` 29 项通过，类型检查、ESLint 和生产构建通过。该结果仅说明代码路径及旧报告展示已修复，模型是否能交出可用的新报告需要独立复测。

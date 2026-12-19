@@ -14,7 +14,9 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
 """
 
 import inspect
+import re
 import time
+import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -53,6 +55,32 @@ RECOVERY_INSTRUCTION = (
     "Output token limit hit. Resume directly from where you stopped — no apology, "
     "no repetition, continue the unfinished content."
 )
+# 伪工具调用标记（未通过协议发起真正 tool_use，却在正文里输出 DSML 标记）的停止原因
+TOOL_MARKUP_STOP_REASON = "invalid_tool_markup"
+TOOL_MARKUP_RECOVERY_INSTRUCTION = (
+    "你上一条回复只包含工具调用标记文本（DSML/XML 形式），没有通过协议发起真正的工具调用。"
+    "请直接输出正式报告正文，不要输出工具调用标记。"
+    "如需调用工具，请通过协议提供的工具调用机制发起。"
+)
+_DSML_TAG = re.compile(
+    r"<\s*/?\s*\|?\s*dsml(?=[\s|:_/>-]|$)[\s|:_-]*((?:function[\s_:-]+)?[a-z_]*)",
+    re.IGNORECASE,
+)
+_DSML_CONTROLS = ("functioncalls", "calls", "call", "invoke", "invokes", "parameter", "parameters")
+
+
+def has_tool_markup(text: str) -> bool:
+    """识别模型输出中的 DSML 控制标签，含全角及截断形式。绝不解析或执行其中的调用。"""
+    if not text or ("<" not in text and "＜" not in text):
+        return False
+    normalized = unicodedata.normalize("NFKC", text).lower()
+    for match in _DSML_TAG.finditer(normalized):
+        word = re.sub(r"[\s_:-]", "", match[1])
+        if word in _DSML_CONTROLS:
+            return True
+        if match.end() == len(normalized) and any(name.startswith(word) for name in _DSML_CONTROLS):
+            return True
+    return False
 
 
 def _extract_thinking_text(resp: ChatResponse) -> str:
@@ -195,7 +223,7 @@ async def run_conversation(
     result = RunResult(messages=messages)
     turns = 0
     output_recovery_count = 0  # 截断恢复计数
-    empty_response_retried = False  # 空正文（全在思考通道）恢复重试标记，仅一次
+    empty_response_retried = False  # 空正文（全在思考通道）/ 伪工具标记纠正重试标记，仅一次
     truncated_text_parts: List[str] = []  # 各截断轮已生成文本（耗尽时拼接降级输出）
     escalated_max_tokens: Optional[int] = None  # 截断恢复时升级的输出上限
     reacted_too_long = False  # reactive compact 已触发标记
@@ -345,8 +373,15 @@ async def run_conversation(
                 continue
             logger.warning("❌ [runner] 截断恢复耗尽，保留截断结果继续")
             # 拼接各截断轮已生成文本（此前只取最后一轮，前几轮内容被整体丢弃）
-            result.final_text = "".join(truncated_text_parts).strip() or resp.text()
-            result.stop_reason = resp.stop_reason.value
+            combined_text = "".join(truncated_text_parts).strip() or resp.text()
+            if has_tool_markup(combined_text):
+                # 截断耗尽也不得把伪工具调用标记当作正文放行
+                logger.warning("❌ [runner] 截断结果含伪工具调用标记，按无效输出处理")
+                result.final_text = ""
+                result.stop_reason = TOOL_MARKUP_STOP_REASON
+            else:
+                result.final_text = combined_text
+                result.stop_reason = resp.stop_reason.value
             break
 
         tool_uses = resp.tool_uses()
@@ -365,10 +400,27 @@ async def run_conversation(
                             text=unwrap_system_reminder(msg.content),
                         )
                     continue
+            text = resp.text()
+            # 伪工具调用标记：没有真正的 tool_use 块，却在正文里输出 DSML 标记。
+            # 借用空回复的一次纠正机会；重试后仍是伪标记则按无效输出处理。
+            if has_tool_markup(text):
+                if not empty_response_retried:
+                    empty_response_retried = True
+                    logger.warning(
+                        "⚠️ [runner] 回复含未执行的工具标记，请求模型重新生成正文"
+                    )
+                    messages.append(
+                        Message(role=Role.USER, content=TOOL_MARKUP_RECOVERY_INSTRUCTION)
+                    )
+                    continue
+                logger.warning("❌ [runner] 纠正后仍为伪工具调用标记文本，按空正文处理")
+                result.final_text = ""
+                result.stop_reason = TOOL_MARKUP_STOP_REASON
+                break
             # 空正文恢复：推理模型可能把全部输出写进思考通道（content 空、finish=stop）。
             # 注入恢复指令重试一次；重试后仍为空属模型自身问题，保持空正文由
             # 调用方降级（思考文本不作为正文兜底）
-            if not resp.text().strip() and not empty_response_retried:
+            if not text.strip() and not empty_response_retried:
                 empty_response_retried = True
                 logger.warning(
                     "⚠️ [runner] 本轮正文为空（全部输出在思考通道），注入恢复指令重试"
@@ -380,7 +432,7 @@ async def run_conversation(
                     ))
                 )
                 continue
-            result.final_text = resp.text()
+            result.final_text = text
             result.stop_reason = resp.stop_reason.value
             break
 
@@ -453,19 +505,29 @@ async def run_conversation(
             )
             result.total_tokens += resp.usage.total
             record_usage(active_client, resp)
-            result.final_text = resp.text()
-            result.salvaged_after_max_turns = True
-            logger.info(
-                f"[runner] max_turns 收敛调用抢救出正文 {len(result.final_text)} 字符 "
-                f"(agent={agent_key})"
-            )
+            salvage_text = resp.text()
+            if has_tool_markup(salvage_text):
+                # max_turns 抢救也不得把伪工具调用标记当作正文放行
+                logger.warning(
+                    f"❌ [runner] max_turns 收敛调用仍返回伪工具调用标记，按无效输出处理 (agent={agent_key})"
+                )
+                result.final_text = ""
+                result.salvaged_after_max_turns = False
+                result.stop_reason = TOOL_MARKUP_STOP_REASON
+            else:
+                result.final_text = salvage_text
+                result.salvaged_after_max_turns = True
+                logger.info(
+                    f"[runner] max_turns 收敛调用抢救出正文 {len(result.final_text)} 字符 "
+                    f"(agent={agent_key})"
+                )
             await emit(
                 "llm_response",
                 stop_reason=resp.stop_reason.value,
                 input_tokens=resp.usage.input_tokens,
                 output_tokens=resp.usage.output_tokens,
                 model=getattr(resp, "model", ""),
-                text=result.final_text,
+                text=salvage_text,
             )
         except Exception:  # noqa: BLE001 - 收敛失败保持空正文，不外抛
             logger.warning(f"⚠️ [runner] max_turns 收敛调用失败，保持空正文 (agent={agent_key})", exc_info=True)

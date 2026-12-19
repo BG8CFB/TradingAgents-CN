@@ -1,6 +1,17 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { analysisIntegrity } from '../src/utils/analysisIntegrity.ts'
+import { analysisIntegrity, readableReport } from '../src/utils/analysisIntegrity.ts'
+
+test('旧报告的未执行工具请求独立于旧降级清单，保留正常工具名称', () => {
+  const raw = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="calc_batch">\n</｜DSML｜ calls>'
+  const result = analysisIntegrity({ degraded: false, degraded_inputs: [] }, {
+    market_report: raw, short_term_capital_report: '＜｜ＤＳＭＬ｜ parameter',
+  })
+  assert.match(result.notice, /市场报告、短线资金报告/)
+  assert.match(String(readableReport(raw)), /未形成有效报告/)
+  assert.doesNotMatch(String(readableReport(raw)), /calc_batch|DSML/)
+  assert.equal(readableReport('已用 calc_batch 计算均线。'), '已用 calc_batch 计算均线。')
+})
 
 test('未选阶段和局部失败的正文不构成整篇失败', () => {
   assert.equal(analysisIntegrity(null).notice, '')

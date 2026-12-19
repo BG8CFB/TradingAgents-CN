@@ -30,6 +30,7 @@ _EMPTY_RESPONSE_REASONS = {
     "max_turns": "工具调用轮数达到上限",
     "max_tokens": "输出长度达到上限被截断",
     "context_window_exceeded": "上下文长度超出模型上限",
+    "invalid_tool_markup": "模型输出伪工具调用标记，未返回正式正文",
 }
 
 
@@ -37,8 +38,8 @@ def empty_response_reason(stop_reason: str) -> str:
     """停止原因 → 空响应占位文案的原因描述。
 
     各业务节点空响应降级时共用：占位文案必须反映真实停止原因
-    （轮数用尽 / 输出截断 / 超窗 / 模型未返回正文），不得一律写
-    「LLM 返回空响应」，也不得把内部配置数值写进用户可见正文。
+    （轮数用尽 / 输出截断 / 超窗 / 伪工具调用标记 / 模型未返回正文），
+    不得一律写「LLM 返回空响应」，也不得把内部配置数值写进用户可见正文。
     """
     return _EMPTY_RESPONSE_REASONS.get(stop_reason or "", "模型未返回正文内容")
 

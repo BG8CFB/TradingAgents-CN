@@ -129,6 +129,15 @@ class TestValidation:
         with pytest.raises(SubmissionError, match="content"):
             validate_submission("analyst", None, {})
 
+    def test_raw_tool_request_cannot_be_submitted_or_consumed_as_a_report(self):
+        from app.engine.agents.stage_4.summary_agent import classify_summary_input
+
+        body = '<｜DSML｜ calls>\n<｜DSML｜ invoke name="calc_batch">\n</｜DSML｜ invoke>\n</｜DSML｜ calls>'
+        with pytest.raises(SubmissionError, match="未执行"):
+            validate_submission("analyst", body, {})
+        assert classify_summary_input(body) == "failed"
+        assert classify_summary_input("已用 calc_batch 计算均线，价格高于均线。") == "valid"
+
     def test_text_types_ignore_extra_fields(self):
         assert validate_submission("analyst", "正文", {"action": "买入"}) == {}
 

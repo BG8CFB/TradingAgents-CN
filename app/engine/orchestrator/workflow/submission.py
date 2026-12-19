@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
 from app.llm.core.types import ToolDef
+from app.llm.runner import has_tool_markup
 
 from . import node_types as node_types_mod
 from .node_types import SubmissionSchema
@@ -409,6 +410,8 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")
+    if has_tool_markup(content):
+        raise SubmissionError("报告中含未执行的工具请求，请核对实际结果并提交正式正文")
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
     if node_type in ("analyst", "debater", "judge"):

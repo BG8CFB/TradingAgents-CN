@@ -361,7 +361,7 @@
           >
             <div class="module-content">
               <div v-if="typeof report.reports?.[moduleName] === 'string'" class="markdown-content">
-                <div v-html="renderSafeMarkdown(report.reports?.[moduleName] ?? '')"></div>
+                <div v-html="renderSafeMarkdown(readableReport(report.reports?.[moduleName] ?? ''))"></div>
               </div>
               <div v-else class="json-content">
                 <pre>{{ JSON.stringify(report.reports?.[moduleName], null, 2) }}</pre>
@@ -417,7 +417,7 @@ import {
 import { reportsApi } from '@/api/reports'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
-import { analysisIntegrity } from '@/utils/analysisIntegrity'
+import { analysisIntegrity, readableReport } from '@/utils/analysisIntegrity'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'

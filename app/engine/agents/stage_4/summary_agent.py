@@ -2,6 +2,7 @@ import copy
 import json
 import logging
 from app.engine.orchestrator.invoker import run_node_turn
+from app.llm.runner import has_tool_markup
 
 logger = logging.getLogger("default")
 
@@ -65,7 +66,7 @@ def _is_invalid_report(text: str) -> bool:
     stripped = text.strip()
     if not stripped:
         return True
-    if stripped.startswith(_PLACEHOLDER_PREFIXES):
+    if stripped.startswith(_PLACEHOLDER_PREFIXES) or has_tool_markup(stripped):
         return True
     if len(stripped) < _INVALID_REPORT_MAX_LEN and any(k in stripped for k in _FAILURE_KEYWORDS):
         return True
