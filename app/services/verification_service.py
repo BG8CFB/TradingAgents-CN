@@ -81,6 +81,14 @@ _MARKET_ORDER = {"CN": 0, "HK": 1, "US": 2}
 
 _TARGET_PRICE_ALIASES = ("target_price", "target", "目标价", "目标价位")
 _STOP_LOSS_ALIASES = ("stop_loss", "stop_loss_price", "止损价", "止损")
+# 完整金额串：可选人民币符号、规范千分位/小数、可选末尾「元」
+_AMOUNT_RE = re.compile(
+    r"[¥￥]?\s*((?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?)\s*元?"
+)
+_PRICE_FIELD_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("target_price", _TARGET_PRICE_ALIASES),
+    ("stop_loss", _STOP_LOSS_ALIASES),
+)
 _EVENT_LIMIT = 50
 _SUMMARY_MAX_CHARS = 600
 
@@ -112,22 +120,44 @@ class VerificationStateError(VerificationError, RuntimeError):
 
 
 def _parse_price(value: Any) -> Optional[float]:
-    """从价格字段提取数值（支持数字、'11.5'、'11.5元' 等文本）。"""
-    if value is None or isinstance(value, bool):
-        return None
-    if isinstance(value, (int, float)):
-        return float(value)
+    """严格提取价格：仅接受正有限数值或完整金额串，其余返回 None。"""
     if isinstance(value, str):
-        s = value.replace(",", "").strip()
-        if not s:
+        match = _AMOUNT_RE.fullmatch(value.strip())
+        if not match:
             return None
-        m = re.search(r"-?\d+(?:\.\d+)?", s)
-        if m:
-            try:
-                return float(m.group(0))
-            except ValueError:
-                return None
-    return None
+        value = match.group(1).replace(",", "")
+    elif isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        num = float(value)
+    except (OverflowError, ValueError):
+        return None
+    return num if math.isfinite(num) and num > 0 else None
+
+
+def _suspicious_price_fields(decision: Dict[str, Any]) -> List[str]:
+    """旧版存有数值、但 key_indicators 对应别名为非空叙述的价格字段。
+
+    仅用于主动重评前定位需要按原始报告复核的字段；非空叙述按原样保留。
+    """
+    key_indicators = decision.get("key_indicators")
+    if not isinstance(key_indicators, dict):
+        return []
+    fields: List[str] = []
+    for field, aliases in _PRICE_FIELD_ALIASES:
+        stored = decision.get(field)
+        if isinstance(stored, bool) or not isinstance(stored, (int, float)):
+            continue
+        for alias in aliases:
+            if alias not in key_indicators:
+                continue
+            raw = key_indicators.get(alias)
+            if _parse_price(raw) is not None:
+                break
+            if isinstance(raw, str) and raw.strip():
+                fields.append(field)
+                break
+    return fields
 
 
 def _find_price(container: Any, aliases: Tuple[str, ...]) -> Optional[float]:
@@ -949,6 +979,38 @@ class VerificationService:
         ):
             raise VerificationStateError("验证任务的评分或审核状态已变更，请重新查询")
 
+    async def _resolve_legacy_prices(
+        self, doc: Dict[str, Any], decision: Dict[str, Any]
+    ) -> tuple[Dict[str, Any], bool]:
+        """按同任务、同用户、同编号原始报告复核旧版可疑价格。
+
+        无旧版可疑价格时不查库；报告缺失、归属/编号不匹配或缺少可核验内容时
+        抛 VerificationStateError 拒绝重评并保持原记录；仅更新可疑金额字段。
+        """
+        suspicious = _suspicious_price_fields(decision)
+        if not suspicious:
+            return decision, False
+        identity = {
+            "task_id": doc.get("analysis_task_id"),
+            "user_id": doc.get("user_id"),
+            "analysis_id": doc.get("report_id"),
+        }
+        report = None
+        if all(identity.values()):
+            report = await get_mongo_db().analysis_reports.find_one(
+                identity, {"_id": 0, "structured_summary": 1, "decision": 1}
+            )
+        original = extract_decision(report or {})
+        # 即使引用号相同，缺失原始指标也不能证明旧价格来自这份报告。
+        if not report or not original["key_indicators"] or any(
+            original["key_indicators"].get(alias) != decision["key_indicators"].get(alias)
+            for field, aliases in _PRICE_FIELD_ALIASES if field in suspicious
+            for alias in aliases
+        ):
+            raise VerificationStateError("旧版价格与原始报告无法核对，已保留原记录，不能重新评分")
+        updated = {**decision, **{key: original[key] for key in suspicious}}
+        return updated, updated != decision
+
     async def score_task(
         self, task_id: str, owner_id: Optional[str] = None, *, expected_updated_at: Optional[str] = None
     ) -> Dict[str, Any]:
@@ -1004,6 +1066,7 @@ class VerificationService:
                 "task": out.model_dump(),
             }
 
+        decision, decision_changed = await self._resolve_legacy_prices(doc, decision)
         params = doc.get("parameters") if isinstance(doc.get("parameters"), dict) else {}
         range_mode = params.get("range_mode") or "target_based"
         band_pct = float(params.get("return_band_pct") or 5.0)
@@ -1088,6 +1151,10 @@ class VerificationService:
                 {"review.verdict": {"$in": [None, ""]}},
             ],
         }
+        if decision_changed:
+            # 旧版价格修正和初评一并写入；若在取行情期间原快照已变，放弃本次结果。
+            score_filter["decision"] = doc["decision"]
+            update["decision"] = decision
         written = await self._coll().update_one(score_filter, {"$set": update})
         if written.matched_count == 0:
             latest = await self._load_task(task_id, owner_id)
