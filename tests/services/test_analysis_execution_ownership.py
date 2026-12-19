@@ -472,3 +472,37 @@ async def test_cancel_route_enforces_owner_conflict_and_preserves_terminal(queue
         if task_id:
             await service.memory_manager.remove_task(task_id)
         service._shutdown_pool(wait=True)
+
+
+async def test_empty_publication_keeps_plan_without_report_or_settlement(queue_env):
+    """真实领取和保存权下，失败占位不得生成报告、成功引用或结算。"""
+    from app.engine.runtime import _no_terminal_decision
+
+    db, _, _, state = queue_env
+    service = AnalysisService()
+    owner = _new_user(state)
+    tid = (await service.create_analysis_task(owner, _request()))["task_id"]
+    state["tasks"].add(tid)
+    plan = {"workflow_slug": "check-rapid-1219", "executed_analysts": ["market-analyst"]}
+    result = {
+        "stock_symbol": "000001",
+        "reports": {"market_report": "❌ 分析失败：拒绝非模型输出"},
+        "structured_summary": {"data_evidence": [{"symbol": "000001"}]},
+        "decision": _no_terminal_decision(),
+        "state": {"_plan_snapshot": plan},
+    }
+    try:
+        assert await lifecycle.claim(tid, "current")
+        assert await lifecycle.begin_save(tid, "current")
+        assert not await service._persist_and_publish(tid, owner, "current", "000001", result, None)
+        stored = await db.analysis_tasks.find_one({"task_id": tid})
+        assert stored["status"] == "failed" and not stored.get("result")
+        overview = await service.get_task_overview(tid, owner)
+        assert overview["workflow_snapshot"] == plan
+        assert overview["error_message"] == lifecycle.NO_ANALYSIS_OUTPUT
+        assert not await db.analysis_reports.count_documents({"task_id": tid})
+        assert not await db.decision_settlements.count_documents({"task_id": tid})
+    finally:
+        await service.memory_manager.remove_task(tid)
+        await db.analysis_reports.delete_many({"task_id": tid})
+        service._shutdown_pool(wait=True)

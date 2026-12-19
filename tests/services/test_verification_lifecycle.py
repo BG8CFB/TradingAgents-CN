@@ -70,3 +70,38 @@ async def test_busy_link_cannot_be_recaptured_or_failed_by_validation(linked_tas
     assert await db.analysis_tasks.find_one({"task_id": aid}) == before
     assert await db.analysis_reports.count_documents({"task_id": aid}) == 0
     assert await db.decision_settlements.count_documents({"task_id": vid}) == 0
+
+
+@pytest.mark.parametrize("has_body", [True, False])
+async def test_empty_publication_does_not_queue_verification_or_mask_valid_text(linked_task, has_body):
+    from app.engine.runtime import _no_terminal_decision
+
+    db, service, owner, vid, aid = linked_task
+    run = uuid.uuid4().hex
+    assert await lifecycle.claim(aid, run) and await lifecycle.begin_save(aid, run)
+    await db.verification_tasks.update_one(
+        {"task_id": vid}, {"$set": {"status": "running", "analysis_run_id": run}}
+    )
+    doc = await db.verification_tasks.find_one({"task_id": vid})
+    plan = {"workflow_slug": "quick", "executed_analysts": ["market-analyst"]}
+    reports = {"market_report": "❌ 分析失败：无有效结果"}
+    if has_body:
+        reports["news_report"] = "已披露公告未提供更正前版本，本次仅列出可确认的事项。"
+    result = {
+        "stock_symbol": doc["symbol"], "analysis_date": doc["as_of_date"],
+        "decision": _no_terminal_decision(), "reports": reports, "state": {"_plan_snapshot": plan},
+    }
+    published = await service._publish_analysis(doc, result, run, owner, service._get_analysis_service())
+    stored = await db.verification_tasks.find_one({"task_id": vid})
+    task = await db.analysis_tasks.find_one({"task_id": aid})
+    assert not await db.decision_settlements.count_documents({"task_id": vid})
+    if has_body:
+        assert task["status"] == "completed"
+        assert published["status"] == "analyzed" and stored["report_id"]
+        assert not stored["decision"].get("signal")
+    else:
+        assert task["status"] == published["status"] == "failed"
+        assert stored["error"] == task["last_error"] == lifecycle.NO_ANALYSIS_OUTPUT
+        assert task["workflow_snapshot"] == plan
+        assert not stored.get("auto_score_queue_at") and not stored.get("report_id")
+        assert not await db.analysis_reports.count_documents({"task_id": aid})

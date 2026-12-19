@@ -42,7 +42,7 @@ real_mongo_db = data_fixtures.real_mongo_db
 NORMAL = "市场分析正文：均线多头排列，成交量温和放大。"
 LONG_WITH_LOCAL_FAILURE = "正常分析内容" * 50 + "\n| 政策监管类 | 0条 | 无相关新闻（数据获取失败）|"
 PLACEHOLDER = "⚠️ 分析师未生成有效报告（工具调用轮数达到上限）。"
-TOOL_MARKUP = '<｜tool▁calls▁begin｜>\n<｜tool▁call▁begin｜>\n<｜tool▁call▁end｜>'
+TOOL_BOUNDARY = '<｜tool▁calls▁begin｜>\n<｜tool▁call▁begin｜>\n<｜tool▁call▁end｜>'
 TOOL_MARKUP = "".join(
     [
         "<",
@@ -131,7 +131,9 @@ def test_summary_agent_keeps_legacy_imports_and_classification():
     assert report_integrity.classify_report_content(LONG_WITH_LOCAL_FAILURE) == "valid"
     assert report_integrity.classify_report_content("⚠️ 风险提示\n" + LONG_WITH_LOCAL_FAILURE) == "valid"
     assert report_integrity.classify_report_content(PLACEHOLDER) == "invalid"
-    assert report_integrity.classify_report_content(TOOL_MARKUP) == "invalid"
+    for value in (TOOL_MARKUP, TOOL_BOUNDARY, '<tool_call name="submit_report">', '＜／ＴＯＯＬ＿ＣＡＬＬＳ＞'):
+        assert report_integrity.classify_report_content(value) == "invalid"
+    assert report_integrity.classify_report_content("<tool_callback>正常分析</tool_callback>") == "valid"
     assert report_integrity.classify_report_content("  ") == "empty"
     assert report_integrity.classify_report_content(None) == "empty"
 

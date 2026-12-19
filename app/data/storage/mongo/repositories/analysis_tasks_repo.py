@@ -128,8 +128,9 @@ class AnalysisTasksRepo:
         message: str,
         last_error: Optional[str],
         now: datetime,
+        workflow_snapshot: dict | None = None,
     ) -> bool:
-        """当前 run_id 落终态；成功要求已进入 saving 阶段。"""
+        """当前 run_id 落终态。成功要求已进入 saving，失败计划与终态原子写入。"""
         status = "completed" if success else "failed"
         query: Dict[str, Any] = {
             "task_id": task_id,
@@ -148,12 +149,12 @@ class AnalysisTasksRepo:
             query["current_step"] = _SAVING_STEP
         else:
             values["last_error"] = last_error
+            if isinstance(workflow_snapshot, dict) and workflow_snapshot:
+                values["workflow_snapshot"] = workflow_snapshot
         result = await self._tasks().update_one(query, {"$set": values})
         return result.modified_count > 0
 
-    async def completed_report(
-        self, task_id: str, owner: Any
-    ) -> Optional[Dict[str, Any]]:
+    async def completed_report(self, task_id: str, owner: Any) -> Optional[Dict[str, Any]]:
         """按归属与完成条件查询可直接引用的持久报告（瘦身投影）。"""
         return await get_motor_db()[ANALYSIS_REPORTS_COLLECTION].find_one(
             {

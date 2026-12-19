@@ -1,12 +1,14 @@
 """分析任务生命周期原子更新（真实 MongoDB 并发，无 mock/替身）。"""
 
 import asyncio
+import time
 import uuid
 
 import pytest
 import pytest_asyncio
 
 from app.services.analysis import lifecycle
+from app.services.queue import VISIBILITY_TIMEOUT_PREFIX
 from app.utils.timezone import now_utc
 
 pytestmark = [pytest.mark.requires_db]
@@ -234,6 +236,81 @@ async def test_finish_failure_allowed_before_and_after_save_with_safe_text(tasks
         assert await lifecycle.finish(after_id, "run-after", success=False) is False
     finally:
         await _cleanup(tasks_db, [before_id, after_id])
+
+
+async def test_only_current_run_can_record_failed_plan_and_public_reason(queue_env):
+    db, redis, queue, state = queue_env
+    owner = str(uuid.uuid4())
+    state["users"].add(owner)
+    task_id = await queue.enqueue_task(owner, "000001", {})
+    state["tasks"].add(task_id)
+    plan = {"workflow_slug": "default-4stage", "stages": [{"key": "analysts"}]}
+    old = await queue.dequeue_task("worker")
+    assert await queue.prepare_execution(old)
+    await redis.hset(VISIBILITY_TIMEOUT_PREFIX + task_id, mapping={"timeout_at": str(int(time.time()) - 1)})
+    await queue.cleanup_expired_tasks()
+    fresh = await queue.dequeue_task("worker")
+    run_id = fresh["lease_id"]
+    assert fresh["id"] == task_id and run_id != old["lease_id"]
+    assert await queue.prepare_execution(fresh)
+    assert await lifecycle.claim(task_id, run_id)
+    assert await lifecycle.begin_save(task_id, run_id)
+    assert not await lifecycle.finish(
+        task_id, old["lease_id"], success=False, workflow_snapshot={"workflow_slug": "old"}
+    )
+    current = await db.analysis_tasks.find_one({"task_id": task_id})
+    assert current["status"] == "processing"
+    assert "workflow_snapshot" not in current
+
+    assert await lifecycle.finish(
+        task_id, run_id, success=False, error=lifecycle.NO_ANALYSIS_OUTPUT, workflow_snapshot=plan
+    )
+    assert not await lifecycle.finish(task_id, run_id, success=False, workflow_snapshot={"workflow_slug": "retry"})
+    assert await queue.ack_task(task_id, False, lease_id=run_id)
+    assert (await queue.get_task(task_id))["status"] == "failed"
+    failed = await db.analysis_tasks.find_one({"task_id": task_id})
+    assert failed["status"] == "failed"
+    assert failed["progress"] == 0
+    assert failed["last_error"] == "未生成有效分析内容"
+    assert failed["workflow_snapshot"] == plan
+    assert "result" not in failed
+
+
+async def test_failure_snapshot_does_not_pollute_cancelled_or_successful_tasks(tasks_db):
+    plan = {"workflow_slug": "selected"}
+    cancelled = await _insert_task(tasks_db)
+    completed = await _insert_task(tasks_db, result={"workflow_snapshot": plan})
+    try:
+        assert await lifecycle.claim(cancelled, "run-a")
+        assert await lifecycle.cancel(cancelled)
+        assert not await lifecycle.finish(cancelled, "run-a", success=False, workflow_snapshot=plan)
+        doc = await tasks_db.analysis_tasks.find_one({"task_id": cancelled})
+        assert doc["status"] == "cancelled"
+        assert "workflow_snapshot" not in doc
+
+        assert await lifecycle.claim(completed, "run-b")
+        assert await lifecycle.begin_save(completed, "run-b")
+        assert await lifecycle.finish(completed, "run-b", success=True, workflow_snapshot={"workflow_slug": "ignored"})
+        doc = await tasks_db.analysis_tasks.find_one({"task_id": completed})
+        assert doc["status"] == "completed"
+        assert "workflow_snapshot" not in doc
+        assert doc["result"]["workflow_snapshot"] == plan
+    finally:
+        await _cleanup(tasks_db, [cancelled, completed])
+
+
+async def test_empty_failure_snapshot_and_unknown_error_detail_are_not_recorded(tasks_db):
+    task_id = await _insert_task(tasks_db)
+    try:
+        assert await lifecycle.claim(task_id, "run-a")
+        assert await lifecycle.finish(
+            task_id, "run-a", success=False, error="未生成有效分析内容：内部错误详情", workflow_snapshot={}
+        )
+        doc = await tasks_db.analysis_tasks.find_one({"task_id": task_id})
+        assert doc["last_error"] == _SAFE_FAILURE_DETAIL
+        assert "workflow_snapshot" not in doc
+    finally:
+        await _cleanup(tasks_db, [task_id])
 
 
 async def test_missing_task_returns_false_for_all_transitions(tasks_db):

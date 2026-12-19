@@ -17,6 +17,7 @@ from pymongo.errors import DuplicateKeyError
 
 from app.core.config import settings
 from app.core.database import get_mongo_db
+from app.services.analysis import lifecycle
 from app.services.reports_service import resolve_report_analysts
 from app.utils.report_scores import decision_percentage
 from app.utils.runtime_paths import get_analysis_results_dir
@@ -406,14 +407,7 @@ class ReportsMixin:
             structured_summary = await self._backfill_experience_refs(task_id, structured_summary)
             market_type = result.get("market_type") or result.get("parameters", {}).get("market_type") or "A股"
 
-            # 执行计划快照提取：任务文档存 workflow_snapshot（冻结的 spec 版本 + 编译参数，
-            # 供回放/审计「这个任务当时跑的是什么拓扑」）；同时从对外 state 剥离（内部执行元数据）
-            workflow_snapshot = None
-            state_obj = result.get("state")
-            if isinstance(state_obj, dict):
-                snap = state_obj.pop("_plan_snapshot", None)
-                if isinstance(snap, dict) and snap:
-                    workflow_snapshot = snap
+            workflow_snapshot = lifecycle.take_workflow_snapshot(result)
 
             # 报告归属：列表/详情/删除/下载接口都按 user_id 过滤（管理员直通，
             # 归属缺失对普通用户默认拒绝），缺该字段会让报告在页面上「存了但看不到」。

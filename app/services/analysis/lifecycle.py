@@ -18,6 +18,7 @@ _MESSAGE_FAILED = "任务执行失败"
 _MESSAGE_CANCELLED = "任务已取消"
 
 # 失败场景只落固定安全短句，避免底层异常、路径或凭据进入任务文档。
+NO_ANALYSIS_OUTPUT = "未生成有效分析内容"
 _FAILURE_DETAIL = "分析任务执行失败，请稍后重试"
 
 
@@ -27,7 +28,14 @@ def _repo():
 
 def safe_failure_reason(error: str | None) -> str:
     """失败说明只使用可公开的固定类别，原始错误由日志追踪。"""
-    if error in ("LLM 连接超时", "分析任务已取消", "股票数据准备失败", "分析任务超时或中断", "分析报告保存失败"):
+    if error in (
+        "LLM 连接超时",
+        "分析任务已取消",
+        "股票数据准备失败",
+        "分析任务超时或中断",
+        "分析报告保存失败",
+        NO_ANALYSIS_OUTPUT,
+    ):
         return error
     return _FAILURE_DETAIL
 
@@ -94,9 +102,7 @@ async def recover_interrupted_save(task: dict, grace_seconds: int) -> str | None
     owner = task.get("user_id")
     report = await repo.completed_report(task_id, owner) if owner else None
     if report:
-        linked = await repo.resolve_save(
-            task_id, run_id, updated_at=updated, report=report
-        )
+        linked = await repo.resolve_save(task_id, run_id, updated_at=updated, report=report)
         if linked == "linked" and await finish(task_id, run_id, success=True):
             return "completed"
         return None
@@ -111,10 +117,15 @@ async def recover_interrupted_save(task: dict, grace_seconds: int) -> str | None
         "updated_at": now,
         "last_error": safe_failure_reason("分析报告保存失败"),
     }
-    outcome = await repo.resolve_save(
-        task_id, run_id, updated_at=updated, report=None, failure=failure
-    )
+    outcome = await repo.resolve_save(task_id, run_id, updated_at=updated, report=None, failure=failure)
     return "failed" if outcome == "failed" else None
+
+
+def take_workflow_snapshot(result: dict) -> dict | None:
+    """取出本次执行的非空计划，避免将内部元数据重复写入对外 state。"""
+    state = result.get("state")
+    plan = state.pop("_plan_snapshot", None) if isinstance(state, dict) else None
+    return plan if isinstance(plan, dict) and plan else None
 
 
 async def finish(
@@ -123,11 +134,13 @@ async def finish(
     *,
     success: bool,
     error: str | None = None,
+    workflow_snapshot: dict | None = None,
 ) -> bool:
     """仅由当前 run_id 将任务落为 completed 或 failed 终态。
 
     成功仅允许已取得保存权（current_step == saving）的运行；失败允许在保存
     前后发生。失败说明固定为安全短句，error 参数中的底层异常原文不会落库。
+    失败时可随终态一并保存非空执行计划，成功时仍由结果文档保存计划。
     任务不存在、非当前执行者、状态或阶段不匹配返回 False；存储异常不吞。
     """
     return await _repo().finish(
@@ -138,6 +151,7 @@ async def finish(
         message=_MESSAGE_COMPLETED if success else _MESSAGE_FAILED,
         last_error=None if success else safe_failure_reason(error),
         now=now_utc(),
+        workflow_snapshot=workflow_snapshot,
     )
 
 

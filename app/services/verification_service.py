@@ -38,6 +38,7 @@ from app.data.core.interface import DataInterface
 from app.engine.orchestrator.workflow.compiler import default_batch_selection
 from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
 from app.engine.orchestrator.workflow.spec import WorkflowSpec
+from app.engine.report_integrity import has_analysis_output
 from app.models.analysis import AnalysisParameters, SingleAnalysisRequest
 from app.models.verification import (
     CONTROLLABLE_FACTOR_LABELS,
@@ -744,6 +745,14 @@ class VerificationService:
     ) -> Dict[str, Any]:
         """保存同一执行者的分析报告与预测，登记有有效信号的回测样本。"""
         task_id, analysis_task_id = doc["task_id"], doc["analysis_task_id"]
+        if not has_analysis_output(result):
+            reason = lifecycle.NO_ANALYSIS_OUTPUT
+            if not await lifecycle.finish(
+                analysis_task_id, run_id, success=False, error=reason,
+                workflow_snapshot=lifecycle.take_workflow_snapshot(result),
+            ):
+                reason = await self._linked_loss_reason(analysis_task_id, "分析任务未完成收尾")
+            return await self._mark_verification_failed(task_id, reason, run_id)
         coll = self._coll()
         try:
             await analysis_svc._save_analysis_result_web_style(

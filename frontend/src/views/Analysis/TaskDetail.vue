@@ -32,7 +32,7 @@
           取消任务
         </el-button>
         <el-dropdown
-          v-if="taskStatus === 'completed'"
+          v-if="resultAccess.available"
           trigger="click"
           @command="handleDownload"
         >
@@ -135,9 +135,10 @@
               <!-- report_ready 事件到达即出现内容：智能体完成的报告实时可看 -->
               <LiveReportPanel />
             </el-tab-pane>
-            <!-- 分析中隐藏：result 未生成，此时请求 /result 必 404；完成/终态后才展示 -->
-            <el-tab-pane v-if="!isActive" label="分析报告" name="report">
+            <!-- 失败和取消仍有过程事件，只有完成的任务可读取最终报告。 -->
+            <el-tab-pane v-if="resultAccess.available" label="分析报告" name="report">
               <TaskReportPanel
+                :key="taskId"
                 ref="reportPanelRef"
                 :task-id="taskId"
                 :visible="activeTab === 'report'"
@@ -164,6 +165,7 @@ import LiveReportPanel from '@/components/Analysis/LiveReportPanel.vue'
 import TaskReportPanel from '@/components/Analysis/TaskReportPanel.vue'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { useAnalysisProcessStore } from '@/stores/analysisProcess'
+import { isTerminalStatus, mergeTerminalTask, taskResultAccess, type TaskDetailTab } from '@/utils/taskResultAccess'
 
 const processStore = useAnalysisProcessStore()
 
@@ -175,7 +177,7 @@ const overview = ref<TaskOverview | null>(null)
 const loading = ref(true)
 const loadError = ref('')
 const taskStatus = ref('')
-const activeTab = ref<'process' | 'live_report' | 'report'>('process')
+const activeTab = ref<TaskDetailTab>('process')
 const errorMessage = ref('')
 
 // 进度（来自 getTaskStatus / 概览；缺失字段时为 null 表示未知）
@@ -195,7 +197,6 @@ const nowMs = ref(Date.now())
 const serverElapsedSeconds = ref<number | null>(null)
 const serverElapsedAtMs = ref(0)
 
-const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
 const WAITING_STATUSES = ['pending', 'queued']
 const CANCELLABLE_STATUSES = ['pending', 'queued', 'processing', 'running']
 
@@ -233,9 +234,12 @@ function errorStatus(error: unknown): number | undefined {
   return (error as { response?: { status?: number } })?.response?.status
 }
 
-const isActive = computed(() => !!taskStatus.value && !TERMINAL_STATUSES.includes(taskStatus.value))
+const isActive = computed(() => !!taskStatus.value && !isTerminalStatus(taskStatus.value))
+const resultAccess = computed(() =>
+  taskResultAccess(taskStatus.value, activeTab.value, normalizeStatus(overview.value?.task.status))
+)
 const isSaving = computed(
-  () => currentStepRaw.value === 'saving' || normalizeStepKey(currentStepName.value) === 'saving'
+  () => isActive.value && (currentStepRaw.value === 'saving' || normalizeStepKey(currentStepName.value) === 'saving')
 )
 const showCancelButton = computed(() => CANCELLABLE_STATUSES.includes(taskStatus.value))
 const canCancel = computed(() => showCancelButton.value && !isSaving.value && !cancelling.value)
@@ -287,7 +291,7 @@ const elapsedText = computed(() => {
   const status = taskStatus.value
   // 等待与未知状态不计执行耗时；终态没有可信时间/时长时也不占位
   if (!status || WAITING_STATUSES.includes(status) || status === 'unknown') return ''
-  if (TERMINAL_STATUSES.includes(status)) {
+  if (isTerminalStatus(status)) {
     if (serverElapsedSeconds.value !== null) return formatDuration(serverElapsedSeconds.value)
     if (startedAtMs.value === null || completedAtMs.value === null) return ''
     return formatDuration((completedAtMs.value - startedAtMs.value) / 1000)
@@ -323,8 +327,6 @@ const defaultStepName = computed(() => {
       return '状态确认中…'
   }
 })
-
-const isTerminalStatus = (status: string) => TERMINAL_STATUSES.includes(status)
 
 function parseProgressPercentage(value: unknown): number | null {
   if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null
@@ -426,10 +428,30 @@ async function loadOverview(seq: number) {
   }
 }
 
-function settle(status: string) {
+/** 只补充同一任务结束时的执行档案。保留已有错误提示、事件和所选过程标签。 */
+async function refreshFinalOverview(seq: number, id: string, status: string) {
+  try {
+    const res = await analysisApi.getTaskOverview(id)
+    if (seq !== detailSeq || id !== taskId.value || status !== taskStatus.value) return
+    const current = overview.value
+    const latest = res.data?.task
+    if (!current || current.task.task_id !== id || !latest) return
+    current.task = mergeTerminalTask(current.task, { ...latest, status: normalizeStatus(latest.status) }, status)
+  } catch {
+    // 首屏概览已可用，补读失败不应触发整页加载失败或清空实时过程。
+  }
+}
+
+function showTerminalView() {
+  const { terminalTab, refreshOverview } = resultAccess.value
+  activeTab.value = terminalTab
+  if (refreshOverview) void refreshFinalOverview(detailSeq, taskId.value, taskStatus.value)
+}
+
+function settle() {
   stopTimers()
   processStore.stop()
-  if (status === 'completed') activeTab.value = 'report'
+  showTerminalView()
 }
 
 function applyStatus(data: TaskStatusData, options: { stopOnTerminal?: boolean } = {}) {
@@ -456,16 +478,12 @@ function applyStatus(data: TaskStatusData, options: { stopOnTerminal?: boolean }
   if (status === 'completed') {
     progressPercentage.value = 100
     errorMessage.value = ''
-    if (options.stopOnTerminal !== false) settle(status)
   } else if (status === 'failed') {
-    errorMessage.value = readableText(data.error_message) || readableText(data.message)
-    if (options.stopOnTerminal !== false) settle(status)
-  } else if (status === 'cancelled') {
-    errorMessage.value = ''
-    if (options.stopOnTerminal !== false) settle(status)
+    errorMessage.value = readableText(data.error_message) || errorMessage.value || readableText(data.message)
   } else {
     errorMessage.value = ''
   }
+  if (isTerminalStatus(status) && options.stopOnTerminal !== false) settle()
 }
 
 // 单次状态拉取：请求序号与页面代次双重校验，丢弃过期响应
@@ -520,9 +538,7 @@ async function init() {
   } else {
     // 终态（completed/failed/cancelled）：纯回放，事件定格展示
     void processStore.loadReplay(taskId.value)
-    if (taskStatus.value === 'completed') {
-      activeTab.value = 'report'
-    }
+    showTerminalView()
   }
 }
 
@@ -588,7 +604,7 @@ const reportPanelRef = ref<InstanceType<typeof TaskReportPanel> | null>(null)
 const reportDownloadingCount = ref(0)
 const reportDownloading = computed(() => reportDownloadingCount.value > 0)
 function handleDownload(format: string) {
-  if (!reportPanelRef.value) {
+  if (!resultAccess.value.available || !reportPanelRef.value) {
     ElMessage.error('报告尚未生成，无法下载')
     return
   }

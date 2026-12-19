@@ -13,6 +13,7 @@ function hasToolMarkup(value: unknown): boolean {
   if (typeof value !== 'string' || !/[<＜]/u.test(value)) return false
   // NFKC 保留竖线数量。完整控制词或输入末尾的残缺前缀均按未执行请求处理。
   const normalized = value.normalize('NFKC').toLowerCase()
+  if (/<\s*\/?\s*(?:tool_calls?(?=[\s/>]|$)|\|+tool▁calls?▁(?:begin|end)\|+>)/u.test(normalized)) return true
   const tags = /<\s*(?:\/\s*)?(?:\|+\s*)?dsml(?=[\s|:_/>-]|$)[\s|:_-]*((?:function[\s_:-]+)?[a-z_]*)/gu
   const controls = ['functioncalls', 'calls', 'call', 'invoke', 'invokes', 'parameter', 'parameters']
   let match: RegExpExecArray | null

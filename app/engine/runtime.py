@@ -15,6 +15,7 @@ from app.engine.orchestrator.pipeline import PipelineDeps, run_pipeline
 from app.engine.orchestrator.state import side_history_labeled
 from app.engine.orchestrator.workflow.inputs import resolve_field
 from app.engine.orchestrator.workflow.plan import MEMORY_SLOT_FIELDS
+from app.engine.report_integrity import REPORT_CONTENT_VALID, classify_report_content
 import logging
 from app.utils.runtime_paths import get_eval_results_dir
 
@@ -90,7 +91,7 @@ def _extract_final_signal(final_state: Dict[str, Any], terminal: Dict[str, Any])
         if skip_summary and _is_summary_field_path(path):
             continue
         value = resolve_field(final_state, path)
-        if value:
+        if classify_report_content(value) == REPORT_CONTENT_VALID:
             return value
     return ""
 

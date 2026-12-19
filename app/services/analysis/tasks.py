@@ -25,6 +25,7 @@ from app.models.analysis import (
     BatchStatus,
     SingleAnalysisRequest,
 )
+from app.services.analysis import lifecycle
 from app.services.config_provider import provider as config_provider
 from app.services.memory_state_manager import TaskStatus
 from app.services.progress.tracker import get_progress_by_id
@@ -87,7 +88,10 @@ def _status_from_record(task: Dict[str, Any]) -> Dict[str, Any]:
         "stock_code": symbol,
         "stock_symbol": symbol,
         "stock_name": task.get("stock_name"),
-        "error_message": "本次分析未能完成，请查看任务详情" if status == "failed" else None,
+        "error_message": (
+            lifecycle.NO_ANALYSIS_OUTPUT if task.get("last_error") == lifecycle.NO_ANALYSIS_OUTPUT
+            else "本次分析未能完成，请查看任务详情"
+        ) if status == "failed" else None,
         "source": "mongodb_tasks",
     }
 
@@ -639,7 +643,7 @@ class TasksMixin:
         # 先读取一份持久化状态。旧执行者的内存或 Redis 进度可能落后于另一进程的取消。
         projection = {
             "task_id": 1, "user_id": 1, "status": 1, "progress": 1, "run_id": 1,
-            "message": 1, "current_step": 1, "started_at": 1, "completed_at": 1,
+            "message": 1, "current_step": 1, "started_at": 1, "completed_at": 1, "last_error": 1,
             "created_at": 1, "symbol": 1, "stock_code": 1, "stock_symbol": 1, "stock_name": 1,
         }
         if include_overview:
@@ -728,8 +732,15 @@ class TasksMixin:
         # 报告保存流程把快照放在任务的 result 内，兼容旧版顶层字段。
         snapshot = record.get("workflow_snapshot")
         result = record.get("result")
-        if not isinstance(snapshot, dict) and isinstance(result, dict):
+        if not (isinstance(snapshot, dict) and snapshot) and isinstance(result, dict):
             snapshot = result.get("workflow_snapshot")
+        owner = record.get("user_id")
+        if record.get("status") == "completed" and owner and not (isinstance(snapshot, dict) and snapshot):
+            # 旧任务可能未写计划引用。仅允许同一任务和同一归属，不沿 analysis_id 回退。
+            archived = await get_mongo_db().analysis_reports.find_one(
+                _task_owner_filter(task_id, str(owner)), {"_id": 0, "workflow_snapshot": 1}
+            )
+            snapshot = (archived or {}).get("workflow_snapshot")
 
         overview = {
             "task_id": task_id,
@@ -743,7 +754,7 @@ class TasksMixin:
             "created_at": record.get("created_at"),
             "started_at": record.get("started_at") or status_info.get("start_time"),
             "completed_at": record.get("completed_at") or status_info.get("end_time"),
-            "workflow_snapshot": snapshot if isinstance(snapshot, dict) else None,
+            "workflow_snapshot": snapshot if isinstance(snapshot, dict) and snapshot else None,
         }
         # 复用同次权限验证得到的公开状态字段；缺失/None 不补默认值，由调用方决定是否补查状态。
         for field in (
@@ -859,7 +870,6 @@ class TasksMixin:
 
     async def mark_task_failed(self, task_id: str, error_message: str = "用户手动标记为失败") -> bool:
         """仅允许将尚未进入保存阶段的活跃任务标记为失败，不能覆盖终态。"""
-        from app.services.analysis import lifecycle
 
         if not await lifecycle.fail_active(task_id):
             return False

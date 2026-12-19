@@ -129,3 +129,29 @@ async def test_overview_keeps_legacy_task_fallback(real_mongo_db):
         assert await service.get_task_overview(task_id, "u-other") is None
     finally:
         await db.analysis_tasks.delete_one({"task_id": task_id})
+
+
+async def test_empty_snapshot_only_recovers_matching_completed_report(isolated_mongo_db):
+    db = isolated_mongo_db
+    service = AnalysisService()
+    tid = "archived-task"
+    plan = {"workflow_slug": "old-plan"}
+    await db.analysis_tasks.insert_one({
+        "user_id": "owner", "task_id": tid, "status": "completed", "workflow_snapshot": {},
+        "result": {"workflow_snapshot": plan, "analysis_id": "collision"},
+    })
+    assert (await service.get_task_overview(tid, "owner"))["workflow_snapshot"] == plan
+    await db.analysis_tasks.update_one({"task_id": tid}, {"$unset": {"result.workflow_snapshot": 1}})
+    await db.analysis_reports.insert_many([
+        {"user_id": "other", "task_id": tid, "analysis_id": "foreign", "workflow_snapshot": plan},
+        {"user_id": "owner", "task_id": "other", "analysis_id": "collision", "workflow_snapshot": plan},
+    ])
+    assert (await service.get_task_overview(tid, "owner"))["workflow_snapshot"] is None
+    assert (await service.get_task_overview(tid))["workflow_snapshot"] is None
+    await db.analysis_reports.insert_one({
+        "user_id": "owner", "task_id": tid, "analysis_id": "correct", "workflow_snapshot": plan,
+    })
+    assert (await service.get_task_overview(tid, "owner"))["workflow_snapshot"] == plan
+    assert await service.get_task_overview(tid, "other") is None
+    await db.analysis_tasks.update_one({"task_id": tid}, {"$set": {"status": "failed"}})
+    assert (await service.get_task_overview(tid, "owner"))["workflow_snapshot"] is None

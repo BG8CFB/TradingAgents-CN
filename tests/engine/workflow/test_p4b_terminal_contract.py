@@ -714,3 +714,11 @@ class TestReflectAndRemember:
         await runtime.reflect_and_remember({"ret": 0.0})
         assert client.prompts == []
         assert all(not mem.situations for mem in memories.values())
+
+
+@pytest.mark.parametrize("failure", ["❌ 分析失败：拒绝非模型输出", "<tool_call>submit_report</tool_call>", "   "])
+def test_empty_publication_does_not_supply_placeholder_to_signal_extraction(failure):
+    state = {"final_trade_decision": failure}
+    assert _extract_final_signal(state, _DEFAULT_TERMINAL) == ""
+    state["investment_plan"] = "研究团队认为风险偏高，建议观望。"
+    assert _extract_final_signal(state, _DEFAULT_TERMINAL) == state["investment_plan"]

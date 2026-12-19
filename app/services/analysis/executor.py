@@ -15,6 +15,7 @@ from datetime import datetime
 from typing import Any, Dict, List, Optional
 
 from app.data.core.interface import database_reads_only
+from app.engine.report_integrity import has_analysis_output
 from app.engine.runtime import AnalysisRuntime
 from app.llm.mcp import service as mcp_service
 from app.models.analysis import SingleAnalysisRequest
@@ -171,9 +172,11 @@ class ExecutorMixin:
                 work.cancel()
                 await asyncio.gather(work, return_exceptions=True)
 
-    async def _close_failed_run(self, task_id: str, run_id: str, reason: str, tracker) -> None:
+    async def _close_failed_run(
+        self, task_id: str, run_id: str, reason: str, tracker, *, workflow_snapshot: dict | None = None
+    ) -> None:
         """仅当前执行者可发布失败，已有终态和已取消任务不再广播进度。"""
-        if not await lifecycle.finish(task_id, run_id, success=False, error=reason):
+        if not await lifecycle.finish(task_id, run_id, success=False, error=reason, workflow_snapshot=workflow_snapshot):
             return
         if tracker:
             await asyncio.to_thread(tracker.mark_failed, reason)
@@ -385,6 +388,12 @@ class ExecutorMixin:
         progress_tracker: RedisProgressTracker,
     ) -> bool:
         """保存结果并提交终态。内存、结算和通知属于后续动作，异常不撤销持久化成功。"""
+        if not has_analysis_output(result):
+            await self._close_failed_run(
+                task_id, run_id, lifecycle.NO_ANALYSIS_OUTPUT, progress_tracker,
+                workflow_snapshot=lifecycle.take_workflow_snapshot(result),
+            )
+            return False
         try:
             await self._save_analysis_results_complete(task_id, user_id, result, run_id=run_id)
         except Exception:
