@@ -1,5 +1,5 @@
 /**
- * 知识库 API — 语料概览 / 索引状态与重建 / 检索测试 / 引用计数
+ * 知识库 API — 语料概览 / 索引状态与重建 / 检索测试
  */
 import { ApiClient } from './request'
 import type { ApiResponse } from './request'
@@ -47,19 +47,6 @@ export interface KbSearchResult {
   similarity: number
 }
 
-export interface KbCitationRecord {
-  task_id: string
-  agent_key: string
-  symbol?: string
-  analysis_date?: string
-  injected_count: number
-  cited_refs?: number[]
-  cited_count: number
-  invalid_citations?: number[]
-  invalid_count: number
-  created_at?: string
-}
-
 export const knowledgeApi = {
   /** 语料概览 + 索引状态 + 向量模型配置（概览/索引状态两 tab 共用） */
   getOverview(): Promise<ApiResponse<KbOverview>> {
@@ -90,14 +77,5 @@ export const knowledgeApi = {
   /** 全量重建索引（切换向量模型/维度后必须执行；market 空 = 全部市场） */
   rebuild(market?: string): Promise<ApiResponse<{ message: string }>> {
     return ApiClient.post<{ message: string }>('/api/knowledge/rebuild', { market: market || null })
-  },
-
-  /** 引用校验计数（记分卡「引用有效率」数据源） */
-  getCitations(params?: {
-    task_id?: string
-    agent_key?: string
-    limit?: number
-  }): Promise<ApiResponse<{ records: KbCitationRecord[] }>> {
-    return ApiClient.get<{ records: KbCitationRecord[] }>('/api/knowledge/citations', params)
   },
 }

@@ -287,18 +287,6 @@ export const analysisApi = {
     return request.delete(`/api/analysis/tasks/${taskId}`)
   },
 
-  // 搜索股票
-  searchStocks(query: string, market?: string): Promise<Array<{
-    symbol: string
-    name: string
-    market: string
-    type: string
-  }>> {
-    return request.get('/api/analysis/search', {
-      params: { query, market }
-    })
-  },
-
   // 获取分析统计
   getAnalysisStats(params?: {
     start_date?: string

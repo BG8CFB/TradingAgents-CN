@@ -123,14 +123,6 @@ export const skillsApi = {
     })
   },
 
-  installFromRegistry(name: string, version?: string): Promise<ApiResponse<any>> {
-    return request.post(
-      '/api/skills/install/registry',
-      { name, version },
-      { timeout: INSTALL_TIMEOUT }
-    )
-  },
-
   /** 粘贴安装命令/引用一键安装（后台任务，返回 task_id） */
   installFromReference(reference: string): Promise<ApiResponse<{ task_id: string; status: string }>> {
     return request.post('/api/skills/install/reference', { reference })

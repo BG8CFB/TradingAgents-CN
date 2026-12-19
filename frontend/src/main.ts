@@ -15,7 +15,6 @@ dayjs.locale('zh-cn')
 
 import App from './App.vue'
 import router from './router'
-import { setupGlobalComponents } from './components'
 import { useAuthStore, setAppRouter, cleanupInvalidAuthStorage } from './stores/auth'
 import { useAppStore } from './stores/app'
 import { setupTokenRefreshTimer } from './utils/auth'
@@ -35,9 +34,6 @@ app.use(pinia)
 app.use(router)
 // Element Plus 组件 locale/size/zIndex/message 全局配置收敛在 App.vue 的
 // <el-config-provider>（按需引入模式下 app.use(ElementPlus) 已移除）
-
-// 注册全局组件
-setupGlobalComponents(app)
 
 // 全局错误处理
 app.config.errorHandler = (err, _vm, info) => {

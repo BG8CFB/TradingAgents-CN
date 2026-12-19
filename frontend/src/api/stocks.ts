@@ -81,25 +81,6 @@ export interface NewsResponse {
   items: NewsItem[]
 }
 
-export interface StockInfo {
-  symbol: string
-  code?: string  // 兼容字段
-  name: string
-  name_en?: string
-  market: string
-  source?: string
-  data_source?: string
-  total_mv?: number
-  pe?: number
-  pb?: number
-  lot_size?: number
-  currency?: string
-  industry?: string
-  sector?: string
-  list_date?: string
-  updated_at?: string
-}
-
 export const stocksApi = {
   /**
    * 获取股票行情
@@ -145,10 +126,6 @@ export const stocksApi = {
 
   async getSyncStatus() {
     return ApiClient.get('/api/stocks/sync-status/quotes')
-  },
-
-  async searchStocks(market: string, query: string, limit = 20) {
-    return ApiClient.get('/api/stocks/search', { q: query, market, limit })
   }
 }
 

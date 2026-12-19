@@ -492,13 +492,19 @@ onActivated(() => {
 }
 
 .search-body {
-  flex: 1;
   display: flex;
+  flex: 1;
+  min-width: 0;
   align-items: center;
   gap: 12px;
 
+  .market-selector {
+    flex: 0 0 120px;
+  }
+
   .search-input {
     flex: 1;
+    min-width: 0;
   }
 }
 
@@ -867,6 +873,12 @@ onActivated(() => {
   .search-body {
     flex-direction: column;
     width: 100%;
+
+    .market-selector,
+    .search-input {
+      flex: none;
+      width: 100%;
+    }
   }
 
   .search-btn {

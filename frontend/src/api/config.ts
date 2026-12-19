@@ -229,20 +229,6 @@ export const configApi = {
     return ApiClient.get('/api/config/model-catalog')
   },
 
-  // 保存模型目录
-  saveModelCatalog(catalog: {
-    provider: string
-    provider_name: string
-    models: Array<{ name: string; display_name: string; description?: string }>
-  }): Promise<ApiResponse<{ success: boolean; message: string }>> {
-    return ApiClient.post('/api/config/model-catalog', catalog)
-  },
-
-  // 删除模型目录
-  deleteModelCatalog(provider: string): Promise<ApiResponse<{ success: boolean; message: string }>> {
-    return ApiClient.delete(`/api/config/model-catalog/${provider}`)
-  },
-
   // 从厂家 API 获取模型列表
   fetchProviderModels(provider: string): Promise<ApiResponse<{
     success: boolean

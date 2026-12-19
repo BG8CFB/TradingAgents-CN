@@ -2,7 +2,6 @@
  * 股票数据同步 API（兼容层）
  *
  * 原 stock-sync 后端端点已废弃，现在转发到新版数据层 API。
- * 新代码请直接使用 @/api/cnData 中的 refreshStock / triggerSync。
  */
 
 import { ApiClient } from './request'
@@ -66,12 +65,6 @@ export interface BatchStockSyncResponse {
     total_symbols: number
     message: string
   } | null
-}
-
-export interface StockSyncStatus {
-  symbol: string
-  /** 各数据域新鲜度状态（fresh / stale / unknown），来自后端 /refresh/{symbol}/status */
-  domains: Record<string, string>
 }
 
 /**
@@ -235,19 +228,6 @@ export const stockSyncApi = {
         basic_sync: null,
       },
       message: 'ok',
-    }
-  },
-
-  /**
-   * 获取股票同步状态（兼容接口）
-   */
-  async getStatus(symbol: string): Promise<ApiResponse<StockSyncStatus>> {
-    // 真实透传后端各域新鲜度，不再硬编码全 0 假数据
-    const res = await ApiClient.get<StockSyncStatus>(`/api/cn/data/refresh/${symbol}/status`)
-    return {
-      success: res.success,
-      data: { symbol, domains: res.data?.domains || {} },
-      message: res.message,
     }
   }
 }

@@ -229,23 +229,6 @@
                     </el-select>
                   </el-form-item>
                 </el-col>
-
-                <!-- 技术形态暂不实现，先隐藏 -->
-                <el-col :span="8" v-if="false">
-                  <el-form-item label="技术形态">
-                    <el-select
-                      v-model="filters.technicalPattern"
-                      placeholder="选择技术形态"
-                      multiple
-                      collapse-tags
-                    >
-                      <el-option label="突破上升趋势" value="breakout_up" />
-                      <el-option label="回调买入机会" value="pullback" />
-                      <el-option label="底部反转" value="bottom_reversal" />
-                      <el-option label="强势整理" value="consolidation" />
-                    </el-select>
-                  </el-form-item>
-                </el-col>
               </el-row>
             </template>
 
@@ -816,8 +799,7 @@ const filters = reactive({
   pbRatio: { min: null as number | null, max: null as number | null },
   roe: { min: null as number | null, max: null as number | null },
   changePercent: { min: null as number | null, max: null as number | null },
-  volumeLevel: '',
-  technicalPattern: [] as string[]
+  volumeLevel: ''
 })
 
 // 排序、分页与排除规则
@@ -1120,8 +1102,7 @@ const resetFilters = () => {
     pbRatio: { min: null, max: null },
     roe: { min: null, max: null },
     changePercent: { min: null, max: null },
-    volumeLevel: '',
-    technicalPattern: []
+    volumeLevel: ''
   })
   Object.assign(queryOptions, {
     sortField: 'total_mv',

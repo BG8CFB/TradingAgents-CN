@@ -27,17 +27,10 @@ export interface PhaseAgentConfig {
   horizon_defaults?: Record<string, string[]>
 }
 
-export interface PhaseAgentPayload {
-  customModes: PhaseAgentMode[]
-}
-
 const BASE = '/api/agent-configs'
 
 export const agentConfigApi = {
   getPhase(phase: number): Promise<ApiResponse<PhaseAgentConfig>> {
     return request.get(`${BASE}/${phase}`)
-  },
-  savePhase(phase: number, payload: PhaseAgentPayload): Promise<ApiResponse<PhaseAgentConfig>> {
-    return request.put(`${BASE}/${phase}`, payload)
   }
 }
