@@ -11,10 +11,20 @@ from typing import Optional, Literal, TypedDict, Union
 from .index_snapshot import IndexSnapshotRow
 
 
+class BlockTradeScope(TypedDict):
+    """大宗交易结果样本范围与完整性标记（仅描述本次展示的样本）。"""
+
+    shown: int
+    truncated: bool
+    legacy: bool
+    incomplete_amounts: bool
+
+
 class _OptionalToolFields(TypedDict, total=False):
-    """兼容原有四字段工具结果，只有市场概览在实际取得指数时携带快照。"""
+    """兼容原有四字段工具结果；按工具需要携带可选附加信息。"""
 
     index_snapshot: list[IndexSnapshotRow]
+    block_trade_scope: BlockTradeScope
 
 
 class ToolResult(_OptionalToolFields):

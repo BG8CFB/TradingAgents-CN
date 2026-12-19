@@ -19,6 +19,7 @@ from typing import Any, Dict, List, Optional
 from app.llm.core.types import Message, Role, ToolDef
 from app.llm.message_queue import AgentMessageInbox
 from app.llm.runner import run_conversation
+from app.engine.orchestrator.block_trade_review import format_block_review
 from app.engine.orchestrator.data_evidence import build_data_evidence, validate_data_citations
 from app.engine.orchestrator.invoker import empty_response_reason
 import logging
@@ -283,6 +284,8 @@ async def build_tool_data(
         )
     if review_entries:
         header += _format_daily_review_table(review_entries)
+    if block_review := format_block_review(evidence):
+        header += block_review + "\n"
     if status_parts:
         header += "数据状态：" + "；".join(status_parts) + "\n"
     header += (
@@ -455,7 +458,7 @@ async def run_analyst(
         )
 
         report_key = out_report_key
-        submit_box = SubmissionBox()
+        submit_box = SubmissionBox(evidence=evidence)
         submit_tool = make_submit_report_tool(
             submit_box,
             node_type="analyst",

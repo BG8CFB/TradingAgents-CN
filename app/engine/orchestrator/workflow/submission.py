@@ -19,11 +19,14 @@ API 级强制。
   content、落点映射在节点装配层——避免模型重复誊写全文导致三处漂移
 """
 
+import json
 import logging
 import math
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
+from app.engine.orchestrator.block_trade_review import block_amount_issue
 from app.llm.core.types import ToolDef
 from app.llm.runner import has_tool_markup
 
@@ -37,6 +40,12 @@ SUBMISSION_FALLBACK = "fallback_text"
 
 TOOL_NAME = "submit_report"
 
+# 未成功提交文本仍含确定金额冲突时的固定占位（不含错误数字，归入 report_failed）
+BLOCK_AMOUNT_FAILURE = (
+    "❌ 分析失败：报告中的大宗交易金额与分项合计或同源证据不一致，"
+    "未通过提交校验，请核对原始逐笔数据后重试。"
+)
+# 结构化字段与 JSON 文本遍历上限（防环、防无关大对象无限展开）
 # trader/terminal 的 action 规范值（SignalProcessor 消费的中文枚举为 canonical）
 _ACTION_CANONICAL = ("买入", "持有", "卖出")
 _ACTION_ALIASES = {
@@ -107,9 +116,10 @@ class Submission:
 
 @dataclass
 class SubmissionBox:
-    """提交捕获盒（工具 handler 与节点装配层之间的传递载体）"""
+    """提交捕获盒（工具 handler 与节点装配层之间的传递载体；evidence 为本次核验可用的同源证据）"""
 
     value: Optional[Submission] = None
+    evidence: Any = ()
 
     def set(self, submission: Submission) -> None:
         if self.value is not None:
@@ -418,11 +428,77 @@ def build_tool_description(node_type: str) -> str:
 # ── 提交校验（handler 内同步执行；失败 → SubmissionError → 模型有界重试）────
 
 
-def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) -> Dict[str, Any]:
+def _iter_text_leaves(value: Any) -> Iterator[str]:
+    """只遍历提交中的文本值，忽略重复或自引用的容器，避免递归和大列表副本。"""
+    stack = [iter((value,))]
+    seen: set[int] = set()
+    while stack:
+        try:
+            current = next(stack[-1])
+        except StopIteration:
+            stack.pop()
+            continue
+        if isinstance(current, str):
+            yield current
+        elif isinstance(current, (dict, list, tuple)) and id(current) not in seen:
+            seen.add(id(current))
+            stack.append(iter(current.values() if isinstance(current, dict) else current))
+
+
+def parse_submission_object(text: str) -> Optional[dict]:
+    """从直接回复或 JSON 代码块读取单个对象，语法错误或其他类型返回 None。"""
+    payload = text.strip()
+    if payload.startswith("```") and payload.endswith("```"):
+        payload = payload[3:-3].strip()
+        if payload[:4].lower() == "json":
+            payload = payload[4:].strip()
+    if not (payload.startswith("{") and payload.endswith("}")):
+        return None
+    try:
+        parsed = json.loads(payload)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
+    """从 state['_data_evidence'] 分组条目中收集 block_trade 证据（去重由 block_trade_review 负责）。"""
+    raw = state.get("_data_evidence") if isinstance(state, dict) else None
+    entries: List[Any] = []
+    if isinstance(raw, dict):
+        for group in raw.values():
+            if isinstance(group, (list, tuple)):
+                entries.extend(group)
+    elif isinstance(raw, (list, tuple)):
+        entries.extend(raw)
+    return tuple(
+        entry
+        for entry in entries
+        if isinstance(entry, dict) and entry.get("tool_id") == "block_trade"
+    )
+
+
+def _block_amount_error(content: str, fields: Dict[str, Any], evidence: Any) -> str:
+    """仅在单个文本值内核验金额，绝不跨 JSON 字段拼接数字。"""
+    obj = parse_submission_object(content)
+    for text in _iter_text_leaves((content if obj is None else obj, fields)):
+        if issue := block_amount_issue(text, evidence):
+            return issue
+    return ""
+
+
+def validate_submission(
+    node_type: str,
+    content: str,
+    fields: Dict[str, Any],
+    *,
+    evidence: Any = (),
+) -> Dict[str, Any]:
     """按 type 校验并规范化结构化字段，返回规范化结果（不修改 content）。
 
     required 缺失 / 枚举非法 / 数值不可解析 → SubmissionError（错误信息面向模型，
     指明修正方向）；数值越界做宽容裁剪（与 SignalProcessor/summary 现状一致）。
+    大宗交易金额确定冲突先于按类型分支抛出 SubmissionError，覆盖正文与结构化字段的文本值。
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")
@@ -430,6 +506,8 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
         raise SubmissionError("报告中含未执行的工具请求，请核对实际结果并提交正式正文")
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
+    if issue := _block_amount_error(content, fields, evidence):
+        raise SubmissionError(issue)
     if node_type in ("analyst", "debater", "judge"):
         return {}
     if node_type in ("trader", "terminal"):
@@ -570,10 +648,16 @@ def make_submit_report_tool(
     """
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
+    # 证据只在创建工具时装配一次：分析师显式空列表不回落 state，其他节点收集 block_trade 条目
+    # 分析师仅引用本节点的预加载结果，其他节点继承启动时已有的汇总证据。
+    if node_type != "analyst" and not box.evidence:
+        box.evidence = _state_evidence(state)
 
     async def handler(**input: Any) -> str:
         fields = {k: v for k, v in input.items() if k != "content"}
-        normalized = validate_submission(node_type, input.get("content"), fields)
+        normalized = validate_submission(
+            node_type, input.get("content"), fields, evidence=box.evidence
+        )
         box.set(Submission(content=input["content"].strip(), fields=normalized, source=SUBMISSION_STRUCTURED))
         await commit_submission(
             box.value,
@@ -605,12 +689,21 @@ def finalize_submission(
 
     降级路径（可靠性保证，§4.6b）：content = final_text，结构化字段回退
     调用方传入的文本解析结果（SignalProcessor / summary JSON 提取），
-    标记 fallback_text。
+    标记 fallback_text。降级文本仍有确定的大宗金额冲突时，改为固定失败占位
+    并清空结构化字段，交由 report_failed 机制处理。
     """
     if box.value is not None:
         return box.value
+    text = (final_text or "").strip()
+    fields = dict(fallback_fields or {})
+    if _block_amount_error(text, fields, box.evidence):
+        return Submission(
+            content=BLOCK_AMOUNT_FAILURE,
+            fields={},
+            source=SUBMISSION_FALLBACK,
+        )
     return Submission(
-        content=(final_text or "").strip(),
-        fields=dict(fallback_fields or {}),
+        content=text,
+        fields=fields,
         source=SUBMISSION_FALLBACK,
     )

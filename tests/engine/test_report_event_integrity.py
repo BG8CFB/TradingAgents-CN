@@ -8,17 +8,26 @@
 - 未变化稿件不产生新事件；落库与回放可读
 """
 
+import json
 import uuid
 
 import pytest
 
+from app.engine.agents.stage_4.summary_agent import _process_summary_result
+from app.engine.orchestrator.block_trade_review import build_block_facts
+from app.engine.orchestrator.data_evidence import build_data_evidence
 from app.engine.orchestrator.pipeline import _emit_report_ready
 from app.engine.orchestrator.registry import report_title
 from app.engine.orchestrator.workflow.submission import (
+    BLOCK_AMOUNT_FAILURE,
     SUBMISSION_FALLBACK,
     SUBMISSION_STRUCTURED,
     Submission,
+    SubmissionBox,
+    SubmissionError,
     commit_submission,
+    finalize_submission,
+    make_submit_report_tool,
 )
 from app.llm.events import EventSink
 from app.services.analysis_events import EVENTS_COLLECTION, load_events, persist_events
@@ -52,6 +61,43 @@ TOOL_MARKUP = "".join(
     ]
 )
 SHORT_FAILURE = "数据获取失败"
+
+SYMBOL, AS_OF = "300750", "2026-11-09"
+TRADES = [
+    {"symbol": SYMBOL, "trade_date": "2026-11-05", "price": "100.00", "volume": "100",
+     "amount": "64985200.00", "detail_status": "grouped"},
+    {"symbol": SYMBOL, "trade_date": "2026-11-05", "price": "100.00", "volume": "100",
+     "amount": "50593900.00", "detail_status": "grouped"},
+]
+BAD_ARITH = ("2026-11-05 大宗交易共两笔，成交金额分别为 65,985,200 元和 "
+             "50,593,900 元，合计 115,579,100 元。")
+GOOD_REPORT_FILLER = (
+    "市场环境与量价结构保持稳定，本报告仅依据已核实的同源数据证据进行客观梳理，"
+    "不引用未经核验的传闻或推测。后续将持续跟踪成交活跃度、资金结构与风险控制指标，"
+    "并在数据更新后复核结论。本报告不构成投资建议，所有数值均来自所列证据编号对应的原始工具结果，"
+    "本报告仅用于研究与信息整理，不对任何个体投资决策承担责任。"
+    "请结合自身风险承受能力独立判断。"
+)
+
+
+def _block_trade_entry():
+    """真实 ToolResult 经 build_data_evidence 生成同源证据（含 block_trade_facts）。"""
+    scope = {"shown": len(TRADES), "truncated": False, "legacy": False, "incomplete_amounts": False}
+    payload = json.dumps({"status": "success", "data": json.dumps(TRADES, ensure_ascii=False),
+                          "block_trade_scope": scope}, ensure_ascii=False)
+    entry = build_data_evidence(
+        tool_id="block_trade", display_name="大宗交易", symbol=SYMBOL, as_of=AS_OF, payload=payload
+    )
+    assert entry is not None
+    assert entry["block_trade_facts"] == build_block_facts(
+        json.loads(payload), symbol=SYMBOL, as_of=AS_OF
+    )
+    return entry
+
+
+def _evidence_match(ref: str) -> str:
+    return (f"2026-11-05 [{ref}] 大宗交易两笔，50,593,900 元和 "
+            "64,985,200 元，合计 115,579,100 元。")
 
 
 def _make_sink(task_id: str) -> EventSink:
@@ -244,3 +290,176 @@ async def test_both_emit_points_share_identical_failure_contract(event_task_id):
     assert events[0]["phase"] == events[1]["phase"] == "analysts"
     assert events[0]["payload"] == events[1]["payload"]
     assert events[0]["payload"]["reason"] == "invalid_report"
+
+
+@pytest.mark.requires_db
+async def test_conflict_rejected_then_fallback_failed_then_retry_ready_once(event_task_id):
+    entry = _block_trade_entry()
+    ref = entry["ref"]
+    good = _evidence_match(ref) + GOOD_REPORT_FILLER
+    assert len(good) > 200
+    sink = _make_sink(event_task_id)
+    state = {"reports": {}}
+    box = SubmissionBox(evidence=(entry,))
+    tool = make_submit_report_tool(
+        box,
+        node_type="analyst",
+        report_key="market_analysis",
+        state=state,
+        event_sink=sink,
+        agent_key="market",
+        phase="analysts",
+    )
+
+    # 确定冲突被拒绝：不污染 box / 黑板，不产生 report_ready 或 report_failed，保留修正机会
+    with pytest.raises(SubmissionError, match="两笔分项之和"):
+        await tool.handler(content=BAD_ARITH)
+    assert box.value is None
+    assert state == {"reports": {}}
+    assert await load_events(event_task_id) == []
+
+    # 未修正降级：固定失败占位、清空结构化字段，只发 report_failed 且不含错误金额
+    failed = finalize_submission(
+        box, final_text=BAD_ARITH, fallback_fields={"final_signal": "Buy"}
+    )
+    assert failed.source == SUBMISSION_FALLBACK
+    assert failed.content.startswith("❌ 分析失败")
+    assert failed.fields == {}
+    assert box.value is None
+    wrong_numbers = ("65,985,200", "50,593,900", "115,579,100")
+    for wrong in wrong_numbers:
+        assert wrong not in failed.content
+    await commit_submission(
+        failed,
+        state=state,
+        report_key="market_analysis",
+        event_sink=sink,
+        agent_key="market",
+        phase="analysts",
+    )
+    failed_events = await load_events(event_task_id)
+    assert [e["event_type"] for e in failed_events] == ["report_failed"]
+    assert failed_events[0]["seq"] == 1
+    assert failed_events[0]["agent_key"] == "market"
+    assert failed_events[0]["phase"] == "analysts"
+    assert failed_events[0]["payload"] == {
+        "report_key": "market_analysis",
+        "title": report_title("market_analysis", ""),
+        "reason": "invalid_report",
+    }
+    for wrong in wrong_numbers:
+        assert wrong not in str(failed_events[0])
+        assert wrong not in state["reports"]["market_analysis"]
+
+    # 错误后重提正确报告：经 commit_submission 落库一条 report_ready，内容等于正确报告
+    assert (await tool.handler(content=good)).startswith("✅")
+    assert box.value is not None
+    assert box.value.content == good
+    assert box.value.source == SUBMISSION_STRUCTURED
+    assert state["reports"]["market_analysis"] == good
+
+    events = await load_events(event_task_id)
+    assert [e["event_type"] for e in events] == ["report_failed", "report_ready"]
+    assert [e["seq"] for e in events] == [1, 2]
+    assert events[0]["payload"] == failed_events[0]["payload"]
+    assert events[1]["agent_key"] == "market"
+    assert events[1]["phase"] == "analysts"
+    assert events[1]["payload"] == {
+        "report_key": "market_analysis",
+        "title": report_title("market_analysis", ""),
+        "content": good,
+        "submission": SUBMISSION_STRUCTURED,
+    }
+
+
+def _summary_long_json(risk_text: str) -> str:
+    return json.dumps(
+        {
+            "key_indicators": {"entry_price": "10"},
+            "model_confidence": 50,
+            "risk_assessment": {"level": "High", "score": 8.0, "description": risk_text},
+            "analysis_summary": GOOD_REPORT_FILLER * 3,
+            "investment_recommendation": "持有",
+            "final_signal": "Hold",
+            "data_cutoff": AS_OF,
+            "freshness": {"block_trade": "fresh"},
+            "uncertainty": "无",
+            "non_investment_advice": True,
+        },
+        ensure_ascii=False,
+    )
+
+
+@pytest.mark.requires_db
+async def test_summary_amount_failure_emits_single_event_and_clean_json_succeeds(
+    event_task_id,
+):
+    entry = _block_trade_entry()
+    ref = entry["ref"]
+    sink = _make_sink(event_task_id)
+    state = {
+        "_data_evidence": {"market_analysis": [entry]},
+        "_event_sink": sink,
+        "trade_date": AS_OF,
+    }
+    box = SubmissionBox()
+    make_submit_report_tool(box, node_type="summarizer", state=state)
+    assert box.evidence == (entry,)
+
+    # 同日同源错配但算术自洽（66,000,000 + 49,579,100 = 115,579,100）
+    conflict = (
+        f"2026-11-05 [{ref}] 大宗交易共两笔，金额 66,000,000 元和 "
+        "49,579,100 元，合计 115,579,100 元。"
+    )
+    failed_text = _summary_long_json(conflict)
+    assert len(failed_text) > 500
+    failed = finalize_submission(box, final_text=failed_text)
+    assert failed.source == SUBMISSION_FALLBACK
+    assert failed.content == BLOCK_AMOUNT_FAILURE
+    assert failed.fields == {}
+    assert box.value is None
+
+    failed_summary = await _process_summary_result(failed, state)
+    assert failed_summary["degraded"] is True
+    assert failed_summary["summary_fallback"] is True
+    assert failed_summary["analysis_summary"] == BLOCK_AMOUNT_FAILURE
+    assert failed_summary["risk_assessment"]["description"] == BLOCK_AMOUNT_FAILURE
+    assert "reports" not in state
+    for raw in (conflict, "66,000,000", "49,579,100", "115,579,100"):
+        assert raw not in str(failed_summary)
+
+    events = await load_events(event_task_id)
+    assert len(events) == 1
+    assert events[0]["seq"] == 1
+    assert events[0]["event_type"] == "report_failed"
+    assert events[0]["agent_key"] == "summary"
+    assert events[0]["phase"] == "summary"
+    assert events[0]["payload"] == {
+        "report_key": "structured_summary",
+        "title": report_title("structured_summary", ""),
+        "reason": "invalid_report",
+    }
+    assert conflict not in str(events[0])
+    for raw in ("66,000,000", "49,579,100", "115,579,100"):
+        assert raw not in str(events[0])
+
+    clean_risk = _evidence_match(ref)
+    clean_text = _summary_long_json(clean_risk)
+    assert len(clean_text) > 500
+    for content in (clean_text, f"```json\n{clean_text}\n```"):
+        clean_box = SubmissionBox()
+        make_submit_report_tool(clean_box, node_type="summarizer", state=state)
+        clean = finalize_submission(clean_box, final_text=content)
+        assert clean.source == SUBMISSION_FALLBACK
+        assert clean.fields == {}
+        clean_summary = await _process_summary_result(clean, state)
+        assert clean_summary["degraded"] is False
+        assert clean_summary["summary_fallback"] is False
+        assert clean_summary["risk_assessment"]["description"] == clean_risk
+        assert clean_summary["analysis_summary"] == GOOD_REPORT_FILLER * 3
+    assert "reports" not in state
+    assert len(await load_events(event_task_id)) == 1
+
+    no_sink_summary = await _process_summary_result(failed, {"trade_date": AS_OF})
+    assert no_sink_summary["degraded"] is True
+    assert no_sink_summary["analysis_summary"] == BLOCK_AMOUNT_FAILURE

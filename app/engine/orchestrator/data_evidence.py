@@ -14,6 +14,7 @@ from datetime import date, datetime
 from typing import Any, Optional
 
 from app.data.core.index_universe import index_quote_window, resolve_index_target
+from app.engine.orchestrator.block_trade_review import build_block_facts
 from app.engine.tools.common.index_snapshot import index_daily_row, index_row
 from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text as _is_unsafe
 
@@ -513,6 +514,11 @@ def build_data_evidence(
     daily_stats = compute_daily_stats(envelope.get("data"), tool_id=tool_id, as_of=day)
     if daily_stats:
         entry["daily_stats"] = daily_stats
+    if tool_id == "block_trade":
+        # 必须从生成此编号的原始结果核验，不能以截断后的摘录计算逐笔合计。
+        facts = build_block_facts(envelope, symbol=sym, as_of=day)
+        if facts:
+            entry["block_trade_facts"] = facts
     if tool_id == INDEX_SERIES_TOOL_ID:
         index_stats = _index_stats(series)
         if index_stats:

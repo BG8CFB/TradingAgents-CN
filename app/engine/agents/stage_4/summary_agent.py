@@ -3,6 +3,13 @@ import json
 import logging
 
 from app.engine.orchestrator.invoker import run_node_turn
+from app.engine.orchestrator.workflow.submission import (
+    BLOCK_AMOUNT_FAILURE,
+    SUBMISSION_FALLBACK,
+    Submission,
+    commit_submission,
+    parse_submission_object,
+)
 from app.engine.prompts.parts import SUMMARY_SYSTEM_PROMPT as SYSTEM_PROMPT
 from app.engine.report_integrity import (
     _is_invalid_report as _is_invalid_report,
@@ -290,6 +297,74 @@ def build_summary_system_prompt(horizon: str | None = None) -> str:
     return SYSTEM_PROMPT + build_horizon_anchor(horizon, role="summary")
 
 
+_SUMMARY_REQUIRED_KEYS = {
+    "key_indicators",
+    "model_confidence",
+    "risk_assessment",
+    "analysis_summary",
+    "investment_recommendation",
+    "final_signal",
+    "data_cutoff",
+    "freshness",
+    "uncertainty",
+    "non_investment_advice",
+}
+
+
+def _block_amount_failure_summary(state: dict | None, degraded_inputs: list[str] | None) -> dict:
+    """金额核验失败占位的结构化总结：保留固定失败说明并标记 degraded。"""
+    return {
+        **_default_structured_data(state),
+        "risk_assessment": {"level": "High", "score": 10.0, "description": BLOCK_AMOUNT_FAILURE},
+        "analysis_summary": BLOCK_AMOUNT_FAILURE,
+        "investment_recommendation": "无建议",
+        "degraded": True,
+        "degraded_inputs": list(degraded_inputs or []),
+    }
+
+
+async def _emit_structured_summary_failed(state: dict | None) -> None:
+    """金额核验失败占位发射一条 structured_summary 的 report_failed（不写黑板）。"""
+    event_sink = (state or {}).get("_event_sink")
+    if event_sink is None:
+        return
+    await commit_submission(
+        Submission(content=BLOCK_AMOUNT_FAILURE, fields={}, source=SUBMISSION_FALLBACK),
+        state=None,
+        report_key="structured_summary",
+        event_sink=event_sink,
+        agent_key="summary",
+        phase="summary",
+    )
+
+
+async def _process_summary_result(
+    submission, state: dict, *, degraded_inputs: list[str] | None = None
+) -> dict:
+    """将一次提交/降级结果转为 structured_summary。
+
+    金额核验失败占位保留固定失败说明、标记 degraded、发出一条键为
+    structured_summary 的 report_failed，且不写黑板；其余降级文本经
+    parse_submission_object 统一解析直接 JSON 与 JSON 代码块，解析失败抛
+    JSONDecodeError，由调用方按原逻辑降级为 JSON 解析失败结构。
+    """
+    content = (submission.content or "").strip()
+    if content == BLOCK_AMOUNT_FAILURE:
+        await _emit_structured_summary_failed(state)
+        return _block_amount_failure_summary(state, degraded_inputs)
+    if submission.fields:
+        return _ensure_required_fields(
+            dict(submission.fields), state, degraded_inputs=degraded_inputs
+        )
+    structured_data = parse_submission_object(content)
+    if structured_data is None:
+        raise json.JSONDecodeError("无法解析总结 JSON", content, 0)
+    missing = _SUMMARY_REQUIRED_KEYS - set(structured_data.keys())
+    if missing:
+        logger.warning(f"⚠️ [Summary Agent] LLM 返回 JSON 缺少必需字段: {missing}，使用兜底值补齐")
+    return _ensure_required_fields(structured_data, state, degraded_inputs=degraded_inputs)
+
+
 def create_summary_agent(
     llm, horizon: str | None = None, *, input_scope: dict[str, tuple[str, ...]] | None = None
 ):
@@ -328,6 +403,7 @@ def create_summary_agent(
         # 调用 LLM（submit_report 提交协议：structured_summary 的 8 字段
         #    schema 前置到工具参数，字段级校验由工具层强制；模型未调用工具 →
         #    fallback_text 降级，正文 JSON 解析降为 fallback 分支）
+        submission = None
         try:
             submission = await run_node_turn(
                 llm,
@@ -335,55 +411,24 @@ def create_summary_agent(
                 user_prompt,
                 system=summary_system_prompt,
                 node_type="summarizer",
+                state=state,
                 task_id=state.get("task_id") or "",
                 agent_key="summary",
                 phase="summary",
                 user_id=state.get("user_id") or "",
                 event_sink=state.get("_event_sink"),
             )
-
-            if submission.fields:
-                # structured 提交：字段经工具 schema 校验并规范化（§4.7 表）
-                structured_data = _ensure_required_fields(
-                    dict(submission.fields), state, degraded_inputs=degraded_inputs
-                )
+            structured_data = await _process_summary_result(
+                submission, state, degraded_inputs=degraded_inputs
+            )
+            if structured_data.get("summary_fallback"):
+                logger.warning("总结缺少可用信号，返回降级结果（%s）", submission.source)
             else:
-                # fallback_text 提交：解析正文 JSON（原兜底链的唯一存留分支）
-                content = submission.content.strip()
-
-                # 清理可能的 markdown 标记
-                if content.startswith("```json"):
-                    content = content[7:]
-                if content.endswith("```"):
-                    content = content[:-3]
-                content = content.strip()
-
-                # 解析 JSON
-                structured_data = json.loads(content)
-
-                # 结构完整性校验：LLM 可能返回合法 JSON 但缺少必需字段
-                required_keys = {
-                    "key_indicators",
-                    "model_confidence",
-                    "risk_assessment",
-                    "analysis_summary",
-                    "investment_recommendation",
-                    "final_signal",
-                    "data_cutoff",
-                    "freshness",
-                    "uncertainty",
-                    "non_investment_advice",
-                }
-                missing = required_keys - set(structured_data.keys())
-                if missing:
-                    logger.warning(f"⚠️ [Summary Agent] LLM 返回 JSON 缺少必需字段: {missing}，使用兜底值补齐")
-                structured_data = _ensure_required_fields(structured_data, state, degraded_inputs=degraded_inputs)
-
-            logger.info(f"✅ [Summary Agent] 成功生成结构化数据（{submission.source}）: {list(structured_data.keys())}")
+                logger.info("总结生成完成（%s）", submission.source)
 
         except json.JSONDecodeError as e:
             logger.error(f"❌ [Summary Agent] JSON 解析失败: {e}", exc_info=True)
-            logger.debug("摘要解析失败，响应字符数 %d", len(content))
+            logger.debug("摘要解析失败，响应字符数 %d", len(submission.content) if submission else 0)
             # 回退默认值（口径与其他兜底一致：confidence=0 / risk=High，
             # 不再给 50/Medium 的"看似正常"数值）
             structured_data = {

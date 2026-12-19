@@ -7,7 +7,9 @@
 
 import json
 import logging
+import math
 from datetime import date as calendar_date
+from decimal import Decimal
 from typing import Optional
 
 from app.utils.time_utils import now_utc, now_config_tz, get_current_date, get_current_date_compact
@@ -26,6 +28,8 @@ from app.core.async_utils import run_async
 logger = logging.getLogger(__name__)
 
 _SECTOR_TOP_N = 5
+_BLOCK_TRADE_SHOWN_LIMIT = 50
+_BLOCK_TRADE_FETCH_LIMIT = _BLOCK_TRADE_SHOWN_LIMIT + 1
 
 
 def _sector_change_text(value) -> str:
@@ -373,6 +377,47 @@ def get_dragon_tiger_inst(trade_date: Optional[str] = None, symbol: Optional[str
         return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))
 
 
+def _block_trade_amount_incomplete(value) -> bool:
+    """逐笔成交额缺失、非有限或为负均视为不完整；旧版未知单位保持空值，不补零。"""
+    if isinstance(value, bool) or value is None:
+        return True
+    if isinstance(value, Decimal):
+        return not value.is_finite() or value < 0
+    if isinstance(value, (int, float)):
+        return not math.isfinite(value) or value < 0
+    return True
+
+
+def _block_trade_scope(records: list) -> dict:
+    """描述本次展示样本的范围与完整性，不把旧明细、空金额或截断样本当完整。"""
+    shown = records[:_BLOCK_TRADE_SHOWN_LIMIT]
+    return {
+        "shown": len(shown),
+        "truncated": len(records) > _BLOCK_TRADE_SHOWN_LIMIT,
+        "legacy": any(
+            not isinstance(r, dict) or r.get("detail_status") != "grouped"
+            for r in shown
+        ),
+        "incomplete_amounts": any(
+            not isinstance(r, dict) or _block_trade_amount_incomplete(r.get("amount"))
+            for r in shown
+        ),
+    }
+
+
+def _block_trade_suggestion(scope: dict) -> str:
+    """生成单位与范围提示，明确合计仅限所列样本、不能代表全市场或全天成交额。"""
+    parts = ["成交额单位为元"]
+    if scope["legacy"]:
+        parts.append("包含非 grouped 的旧版明细，字段口径可能不完整，旧版 Tushare 未知单位保持空值且不补零")
+    if scope["truncated"]:
+        parts.append(f"结果已截断，仅展示前 {scope['shown']} 条，不能视为完整样本")
+    if scope["incomplete_amounts"]:
+        parts.append("存在缺失、非有限或为负的逐笔成交额，合计不可用")
+    parts.append("文中合计仅限所列样本，不能代表全市场或全天成交额")
+    return "；".join(parts) + "。"
+
+
 def get_block_trade(
     start_date: Optional[str] = None,
     end_date: Optional[str] = None,
@@ -400,29 +445,32 @@ def get_block_trade(
 
         from app.engine.tools.common.data_access import read_with_refresh
 
+        window = {
+            "start_date": start_date, "end_date": end_date, "as_of": as_of,
+            "filters": {"limit": _BLOCK_TRADE_FETCH_LIMIT},
+        }
         if symbol:
-            result = read_with_refresh(
-                "CN", "block_trade", symbol=symbol,
-                start_date=start_date, end_date=end_date, as_of=as_of,
-            )
+            result = read_with_refresh("CN", "block_trade", symbol=symbol, **window)
         else:
-            result = run_async(
-                DataInterface.get_instance().read(
-                    "CN", "block_trade", start_date=start_date, end_date=end_date,
-                    as_of=as_of,
-                )
-            )
+            # 市场查询只读标准库，避免单次分析触发全市场同步。
+            result = run_async(DataInterface.get_instance().read("CN", "block_trade", **window))
 
         data = result.get("data") if result else None
 
         if data:
             if isinstance(data, list):
-                records = data[:50]
+                records = data[:_BLOCK_TRADE_FETCH_LIMIT]
             else:
                 records = [data]
 
-            json_data = json.dumps(records, ensure_ascii=False, default=str)
-            return format_tool_result(success_result(data=json_data))
+            scope = _block_trade_scope(records)
+            json_data = json.dumps(
+                records[:_BLOCK_TRADE_SHOWN_LIMIT], ensure_ascii=False, default=str,
+            )
+            tool_result = success_result(data=json_data)
+            tool_result["block_trade_scope"] = scope
+            tool_result["suggestion"] = _block_trade_suggestion(scope)
+            return format_tool_result(tool_result)
 
         if symbol:
             return format_tool_result(
@@ -438,6 +486,11 @@ def get_block_trade(
                 suggestion="库中没有记录，可能尚未同步，不要因无数据重试；如需该数据请先完成 block_trade 同步",
             )
         )
-    except Exception as e:
-        logger.error(f"get_block_trade failed: {e}", exc_info=True)
-        return format_tool_result(error_result(ErrorCodes.DATA_FETCH_ERROR, str(e)))
+    except Exception:
+        logger.error("get_block_trade failed", exc_info=True)
+        return format_tool_result(
+            error_result(
+                ErrorCodes.DATA_FETCH_ERROR,
+                "大宗交易数据读取失败，请稍后重试或检查数据同步状态",
+            )
+        )
