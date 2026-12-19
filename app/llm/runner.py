@@ -7,8 +7,8 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
 - max_turns 安全兜底；max_output_tokens 截断恢复（升级重发 + 恢复消息，上限 3 次）
 - 每轮发送前分层压缩检查：预测式 / 阈值 / 阻塞兜底（compact/auto_compactor.py）
 - API 调用经 with_retry（10 次指数退避，限流 3 次触发 fallback）
-- 工具结果之后、下次调用之前：drain 用户消息队列（system-reminder 包装注入）；
-  成功终止工具的轮次不 drain
+- 首轮或工具结果后读取实时分析师的消息队列，加入上下文后发事件。
+  成功终止工具的轮次不再读取，未送达消息由节点退出时退回。
 - 同轮多工具按"并发安全分区"执行（orchestration/concurrency.py）
 - 可选事件流（events.py）：每轮 LLM 调用 / 工具调用 / 压缩 / 用户消息注入发事件；
   thinking 增量（thinking_delta）实时转发，聚合 thinking 事件先于 llm_response 发射
@@ -29,12 +29,12 @@ from .compact.token_counter import TokenCounter
 from .core.base import BaseLLMClient
 from .core.errors import ContextWindowExceededError
 from .core.types import ChatResponse, Message, Role, ToolDef, ToolResultBlock, ToolUseBlock
+from .message_queue import AgentMessageInbox, wrap_user_message
 from .limits import resolve_output_limits
 from .orchestration.concurrency import partition_tool_calls, run_batches
 from .events import (
     TOOL_RESULT_MAX_CHARS,
     messages_event_payload,
-    unwrap_system_reminder,
 )
 from .retry import DEFAULT_MAX_RETRIES, FallbackTriggeredError, with_retry
 
@@ -156,7 +156,7 @@ async def run_conversation(
     phase: str = "",
     user_id: str = "",
     event_sink: Optional[Any] = None,
-    inbox: Optional[Any] = None,
+    inbox: Optional[AgentMessageInbox] = None,
 ) -> RunResult:
     """跑一轮完整对话（含工具调用、自动压缩、用户消息注入与事件流）。
 
@@ -226,6 +226,18 @@ async def run_conversation(
     compactor = AutoCompactor(client, counter, compact_config)
 
     result = RunResult(messages=messages)
+
+    async def inject_pending() -> bool:
+        """只有实际追加到本次上下文的用户消息才会进入注入事件。"""
+        if inbox is None:
+            return False
+        pending = inbox.drain_pending()
+        for item in pending:
+            messages.append(Message(role=Role.USER, content=wrap_user_message(item.text)))
+            result.user_messages_injected += 1
+            await emit("user_message_injected", text=item.text, message_id=item.message_id)
+        return bool(pending)
+
     turns = 0
     output_recovery_count = 0  # 截断恢复计数
     empty_response_retried = False  # 空正文（全在思考通道）/ 伪工具标记纠正重试标记，仅一次
@@ -238,6 +250,8 @@ async def run_conversation(
     # 并发安全查找表：tool 名 → is_concurrency_safe
     safe_map = {t.name: bool(t.is_concurrency_safe) for t in tool_defs}
 
+    # 等候并发名额或预加载期间收到的留言应参与首轮分析。
+    await inject_pending()
     while True:
         turns += 1
         if turns > max_turns:
@@ -391,20 +405,9 @@ async def run_conversation(
 
         tool_uses = resp.tool_uses()
         if not tool_uses:
-            # 模型准备结束：先检查是否有用户在最后流式输出期间发来的消息。
-            # 有则注入并续轮（对齐 claude-code：排队消息必须在当前任务后处理），
-            # 避免消息在 end_turn 边界被静默丢弃。
-            if inbox is not None:
-                injected = await inbox.drain_async()
-                if injected:
-                    for msg in injected:
-                        messages.append(msg)
-                        result.user_messages_injected += 1
-                        await emit(
-                            "user_message_injected",
-                            text=unwrap_system_reminder(msg.content),
-                        )
-                    continue
+            # 流式输出期间到达的留言仍可进入下一轮。
+            if await inject_pending():
+                continue
             text = resp.text()
             # 伪工具调用标记：没有真正的 tool_use 块，却在正文里输出 DSML 标记。
             # 借用空回复的一次纠正机会；重试后仍是伪标记则按无效输出处理。
@@ -462,16 +465,7 @@ async def run_conversation(
             result.stop_reason = "terminal_tool"
             break
 
-        # ── 用户消息注入（对齐 queued_command attachment：工具结果后、下次调用前）──
-        if inbox is not None:
-            injected = await inbox.drain_async()
-            for msg in injected:
-                messages.append(msg)
-                result.user_messages_injected += 1
-                await emit(
-                    "user_message_injected",
-                    text=unwrap_system_reminder(msg.content),
-                )
+        await inject_pending()
 
     # ── max_turns 兜底收敛（对齐上游 max_tool_rounds：超限后强制收敛写报告）──
     # 工具循环耗尽时 final_text 为空（自然停止分支未走到），整轮花费换一份空报告；

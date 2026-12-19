@@ -106,7 +106,9 @@ export interface AgentEvent {
     | 'tool_call'
     | 'tool_result'
     | 'compact'
+    | 'user_message_queued'
     | 'user_message_injected'
+    | 'user_message_dropped'
     | 'text_delta'
     | 'thinking'
     | 'thinking_delta'
@@ -126,8 +128,11 @@ export interface TaskOverview {
     created_at?: string
     started_at?: string
     completed_at?: string
-    error_message?: string
+    progress_percentage?: number
+    current_step?: string
     message?: string
+    elapsed_time?: number
+    error_message?: string
     workflow_snapshot?: {
       workflow_slug?: string
       spec_hash?: string

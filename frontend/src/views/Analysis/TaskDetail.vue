@@ -111,12 +111,13 @@
         <el-card shadow="never" class="progress-card">
           <div class="progress-head">
             <span class="step-name">{{ displayStepName }}</span>
-            <span class="progress-percent">{{ displayPercentage }}%</span>
+            <span class="progress-percent">{{ displayPercentage === null ? '—' : displayPercentage + '%' }}</span>
           </div>
           <el-progress
-            :percentage="displayPercentage"
+            :percentage="displayPercentage ?? 0"
             :status="progressStatus"
             :stroke-width="10"
+            :show-text="false"
           />
           <div v-if="displayStatusMessage" class="status-message">{{ displayStatusMessage }}</div>
         </el-card>
@@ -177,8 +178,8 @@ const taskStatus = ref('')
 const activeTab = ref<'process' | 'live_report' | 'report'>('process')
 const errorMessage = ref('')
 
-// 进度（来自 getTaskStatus：progress_percentage / current_step / message）
-const progressPercentage = ref(0)
+// 进度（来自 getTaskStatus / 概览；缺失字段时为 null 表示未知）
+const progressPercentage = ref<number | null>(null)
 const currentStepName = ref('')
 const currentStepRaw = ref('')
 const statusMessage = ref('')
@@ -323,18 +324,41 @@ const defaultStepName = computed(() => {
   }
 })
 
+const isTerminalStatus = (status: string) => TERMINAL_STATUSES.includes(status)
+
+function parseProgressPercentage(value: unknown): number | null {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim())) return null
+  const pct = Number(value)
+  return Number.isFinite(pct) ? Math.min(100, Math.max(0, pct)) : null
+}
+
+// 首屏与轮询共用状态接口解析：显式 0 是真实进度，缺失或非法值为未知
+function readProgressPercentage(
+  data: Pick<TaskStatusData, 'progress_percentage' | 'progress'>,
+): number | null {
+  return parseProgressPercentage(data.progress_percentage ?? data.progress)
+}
+
 // 实时进度：仅执行中参考 WS 进度；保存中与终态以持久状态接口为准
-const displayPercentage = computed(() => {
+const displayPercentage = computed<number | null>(() => {
   if (taskStatus.value === 'completed') return 100
-  const wsPercent = processStore.progressInfo?.percent
-  if (isActive.value && !isSaving.value && typeof wsPercent === 'number' && wsPercent > 0) {
-    return wsPercent
+  const wsPercent = processStore.taskId === taskId.value ? processStore.progressInfo?.percent : undefined
+  if (
+    isActive.value &&
+    !isSaving.value &&
+    typeof wsPercent === 'number' &&
+    Number.isFinite(wsPercent) &&
+    wsPercent >= 0
+  ) {
+    return Math.min(100, Math.max(progressPercentage.value ?? 0, wsPercent))
   }
   return progressPercentage.value
 })
 const displayStepName = computed(() => {
   if (isSaving.value) return '保存中'
-  const wsStep = isActive.value ? readableText(processStore.progressInfo?.stepText) : ''
+  const wsStep = isActive.value && processStore.taskId === taskId.value
+    ? readableText(processStore.progressInfo?.stepText)
+    : ''
   if (wsStep) return wsStep
   const stepName = readableText(currentStepName.value)
   if (stepName) return stepName
@@ -373,7 +397,7 @@ function resetState() {
   taskStatus.value = ''
   activeTab.value = 'process'
   errorMessage.value = ''
-  progressPercentage.value = 0
+  progressPercentage.value = null
   currentStepName.value = ''
   currentStepRaw.value = ''
   statusMessage.value = ''
@@ -390,15 +414,8 @@ async function loadOverview(seq: number) {
     const res = await analysisApi.getTaskOverview(taskId.value)
     if (seq !== detailSeq) return
     overview.value = res.data
-    const status = normalizeStatus(res.data?.task.status)
-    if (status) {
-      taskStatus.value = status
-      // 直接打开已完成任务（不经轮询分支）时补齐进度，避免完成态显示 0%
-      if (status === 'completed') progressPercentage.value = 100
-      if (status === 'failed') {
-        errorMessage.value =
-          readableText(res.data.task.error_message) || readableText(res.data.task.message)
-      }
+    if (res.data?.task) {
+      applyStatus(res.data.task, { stopOnTerminal: false })
     }
   } catch (e: unknown) {
     if (seq !== detailSeq) return
@@ -415,12 +432,13 @@ function settle(status: string) {
   if (status === 'completed') activeTab.value = 'report'
 }
 
-function applyStatus(data: TaskStatusData) {
+function applyStatus(data: TaskStatusData, options: { stopOnTerminal?: boolean } = {}) {
   const status = normalizeStatus(data.status)
   if (!status) return
+  // 终态优先：已有终态时忽略迟到的运行中响应
+  if (isTerminalStatus(taskStatus.value) && !isTerminalStatus(status)) return
   taskStatus.value = status
-  const pct = Number(data.progress_percentage ?? data.progress ?? 0)
-  progressPercentage.value = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0))
+  progressPercentage.value = readProgressPercentage(data)
   currentStepName.value = typeof data.current_step_name === 'string' ? data.current_step_name : ''
   currentStepRaw.value = normalizeStepKey(data.current_step) || normalizeStepKey(data.current_step_name)
   statusMessage.value = typeof data.message === 'string' ? data.message : ''
@@ -438,20 +456,20 @@ function applyStatus(data: TaskStatusData) {
   if (status === 'completed') {
     progressPercentage.value = 100
     errorMessage.value = ''
-    settle(status)
+    if (options.stopOnTerminal !== false) settle(status)
   } else if (status === 'failed') {
     errorMessage.value = readableText(data.error_message) || readableText(data.message)
-    settle(status)
+    if (options.stopOnTerminal !== false) settle(status)
   } else if (status === 'cancelled') {
     errorMessage.value = ''
-    settle(status)
+    if (options.stopOnTerminal !== false) settle(status)
   } else {
     errorMessage.value = ''
   }
 }
 
 // 单次状态拉取：请求序号与页面代次双重校验，丢弃过期响应
-async function fetchStatus(seq: number): Promise<boolean> {
+async function fetchStatus(seq: number, stopOnTerminal = true): Promise<boolean> {
   if (seq !== detailSeq) return false
   const reqSeq = ++pollSeq
   try {
@@ -459,7 +477,7 @@ async function fetchStatus(seq: number): Promise<boolean> {
     if (seq !== detailSeq || reqSeq !== pollSeq) return false
     const data = res.data
     if (!data?.status) return false
-    applyStatus(data)
+    applyStatus(data, { stopOnTerminal })
     return true
   } catch {
     return false
@@ -471,6 +489,10 @@ function startPolling(seq: number) {
   pollTimer = setInterval(() => {
     if (seq === detailSeq) void fetchStatus(seq)
   }, 5000)
+}
+
+function needsInitialStatus(task: TaskOverview['task'] | undefined): boolean {
+  return !task || readProgressPercentage(task) === null
 }
 
 async function init() {
@@ -485,6 +507,11 @@ async function init() {
   }
   await loadOverview(seq)
   if (seq !== detailSeq || loadError.value) return
+  // 旧服务未返回概览进度字段时立即查一次状态，不等首个 5 秒轮询
+  if (needsInitialStatus(overview.value?.task)) {
+    await fetchStatus(seq, false)
+    if (seq !== detailSeq || loadError.value) return
+  }
   if (isActive.value) {
     startTick()
     startPolling(seq)

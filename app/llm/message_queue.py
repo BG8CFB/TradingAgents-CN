@@ -8,13 +8,14 @@
 """
 
 from dataclasses import dataclass, field
+import threading
 from typing import Dict, List, Optional
 
 import logging
 
 from .core.types import Message, Role
 
-logger = logging.getLogger("app.llm.queue")
+logger = logging.getLogger(__name__)
 
 # 对齐 claude-code wrapCommandText 的人类消息模板
 USER_MESSAGE_TEMPLATE = (
@@ -35,6 +36,7 @@ class QueuedMessage:
     agent_key: str = ""
     priority: str = "next"  # now > next > later（对齐参考项目优先级）
     pending: bool = field(default=True)
+    message_id: str = ""
 
 
 class MessageQueueManager:
@@ -42,20 +44,36 @@ class MessageQueueManager:
 
     def __init__(self) -> None:
         self._queues: Dict[str, Dict[str, List[QueuedMessage]]] = {}
+        self._lock = threading.Lock()
 
-    def enqueue(self, task_id: str, agent_key: str, text: str, priority: str = "next") -> None:
-        self._queues.setdefault(task_id, {}).setdefault(agent_key, []).append(
-            QueuedMessage(text=text, agent_key=agent_key, priority=priority)
-        )
+    def enqueue(
+        self,
+        task_id: str,
+        agent_key: str,
+        text: str,
+        priority: str = "next",
+        message_id: str = "",
+    ) -> None:
+        with self._lock:
+            self._queues.setdefault(task_id, {}).setdefault(agent_key, []).append(
+                QueuedMessage(
+                    text=text,
+                    agent_key=agent_key,
+                    priority=priority,
+                    message_id=message_id,
+                )
+            )
         logger.info(f"📩 [queue] 用户消息入队 task={task_id} agent={agent_key}")
 
     def drain(self, task_id: str, agent_key: str) -> List[QueuedMessage]:
         """取走并清空该 agent 的全部排队消息"""
-        msgs = self._queues.get(task_id, {}).pop(agent_key, [])
+        with self._lock:
+            msgs = self._queues.get(task_id, {}).pop(agent_key, [])
         return msgs
 
     def clear_task(self, task_id: str) -> None:
-        self._queues.pop(task_id, None)
+        with self._lock:
+            self._queues.pop(task_id, None)
 
 
 # 进程级全局队列（对齐参考项目的模块级单例）
@@ -75,11 +93,15 @@ class AgentMessageInbox:
         self.agent_key = agent_key
         self._manager = manager or message_queues
 
-    def drain(self) -> List[Message]:
+    def drain_pending(self) -> List[QueuedMessage]:
+        """取走该智能体当前待投递的原始队列消息"""
         msgs = self._manager.drain(self.task_id, self.agent_key)
         if msgs:
             logger.info(f"📩 [queue] 注入 {len(msgs)} 条用户消息到 {self.agent_key}")
-        return to_injected_messages(msgs)
+        return msgs
+
+    def drain(self) -> List[Message]:
+        return to_injected_messages(self.drain_pending())
 
     async def drain_async(self) -> List[Message]:
         return self.drain()  # drain 为同步非阻塞，异步签名便于 runner 统一 await

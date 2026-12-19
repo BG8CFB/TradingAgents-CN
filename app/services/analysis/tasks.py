@@ -730,7 +730,7 @@ class TasksMixin:
         if not isinstance(snapshot, dict) and isinstance(result, dict):
             snapshot = result.get("workflow_snapshot")
 
-        return {
+        overview = {
             "task_id": task_id,
             "status": record.get("status") or status_info.get("status"),
             "symbol": record.get("symbol")
@@ -744,6 +744,19 @@ class TasksMixin:
             "completed_at": record.get("completed_at") or status_info.get("end_time"),
             "workflow_snapshot": snapshot if isinstance(snapshot, dict) else None,
         }
+        # 复用同次权限验证得到的公开状态字段；缺失/None 不补默认值，由调用方决定是否补查状态。
+        for field in (
+            "progress_percentage",
+            "current_step",
+            "message",
+            "elapsed_time",
+            "error_message",
+        ):
+            if status_info.get(field) is not None:
+                overview[field] = status_info[field]
+        if "progress_percentage" not in overview and status_info.get("progress") is not None:
+            overview["progress_percentage"] = status_info["progress"]
+        return overview
 
     async def get_task_result_data(
         self,

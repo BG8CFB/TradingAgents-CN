@@ -50,6 +50,7 @@ async def test_save_extracts_workflow_snapshot(real_mongo_db):
         await db.analysis_tasks.delete_one({"task_id": task_id})
         archived = await service.get_task_overview(task_id)
         assert archived["workflow_snapshot"] == snap
+        assert archived["progress_percentage"] == 100
     finally:
         await db.analysis_reports.delete_many({"task_id": task_id})
         await db.analysis_tasks.delete_many({"task_id": task_id})
@@ -73,3 +74,58 @@ async def test_overview_prefers_top_level_snapshot(real_mongo_db):
         assert (await service.get_task_overview(task_id))["workflow_snapshot"] is None
     finally:
         await db.analysis_tasks.delete_one({"_id": inserted.inserted_id})
+
+
+@pytest.mark.asyncio
+async def test_overview_exposes_status_progress_fields(real_mongo_db):
+    """真实任务文档的进度随概览返回：0 是真实进度，权限校验仍按任务归属。"""
+    from datetime import datetime, timedelta, timezone
+
+    db = real_mongo_db
+    task_id = "t-overview-progress"
+    started = datetime.now(timezone.utc) - timedelta(seconds=15)
+    await db.analysis_tasks.insert_one(
+        {
+            "task_id": task_id,
+            "user_id": "u-overview",
+            "status": "running",
+            "progress": 0,
+            "run_id": "run-1",
+            "current_step": "analysts",
+            "message": "正在分析",
+            "started_at": started,
+            "created_at": started,
+            "symbol": "000001",
+        }
+    )
+    try:
+        service = AnalysisService()
+        overview = await service.get_task_overview(task_id, "u-overview")
+        assert overview is not None
+        assert overview["progress_percentage"] == 0
+        assert overview["current_step"] == "analysts"
+        assert overview["message"] == "正在分析"
+        assert overview["elapsed_time"] >= 14
+        assert overview.get("error_message") is None
+        assert await service.get_task_overview(task_id, "u-other") is None
+    finally:
+        await db.analysis_tasks.delete_one({"task_id": task_id})
+
+
+@pytest.mark.asyncio
+async def test_overview_keeps_legacy_task_fallback(real_mongo_db):
+    """旧任务缺省进度字段仍返回状态；无主旧任务仅管理员可读。"""
+    db = real_mongo_db
+    task_id = "t-overview-legacy"
+    await db.analysis_tasks.insert_one(
+        {"task_id": task_id, "status": "completed", "symbol": "000001", "result": "legacy"}
+    )
+    try:
+        service = AnalysisService()
+        overview = await service.get_task_overview(task_id)
+        assert overview is not None
+        assert overview["status"] == "completed"
+        assert overview["progress_percentage"] == 0
+        assert await service.get_task_overview(task_id, "u-other") is None
+    finally:
+        await db.analysis_tasks.delete_one({"task_id": task_id})

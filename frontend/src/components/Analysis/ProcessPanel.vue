@@ -47,7 +47,7 @@
       <!-- 当前 tab 内容（v-if：未激活 tab 不渲染，保证多 agent 场景渲染量可控） -->
       <ChatTimeline v-if="activeAgentKey" :key="activeAgentKey" :agent-key="activeAgentKey" />
 
-      <!-- 底部输入区：目标 = 当前 tab 的 agent（仅运行中可发） -->
+      <!-- 底部输入区：目标 = 当前 tab 的 agent（仅运行中且显式可收的节点可发） -->
       <div v-if="isLive" class="agent-input-area">
         <div class="input-row">
           <el-input
@@ -93,7 +93,8 @@ const isLive = computed(() => !props.replay)
 const statusText = computed(() => {
   if (props.replay) return store.loadingReplay ? '回放加载中...' : '回放模式'
   if (!store.connected) return '连接中...'
-  return store.anyRunning ? '分析运行中' : '已完成'
+  if (store.anyRunning) return '分析运行中'
+  return store.agentOrder.length ? '等待下一阶段' : '等待分析师启动'
 })
 const isEmptyText = computed(() =>
   props.replay ? (store.loadingReplay ? '正在加载分析过程...' : '该任务暂无过程事件') : '等待智能体事件...',
@@ -200,24 +201,35 @@ const inputText = ref('')
 const sending = ref(false)
 
 const activeAgent = computed(() => agents.value.find(a => a.key === activeAgentKey.value) ?? null)
+const activeAcceptsMessages = computed(() =>
+  !!activeAgent.value && store.agentAcceptsMessages[activeAgent.value.key] === true,
+)
 
 const canSend = computed(() =>
   isLive.value
   && store.connected
   && !!activeAgent.value
-  && activeAgent.value.status === 'running',
+  && activeAgent.value.status === 'running'
+  && activeAcceptsMessages.value,
 )
 
 const inputPlaceholder = computed(() => {
   if (!activeAgent.value) return '暂无智能体'
-  return activeAgent.value.status === 'running'
-    ? `向 ${activeAgent.value.label} 注入消息...`
-    : `${activeAgent.value.label} 已完成，无法接收消息`
+  if (!isLive.value || activeAgent.value.status !== 'running' || !activeAcceptsMessages.value) {
+    return '当前节点只读，无法发送消息'
+  }
+  return `向 ${activeAgent.value.label} 发送消息（回合间加入上下文）`
 })
 
 const inputDisabledText = computed(() => {
-  if (!store.connected && isLive.value) return '连接未就绪，无法发送消息'
-  return '仅运行中的智能体可接收消息，切换到运行中的智能体 tab 后可发送'
+  if (!isLive.value) return '历史任务仅支持回放，无法发送消息'
+  if (!store.connected) return '连接未就绪，无法发送消息'
+  if (!activeAgent.value) return '暂无智能体'
+  if (activeAgent.value.status !== 'running') {
+    return '当前节点已结束，请切换到运行中的实时分析师'
+  }
+  if (!activeAcceptsMessages.value) return '该节点不支持接收运行中消息，仅可查看'
+  return ''
 })
 
 async function sendMessage() {
@@ -230,12 +242,16 @@ async function sendMessage() {
     ElMessage.warning('该智能体已完成，无法接收消息')
     return
   }
+  if (store.agentAcceptsMessages[agentKey] !== true) {
+    ElMessage.warning('该节点不支持接收消息，仅可查看')
+    return
+  }
   sending.value = true
   try {
     const receipt = await store.sendAgentMessage(agentKey, text)
     if (receipt.ok) {
       inputText.value = ''
-      ElMessage.success(`消息已注入 ${agent.label}`)
+      ElMessage.success(`消息已排队，等待 ${agent.label} 加入上下文`)
     } else {
       ElMessage.warning(receipt.reason || '消息发送失败')
     }
@@ -386,19 +402,30 @@ onBeforeUnmount(() => {
   border-top: 1px solid var(--el-border-color-lighter);
   padding-top: 8px;
   flex-shrink: 0;
+  min-width: 0;
 }
 
 .input-row {
   display: flex;
   gap: 8px;
   align-items: center;
+  min-width: 0;
 }
+
+.input-row :deep(.el-input) {
+  flex: 1;
+  min-width: 0;
+}
+
+.input-row :deep(.el-button) { flex-shrink: 0; }
 
 .agent-input-disabled {
   font-size: 12px;
   color: var(--el-text-color-placeholder);
   text-align: center;
   padding: 6px 0;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
 }
 
 @keyframes rotating {
@@ -414,5 +441,11 @@ onBeforeUnmount(() => {
 /* 窄屏适配 */
 @media (max-width: 1200px) {
   .agent-tab-label { max-width: 100px; }
+}
+
+@media (max-width: 480px) {
+  .input-row { gap: 6px; }
+  .process-header { gap: 8px; }
+  .process-header-meta { gap: 4px; }
 }
 </style>

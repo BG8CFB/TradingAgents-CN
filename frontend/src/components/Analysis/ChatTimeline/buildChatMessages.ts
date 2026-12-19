@@ -7,7 +7,7 @@
  * - assistant llm_response 的最终文本（markdown）
  * - tool      tool_call ↔ tool_result 配对（tool_use_id 优先，缺失按相邻顺序+工具名兜底）
  * - tool_group 连续同名 tool 消息折叠组（渲染层展开）
- * - user      用户注入消息（含乐观本地消息）
+ * - user      用户消息（排队/已加入上下文/未送达，含本地乐观消息）
  * - boundary  系统边界（compact 等提示条）
  *
  * 降级契约（存量旧事件，新字段缺失）：
@@ -64,12 +64,19 @@ export interface ToolGroupChatMessage {
   items: ToolChatMessage[]
 }
 
+/** 用户消息投递状态：sending 待回执，queued 已入队未加入上下文，injected 已加入上下文，dropped 未送达 */
+export type UserMessageStatus = 'sending' | 'queued' | 'injected' | 'dropped'
+
 export interface UserChatMessage {
   kind: 'user'
   id: string
   text: string
   /** 本地乐观消息（未收到服务器回显） */
   local: boolean
+  /** 投递状态；可选：旧调用方构造的消息缺省按历史用户消息展示 */
+  status?: UserMessageStatus
+  /** 未送达原因（仅 dropped 事件携带） */
+  dropReason?: string
 }
 
 export interface BoundaryChatMessage {
@@ -161,6 +168,14 @@ export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
   const pendingById = new Map<string, number>()
   /** 工具名 → 未匹配 tool_call（无 id）下标队列（顺序兜底） */
   const pendingByName = new Map<string, number[]>()
+  // 排队气泡只由同任务、同节点的最终事件替代，兼容旧版的本地临时事件。
+  const messageKey = (ev: AgentEvent, id: string) => JSON.stringify([ev.task_id, ev.agent_key, id])
+  const resolvedMessageIds = new Set<string>()
+  for (const ev of evs) {
+    if (ev.event_type !== 'user_message_injected' && ev.event_type !== 'user_message_dropped') continue
+    const { message_id: id, local } = payload(ev)
+    if (local !== true && typeof id === 'string' && id) resolvedMessageIds.add(messageKey(ev, id))
+  }
 
   function registerPending(name: string, id: string | null) {
     const idx = messages.length - 1
@@ -241,6 +256,21 @@ export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
         }
         break
       }
+      case 'user_message_queued': {
+        const messageId = typeof p.message_id === 'string' ? p.message_id : ''
+        if (messageId && resolvedMessageIds.has(messageKey(ev, messageId))) break
+        const local = p.local === true
+        const queued = p.queued === true
+        const raw = typeof p.text === 'string' ? p.text : ''
+        messages.push({
+          kind: 'user',
+          id: `e${ev.seq}`,
+          text: raw || '(空消息)',
+          local,
+          status: local && !queued ? 'sending' : 'queued',
+        })
+        break
+      }
       case 'user_message_injected': {
         const raw = typeof p.text === 'string' ? p.text : ''
         messages.push({
@@ -248,6 +278,19 @@ export function buildChatMessages(evs: AgentEvent[]): ChatMessage[] {
           id: `e${ev.seq}`,
           text: raw ? extractUserText(raw) : '(空消息)',
           local: p.local === true,
+          status: p.local === true ? 'sending' : 'injected',
+        })
+        break
+      }
+      case 'user_message_dropped': {
+        const reason = typeof p.reason === 'string' ? p.reason.trim() : ''
+        messages.push({
+          kind: 'user',
+          id: `e${ev.seq}`,
+          text: '',
+          local: p.local === true,
+          status: 'dropped',
+          dropReason: reason || '消息未送达',
         })
         break
       }

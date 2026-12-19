@@ -53,13 +53,13 @@ def filter_historical_tools(tools: Optional[List[ToolDef]]) -> List[ToolDef]:
     return [tool for tool in calc_tool_defs() if registered.get(tool.name) is tool.handler]
 
 
-def _resolve_historical_mode(state: Dict[str, Any], trade_date: str, spec_historical: bool = False) -> bool:
-    """运行期统一判定：pipeline 标记、spec 标记或按 trade_date 早于上海今天。"""
-    if spec_historical or state.get("_historical_mode"):
+def is_historical_analyst(state: Dict[str, Any], spec: AnalystSpec) -> bool:
+    """工作流入口和分析师共用时点限制，历史任务禁用外部实时信息及运行中留言。"""
+    if getattr(spec, "historical", False) or state.get("_historical_mode"):
         return True
     from app.engine.tools.common.date_window import is_historical_analysis
 
-    return is_historical_analysis(trade_date, None)
+    return is_historical_analysis(state.get("trade_date"))
 
 
 # ── 预注入参数解析（与旧 simple_agent_template 完全一致） ───────────────────
@@ -457,7 +457,7 @@ async def run_analyst(
     try:
         ticker = state.get("company_of_interest", "")
         trade_date = state.get("trade_date", "")
-        historical = _resolve_historical_mode(state, trade_date, getattr(spec, "historical", False))
+        historical = is_historical_analyst(state, spec)
 
         company_name = await _resolve_company(ticker, trade_date)
         context_prefix = _build_context_prefix(ticker, company_name, trade_date)
@@ -578,7 +578,7 @@ async def run_analyst(
             phase=phase,
             user_id=state.get("user_id") or "",
             event_sink=event_sink,
-            inbox=AgentMessageInbox(task_id, agent_key),
+            inbox=None if historical else AgentMessageInbox(task_id, agent_key),
             enable_skill_listing=bool(spec.enable_skill_listing and not historical),
         )
 

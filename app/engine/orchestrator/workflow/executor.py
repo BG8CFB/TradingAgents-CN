@@ -143,6 +143,15 @@ def _allows_retry(node: PlannedNode) -> bool:
     return bool(spec and spec.retry_on_failure)
 
 
+def _mark_running(sink: Any, key: str, *, accepts_messages: bool) -> bool:
+    """仅具备原子入队能力的事件接收器可开通留言，兼容只记录事件的旧接口。"""
+    if not callable(getattr(sink, "try_enqueue_user_message", None)):
+        sink.mark_running(key)
+        return False
+    sink.mark_running(key, accepts_messages=accepts_messages)
+    return accepts_messages
+
+
 async def run_compiled(
     plan: CompiledPlan,
     deps: PipelineDeps,
@@ -212,12 +221,13 @@ async def run_compiled(
         key = event_key or registry.event_key_for_node(node_name)
         start = time.time()
         if event_sink is not None:
-            event_sink.mark_running(key)
+            _mark_running(event_sink, key, accepts_messages=False)
             await event_sink.emit(
                 "agent_start",
                 agent_key=key,
                 phase=st.get("_phase", ""),
                 name=display_name or registry.display_name_for_node(node_name) or node_name,
+                accepts_messages=False,
             )
         try:
             try:
@@ -349,7 +359,7 @@ async def run_compiled(
         无依赖成员保持并行（同一波 gather）；有依赖成员等待其依赖完成并把已完成
         成员的报告快照按 NodeRef.inputs 注入（resolve_inputs 在波开始时取值）。
         """
-        from ..agents import build_analyst_specs, run_analyst
+        from ..agents import build_analyst_specs, is_historical_analyst, run_analyst
         from .inputs import resolve_inputs
         from .spec import ALL_UPSTREAM, normalize_binding
 
@@ -406,15 +416,20 @@ async def run_compiled(
             spec = specs[internal_key]
             node_name = registry.format_analyst_node(internal_key)
             start = time.time()
-            if event_sink is not None:
-                event_sink.mark_running(internal_key)
-                await event_sink.emit(
-                    "agent_start",
-                    agent_key=internal_key,
-                    phase=stage.event_phase,
-                    name=spec.name,
-                )
             try:
+                if event_sink is not None:
+                    accepts = _mark_running(
+                        event_sink,
+                        internal_key,
+                        accepts_messages=not is_historical_analyst(state, spec),
+                    )
+                    await event_sink.emit(
+                        "agent_start",
+                        agent_key=internal_key,
+                        phase=stage.event_phase,
+                        name=spec.name,
+                        accepts_messages=accepts,
+                    )
                 from app.llm.limiter import alimit
 
                 async with semaphore, alimit(deps.analyst_limit_key, deps.analyst_limit):
@@ -434,7 +449,15 @@ async def run_compiled(
                 node_timings[node_name] = elapsed
                 logger.info(f"⏱️ [{node_name}] 耗时: {elapsed:.2f}秒")
                 if event_sink is not None:
-                    event_sink.mark_completed(internal_key)
+                    # 先关闭投递入口，再告知哪些消息没有加入模型上下文。未送达正文不持久化。
+                    for pending in event_sink.mark_completed(internal_key) or ():
+                        await event_sink.emit(
+                            "user_message_dropped",
+                            agent_key=internal_key,
+                            phase=stage.event_phase,
+                            message_id=pending.message_id,
+                            reason="分析师已结束，消息未加入本次分析",
+                        )
                     await event_sink.emit(
                         "agent_end",
                         agent_key=internal_key,

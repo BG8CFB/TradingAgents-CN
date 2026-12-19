@@ -8,31 +8,54 @@
 # data-access-exempt: 应用层集合（analysis_events 事件持久化）
 
 import asyncio
+import threading
 import time
 from typing import Any, Dict, List, Optional
 
 import logging
 
-logger = logging.getLogger("app.services.analysis_events")
+logger = logging.getLogger(__name__)
 
 EVENTS_COLLECTION = "analysis_events"
+# 跨事件循环落库的等待上限：网络/数据库变慢时不得无限阻塞分析主流程
+PERSIST_EVENT_WAIT_TIMEOUT = 10.0
 
-# task_id → EventSink（活动任务注册表）
+# task_id → EventSink（活动任务注册表，跨线程读写互斥）
 _active_sinks: Dict[str, Any] = {}
+_active_sinks_lock = threading.Lock()
 
 
 def get_active_sink(task_id: str):
     """取活动任务的 EventSink（无则 None）"""
-    return _active_sinks.get(task_id)
+    with _active_sinks_lock:
+        return _active_sinks.get(task_id)
+
+
+def lifecycle_snapshot(task_id: str) -> List[Dict[str, Any]]:
+    """取活动任务的最新节点开始/结束快照；任务不存在或已释放返回空列表"""
+    with _active_sinks_lock:
+        sink = _active_sinks.get(task_id)
+        if sink is None:
+            return []
+        return sink.lifecycle_snapshot()
+
+
+def pending_snapshot(task_id: str) -> List[Dict[str, Any]]:
+    """取活动任务尚未完成持久化的事件快照（seq 升序）；不存在或已释放返回空列表"""
+    with _active_sinks_lock:
+        sink = _active_sinks.get(task_id)
+        if sink is None:
+            return []
+        return sink.pending_snapshot()
 
 
 def is_agent_running(task_id: str, agent_key: str) -> bool:
-    sink = _active_sinks.get(task_id)
+    sink = get_active_sink(task_id)
     return bool(sink) and sink.is_running(agent_key)
 
 
 def running_agents(task_id: str) -> List[str]:
-    sink = _active_sinks.get(task_id)
+    sink = get_active_sink(task_id)
     return sink.running_agents if sink else []
 
 
@@ -41,12 +64,12 @@ def create_event_sink(task_id: str, server_loop=None, on_progress=None):
 
     Args:
         server_loop: FastAPI 主事件循环。分析在工作线程的事件循环中执行，
-            WS 发送与 Mongo 写入必须调度回主循环（asyncio.run_coroutine_threadsafe），
-            避免跨事件循环操作连接/客户端对象。
+            WS 发送调度回主循环（asyncio.run_coroutine_threadsafe）；落库在
+            同循环或无主循环时直接 await，跨循环时调度回主循环并有限等待。
         on_progress: 结构化进度回调（payload: completed/total/percent/step_text），
             由服务层写入 progress_tracker 供轮询兜底。
     """
-    from app.llm.events import EventSink
+    from app.llm.events import LIFECYCLE_EVENT_TYPES, EventSink
     from app.services.websocket_manager import get_websocket_manager
 
     ws_manager = get_websocket_manager()
@@ -79,8 +102,21 @@ def create_event_sink(task_id: str, server_loop=None, on_progress=None):
         # 实时下发到该任务的所有 WS 订阅者（前端 ProcessPanel 消费 agent_event）
         _schedule(ws_manager.send_progress_update(task_id, {"type": "agent_event", **ev.to_dict()}))
 
-    def _on_persist(batch) -> None:
-        _schedule(persist_events([e.to_dict() for e in batch]))
+    async def _on_persist(batch) -> bool:
+        """跨线程回到 Motor 所属循环落库，只有确认成功才释放待回放事件。"""
+        events = [e.to_dict() for e in batch]
+        if server_loop is None or server_loop is asyncio.get_running_loop():
+            write = persist_events(events)
+        elif server_loop.is_running():
+            write = asyncio.wrap_future(asyncio.run_coroutine_threadsafe(persist_events(events), server_loop))
+        else:
+            logger.warning("事件主循环已关闭，任务 %s 的 %d 条事件暂留重连快照", task_id, len(events))
+            return False
+        try:
+            return await asyncio.wait_for(write, timeout=PERSIST_EVENT_WAIT_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning("等待事件写入超时，任务 %s 的 %d 条事件暂留重连快照", task_id, len(events))
+            return False
 
     sink = EventSink(
         task_id=task_id,
@@ -89,45 +125,66 @@ def create_event_sink(task_id: str, server_loop=None, on_progress=None):
         on_progress=on_progress,
         persist_batch=20,
         persist_interval=2.0,
+        immediate_persist_events=LIFECYCLE_EVENT_TYPES,
+        retain_pending=True,
     )
-    _active_sinks[task_id] = sink
+    with _active_sinks_lock:
+        _active_sinks[task_id] = sink
     return sink
 
 
 def release_event_sink(task_id: str, server_loop=None, timeout: float = 15.0) -> None:
-    """任务结束：flush 剩余事件并注销注册表（在工作线程中调用，同步等待完成）"""
-    import asyncio as _asyncio
+    """任务结束：关闭投递、flush 余量后按身份注销（在工作线程中调用，同步等待）"""
+    from app.llm.message_queue import message_queues
 
-    sink = _active_sinks.pop(task_id, None)
-    if sink is not None:
-        try:
-            if server_loop is not None and server_loop.is_running():
-                fut = _asyncio.run_coroutine_threadsafe(sink.flush(), server_loop)
-                fut.result(timeout=timeout)
-            else:
-                _asyncio.run(sink.flush())
-        except Exception as e:  # noqa: BLE001
-            logger.warning(f"⚠️ [analysis_events] flush 失败 task={task_id}: {e}")
-    # 清理用户消息队列残留（防泄漏；agent 已结束不再投递）
-    try:
-        from app.llm.message_queue import message_queues
-
+    with _active_sinks_lock:
+        sink = _active_sinks.get(task_id)
+        if sink is None:
+            return
+        # 与 enqueue 使用相同锁序，防止收尾时确认入队却再无人取走。
+        abandoned = sink.close_delivery()
         message_queues.clear_task(task_id)
-    except Exception:  # noqa: BLE001
-        pass
+
+    async def finish():
+        for pending in abandoned:
+            await sink.emit(
+                "user_message_dropped",
+                agent_key=pending.agent_key,
+                message_id=pending.message_id,
+                reason="任务已结束，消息未加入本次分析",
+            )
+        await sink.flush()
+
+    future = None
+    try:
+        if server_loop is not None and server_loop.is_running():
+            future = asyncio.run_coroutine_threadsafe(finish(), server_loop)
+            future.result(timeout=timeout)
+        else:
+            asyncio.run(finish())
+    except Exception as e:  # noqa: BLE001
+        logger.warning("任务 %s 结束时刷新事件失败：%s", task_id, e)
+        if future is not None:
+            future.cancel()
+    finally:
+        with _active_sinks_lock:
+            if _active_sinks.get(task_id) is sink:
+                del _active_sinks[task_id]
 
 
-async def persist_events(events: List[Dict[str, Any]]) -> None:
-    """批量落库（append-only）"""
+async def persist_events(events: List[Dict[str, Any]]) -> bool:
+    """追加事件，写入失败时告警并返回 False，不中断模型分析。"""
     if not events:
-        return
+        return True
     try:
         from app.core.database import get_mongo_db
 
         db = get_mongo_db()
         await db[EVENTS_COLLECTION].insert_many([dict(e) for e in events])
+        return True
     except Exception as e:  # noqa: BLE001 - 落库失败不阻断分析
-        logger.warning(f"⚠️ [analysis_events] 落库失败（丢弃 {len(events)} 条）: {e}")
+        logger.warning("事件写入失败，批次共 %d 条：%s", len(events), e)
+        return False
 
 
 async def load_events(
@@ -166,14 +223,15 @@ async def load_events(
     return out
 
 
-def enqueue_user_message(task_id: str, agent_key: str, text: str) -> bool:
-    """WS 上行入口：仅 running 的 agent 可入队。返回是否成功。"""
-    if not is_agent_running(task_id, agent_key):
-        return False
-    from app.llm.message_queue import message_queues
-
-    message_queues.enqueue(task_id, agent_key, text)
-    return True
+def enqueue_user_message(
+    task_id: str, agent_key: str, text: str, message_id: str = ""
+) -> bool:
+    """WS 上行入口：在同一注册表短锁内查找活动 sink 并经其原子入口投递。"""
+    with _active_sinks_lock:
+        sink = _active_sinks.get(task_id)
+        if sink is None:
+            return False
+        return sink.try_enqueue_user_message(agent_key, text, message_id)
 
 
 def utc_now() -> float:  # pragma: no cover - 供测试对时

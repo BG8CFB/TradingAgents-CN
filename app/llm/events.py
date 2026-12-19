@@ -14,7 +14,7 @@
                                   仅实时通道，不落库、不建 agent tab
 - tool_call / tool_result        工具调用与结果（payload: name、tool_use_id、input、output、耗时、is_error）
 - compact                        上下文压缩发生（payload: 层级 micro/auto/reactive、前后 token）
-- user_message_injected          用户消息注入运行中的智能体（payload: agent_key、text 全文）
+- user_message_injected          用户消息注入运行中的智能体（payload: agent_key、text 全文、message_id）
 - report_ready                   单份报告就绪（payload: report_key、title、content）——
                                   pipeline 在节点增量合并时 diff reports 字典发射
 - progress                       流水线进度消息（payload: completed/total/percent/step_text，
@@ -24,14 +24,18 @@
 
 import asyncio
 import re
+import threading
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Callable, Dict, FrozenSet, Iterable, List, Optional
 
 import logging
 
-logger = logging.getLogger("app.llm.events")
+if TYPE_CHECKING:
+    from .message_queue import QueuedMessage
+
+logger = logging.getLogger(__name__)
 
 # ── payload 截断上限（集中管理，供 runner / pipeline 复用）──────────────
 # 为何截断：事件 payload 走 WS 实时下发 + Mongo analysis_events 落库回放，
@@ -128,6 +132,15 @@ def messages_event_payload(
 REALTIME_ONLY = {"text_delta", "thinking_delta", "status"}
 # 仅经 on_progress 通道转发的事件（进度消息，走旧 progress_callback 兼容出口）
 PROGRESS_ONLY = {"progress"}
+# 断线重连补发窗口：保留最近若干条尚未完成落库的事件（不含纯实时/进度事件）
+PENDING_EVENTS_LIMIT = 64
+# 实际任务需要立即提交缓冲的关键事件；通用 EventSink 默认保持批处理
+LIFECYCLE_EVENT_TYPES: FrozenSet[str] = frozenset({
+    "agent_start",
+    "agent_end",
+    "user_message_injected",
+    "user_message_dropped",
+})
 
 # emit 级超大文本字段截断规则：event_type → {payload 字段: 上限}
 # （messages 全文截断在 messages_event_payload 内按累计预算处理，不在此表）
@@ -187,6 +200,8 @@ class EventSink:
         persist_batch: int = 20,
         persist_interval: float = 2.0,
         on_progress: Optional[Callable[[str], Any]] = None,
+        immediate_persist_events: Optional[Iterable[str]] = None,
+        retain_pending: bool = False,
     ):
         self.task_id = task_id
         self._on_event = on_event  # 实时回调（同步或异步）
@@ -194,25 +209,144 @@ class EventSink:
         self._on_progress = on_progress  # 进度回调（旧 progress_callback 兼容出口）
         self._persist_batch = persist_batch
         self._persist_interval = persist_interval
+        self._immediate_persist_events = frozenset(immediate_persist_events or ())
+        self._retain_pending = bool(retain_pending)
         self._buffer: List[Event] = []
+        self._pending: List[Event] = []  # 已发 WS、尚未完成落库的事件（重连补发用）
         self._seq = 0
         self._last_flush = time.time()
         self._agent_status: Dict[str, str] = {}  # agent_key -> running|completed
+        self._agent_accepts: Dict[str, bool] = {}  # agent_key -> 是否接收用户消息
+        self._lifecycle: Dict[str, Dict[str, Any]] = {}  # agent_key -> 最新开始/结束快照
+        self._delivery_closed = False
+        # 状态读写、入队、结束取回、生命周期快照与待持久事件共用短锁；锁内不做任何 await
+        self._message_lock = threading.Lock()
 
-    # ---- agent 状态跟踪（用户消息发送校验依据）----
+    # ---- agent 状态跟踪与消息投递（用户消息发送校验依据）----
 
-    def mark_running(self, agent_key: str) -> None:
-        self._agent_status[agent_key] = "running"
+    def mark_running(self, agent_key: str, *, accepts_messages: bool = True) -> None:
+        with self._message_lock:
+            self._agent_status[agent_key] = "running"
+            self._agent_accepts[agent_key] = bool(accepts_messages)
 
-    def mark_completed(self, agent_key: str) -> None:
-        self._agent_status[agent_key] = "completed"
+    def mark_completed(self, agent_key: str) -> List["QueuedMessage"]:
+        """关闭投递入口并一次性取回未送达消息；重复调用返回空列表"""
+        from .message_queue import message_queues
+
+        with self._message_lock:
+            self._agent_status[agent_key] = "completed"
+            self._agent_accepts[agent_key] = False
+            return message_queues.drain(self.task_id, agent_key)
+
+    def try_enqueue_user_message(
+        self, agent_key: str, text: str, message_id: str = ""
+    ) -> bool:
+        """仅运行中且可接收消息的 agent 可入队；与 mark_completed 原子互斥"""
+        from .message_queue import message_queues
+
+        with self._message_lock:
+            if self._delivery_closed:
+                return False
+            if self._agent_status.get(agent_key) != "running":
+                return False
+            if not self._agent_accepts.get(agent_key, False):
+                return False
+            message_queues.enqueue(
+                self.task_id, agent_key, text, message_id=message_id
+            )
+            return True
+
+    def _record_lifecycle(self, ev: Event) -> None:
+        """记录每个 agent 最新的开始/结束事件快照（仅保留展示字段，锁内无 await）"""
+        if ev.event_type not in ("agent_start", "agent_end"):
+            return
+        raw_payload = ev.payload if isinstance(ev.payload, dict) else {}
+        with self._message_lock:
+            previous = self._lifecycle.get(ev.agent_key)
+            previous_payload = previous.get("payload") if previous else None
+            name = raw_payload.get("name")
+            if name is None and isinstance(previous_payload, dict):
+                name = previous_payload.get("name")
+            payload: Dict[str, Any] = {}
+            if isinstance(name, str):
+                payload["name"] = name
+            payload["accepts_messages"] = (
+                False
+                if ev.event_type == "agent_end"
+                else raw_payload.get("accepts_messages") is True
+            )
+            self._lifecycle[ev.agent_key] = {
+                "task_id": ev.task_id,
+                "seq": ev.seq,
+                "ts": ev.ts,
+                "agent_key": ev.agent_key,
+                "phase": ev.phase,
+                "event_type": ev.event_type,
+                "payload": payload,
+            }
+
+    def lifecycle_snapshot(self) -> List[Dict[str, Any]]:
+        """返回按 agent_key 各保留最新开始/结束事件的独立副本（仅用于显示）"""
+        with self._message_lock:
+            entries = sorted(self._lifecycle.values(), key=lambda item: item["seq"])
+            return [{**item, "payload": dict(item["payload"])} for item in entries]
+
+    def close_delivery(self) -> List["QueuedMessage"]:
+        """任务异常结束时原子关闭入口，取回未被节点收走的消息以通知发送方。"""
+        from .message_queue import message_queues
+
+        with self._message_lock:
+            self._delivery_closed = True
+            abandoned = []
+            for key in self._agent_status:
+                self._agent_accepts[key] = False
+                self._agent_status[key] = "completed"
+                abandoned.extend(message_queues.drain(self.task_id, key))
+            for snapshot in self._lifecycle.values():
+                snapshot["payload"]["accepts_messages"] = False
+            return abandoned
 
     def is_running(self, agent_key: str) -> bool:
-        return self._agent_status.get(agent_key) == "running"
+        with self._message_lock:
+            return self._agent_status.get(agent_key) == "running"
 
     @property
     def running_agents(self) -> List[str]:
-        return [k for k, v in self._agent_status.items() if v == "running"]
+        with self._message_lock:
+            return [k for k, v in self._agent_status.items() if v == "running"]
+
+    # ---- 待持久事件快照（断线重连补发）----
+
+    def _retain_pending_event(self, ev: Event) -> None:
+        """实时下发前保留待持久事件；仅保留最近 PENDING_EVENTS_LIMIT 条"""
+        if not self._retain_pending or self._on_persist is None:
+            return
+        if ev.event_type in REALTIME_ONLY or ev.event_type in PROGRESS_ONLY:
+            return
+        with self._message_lock:
+            self._pending.append(ev)
+            overflow = len(self._pending) - PENDING_EVENTS_LIMIT
+            if overflow > 0:
+                del self._pending[:overflow]
+
+    def _drop_pending_events(self, batch: List[Event]) -> None:
+        seqs = {ev.seq for ev in batch}
+        with self._message_lock:
+            self._pending = [ev for ev in self._pending if ev.seq not in seqs]
+
+    def pending_snapshot(self) -> List[Dict[str, Any]]:
+        """按 seq 升序返回尚未完成落库的事件副本（字段同 WS 事件，不含 created_at）"""
+        with self._message_lock:
+            events = sorted(self._pending, key=lambda item: item.seq)
+        out: List[Dict[str, Any]] = []
+        for ev in events:
+            doc = ev.to_dict()
+            doc.pop("created_at", None)
+            payload = doc.get("payload")
+            if isinstance(payload, dict):
+                doc["payload"] = dict(payload)
+            out.append(doc)
+        return out
 
     # ---- 发射 ----
 
@@ -228,6 +362,9 @@ class EventSink:
             phase=phase,
             payload=payload,
         )
+        self._record_lifecycle(ev)
+        # 断线重连补发窗口：从实时下发前保留，直到 on_persist 实际结束
+        self._retain_pending_event(ev)
         # 实时下发
         if self._on_event is not None:
             try:
@@ -248,8 +385,10 @@ class EventSink:
         # 落库缓冲（text_delta 等高频事件不落库）
         if self._on_persist is not None and event_type not in REALTIME_ONLY and event_type not in PROGRESS_ONLY:
             self._buffer.append(ev)
-            if len(self._buffer) >= self._persist_batch or (
-                self._buffer and time.time() - self._last_flush >= self._persist_interval
+            if (
+                len(self._buffer) >= self._persist_batch
+                or event_type in self._immediate_persist_events
+                or (self._buffer and time.time() - self._last_flush >= self._persist_interval)
             ):
                 await self.flush()
         return ev
@@ -268,6 +407,9 @@ class EventSink:
         try:
             result = self._on_persist(batch)
             if asyncio.iscoroutine(result):
-                await result
+                result = await result
+            # 旧回调以 None 表示成功。显式失败时仅保留有界重连快照，避免重试造成重复写入。
+            if self._retain_pending and result is not False:
+                self._drop_pending_events(batch)
         except Exception as e:  # noqa: BLE001
-            logger.warning(f"⚠️ [events] 落库失败（丢弃 {len(batch)} 条）: {e}")
+            logger.warning("事件写入失败，批次共 %d 条：%s", len(batch), e)

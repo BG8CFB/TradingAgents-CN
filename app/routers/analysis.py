@@ -734,8 +734,10 @@ async def get_user_analysis_history(
 
 # WebSocket 端点
 async def _handle_task_ws_message(websocket, task_id: str, data: str) -> None:
-    """处理任务 WS 上行消息：user_message → 校验 running → 入队并回执"""
+    """仅回执是否入队。是否加入模型上下文由后续 agent_event 表示。"""
     import json
+    import re
+    from uuid import uuid4
 
     from app.services.analysis_events import enqueue_user_message, running_agents
 
@@ -747,31 +749,29 @@ async def _handle_task_ws_message(websocket, task_id: str, data: str) -> None:
     if not isinstance(msg, dict) or msg.get("type") != "user_message":
         return
 
-    agent_key = str(msg.get("agent_key") or "").strip()
-    text = str(msg.get("text") or "").strip()
-    if not agent_key or not text:
-        await websocket.send_text(json.dumps({
-            "type": "user_message_rejected",
-            "task_id": task_id,
-            "reason": "agent_key 与 text 不能为空",
-        }))
-        return
-
-    ok = enqueue_user_message(task_id, agent_key, text)
-    if ok:
-        await websocket.send_text(json.dumps({
-            "type": "user_message_injected",
-            "task_id": task_id,
-            "agent_key": agent_key,
-        }))
+    agent_key = msg.get("agent_key")
+    text = msg.get("text")
+    message_id = msg.get("message_id", uuid4().hex)
+    agent_key = agent_key.strip() if isinstance(agent_key, str) else ""
+    text = text.strip() if isinstance(text, str) else ""
+    receipt = {
+        "type": "user_message_rejected",
+        "message_id": "",
+        "task_id": task_id,
+        "agent_key": agent_key,
+    }
+    if not isinstance(message_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", message_id):
+        receipt["reason"] = "消息编号格式无效，请重新发送"
     else:
-        await websocket.send_text(json.dumps({
-            "type": "user_message_rejected",
-            "task_id": task_id,
-            "agent_key": agent_key,
-            "reason": "该智能体当前不在运行中，仅分析中的智能体可接收消息",
-            "running_agents": running_agents(task_id),
-        }))
+        receipt["message_id"] = message_id
+        if not agent_key or not text:
+            receipt["reason"] = "请选择分析师并输入消息"
+        elif enqueue_user_message(task_id, agent_key, text, message_id=message_id):
+            receipt["type"] = "user_message_queued"
+        else:
+            receipt["reason"] = "消息未送达，仅当前服务中运行的实时分析师可接收消息"
+            receipt["running_agents"] = running_agents(task_id)
+    await websocket.send_text(json.dumps(receipt, ensure_ascii=False))
 
 
 @router.websocket("/ws/task/{task_id}")
@@ -874,21 +874,30 @@ async def websocket_task_progress(websocket: WebSocket, task_id: str):
 
         # 注意：如果 websocket_manager.connect 内部抛出异常，连接会失败
         # 我们需要确保在 connect 之前没有其他操作阻塞
+        from app.services.analysis_events import lifecycle_snapshot, pending_snapshot
+
         await websocket_manager.connect(websocket, task_id)
+        # 先注册接收实时事件，再取尚未写入的记录，最后由客户端增量读取已持久化事件。
+        pending = pending_snapshot(task_id)
 
         # 发送连接确认消息
         await websocket.send_text(json.dumps({
             "type": "connection_established",
             "task_id": task_id,
-            "message": "WebSocket 连接已建立"
+            "message": "WebSocket 连接已建立",
+            "lifecycle": lifecycle_snapshot(task_id),
         }))
+        for event in pending:
+            await websocket.send_text(json.dumps({
+                **event, "type": "agent_event", "pending_replay": True,
+            }))
 
         # 保持连接活跃（支持上行：用户向运行中的智能体发消息）
         while True:
             try:
                 # 接收客户端的心跳/控制消息
                 data = await websocket.receive_text()
-                logger.debug(f"📡 收到 WebSocket 消息: {data}")
+                logger.debug("收到任务消息 task=%s length=%d", task_id, len(data))
                 await _handle_task_ws_message(websocket, task_id, data)
             except WebSocketDisconnect:
                 break
