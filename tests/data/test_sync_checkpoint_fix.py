@@ -12,38 +12,55 @@
 8. refresh 成功后写 manual checkpoint
 （历史第 8/9 节 worker 域同步 checkpoint 测试随遗留同步层删除，2026-11-02）
 
-测试原则：无 mock，通过 inject_sim_db 使用 SimulatedMongoDB 做真实 I/O。
+每例独立的 MongoDB 同时承载日历、行情和检查点。失败场景通过真实熔断器触发。
 """
 
 import inspect
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 
+from app.data.core.refresh_service import DataRefreshService
+from app.data.core.registry.capability import CapabilityRegistry
+from app.data.core.registry.priority import PriorityConfig
+from app.data.processor.circuit_breaker import FAILURE_THRESHOLD
+from app.data.processor.fallback_router import FallbackRouter
 from app.data.schema.domains.metadata import SyncCheckpointSchema
+from app.data.storage.mongo.collections import get_collection_name
 
 
-# ============================================================
-# 辅助：最小化假 Router（实例方法 fetch，匹配 router.fetch 调用方式）
-# ============================================================
-
-class _FakeRouter:
-    """作为 _get_router() 返回值。fetch 是实例方法（self + market/domain/symbol）。"""
-
-    def __init__(self, result_factory):
-        self._factory = result_factory
-
-    async def fetch(self, market, domain, symbol, **kwargs):
-        return self._factory()
+@pytest.fixture
+def refresh_service():
+    """隔离本例的真实路由熔断状态，避免影响其他刷新任务。"""
+    FallbackRouter.reset_instance()
+    try:
+        yield DataRefreshService(CapabilityRegistry(), PriorityConfig())
+    finally:
+        FallbackRouter.reset_instance()
 
 
-def _patch_today(monkeypatch, fixed_date):
-    """固定 app.data.core.market.date 的 today() 为 fixed_date。"""
-    from app.data.core import market as market_mod
-    monkeypatch.setattr(market_mod, "date", type("_D", (), {
-        "today": staticmethod(lambda: fixed_date),
-        "fromisoformat": staticmethod(date.fromisoformat),
-    }))
+@pytest.fixture
+def unavailable_quotes(refresh_service):
+    """让所有可用日线源在当前实例中实际熔断，覆盖无源可读的失败分支。"""
+    router = refresh_service._get_router()
+    sources = router._registry.get_ordered_sources("CN", "daily_quotes")
+    assert sources
+    for source in sources:
+        for _ in range(FAILURE_THRESHOLD):
+            router._circuit.record_failure(source, domain="daily_quotes", market="CN")
+        assert router._circuit.is_open(source, domain="daily_quotes", market="CN")
+    return refresh_service
+
+
+async def _seed_last_weekend(db):
+    """将上一个完整周末和此前的两个开市日放进真实日历的 30 天回看窗口。"""
+    today = date.today()
+    sunday = today - timedelta(days=(today.weekday() + 1) % 7)
+    await db["trade_calendar"].insert_many([
+        {"exchange": "SSE", "cal_date": (sunday - timedelta(days=i)).isoformat(), "is_open": i >= 2}
+        for i in (3, 2, 1, 0)
+    ])
+    return (sunday - timedelta(days=2)).isoformat()
 
 
 # ============================================================
@@ -82,7 +99,7 @@ class TestSyncCheckpointSchema:
 class TestMetadataRepoCheckpoint:
 
     @pytest.mark.asyncio
-    async def test_update_checkpoint_includes_market_field(self, inject_sim_db):
+    async def test_update_checkpoint_includes_market_field(self, isolated_mongo_db):
         """核心 bug 修复：写入的文档必须包含 market 字段。"""
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
@@ -92,14 +109,14 @@ class TestMetadataRepoCheckpoint:
             last_sync_date="2026-06-19", record_count=5, status="success",
         )
 
-        coll = inject_sim_db["sync_checkpoints"]
+        coll = isolated_mongo_db["sync_checkpoints"]
         doc = await coll.find_one({"market": "CN", "domain": "daily_quotes"})
         assert doc is not None, "checkpoint 未写入或缺少 market 字段"
         assert doc["market"] == "CN"
         assert doc["record_count"] == 5
 
     @pytest.mark.asyncio
-    async def test_update_checkpoint_with_new_optional_params(self, inject_sim_db):
+    async def test_update_checkpoint_with_new_optional_params(self, isolated_mongo_db):
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
         repo = MetadataRepo()
@@ -109,7 +126,7 @@ class TestMetadataRepoCheckpoint:
             duration_ms=500, scope="single", trigger="manual", symbol="000001",
         )
 
-        coll = inject_sim_db["sync_checkpoints"]
+        coll = isolated_mongo_db["sync_checkpoints"]
         doc = await coll.find_one({"market": "CN", "symbol": "000001"})
         assert doc["scope"] == "single"
         assert doc["trigger"] == "manual"
@@ -117,7 +134,7 @@ class TestMetadataRepoCheckpoint:
         assert doc["duration_ms"] == 500
 
     @pytest.mark.asyncio
-    async def test_update_checkpoint_optional_params_not_overwrite_old_docs(self, inject_sim_db):
+    async def test_update_checkpoint_optional_params_not_overwrite_old_docs(self, isolated_mongo_db):
         """新参数为 None 时不写入 $set，避免覆盖旧文档字段。"""
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
@@ -133,14 +150,14 @@ class TestMetadataRepoCheckpoint:
             last_sync_date="2026-06-20", record_count=2, status="success",
         )
 
-        coll = inject_sim_db["sync_checkpoints"]
+        coll = isolated_mongo_db["sync_checkpoints"]
         doc = await coll.find_one({"market": "CN", "domain": "daily_quotes"})
         assert doc["scope"] == "market"
         assert doc["trigger"] == "scheduled"
         assert doc["last_sync_date"] == "2026-06-20"
 
     @pytest.mark.asyncio
-    async def test_get_all_checkpoints_trigger_filter(self, inject_sim_db):
+    async def test_get_all_checkpoints_trigger_filter(self, isolated_mongo_db):
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
         repo = MetadataRepo()
@@ -167,7 +184,7 @@ class TestMetadataRepoCheckpoint:
         assert any(cp.get("symbol") == "000001" for cp in manual)
 
     @pytest.mark.asyncio
-    async def test_get_all_checkpoints_market_isolation(self, inject_sim_db):
+    async def test_get_all_checkpoints_market_isolation(self, isolated_mongo_db):
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
         repo = MetadataRepo()
@@ -199,21 +216,17 @@ class TestDataInterfaceTriggerPassThrough:
         assert sig.parameters["trigger"].default is None
 
     @pytest.mark.asyncio
-    async def test_trigger_passed_to_repo(self, monkeypatch, inject_sim_db):
-        from app.data.core.interface import DataInterface
-        di = DataInterface.get_instance()
-
-        captured = {}
-
-        async def spy_get_all(market, domain=None, trigger=None):
-            captured["market"] = market
-            captured["domain"] = domain
-            captured["trigger"] = trigger
-            return []
-
-        monkeypatch.setattr(di._metadata_repo, "get_all_checkpoints", spy_get_all)
-        await di.get_sync_status("CN", "daily_quotes", trigger="scheduled")
-        assert captured["trigger"] == "scheduled"
+    async def test_trigger_passed_to_repo(self, metadata_repo, data_interface):
+        for source, trigger in (("tushare", "scheduled"), ("akshare", "manual")):
+            await metadata_repo.update_checkpoint(
+                "CN", "daily_quotes", source, last_sync_date="2026-06-19",
+                record_count=1, status="success", trigger=trigger,
+            )
+        assert len(await data_interface.get_sync_status("CN", "daily_quotes")) == 2
+        rows = await data_interface.get_sync_status("CN", "daily_quotes", trigger="scheduled")
+        assert len(rows) == 1
+        assert rows[0]["trigger"] == "scheduled"
+        assert rows[0]["data_source"] == "tushare"
 
 
 # ============================================================
@@ -223,10 +236,10 @@ class TestDataInterfaceTriggerPassThrough:
 class TestGetLatestTradeDay:
 
     @pytest.mark.asyncio
-    async def test_returns_latest_open_day_before_given_date(self, inject_sim_db):
+    async def test_returns_latest_open_day_before_given_date(self, isolated_mongo_db):
         from app.data.core.market import get_latest_trade_day
 
-        coll = inject_sim_db["trade_calendar"]
+        coll = isolated_mongo_db["trade_calendar"]
         await coll.insert_many([
             {"exchange": "SSE", "cal_date": "2026-06-18", "is_open": True},
             {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
@@ -239,16 +252,16 @@ class TestGetLatestTradeDay:
         assert result == date(2026, 6, 19), f"周日应回退到周五，实际: {result}"
 
     @pytest.mark.asyncio
-    async def test_returns_none_when_no_calendar_data(self, inject_sim_db):
+    async def test_returns_none_when_no_calendar_data(self, isolated_mongo_db):
         from app.data.core.market import get_latest_trade_day
         result = await get_latest_trade_day("CN", date(2026, 6, 21))
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_returns_none_for_all_closed_window(self, inject_sim_db):
+    async def test_returns_none_for_all_closed_window(self, isolated_mongo_db):
         from app.data.core.market import get_latest_trade_day
 
-        coll = inject_sim_db["trade_calendar"]
+        coll = isolated_mongo_db["trade_calendar"]
         await coll.insert_many([
             {"exchange": "SSE", "cal_date": "2026-06-18", "is_open": False},
             {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": False},
@@ -257,10 +270,10 @@ class TestGetLatestTradeDay:
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_handles_holiday_long_weekend(self, inject_sim_db):
+    async def test_handles_holiday_long_weekend(self, isolated_mongo_db):
         from app.data.core.market import get_latest_trade_day
 
-        coll = inject_sim_db["trade_calendar"]
+        coll = isolated_mongo_db["trade_calendar"]
         docs = [
             {"exchange": "SSE", "cal_date": "2026-09-28", "is_open": True},
             {"exchange": "SSE", "cal_date": "2026-09-29", "is_open": True},
@@ -285,43 +298,29 @@ class TestRefreshServiceDateRange:
         assert inspect.iscoroutinefunction(DataRefreshService._get_incremental_date_range)
 
     @pytest.mark.asyncio
-    async def test_end_date_falls_back_to_trade_day(self, inject_sim_db, monkeypatch):
-        from app.data.core.refresh_service import DataRefreshService
-        from app.data.core.registry.capability import CapabilityRegistry
-        from app.data.core.registry.priority import PriorityConfig
-
-        _patch_today(monkeypatch, date(2026, 6, 21))
-
-        coll = inject_sim_db["trade_calendar"]
-        await coll.insert_many([
-            {"exchange": "SSE", "cal_date": "2026-06-18", "is_open": True},
-            {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
-            {"exchange": "SSE", "cal_date": "2026-06-20", "is_open": False},
-            {"exchange": "SSE", "cal_date": "2026-06-21", "is_open": False},
-        ])
-
-        svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
-        start, end, latest_db = await svc._get_incremental_date_range(
+    async def test_end_date_falls_back_to_trade_day(self, isolated_mongo_db, refresh_service):
+        friday = await _seed_last_weekend(isolated_mongo_db)
+        start, end, latest_db = await refresh_service._get_incremental_date_range(
             "CN", "TESTSYMBOL", "daily_quotes"
         )
         assert latest_db is None
-        assert end == "2026-06-19", f"end_date 应回退到最近交易日 06-19，实际: {end}"
+        assert end == friday, f"end_date 应回退到最近交易日 {friday}，实际: {end}"
 
     @pytest.mark.asyncio
-    async def test_latest_db_date_extracted_from_existing_data(self, inject_sim_db):
+    async def test_latest_db_date_extracted_from_existing_data(self, isolated_mongo_db):
         from app.data.core.refresh_service import DataRefreshService
         from app.data.core.registry.capability import CapabilityRegistry
         from app.data.core.registry.priority import PriorityConfig
         from app.data.storage.mongo.collections import get_collection_name
 
         coll_name = get_collection_name("daily_quotes", "CN")
-        coll = inject_sim_db[coll_name]
+        coll = isolated_mongo_db[coll_name]
         await coll.insert_many([
             {"symbol": "000001", "trade_date": "2026-06-10", "close": 9.0},
             {"symbol": "000001", "trade_date": "2026-06-15", "close": 10.0},
         ])
 
-        cal_coll = inject_sim_db["trade_calendar"]
+        cal_coll = isolated_mongo_db["trade_calendar"]
         await cal_coll.insert_many([
             {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
         ])
@@ -340,123 +339,47 @@ class TestRefreshServiceDateRange:
 # ============================================================
 
 class TestRefreshServiceFreshVsFailed:
-    """fresh/failed 分支在 _write_to_mongo 之前 return，不触发 bulk_write。"""
+    """强制刷新且没有 as_of，确认是路由取数失败后的判定。"""
 
     @pytest.mark.asyncio
-    async def test_up_to_date_returns_fresh_not_failed(self, inject_sim_db, monkeypatch):
-        """库已最新（latest_db_date >= end_date）+ 源失败 → fresh。"""
-        from app.data.core.refresh_service import DataRefreshService
-        from app.data.core.registry.capability import CapabilityRegistry
-        from app.data.core.registry.priority import PriorityConfig
-        from app.data.processor.fallback_router import FetchResult
-        from app.data.storage.mongo.collections import get_collection_name
-
-        _patch_today(monkeypatch, date(2026, 6, 21))
-
-        coll = inject_sim_db[get_collection_name("daily_quotes", "CN")]
-        await coll.insert_many([
-            {"symbol": "TESTFRESH", "trade_date": "2026-06-19", "close": 10.0},
-        ])
-        cal_coll = inject_sim_db["trade_calendar"]
-        await cal_coll.insert_many([
-            {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
-        ])
-
-        svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
-
-        def make_failure():
-            r = FetchResult()
-            r.success = False
-            r.error = "所有源失败"
-            return r
-
-        monkeypatch.setattr(svc, "_get_router", lambda: _FakeRouter(make_failure))
-        dr = await svc._refresh_domain("CN", "TESTFRESH", "daily_quotes", force=True, timeout=30)
+    async def test_up_to_date_returns_fresh_not_failed(self, isolated_mongo_db, unavailable_quotes):
+        """库已最新（latest_db_date >= end_date）且源不可用时应标 fresh。"""
+        friday = await _seed_last_weekend(isolated_mongo_db)
+        coll = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
+        await coll.insert_one({"symbol": "TESTFRESH", "trade_date": friday, "close": 10.0})
+        dr = await unavailable_quotes._refresh_domain("CN", "TESTFRESH", "daily_quotes", force=True, timeout=30)
         assert dr.status == "fresh", f"数据已最新时应标 fresh，实际: {dr.status}"
+        assert await isolated_mongo_db["sync_checkpoints"].count_documents({}) == 0
 
     @pytest.mark.asyncio
-    async def test_real_source_failure_returns_failed(self, inject_sim_db, monkeypatch):
-        """库未最新（latest_db_date < end_date）+ 源失败 → failed。"""
-        from app.data.core.refresh_service import DataRefreshService
-        from app.data.core.registry.capability import CapabilityRegistry
-        from app.data.core.registry.priority import PriorityConfig
-        from app.data.processor.fallback_router import FetchResult
-        from app.data.storage.mongo.collections import get_collection_name
-
-        _patch_today(monkeypatch, date(2026, 6, 21))
-
-        coll = inject_sim_db[get_collection_name("daily_quotes", "CN")]
-        await coll.insert_many([
-            {"symbol": "TESTFAIL", "trade_date": "2026-06-10", "close": 10.0},
-        ])
-        cal_coll = inject_sim_db["trade_calendar"]
-        await cal_coll.insert_many([
-            {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
-        ])
-
-        svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
-
-        def make_failure():
-            r = FetchResult()
-            r.success = False
-            r.error = "连接超时"
-            return r
-
-        monkeypatch.setattr(svc, "_get_router", lambda: _FakeRouter(make_failure))
-        dr = await svc._refresh_domain("CN", "TESTFAIL", "daily_quotes", force=True, timeout=30)
+    async def test_real_source_failure_returns_failed(self, isolated_mongo_db, unavailable_quotes):
+        """库未最新（latest_db_date < end_date）且源不可用时应标 failed。"""
+        friday = await _seed_last_weekend(isolated_mongo_db)
+        previous = date.fromisoformat(friday) - timedelta(days=1)
+        coll = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
+        await coll.insert_one({"symbol": "TESTFAIL", "trade_date": previous.isoformat(), "close": 10.0})
+        dr = await unavailable_quotes._refresh_domain("CN", "TESTFAIL", "daily_quotes", force=True, timeout=30)
         assert dr.status == "failed", f"源真正失败时应标 failed，实际: {dr.status}"
+        assert dr.error
+        assert await isolated_mongo_db["sync_checkpoints"].count_documents({}) == 0
 
-
-# ============================================================
-# 测试 10: refresh 成功后写 manual checkpoint
-# ============================================================
 
 class TestRefreshWritesCheckpoint:
-
     @pytest.mark.asyncio
-    async def test_successful_refresh_writes_manual_checkpoint(self, inject_sim_db, monkeypatch):
-        """手动刷新成功后应写 scope=single/trigger=manual 的 checkpoint。
-
-        _write_to_mongo 是纯 I/O（repo.upsert_many → bulk_write，sim_db 不支持），
-        隔离它以聚焦验证"成功后是否写 manual checkpoint"这一调用路径。
-        repo.upsert_many 的写入正确性由 test_index_definitions 覆盖。
-        """
-        from app.data.core.refresh_service import DataRefreshService
-        from app.data.core.registry.capability import CapabilityRegistry
-        from app.data.core.registry.priority import PriorityConfig
-        from app.data.processor.fallback_router import FetchResult
-
-        _patch_today(monkeypatch, date(2026, 6, 21))
-
-        cal_coll = inject_sim_db["trade_calendar"]
-        await cal_coll.insert_many([
-            {"exchange": "SSE", "cal_date": "2026-06-19", "is_open": True},
-        ])
-
-        svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
-
-        async def fake_write_to_mongo(records, domain, market):
-            return len(records)
-        monkeypatch.setattr(svc, "_write_to_mongo", fake_write_to_mongo)
-
-        def make_success():
-            r = FetchResult()
-            r.success = True
-            r.source = "tushare"
-            r.records = [{"symbol": "TESTMANUAL", "trade_date": "2026-06-19", "close": 15.0}]
-            return r
-
-        monkeypatch.setattr(svc, "_get_router", lambda: _FakeRouter(make_success))
-
-        dr = await svc._refresh_domain("CN", "TESTMANUAL", "daily_quotes", force=True, timeout=30)
-        assert dr.status == "refreshed", f"成功应标 refreshed，实际: {dr.status}"
-
-        coll = inject_sim_db["sync_checkpoints"]
+    async def test_successful_refresh_writes_manual_checkpoint(self, isolated_mongo_db, refresh_service):
+        """实际单股行情刷新成功后，核对批量写入的日线与同一标的手动检查点。"""
+        symbol = "000001"
+        dr = await refresh_service._refresh_domain(
+            "CN", symbol, "daily_quotes", force=True, timeout=60, as_of="2026-06-18", history_days=10,
+        )
+        assert dr.status == "refreshed", f"成功应标 refreshed，实际: {dr.status}, {dr.error}"
+        coll = isolated_mongo_db["sync_checkpoints"]
         doc = await coll.find_one({
-            "market": "CN", "domain": "daily_quotes", "scope": "single",
-            "symbol": "TESTMANUAL",
+            "market": "CN", "domain": "daily_quotes", "scope": "single", "symbol": symbol,
         })
         assert doc is not None, "手动刷新应写 scope=single checkpoint"
         assert doc["trigger"] == "manual"
-        assert doc["symbol"] == "TESTMANUAL"
+        assert doc["symbol"] == symbol
         assert doc["status"] == "success"
+        quotes = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
+        assert doc["record_count"] == dr.record_count == await quotes.count_documents({"symbol": symbol}) > 0

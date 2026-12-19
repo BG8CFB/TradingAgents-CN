@@ -1,16 +1,15 @@
 """
 测试标签服务
 
-业务逻辑测试：使用 SimulatedMongoDB 模拟数据
+业务逻辑测试使用独立的 MongoDB 库核对实际保存和查询的标签。
 """
 
-import pytest
 from datetime import datetime
+
+import pytest
 from bson import ObjectId
 
-import app.core.database as db_module
 from app.services.tags_service import TagsService
-from test_infra import SimulatedMongoDB
 
 
 class TestNormalizeUserId:
@@ -52,39 +51,37 @@ class TestFormatDoc:
 
 class TestCreateTag:
     @pytest.mark.asyncio
-    async def test_creates_with_correct_fields(self):
+    async def test_creates_with_correct_fields(self, isolated_mongo_db):
         svc = TagsService()
-        sim_db = SimulatedMongoDB()
-        svc.db = sim_db
-
         result = await svc.create_tag("user-1", "自选", color="#FF0000")
         assert result["name"] == "自选"
         assert result["color"] == "#FF0000"
+        stored = await isolated_mongo_db.user_tags.find_one({"_id": ObjectId(result["id"])})
+        assert stored is not None
+        assert stored["user_id"] == "user-1"
+        assert stored["name"] == result["name"]
+        assert stored["color"] == result["color"]
 
 
 class TestListTags:
     @pytest.mark.asyncio
-    async def test_returns_formatted_list(self):
+    async def test_returns_formatted_list(self, isolated_mongo_db):
         svc = TagsService()
         oid = ObjectId()
-        sim_db = SimulatedMongoDB()
-        # 预置数据
-        await sim_db.user_tags.insert_one({
-            "_id": oid,
-            "user_id": "user-1",
-            "name": "关注",
-            "color": "#FF0000",
-            "sort_order": 0,
-            "created_at": datetime(2024, 1, 1),
-            "updated_at": datetime(2024, 1, 1),
-        })
-
-        original = db_module.mongo_db
-        db_module.mongo_db = sim_db
-        try:
-            svc.db = sim_db
-            result = await svc.list_tags("user-1")
-            assert len(result) == 1
-            assert result[0]["name"] == "关注"
-        finally:
-            db_module.mongo_db = original
+        await isolated_mongo_db.user_tags.insert_one(
+            {
+                "_id": oid,
+                "user_id": "user-1",
+                "name": "关注",
+                "color": "#FF0000",
+                "sort_order": 0,
+                "created_at": datetime(2024, 1, 1),
+                "updated_at": datetime(2024, 1, 1),
+            }
+        )
+        await svc.create_tag("user-2", "关注")
+        result = await svc.list_tags("user-1")
+        assert len(result) == 1
+        assert result[0]["id"] == str(oid)
+        assert result[0]["name"] == "关注"
+        assert result[0]["color"] == "#FF0000"

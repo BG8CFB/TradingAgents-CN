@@ -13,7 +13,9 @@ import pytest
 
 from app.data.factors.engine import FactorScoreEngine
 from app.data.processor.fallback_router import FallbackRouter
+from app.data.sources.base.exceptions import DataNotFoundError
 from app.data.sources.base.provider import BaseProvider
+from app.data.sources.cn.baostock.provider import BaoStockCNProvider
 from app.data.sources.cn.akshare.adapter import AKShareCNAdapter
 from app.data.sources.cn.akshare.api.financial import (
     _build_financial_row,
@@ -184,27 +186,26 @@ class TestAkshareEmBatchContract:
 # FallbackRouter 批量分支
 # ============================================================
 
-class _PlainProvider(BaseProvider):
-    """只实现连接桩的最小真实 Provider — 未覆写任何批量方法。"""
+class _MongoMoneyFlowProvider(BaseProvider):
+    """按日期读取 MongoDB 中的原始资金流批次，尚未发布的日期按源契约报无数据。"""
+
+    def __init__(self, db):
+        super().__init__("mongo", "CN")
+        self.collection = db.raw_money_flow
 
     async def connect(self) -> bool:
-        return False
+        result = await self.collection.database.command("ping")
+        self.connected = bool(result["ok"])
+        return self.connected
 
     def is_available(self) -> bool:
-        return False
-
-
-class _BatchMoneyFlowProvider(_PlainProvider):
-    """覆写资金流批量的真实 Provider（返回固定真实 DataFrame）。"""
+        return self.connected
 
     async def get_money_flow_batch(self, trade_date: str, **kwargs) -> pd.DataFrame:
-        if trade_date < "2026-09-10":
-            from app.data.sources.base.exceptions import DataNotFoundError
-            raise DataNotFoundError("test", "money_flow", trade_date)
-        return pd.DataFrame([{
-            "ts_code": "000001.SZ", "trade_date": trade_date,
-            "net_mf_amount": 1000.0,
-        }])
+        rows = await self.collection.find({"trade_date": trade_date}, {"_id": 0}).to_list(None)
+        if not rows:
+            raise DataNotFoundError(self.name, "money_flow", trade_date)
+        return pd.DataFrame.from_records(rows)
 
 
 class TestFallbackRouterBatch:
@@ -216,25 +217,35 @@ class TestFallbackRouterBatch:
     async def test_financial_batch_not_supported_sentinel(self):
         """未覆写 get_financial_data_batch 的源 → 哨兵 skip 语义。"""
         result = await self.router._fetch_financial_batch(
-            _PlainProvider("plain", "CN"), "__all__", "2020-01-01", "2099-12-31")
+            BaoStockCNProvider(), "__all__", "2020-01-01", "2099-12-31")
         assert result is FallbackRouter._BATCH_NOT_SUPPORTED
 
     async def test_money_flow_batch_not_supported_sentinel(self):
         result = await self.router._fetch_money_flow_batch(
-            _PlainProvider("plain", "CN"), "__all__", "2020-01-01", "2099-12-31")
+            BaoStockCNProvider(), "__all__", "2020-01-01", "2099-12-31")
         assert result is FallbackRouter._BATCH_NOT_SUPPORTED
 
-    async def test_money_flow_batch_six_day_window_selfheal(self, inject_sim_db):
+    async def test_money_flow_batch_six_day_window_selfheal(self, isolated_mongo_db):
         """6 日窗口：历史日无数据跳过、可用日照常返回、合并去重。"""
         from app.data.storage.mongo.collections import get_collection_name
 
-        dates = ["2026-09-07", "2026-09-08", "2026-09-09", "2026-09-10",
+        dates = ["2026-09-04", "2026-09-07", "2026-09-08", "2026-09-09", "2026-09-10",
                  "2026-09-11", "2026-09-14"]
-        coll = inject_sim_db[get_collection_name("daily_quotes", "CN")]
+        coll = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
         for d in dates:
             await coll.insert_one({"symbol": "000001", "trade_date": d})
 
-        provider = _BatchMoneyFlowProvider("batch", "CN")
+        provider = _MongoMoneyFlowProvider(isolated_mongo_db)
+        assert await provider.connect() and provider.is_available()
+        # 09-04 已发布，但排在第七个交易日，不应读入。
+        await provider.collection.insert_many(
+            [
+                {"ts_code": "000001.SZ", "trade_date": day, "net_mf_amount": 1000.0}
+                for day in (dates[0], *dates[-3:])
+            ]
+        )
+        with pytest.raises(DataNotFoundError):
+            await provider.get_money_flow_batch("2026-09-07")
         df = await self.router._fetch_money_flow_batch(
             provider, "__all__", "2020-01-01", "2099-12-31")
         # 09-10 起有数据（3 日），09-07/08/09 抛 DataNotFoundError 跳过；
@@ -242,10 +253,21 @@ class TestFallbackRouterBatch:
         assert set(df["trade_date"]) == {"2026-09-10", "2026-09-11", "2026-09-14"}
         assert len(df) == 3
 
-    async def test_recent_quote_trade_dates_desc(self, inject_sim_db):
+        # 第六个交易日补发后，同一窗口应能补回该日，且仍排除第七日。
+        await provider.collection.insert_one(
+            {"ts_code": "000001.SZ", "trade_date": "2026-09-07", "net_mf_amount": 42.0}
+        )
+        recovered = await self.router._fetch_money_flow_batch(
+            provider, "__all__", "2020-01-01", "2099-12-31"
+        )
+        assert len(recovered) == 4
+        assert set(recovered["trade_date"]) == {"2026-09-07", "2026-09-10", "2026-09-11", "2026-09-14"}
+        assert recovered.loc[recovered.trade_date == "2026-09-07", "net_mf_amount"].item() == 42.0
+
+    async def test_recent_quote_trade_dates_desc(self, isolated_mongo_db):
         from app.data.storage.mongo.collections import get_collection_name
 
-        coll = inject_sim_db[get_collection_name("daily_quotes", "CN")]
+        coll = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
         for d in ["2026-09-08", "2026-09-11", "2026-09-09"]:
             await coll.insert_one({"symbol": "000001", "trade_date": d})
         assert await self.router._recent_quote_trade_dates("CN", 2) == \
@@ -292,12 +314,11 @@ class TestProviderBatchImportReachability:
 # ============================================================
 
 class TestQualityStatementTypeHardening:
-    async def test_indicator_row_preferred_on_same_period(self, real_mongo_db):
+    async def test_indicator_row_preferred_on_same_period(self, isolated_mongo_db):
         """同报告期双行（income + indicator）时取 indicator 合并行。"""
         from app.data.storage.mongo.collections import get_collection_name
 
-        coll = real_mongo_db[get_collection_name("financial_data", "CN")]
-        await coll.delete_many({"symbol": "TESTQ001"})
+        coll = isolated_mongo_db[get_collection_name("financial_data", "CN")]
         for stmt, np_ in [("income", 5.0), ("indicator", 30.0)]:
             await coll.update_one(
                 {"symbol": "TESTQ001", "report_period": "2026-06-30",
@@ -316,10 +337,7 @@ class TestQualityStatementTypeHardening:
                 "roe": 16.0, "gross_margin": 33.0, "debt_ratio": 50.0,
                 "data_source": "test",
             }}, upsert=True)
-        try:
-            out = await FactorScoreEngine()._compute_quality("CN", as_of="2026-08-25")
-            # indicator 行 net_profit=30 → yoy = 30/20-1 = 50%
-            assert out.loc["TESTQ001", "net_profit_yoy"] == pytest.approx(50.0)
-            assert out.loc["TESTQ001", "roe"] == 18.0
-        finally:
-            await coll.delete_many({"symbol": "TESTQ001"})
+        out = await FactorScoreEngine()._compute_quality("CN", as_of="2026-08-25")
+        # indicator 行 net_profit=30 → yoy = 30/20-1 = 50%
+        assert out.loc["TESTQ001", "net_profit_yoy"] == pytest.approx(50.0)
+        assert out.loc["TESTQ001", "roe"] == 18.0

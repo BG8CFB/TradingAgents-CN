@@ -1,15 +1,12 @@
 """数据层测试共享 fixtures。
 
-提供 SimulatedMongoDB 注入、DataInterface 构造、SchedulerEngine 构造等 fixture，
-替代 unittest.mock.patch 方案，使用真实的代码路径 + 内存数据库。
+提供真实 MongoDB、DataInterface 和 SchedulerEngine 等 fixture。
+需要空库或全表断言的用例使用根目录的 isolated_mongo_db。
 """
 
 from uuid import uuid4
 
 import pytest
-
-from test_infra import SimulatedMongoDB
-
 
 @pytest.fixture(autouse=True)
 def _clear_memory_counters():
@@ -33,13 +30,12 @@ def _clear_memory_counters():
 async def real_mongo_db():
     """连接真实 MongoDB（docker 容器），完成后关闭。
 
-    用于验证索引唯一约束、upsert 覆盖行为等模拟库无法验证的语义。
+    适用于需要完整业务索引的测试，种子数据由调用方按归属清理。
     """
     import app.core.database as db_module
     from app.data.storage.mongo.client import reset_client
 
-    # 前序测试可能将 SimulatedMongoDB 泄漏进 _motor_db 缓存；
-    # 先重置，保证本 fixture 期间 get_motor_db() 绑定真实库与当前事件循环
+    # 保证 get_motor_db() 绑定当前测试的数据库和事件循环。
     reset_client()
     await db_module.db_manager.init_mongodb()
     db_module.mongo_client = db_module.db_manager.mongo_client
@@ -79,49 +75,16 @@ async def patrol_db(real_mongo_db):
         await real_mongo_db.client.drop_database(name)
 
 
-# ============================================================
-# SimulatedMongoDB 注入 — 直接替换 _motor_db 全局变量
-# ============================================================
-
 @pytest.fixture
-def sim_db_fresh():
-    """创建全新的 SimulatedMongoDB 实例（每个测试独立）。"""
-    return SimulatedMongoDB()
-
-
-@pytest.fixture
-def inject_sim_db(sim_db_fresh):
-    """将 SimulatedMongoDB 注入到 app.data.storage.mongo.client._motor_db。
-
-    直接替换全局 _motor_db 变量，使所有通过 get_motor_db() 获取数据库的代码
-    走内存模拟，而不是连接真实 MongoDB。
-    """
-    from app.data.storage.mongo import client as mongo_client
-
-    original = mongo_client._motor_db
-    mongo_client._motor_db = sim_db_fresh
-    yield sim_db_fresh
-    mongo_client._motor_db = original
-
-
-# ============================================================
-# MetadataRepo 基于 SimulatedMongoDB
-# ============================================================
-
-@pytest.fixture
-def metadata_repo(inject_sim_db):
-    """创建使用 SimulatedMongoDB 的 MetadataRepo 实例。"""
+def metadata_repo(isolated_mongo_db):
+    """元数据仓储按用例隔离，避免读到其他测试写入的检查点。"""
     from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
     return MetadataRepo()
 
 
-# ============================================================
-# CheckpointManager 基于 SimulatedMongoDB
-# ============================================================
-
 @pytest.fixture
-def checkpoint_manager(inject_sim_db):
-    """创建使用 SimulatedMongoDB 的 CheckpointManager 实例。"""
+def checkpoint_manager(isolated_mongo_db):
+    """创建绑定本用例真实 MongoDB 的检查点管理器。"""
     from app.data.scheduler.checkpoint import CheckpointManager
     return CheckpointManager()
 

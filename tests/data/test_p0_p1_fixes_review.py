@@ -18,8 +18,10 @@
 - F1  HK 4 Provider 委托 api/ 子模块（结构验证）
 """
 
+import ast
 import hashlib
 import inspect
+import textwrap
 
 import pytest
 
@@ -38,9 +40,20 @@ class TestF4ConnectStatusRepo:
         # 关键：第二个位置参数 projection dict；sort= 关键字参数传 list of tuples
         assert '{"_id": 0}' in src, "projection 应显式排除 _id"
         assert 'sort=[("trade_date", -1)]' in src, "应按 trade_date 倒序取最新"
+        # 与实库查询分开验证调用形态，防止把投影字典放到过滤条件的位置。
+        calls = [
+            node for node in ast.walk(ast.parse(textwrap.dedent(src)))
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "find_one"
+        ]
+        assert len(calls) == 1
+        f, p = (ast.literal_eval(arg) for arg in calls[0].args)
+        kw = {arg.arg: ast.literal_eval(arg.value) for arg in calls[0].keywords}
+        assert f == {}
+        assert p == {"_id": 0}
+        assert kw.get("sort") == [("trade_date", -1)]
 
     @pytest.mark.asyncio
-    async def test_get_latest_returns_latest_record(self, inject_sim_db):
+    async def test_get_latest_returns_latest_record(self, isolated_mongo_db):
         """端到端：插入 3 条不同 trade_date，断言返回最新一条且无 _id。"""
         from app.data.storage.mongo.collections import get_collection_name
         from app.data.storage.mongo.repositories.connect_status_repo import (
@@ -48,21 +61,11 @@ class TestF4ConnectStatusRepo:
         )
 
         coll_name = get_collection_name("connect_status", "CN")
-        coll = inject_sim_db[coll_name]
+        coll = isolated_mongo_db[coll_name]
         # 按随机顺序插入，验证 sort 真正生效
         await coll.insert_one({"symbol": "600519", "trade_date": "2024-06-10", "data_source": "x"})
         await coll.insert_one({"symbol": "600519", "trade_date": "2024-06-15", "data_source": "x"})
         await coll.insert_one({"symbol": "600519", "trade_date": "2024-06-01", "data_source": "x"})
-
-        # SimulatedMongoCollection.find_one 不支持 sort kwarg，通过 stub 验证调用形参
-        calls = []
-
-        async def spy_find_one(filter_dict=None, projection=None, **kwargs):
-            calls.append((filter_dict, projection, kwargs))
-            # 返回最新一条（模拟 sort 生效）
-            return {"symbol": "600519", "trade_date": "2024-06-15", "data_source": "x"}
-
-        coll.find_one = spy_find_one
 
         repo = ConnectStatusRepo()
         result = await repo.get_latest("CN")
@@ -70,12 +73,7 @@ class TestF4ConnectStatusRepo:
         assert result is not None
         assert result["trade_date"] == "2024-06-15"
         assert "_id" not in result
-        # 验证调用签名：第一参数 filter，第二参数 projection，sort 走 kwarg
-        assert len(calls) == 1
-        f, p, kw = calls[0]
-        assert f == {}
-        assert p == {"_id": 0}
-        assert kw.get("sort") == [("trade_date", -1)]
+        assert result == {"symbol": "600519", "trade_date": "2024-06-15", "data_source": "x"}
 
 
 # ============================================================================

@@ -1,4 +1,4 @@
-"""检查点管理器测试 — 使用 SimulatedMongoDB 替代 mock。
+"""检查点管理器测试，使用按用例隔离的真实 MongoDB。
 
 覆盖范围：
 - get_checkpoint — 获取检查点日期
@@ -6,7 +6,6 @@
 - reset_checkpoint — 重置为 epoch 日期
 - 组合操作：get → update → get 流程
 
-设计原则：不使用 unittest.mock，通过 inject_sim_db 注入内存 MongoDB。
 """
 
 import pytest

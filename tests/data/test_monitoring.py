@@ -2,12 +2,10 @@
 
 覆盖范围：
 - SourceHealthMonitor: 调用记录、健康度计算、列表过滤
-- CompletenessChecker: 日线完整性、连续性检查（使用 SimulatedMongoDB）
-- ReconciliationService: 公司行为对账、日线行情对账（使用 SimulatedMongoDB）
-- AlertService: 告警分发、事件记录（使用 SimulatedMongoDB）
+- CompletenessChecker: 日线完整性、连续性检查
+- AlertService: 告警分发、事件记录
 
-设计原则：不使用 unittest.mock。MetadataRepo 通过 inject_sim_db 注入内存 MongoDB。
-CompletenessChecker/ReconciliationService 通过 SimulatedMongoDB 直接构造数据。
+读写按用例隔离的真实 MongoDB 集合。
 """
 
 import pytest
@@ -148,35 +146,25 @@ class TestSourceHealthMonitor:
 
 
 # ============================================================================
-# CompletenessChecker 测试 — 使用 SimulatedMongoDB
+# CompletenessChecker 测试
 # ============================================================================
 class TestCompletenessChecker:
     """测试数据完整性检查。"""
 
     @pytest.mark.asyncio
-    async def test_check_daily_completeness_finds_missing(self, inject_sim_db):
+    async def test_check_daily_completeness_finds_missing(self, isolated_mongo_db):
         from app.data.monitoring.completeness import CompletenessChecker
-        import app.data.storage.mongo.client as mongo_client
-        import app.data.storage.mongo.collections as coll_mod
 
-        await inject_sim_db["stock_basic_info"].insert_many([
+        await isolated_mongo_db["stock_basic_info"].insert_many([
             {"symbol": "000001", "list_status": "L"},
             {"symbol": "000002", "list_status": "L"},
         ])
-        await inject_sim_db["stock_daily_quotes"].insert_one(
+        await isolated_mongo_db["stock_daily_quotes"].insert_one(
             {"symbol": "000001", "trade_date": "2024-06-15"}
         )
 
-        orig_db = mongo_client.get_motor_db
-        mongo_client.get_motor_db = lambda: inject_sim_db
-        orig_coll = coll_mod.get_collection_name
-        coll_mod.get_collection_name = lambda domain, market: f"stock_{domain}" if domain != "trade_calendar" else "trade_calendar"
-        try:
-            checker = CompletenessChecker()
-            result = await checker.check_daily_completeness("CN", check_date="2024-06-15")
-        finally:
-            mongo_client.get_motor_db = orig_db
-            coll_mod.get_collection_name = orig_coll
+        checker = CompletenessChecker()
+        result = await checker.check_daily_completeness("CN", check_date="2024-06-15")
 
         assert "daily_quotes" in result
         assert len(result["daily_quotes"]) == 1
@@ -184,40 +172,34 @@ class TestCompletenessChecker:
         assert result["daily_quotes"][0]["missing_date"] == "2024-06-15"
 
     @pytest.mark.asyncio
-    async def test_check_daily_completeness_no_missing(self, inject_sim_db):
+    async def test_check_daily_completeness_no_missing(self, isolated_mongo_db):
         from app.data.monitoring.completeness import CompletenessChecker
 
-        await inject_sim_db["stock_basic_info"].insert_one({"symbol": "000001"})
-        await inject_sim_db["stock_daily_quotes"].insert_one(
+        await isolated_mongo_db["stock_basic_info"].insert_one({"symbol": "000001"})
+        await isolated_mongo_db["stock_daily_quotes"].insert_one(
             {"symbol": "000001", "trade_date": "2024-06-15"}
         )
 
-        import app.data.storage.mongo.client as mongo_client
-        orig_db = mongo_client.get_motor_db
-        mongo_client.get_motor_db = lambda: inject_sim_db
-        try:
-            checker = CompletenessChecker()
-            result = await checker.check_daily_completeness("CN", check_date="2024-06-15")
-        finally:
-            mongo_client.get_motor_db = orig_db
+        checker = CompletenessChecker()
+        result = await checker.check_daily_completeness("CN", check_date="2024-06-15")
 
         assert result == {}
 
 
 # ============================================================================
-# AlertService 测试 — 使用 SimulatedMongoDB
+# AlertService 测试
 # ============================================================================
 class TestAlertService:
     """测试告警分发服务。"""
 
     @pytest.mark.asyncio
-    async def test_send_alert_info_level(self, inject_sim_db):
+    async def test_send_alert_info_level(self, isolated_mongo_db):
         from app.data.monitoring.alerts import AlertService, AlertLevel
 
         service = AlertService()
         await service.send_alert("测试告警", "消息内容", AlertLevel.INFO, market="CN")
 
-        events = await inject_sim_db["sync_events"].find({}).to_list()
+        events = await isolated_mongo_db["sync_events"].find({}).to_list(length=None)
         assert len(events) >= 1
         event = events[-1]
         assert event["event_type"] == "ALERT"
@@ -225,33 +207,33 @@ class TestAlertService:
         assert event["title"] == "测试告警"
 
     @pytest.mark.asyncio
-    async def test_send_alert_error_level(self, inject_sim_db):
+    async def test_send_alert_error_level(self, isolated_mongo_db):
         from app.data.monitoring.alerts import AlertService, AlertLevel
 
         service = AlertService()
         await service.send_alert("严重错误", "服务异常", AlertLevel.ERROR,
                                  market="HK", domain="daily_quotes")
 
-        events = await inject_sim_db["sync_events"].find({}).to_list()
+        events = await isolated_mongo_db["sync_events"].find({}).to_list(length=None)
         event = events[-1]
         assert event["level"] == "error"
         assert event["domain"] == "daily_quotes"
 
     @pytest.mark.asyncio
-    async def test_send_alert_critical_level(self, inject_sim_db):
+    async def test_send_alert_critical_level(self, isolated_mongo_db):
         from app.data.monitoring.alerts import AlertService, AlertLevel
 
         service = AlertService()
         await service.send_alert("致命", "数据源全部不可用", AlertLevel.CRITICAL,
                                  data_source="tushare")
 
-        events = await inject_sim_db["sync_events"].find({}).to_list()
+        events = await isolated_mongo_db["sync_events"].find({}).to_list(length=None)
         event = events[-1]
         assert event["level"] == "critical"
         assert event["data_source"] == "tushare"
 
     @pytest.mark.asyncio
-    async def test_sse_not_pushed_when_disabled(self, inject_sim_db):
+    async def test_sse_not_pushed_when_disabled(self, isolated_mongo_db):
         from app.data.monitoring.alerts import AlertService, AlertLevel
 
         service = AlertService()
@@ -259,7 +241,7 @@ class TestAlertService:
         await service.send_alert("告警", "消息", AlertLevel.INFO)
 
     @pytest.mark.asyncio
-    async def test_enable_sse(self, inject_sim_db):
+    async def test_enable_sse(self, isolated_mongo_db):
         from app.data.monitoring.alerts import AlertService
 
         service = AlertService()

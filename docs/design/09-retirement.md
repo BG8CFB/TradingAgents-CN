@@ -21,6 +21,8 @@
 | 前端入口 | `Dashboard/index.vue` 局部引用 `MarketSelector`。去掉全局重复注册、无人使用的旧跨市场搜索和 `types/config.ts` 空转导，删除筛选页恒假分支和从未走到请求体的技术形态状态。只清理无消费的 API 包装，不动服务端契约，不影响现有筛选条件、有效接口与自动导入。 |
 | 真实测试 | 用 `tests/conftest.py::real_app_redis` 和每用例独立的 Docker MongoDB 取代 `tests/test_infra.py` 内存替身。使用本次创建的独有前缀，只清理本次测试创建的键和临时库。区分原生内存降级路径和 Redis 路径，后者核对实际 Redis 计数。保留既有行为断言和测试类型。 |
 | 进度与统计 | 用绑定任务的事件及生命周期进度替代根据全局日志关键字猜任务。用量页按所选筛选条件一次请求取汇总与分组，禁止用无过滤重复查询覆盖图表。保留原有后端查询协议。 |
+| 用量口径 | `/api/usage-statistics` 的明细、统计、每日费用统一为普通用户本人，管理员全量。保留 days 滚动时间窗，statistics 允许可选 ISO end_date 对齐明细，按上海日历日归组。时间无效返回 4xx，读取失败交路由报告。币种独立展示，历史总额仅兼容读取。合并重复分组代码，不改现存账目。 |
+| 工作台 | 今日任务与任务列表均按本人、创建时间的上海自然日查询，可按市场筛选。完成率分母为已完成和失败，暂无结果留空，不按历史分析日或报告创建日替代。旧任务保留可读。 |
 
 ### 实测补充与契约冻结
 
@@ -44,3 +46,8 @@
 - `app/data/processor/rate_limiter.py::RateLimiter` 使用单个短临界区保护进程状态，网络调用在锁外。池满四次不启用内存额度，归还连接后继续用共享额度。实际不可连接时前两次建议等待 5 秒，第三次用本地滑窗，10 秒后实测连接恢复并读回原有额度。服务中断降级仍是进程内限流，不能提供跨进程总量保证。不同来源的阈值由各来源配置决定，不替账号推断阈值。
 - `app/core/database.py::DatabaseManager.close_connections` 优先异步关闭接口，保留 redis-py 5.0.0 的旧调用。[5.0.1 客户端](https://github.com/redis/redis-py/blob/v5.0.1/redis/asyncio/client.py#L500) 与本机 7.4.0 具备 `aclose`。仅实跑本机版本。
 - `tests/conftest.py` 增加每例独立的 `isolated_mongo_db`，恢复全局与数据层连接，自动归入集成测试。删 `tests/test_infra.py` 的 Redis 与管线替身。测试内存路径只使用服务尚未初始化的真实分支。主控在真实 Redis 上先复现 80 次池满及 20/10，再验收单实例、双实例 100 并发均 10/10，释放后共享计数、过期、日配额与命令错误。运行 `python -m pytest tests/data/processor/test_rate_limiter_atomic.py tests/data/test_rate_limiter_token_key.py tests/data/test_pr4_data_platform.py::TestRateLimiterLockScope tests/security/test_review_fixes.py::TestSlidingWindowCounterRedisAware tests/security/test_review_fixes.py::TestRateLimiterFailClosed tests/security/test_review_fixes_v3.py::TestQueueConfigSingleSource tests/security/test_review_fixes_v3.py::TestNoDunderImport tests/core/test_core_database.py tests/core/test_core_redis_client.py tests/data/test_p0_p1_fixes_review.py -m "not ai" -q`，60 项通过，未见关闭弃用警告。可按本条提交恢复原限流器与测试，业务库结构不变。
+
+### 数据与服务测试去替身
+
+- `tests/data/conftest.py`、`tests/data/contract/` 和数据层仓储、调度、预计算、完整性测试使用 `tests/conftest.py::isolated_mongo_db`，校验实际文档读写、唯一索引、失败后的检查点和降级结果。分析、用户和标签服务同样走隔离库。每次仅清理该测试创建的内容。
+- 共 21 个测试文件增加 663 行、移除 933 行。用 `python -m pytest` 加本次提交中 `git diff-tree --no-commit-id --name-only -r <提交> -- tests` 所列文件及 `-m "not ai" -q --show-capture=no`，两次各 247 项通过（130.63 秒、120.93 秒）。全仓 Ruff 和四项导入契约通过。测试入口改变不涉及已有业务数据。

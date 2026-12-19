@@ -33,9 +33,9 @@ async def _seed_cn(db):
 # ============================================================
 
 async def test_read_hit_returns_envelope_with_list_data(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """命中：envelope 为 dict 含 5 个标准键，data 为非空 List[Dict]。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     env = await data_interface.read("CN", "daily_quotes", symbol=CN_SYM)
 
@@ -48,9 +48,9 @@ async def test_read_hit_returns_envelope_with_list_data(
 
 
 async def test_read_basic_info_symbol_hit_returns_dict(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """basic_info+symbol 单例语义命中：data 为 Dict。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     env = await data_interface.read("CN", "basic_info", symbol=CN_SYM)
 
@@ -59,9 +59,9 @@ async def test_read_basic_info_symbol_hit_returns_dict(
 
 
 async def test_read_basic_info_symbol_miss_returns_none(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """basic_info+symbol 单例语义空结果：现状已符合契约（None，非 {} 或 []）。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     env = await data_interface.read("CN", "basic_info", symbol="999999")
 
@@ -69,9 +69,9 @@ async def test_read_basic_info_symbol_miss_returns_none(
 
 
 async def test_read_basic_info_all_returns_list(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """basic_info 全量查询（不传 symbol）：data 为 List。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     env = await data_interface.read("CN", "basic_info")
 
@@ -81,9 +81,9 @@ async def test_read_basic_info_all_returns_list(
 
 
 async def test_read_latest_returns_dict_or_none(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """read_latest：命中返回最新一条 Dict，空返回 None。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     hit = await data_interface.read_latest("CN", "daily_quotes", CN_SYM)
     assert isinstance(hit, dict)
@@ -98,9 +98,9 @@ async def test_read_latest_returns_dict_or_none(
 # ============================================================
 
 async def test_read_daily_quotes_empty_range_returns_empty_list(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """目标契约：查不到的日期范围 → data == []（探查实证现状为 None）。"""
-    await _seed_cn(inject_sim_db)
+    await _seed_cn(isolated_mongo_db)
 
     env = await data_interface.read(
         "CN", "daily_quotes", symbol=CN_SYM,
@@ -111,7 +111,7 @@ async def test_read_daily_quotes_empty_range_returns_empty_list(
 
 
 async def test_read_basic_info_empty_collection_returns_empty_list(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """目标契约：空集合全量查询 → data == []（get_data 把空列表吞成 None）。"""
     env = await data_interface.read("CN", "basic_info")
 

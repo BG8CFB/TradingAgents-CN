@@ -43,9 +43,9 @@ STANDARD_CASES = [
 
 @pytest.mark.parametrize("market,symbol", STANDARD_CASES)
 async def test_read_standard_symbol_hits_seed(
-        inject_sim_db, data_interface, market, symbol):
+        isolated_mongo_db, data_interface, market, symbol):
     """标准格式 symbol 直查命中种子，envelope 回显原样。"""
-    await _seed_daily(inject_sim_db, market, symbol)
+    await _seed_daily(isolated_mongo_db, market, symbol)
 
     env = await data_interface.read(market, "daily_quotes", symbol=symbol)
 
@@ -60,9 +60,9 @@ async def test_read_standard_symbol_hits_seed(
 
 @pytest.mark.parametrize("market,seed,query,expected", ALIAS_CASES)
 async def test_read_accepts_alias_symbols(
-        inject_sim_db, data_interface, market, seed, query, expected):
+        isolated_mongo_db, data_interface, market, seed, query, expected):
     """目标契约：别名写法归一化后命中种子，envelope.symbol 回显归一化结果。"""
-    await _seed_daily(inject_sim_db, market, seed)
+    await _seed_daily(isolated_mongo_db, market, seed)
 
     env = await data_interface.read(market, "daily_quotes", symbol=query)
 

@@ -31,8 +31,8 @@ async def _seed_quotes(db):
 
 
 class TestQuotesAsOf:
-    async def test_as_of_truncates_future_rows(self, inject_sim_db, data_interface):
-        await _seed_quotes(inject_sim_db)
+    async def test_as_of_truncates_future_rows(self, isolated_mongo_db, data_interface):
+        await _seed_quotes(isolated_mongo_db)
 
         env = await data_interface.read(
             "CN", "daily_quotes", symbol=CN_SYM, as_of="2026-01-06",
@@ -42,8 +42,8 @@ class TestQuotesAsOf:
         assert env["as_of"] == "2026-01-06"
         assert env["data_cutoff"] == "2026-01-06"
 
-    async def test_end_date_beyond_as_of_is_capped(self, inject_sim_db, data_interface):
-        await _seed_quotes(inject_sim_db)
+    async def test_end_date_beyond_as_of_is_capped(self, isolated_mongo_db, data_interface):
+        await _seed_quotes(isolated_mongo_db)
 
         env = await data_interface.read(
             "CN", "daily_quotes", symbol=CN_SYM,
@@ -54,8 +54,8 @@ class TestQuotesAsOf:
         assert [d["trade_date"] for d in env["data"]] == DATES[:2]
         assert env["data_cutoff"] == "2026-01-06"
 
-    async def test_end_date_before_as_of_is_respected(self, inject_sim_db, data_interface):
-        await _seed_quotes(inject_sim_db)
+    async def test_end_date_before_as_of_is_respected(self, isolated_mongo_db, data_interface):
+        await _seed_quotes(isolated_mongo_db)
 
         env = await data_interface.read(
             "CN", "daily_quotes", symbol=CN_SYM,
@@ -66,15 +66,15 @@ class TestQuotesAsOf:
         assert [d["trade_date"] for d in env["data"]] == ["2026-01-05"]
         assert env["data_cutoff"] == "2026-01-05"
 
-    async def test_envelope_without_as_of_reports_cutoff(self, inject_sim_db, data_interface):
-        await _seed_quotes(inject_sim_db)
+    async def test_envelope_without_as_of_reports_cutoff(self, isolated_mongo_db, data_interface):
+        await _seed_quotes(isolated_mongo_db)
 
         env = await data_interface.read("CN", "daily_quotes", symbol=CN_SYM)
 
         assert env["as_of"] is None
         assert env["data_cutoff"] == DATES[-1]
 
-    async def test_invalid_as_of_raises_value_error(self, inject_sim_db, data_interface):
+    async def test_invalid_as_of_raises_value_error(self, isolated_mongo_db, data_interface):
         with pytest.raises(ValueError, match="as_of"):
             await data_interface.read("CN", "daily_quotes", symbol=CN_SYM, as_of="2026/01/06")
 
@@ -148,8 +148,8 @@ class TestNewsAsOf:
             {"symbol": symbol, "title": "无时间", "content": "missing", "data_source": "test"},
         ]
 
-    async def test_publish_time_filter_with_date_as_of(self, inject_sim_db, data_interface):
-        await inject_sim_db[get_collection_name("news", "CN")].insert_many(self._docs(CN_SYM))
+    async def test_publish_time_filter_with_date_as_of(self, isolated_mongo_db, data_interface):
+        await isolated_mongo_db[get_collection_name("news", "CN")].insert_many(self._docs(CN_SYM))
 
         env = await data_interface.read(
             "CN", "news", symbol=CN_SYM, as_of="2026-02-01",
@@ -162,8 +162,8 @@ class TestNewsAsOf:
         assert "无时间" not in titles
         assert env["data_cutoff"] == "2026-02-01 15:00:00"
 
-    async def test_publish_time_filter_with_datetime_as_of(self, inject_sim_db, data_interface):
-        await inject_sim_db[get_collection_name("news", "CN")].insert_many(self._docs(CN_SYM))
+    async def test_publish_time_filter_with_datetime_as_of(self, isolated_mongo_db, data_interface):
+        await isolated_mongo_db[get_collection_name("news", "CN")].insert_many(self._docs(CN_SYM))
 
         env = await data_interface.read(
             "CN", "news", symbol=CN_SYM, as_of="2026-02-01T12:00:00",
@@ -173,11 +173,11 @@ class TestNewsAsOf:
         assert titles == {"旧闻"}
         assert env["data_cutoff"] == "2026-01-10 09:00:00"
 
-    async def test_publish_ts_epoch_compatible(self, inject_sim_db, data_interface):
+    async def test_publish_ts_epoch_compatible(self, isolated_mongo_db, data_interface):
         sh = ZoneInfo("Asia/Shanghai")
         past_ts = datetime(2026, 1, 10, 9, 0, 0, tzinfo=sh).timestamp()
         future_ts = datetime(2026, 2, 20, 9, 0, 0, tzinfo=sh).timestamp()
-        await inject_sim_db[get_collection_name("news", "CN")].insert_many([
+        await isolated_mongo_db[get_collection_name("news", "CN")].insert_many([
             {"symbol": CN_SYM, "title": "旧闻epoch", "publish_ts": past_ts, "data_source": "test"},
             {"symbol": CN_SYM, "title": "未来epoch", "publish_ts": future_ts, "data_source": "test"},
         ])
@@ -242,8 +242,8 @@ class TestRefreshAsOf:
         kept, dropped = filter_records_for_as_of("basic_info", static, "2026-01-15")
         assert kept == static and dropped == 0
 
-    async def test_incremental_range_capped_to_as_of(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("daily_quotes", "CN")]
+    async def test_incremental_range_capped_to_as_of(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("daily_quotes", "CN")]
         await coll.insert_many([
             {"symbol": CN_SYM, "trade_date": "2026-01-10", "close": 10.0},
             {"symbol": CN_SYM, "trade_date": "2026-02-01", "close": 11.0},
@@ -259,7 +259,7 @@ class TestRefreshAsOf:
         assert latest == "2026-01-10"
         assert start == "2026-01-03"
 
-    async def test_empty_incremental_range_anchors_to_as_of(self, inject_sim_db):
+    async def test_empty_incremental_range_anchors_to_as_of(self, isolated_mongo_db):
         svc = DataRefreshService(CapabilityRegistry(), PriorityConfig())
 
         start, end, latest = await svc._get_incremental_date_range(

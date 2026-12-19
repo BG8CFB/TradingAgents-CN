@@ -9,14 +9,14 @@ import pytest
 
 
 async def test_read_unknown_domain_raises_value_error(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """未知 domain 抛 ValueError（fail-fast）。"""
     with pytest.raises(ValueError):
         await data_interface.read("CN", "not_a_domain", symbol="000001")
 
 
 async def test_read_invalid_market_raises_value_error(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """非法 market 抛 ValueError（fail-fast）。"""
     with pytest.raises(ValueError):
         await data_interface.read("XX", "daily_quotes", symbol="000001")

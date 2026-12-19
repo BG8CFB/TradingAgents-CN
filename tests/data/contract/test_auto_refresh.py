@@ -16,9 +16,9 @@ EMPTY_SYM = "000002"  # 库中无数据的目标 symbol
 # ============================================================
 
 async def test_read_without_auto_refresh_works(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """不传 auto_refresh：read 正常返回命中数据（现状签名行为）。"""
-    await inject_sim_db[get_collection_name("daily_quotes", "CN")].insert_one(
+    await isolated_mongo_db[get_collection_name("daily_quotes", "CN")].insert_one(
         {"symbol": CN_SYM, "trade_date": "2026-01-05", "period": "daily",
          "close": 10.0, "data_source": "test"}
     )
@@ -34,7 +34,7 @@ async def test_read_without_auto_refresh_works(
 # ============================================================
 
 async def test_read_auto_refresh_returns_envelope_key(
-        inject_sim_db, data_interface):
+        isolated_mongo_db, data_interface):
     """目标契约：空库上 auto_refresh=True 不抛 TypeError，envelope 含 auto_refreshed。"""
     env = await data_interface.read(
         "CN", "daily_quotes", symbol=EMPTY_SYM, auto_refresh=True,

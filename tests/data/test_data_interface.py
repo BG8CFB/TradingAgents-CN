@@ -4,14 +4,13 @@
 - 单例模式（get_instance / reset_instance）
 - read() 数据读取与新鲜度
 - refresh() 按需刷新委托
-- trigger_sync() 手动触发同步（使用 SimulatedMongoDB）
+- trigger_sync() 手动触发同步
 - get_sync_status() 同步状态查询
 - get_sync_events() 同步事件查询
 - get_source_health() 数据源健康查询
 - get_config() / update_config() 配置管理
 
-设计原则：不使用 unittest.mock，所有依赖使用真实构造。
-对于 MongoDB 依赖，使用 SimulatedMongoDB 通过 inject_sim_db 注入。
+数据库用例读写各自独立的 MongoDB 集合。
 """
 
 import pytest
@@ -69,7 +68,7 @@ class TestDataInterfaceRead:
         DataInterface.reset_instance()
 
     @pytest.mark.asyncio
-    async def test_read_returns_expected_structure(self, inject_sim_db):
+    async def test_read_returns_expected_structure(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.read("CN", "daily_quotes", symbol="000001",
                                start_date="2024-01-01", end_date="2024-12-31")
@@ -81,7 +80,7 @@ class TestDataInterfaceRead:
         assert result["domain"] == "daily_quotes"
 
     @pytest.mark.asyncio
-    async def test_read_without_symbol(self, inject_sim_db):
+    async def test_read_without_symbol(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.read("CN", "basic_info")
         assert result["market"] == "CN"
@@ -89,7 +88,7 @@ class TestDataInterfaceRead:
         assert result["domain"] == "basic_info"
 
     @pytest.mark.asyncio
-    async def test_read_hk_market(self, inject_sim_db):
+    async def test_read_hk_market(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.read("HK", "news", symbol="00700")
         assert result["market"] == "HK"
@@ -118,10 +117,10 @@ class TestDataInterfaceRefresh:
 
 
 # ---------------------------------------------------------------------------
-# 同步管理测试 — 使用 SimulatedMongoDB
+# 同步管理测试
 # ---------------------------------------------------------------------------
 class TestDataInterfaceSync:
-    """测试同步相关方法。通过 inject_sim_db 使用内存 MongoDB。"""
+    """测试同步状态、事件和触发行为。"""
 
     def setup_method(self):
         DataInterface.reset_instance()
@@ -130,19 +129,19 @@ class TestDataInterfaceSync:
         DataInterface.reset_instance()
 
     @pytest.mark.asyncio
-    async def test_trigger_sync_returns_task_id(self, inject_sim_db):
+    async def test_trigger_sync_returns_task_id(self, isolated_mongo_db):
         di = DataInterface()
         task_id = await di.trigger_sync("CN", "daily_quotes")
 
         assert task_id.startswith("sync_CN_daily_quotes_")
 
     @pytest.mark.asyncio
-    async def test_trigger_sync_writes_event(self, inject_sim_db):
+    async def test_trigger_sync_writes_event(self, isolated_mongo_db):
         di = DataInterface()
         await di.trigger_sync("CN", "daily_quotes")
 
-        events_coll = inject_sim_db["sync_events"]
-        events = await events_coll.find({}).to_list()
+        events_coll = isolated_mongo_db["sync_events"]
+        events = await events_coll.find({}).to_list(length=None)
         assert len(events) >= 1
         event = events[-1]
         assert event["market"] == "CN"
@@ -150,7 +149,7 @@ class TestDataInterfaceSync:
         assert event["event_type"] == "SYNC_START"
 
     @pytest.mark.asyncio
-    async def test_get_sync_status(self, inject_sim_db):
+    async def test_get_sync_status(self, isolated_mongo_db):
         di = DataInterface()
         await di.trigger_sync("CN", "daily_quotes")
 
@@ -158,7 +157,7 @@ class TestDataInterfaceSync:
         assert isinstance(status, list)
 
     @pytest.mark.asyncio
-    async def test_get_sync_events(self, inject_sim_db):
+    async def test_get_sync_events(self, isolated_mongo_db):
         di = DataInterface()
         await di.trigger_sync("CN", "daily_quotes")
 
@@ -167,7 +166,7 @@ class TestDataInterfaceSync:
         assert len(result) >= 1
 
     @pytest.mark.asyncio
-    async def test_get_sync_events_with_domain_filter(self, inject_sim_db):
+    async def test_get_sync_events_with_domain_filter(self, isolated_mongo_db):
         di = DataInterface()
         await di.trigger_sync("CN", "daily_quotes")
         await di.trigger_sync("CN", "basic_info")
@@ -189,25 +188,25 @@ class TestDataInterfaceSourceManagement:
         DataInterface.reset_instance()
 
     @pytest.mark.asyncio
-    async def test_get_source_health(self, inject_sim_db):
+    async def test_get_source_health(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.get_source_health("CN")
         assert isinstance(result, list)
 
     @pytest.mark.asyncio
-    async def test_get_config(self, inject_sim_db):
+    async def test_get_config(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.get_config("CN", "daily_quotes")
         assert result is None or isinstance(result, dict)
 
     @pytest.mark.asyncio
-    async def test_update_config_success(self, inject_sim_db):
+    async def test_update_config_success(self, isolated_mongo_db):
         di = DataInterface()
         result = await di.update_config("CN", "daily_quotes", ["tushare", "akshare"], "admin")
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_update_and_read_config_roundtrip(self, inject_sim_db):
+    async def test_update_and_read_config_roundtrip(self, isolated_mongo_db):
         di = DataInterface()
         await di.update_config("CN", "daily_quotes", ["tushare", "akshare"], "admin")
         config = await di.get_config("CN", "daily_quotes")

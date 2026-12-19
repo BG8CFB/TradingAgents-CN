@@ -1,8 +1,4 @@
-"""DataIntegrityService 测试。
-
-设计原则：不使用 unittest.mock。数据库连接使用 SimulatedMongoDB。
-通过 inject_sim_db 注入内存 MongoDB，_get_db 返回 SimulatedMongoDB 实例。
-"""
+"""验证 DataIntegrityService 在未连接及独立 MongoDB 上的真实行为。"""
 
 import pytest
 
@@ -69,7 +65,7 @@ class TestIntegrityReport:
 
 
 class TestIntegrityService:
-    """测试 DataIntegrityService（使用 SimulatedMongoDB）。"""
+    """测试完整性检查及报告落库。"""
 
     @pytest.mark.asyncio
     async def test_db_connection_failure_generates_error_report(self):
@@ -78,65 +74,55 @@ class TestIntegrityService:
 
         svc = DataIntegrityService()
 
-        async def _raise_error():
-            raise Exception("连接失败")
-
-        svc._get_db = _raise_error
         report = await svc.run_full_check()
         assert report.has_errors
         assert any("连接" in i.description for i in report.issues)
+        assert any(i.issue_type == "connection" for i in report.issues)
 
     @pytest.mark.asyncio
-    async def test_full_check_returns_report(self, inject_sim_db):
-        """使用 SimulatedMongoDB 的完整检查返回有效报告。"""
+    async def test_full_check_returns_report(self, isolated_mongo_db):
+        """使用真实业务集合的完整检查返回有效报告。"""
         from app.data.sync.cn_data_integrity_service import DataIntegrityService
 
-        await inject_sim_db["stock_basic_info"].insert_many([
+        await isolated_mongo_db["stock_basic_info"].insert_many([
             {"symbol": "000001", "name": "平安银行"},
             {"symbol": "000002", "name": "万科A"},
         ])
-        await inject_sim_db["stock_daily_quotes"].insert_one(
+        await isolated_mongo_db["stock_daily_quotes"].insert_one(
             {"symbol": "000001", "trade_date": "2024-06-15", "close": 10.5}
         )
 
         svc = DataIntegrityService()
 
-        async def _get_sim_db():
-            return inject_sim_db
-
-        svc._get_db = _get_sim_db
-
         report = await svc.run_full_check()
 
         assert report.checked_at != ""
         assert isinstance(report.to_dict(), dict)
+        assert report.stats["domain_counts"]["basic_info"] == 2
+        assert report.stats["domain_counts"]["daily_quotes"] == 1
 
     @pytest.mark.asyncio
-    async def test_full_check_saves_report_to_sim_db(self, inject_sim_db):
-        """完整检查后将报告保存到 SimulatedMongoDB。"""
+    async def test_full_check_saves_report_to_mongo(self, isolated_mongo_db):
+        """完整检查后将报告保存到真实事件集合。"""
         from app.data.sync.cn_data_integrity_service import DataIntegrityService
 
         svc = DataIntegrityService()
 
-        async def _get_sim_db():
-            return inject_sim_db
-
-        svc._get_db = _get_sim_db
         await svc.run_full_check()
 
-        events = await inject_sim_db["sync_events"].find(
+        events = await isolated_mongo_db["sync_events"].find(
             {"event_type": "INTEGRITY_CHECK"}
-        ).to_list()
+        ).to_list(length=None)
         assert len(events) >= 1
         assert events[0]["domain"] == "all"
         assert "details" in events[0]
 
     @pytest.mark.asyncio
-    async def test_null_field_detection(self, inject_sim_db):
+    async def test_null_field_detection(self, isolated_mongo_db):
         """检测到空值字段时生成 error 级别问题。"""
         from app.data.sync.cn_data_integrity_service import DataIntegrityService
 
-        await inject_sim_db["stock_daily_quotes"].insert_many([
+        await isolated_mongo_db["stock_daily_quotes"].insert_many([
             {"symbol": "000001", "trade_date": "2024-06-15", "close": 10.5},
             {"symbol": "", "trade_date": "2024-06-15", "close": 11.0},
             {"symbol": "000003", "trade_date": "2024-06-15"},
@@ -144,10 +130,6 @@ class TestIntegrityService:
 
         svc = DataIntegrityService()
 
-        async def _get_sim_db():
-            return inject_sim_db
-
-        svc._get_db = _get_sim_db
         report = await svc.run_full_check()
 
         null_issues = [i for i in report.issues if i.issue_type == "null_fields"]
@@ -164,15 +146,14 @@ class TestMissingDates:
     """最近 5 个交易日的缺失检测（真实 MongoDB，独占一个临时库）。"""
 
     @pytest.mark.asyncio
-    async def test_boolean_calendar_dedupes_exchanges_and_skips_future(self, real_mongo_db):
+    async def test_boolean_calendar_dedupes_exchanges_and_skips_future(self, isolated_mongo_db):
         """日历的 is_open 是布尔值；同一天多个交易所的行只算一个交易日；未来日期不参与。"""
-        import uuid
         from datetime import date, timedelta
 
         from app.data.storage.mongo.collections import get_collection_name
         from app.data.sync.cn_data_integrity_service import DataIntegrityService, IntegrityReport
 
-        db = real_mongo_db.client[f"tradingagents_test_integrity_{uuid.uuid4().hex[:8]}"]
+        db = isolated_mongo_db
         today = date.today()
 
         def day(offset: int) -> str:
@@ -187,17 +168,14 @@ class TestMissingDates:
         ]
         # 最近 5 个交易日是 day(-4) ~ day(0)：除 day(-2) 外每天都种一行日线
         quote_days = [day(-i) for i in range(7) if i != 2]
-        try:
-            await db[get_collection_name("trade_calendar", "CN")].insert_many(calendar)
-            await db[get_collection_name("daily_quotes", "CN")].insert_many(
-                {"symbol": "609401", "trade_date": d, "period": "daily", "close": 1.0}
-                for d in quote_days
-            )
+        await db[get_collection_name("trade_calendar", "CN")].insert_many(calendar)
+        await db[get_collection_name("daily_quotes", "CN")].insert_many(
+            {"symbol": "609401", "trade_date": d, "period": "daily", "close": 1.0}
+            for d in quote_days
+        )
 
-            report = IntegrityReport()
-            await DataIntegrityService()._check_missing_dates(db, report, ["609401"])
+        report = IntegrityReport()
+        await DataIntegrityService()._check_missing_dates(db, report, ["609401"])
 
-            missing = [i.description for i in report.issues if i.issue_type == "missing_dates"]
-            assert missing == [f"交易日 {day(-2)} 无日线数据"], report.to_dict()
-        finally:
-            await real_mongo_db.client.drop_database(db.name)
+        missing = [i.description for i in report.issues if i.issue_type == "missing_dates"]
+        assert missing == [f"交易日 {day(-2)} 无日线数据"], report.to_dict()

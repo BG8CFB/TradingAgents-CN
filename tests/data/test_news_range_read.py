@@ -1,6 +1,6 @@
 """news 区间读取测试 — Reader news 分支与 NewsRepo 增量/区间方法。
 
-使用 inject_sim_db（内存 Mongo，真实代码路径），验证：
+在独立的真实 MongoDB 上验证：
 - Reader 按 symbol + 日期区间读取 news（DataInterface 标准签名透传）
 - NewsRepo.get_updated_since 增量扫描（知识库索引游标）
 - count_by_market / latest_publish_time（知识库语料概览）
@@ -26,8 +26,8 @@ def _news_doc(symbol: str, title: str, publish_time: str, updated_at: str) -> di
 
 
 class TestReaderNewsRange:
-    async def test_symbol_with_date_range_filters_by_publish_time(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("news", "CN")]
+    async def test_symbol_with_date_range_filters_by_publish_time(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("news", "CN")]
         await coll.insert_many([
             _news_doc("000001", "范围内-早", "2024-06-02 09:00:00", "2024-06-02 09:00:05"),
             _news_doc("000001", "范围内-晚", "2024-06-20 15:00:00", "2024-06-20 15:00:05"),
@@ -47,8 +47,8 @@ class TestReaderNewsRange:
         titles = {d["title"] for d in data}
         assert titles == {"范围内-早", "范围内-晚"}
 
-    async def test_symbol_without_range_falls_back_to_recent(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("news", "CN")]
+    async def test_symbol_without_range_falls_back_to_recent(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("news", "CN")]
         await coll.insert_many([
             _news_doc("000001", "新闻A", "2024-06-01 09:00:00", "2024-06-01 09:00:05"),
             _news_doc("600000", "新闻B", "2024-06-02 09:00:00", "2024-06-02 09:00:05"),
@@ -60,8 +60,8 @@ class TestReaderNewsRange:
         )
         assert [d["title"] for d in data] == ["新闻A"]
 
-    async def test_hk_market_uses_suffixed_collection(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("news", "HK")]
+    async def test_hk_market_uses_suffixed_collection(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("news", "HK")]
         await coll.insert_many([
             {
                 "symbol": "00700", "market": "HK", "data_source": "akshare_hk",
@@ -79,8 +79,8 @@ class TestReaderNewsRange:
 
 
 class TestNewsRepoIncremental:
-    async def test_get_updated_since_checkpoint(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("news", "CN")]
+    async def test_get_updated_since_checkpoint(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("news", "CN")]
         await coll.insert_many([
             _news_doc("000001", "第一批", "2024-06-01 09:00:00", "2024-06-01 09:00:05"),
             _news_doc("000001", "第二批", "2024-06-02 09:00:00", "2024-06-02 09:00:05"),
@@ -97,8 +97,8 @@ class TestNewsRepoIncremental:
         fresh = await repo.get_updated_since("CN", "2024-06-03 09:00:05")
         assert fresh == []
 
-    async def test_count_and_latest_publish(self, inject_sim_db):
-        coll = inject_sim_db[get_collection_name("news", "CN")]
+    async def test_count_and_latest_publish(self, isolated_mongo_db):
+        coll = isolated_mongo_db[get_collection_name("news", "CN")]
         await coll.insert_many([
             _news_doc("000001", "新闻1", "2024-06-01 09:00:00", "2024-06-01 09:00:05"),
             _news_doc("600000", "新闻2", "2024-06-05 09:00:00", "2024-06-05 09:00:05"),
