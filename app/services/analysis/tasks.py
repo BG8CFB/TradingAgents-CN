@@ -1,6 +1,6 @@
 """任务 CRUD、查询、统计与搜索（自 analysis_service.py 拆分）。
 
-职责：分析任务创建/提交（单股、批量）/取消、状态与列表分页查询（DB+内存合并）、
+职责：分析任务创建/提交（单股、批量）/取消、状态与本人任务分页查询、
 analysis_tasks → 内存 → analysis_reports 的状态与结果回退、所有权校验与删除、
 统计聚合、股票基础信息搜索。
 """
@@ -9,8 +9,9 @@ analysis_tasks → 内存 → analysis_reports 的状态与结果回退、所有
 import asyncio
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from bson import ObjectId
 
@@ -112,6 +113,53 @@ def _public_task_rows(records: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 def _stored_owner(user_id: str) -> Any:
     """Web 创建记录存字符串，旧队列存同一账号的 Mongo ObjectId。"""
     return {"$in": [user_id, ObjectId(user_id)]} if ObjectId.is_valid(user_id) else user_id
+
+
+_SHANGHAI = ZoneInfo("Asia/Shanghai")
+_MARKET = {"$ifNull": ["$parameters.market_type", "$market_type", "未知"]}
+
+
+class TaskDateError(ValueError):
+    """任务创建日期不满足上海自然日查询契约。"""
+
+
+def _user_task_filter(
+    user_id: str,
+    start_date: str | None = None,
+    end_date: str | None = None,
+    market_type: str | None = None,
+    status: str | None = None,
+    symbol: str | None = None,
+) -> dict[str, Any]:
+    """统一任务列表、历史页、统计的归属与创建时间。数据库上界取次日零点之前。"""
+    query = {"user_id": _stored_owner(str(user_id))}
+    if status in ("processing", "running"):
+        query["status"] = {"$in": ["running", "pending", "queued", "processing"]}
+    elif status:
+        query["status"] = status
+    if symbol:
+        query["$or"] = [{key: symbol} for key in ("symbol", "stock_code", "stock_symbol")]
+    if market_type:
+        query["$expr"] = {"$eq": [_MARKET, {"$literal": market_type}]}
+
+    bounds = {}
+    for value, op in ((start_date, "$gte"), (end_date, "$lt")):
+        if value is None:
+            continue
+        try:
+            midnight = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=_SHANGHAI)
+            if value != midnight.date().isoformat():
+                raise ValueError
+            if op == "$lt":
+                midnight += timedelta(days=1)
+            bounds[op] = midnight.astimezone(timezone.utc)
+        except (ValueError, OverflowError) as exc:
+            raise TaskDateError("日期须为有效的 YYYY-MM-DD") from exc
+    if len(bounds) == 2 and bounds["$gte"] >= bounds["$lt"]:
+        raise TaskDateError("开始日期不能晚于结束日期")
+    if bounds:
+        query["created_at"] = bounds
+    return query
 
 
 def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
@@ -267,8 +315,8 @@ class TasksMixin:
                 tasks.append(task)
 
             db = get_mongo_db()
-            await db.analysis_batches.insert_one(batch.dict(by_alias=True))
-            await db.analysis_tasks.insert_many([task.dict(by_alias=True) for task in tasks])
+            await db.analysis_batches.insert_one(batch.model_dump(by_alias=True))
+            await db.analysis_tasks.insert_many([task.model_dump(by_alias=True) for task in tasks])
 
             for task in tasks:
                 queue_params = task.parameters.model_dump(mode="json", exclude_none=True) if task.parameters else {}
@@ -445,6 +493,17 @@ class TasksMixin:
         """内部按任务号查进度，路由应调用带归属条件的 get_task_with_status_fallback。"""
         return await self.get_task_with_status_fallback(task_id)
 
+    async def _read_task_page(self, query: dict, offset: int, limit: int) -> List[Dict[str, Any]]:
+        """按创建时间与主键稳定分页，排除列表无需的大字段。"""
+        cursor = (
+            get_mongo_db().analysis_tasks.find(query, {"result": 0, "workflow_snapshot": 0})
+            .sort([("created_at", -1), ("_id", -1)])
+            .skip(offset)
+            .limit(limit)
+        )
+        rows = _public_task_rows(await cursor.to_list(length=limit))
+        return self._serialize_for_response(self._enrich_stock_names(rows))
+
     async def list_user_tasks(
         self,
         user_id: str,
@@ -452,48 +511,8 @@ class TasksMixin:
         limit: int = 20,
         offset: int = 0,
     ) -> List[Dict[str, Any]]:
-        """获取用户任务列表 (数据库 + 内存状态合并)"""
-        # 兼容性处理：processing/running 统一查询
-        if status in ("processing", "running"):
-            status = "running"
-
-        # 构建查询条件
-        query = {"user_id": _stored_owner(user_id)}
-        if status == "running":
-            query["status"] = {"$in": ["running", "pending", "queued", "processing"]}
-        elif status:
-            query["status"] = status
-
-        try:
-            db = get_mongo_db()
-            # 按创建时间倒序；列表页不消费 result（约占单文档 99%）与
-            # workflow_snapshot，用 exclusion projection 避免 5s 轮询拉全量报告
-            cursor = (
-                db.analysis_tasks.find(query, {"result": 0, "workflow_snapshot": 0})
-                .sort("created_at", -1)
-                .skip(offset)
-                .limit(limit)
-            )
-            db_tasks = await cursor.to_list(length=limit)
-
-            enriched = self._enrich_stock_names(_public_task_rows(db_tasks))
-            return self._serialize_for_response(enriched)
-
-        except Exception as e:
-            logger.error(f"❌ 获取用户任务列表失败 (DB): {e}", exc_info=True)
-            # 降级：如果 DB 失败，尝试返回内存中的数据
-            status_enum = None
-            if status:
-                try:
-                    status_enum = TaskStatus(status)
-                except ValueError:
-                    pass
-
-            tasks = await self.memory_manager.list_user_tasks(
-                user_id=user_id, status=status_enum, limit=limit, offset=offset
-            )
-            enriched = self._enrich_stock_names(tasks)
-            return self._serialize_for_response(enriched)
+        """获取本人最近任务，存储不可用时由路由明确报告。"""
+        return await self._read_task_page(_user_task_filter(user_id, status=status), offset, limit)
 
     async def query_user_tasks(
         self,
@@ -506,113 +525,16 @@ class TasksMixin:
         page: int = 1,
         page_size: int = 20,
     ) -> Dict[str, Any]:
-        """查询用户任务列表（支持复杂筛选与分页）"""
-        # 兼容性处理
-        if status == "processing":
-            status = "running"
+        """获取本人筛选范围内的记录与总数，避免用局部内存数据冒充完整历史。"""
+        query = _user_task_filter(user_id, start_date, end_date, market_type, status, symbol)
+        total = await get_mongo_db().analysis_tasks.count_documents(query)
+        return {
+            "tasks": await self._read_task_page(query, (page - 1) * page_size, page_size),
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
 
-        # 构建查询条件
-        query = {"user_id": _stored_owner(user_id)}
-
-        if status:
-            if status == "running":
-                # 前端"进行中"包括 processing, running, pending, queued
-                query["status"] = {"$in": ["running", "pending", "queued", "processing"]}
-            else:
-                query["status"] = status
-
-        if symbol:
-            # 同时匹配 symbol 和 stock_code
-            query["$or"] = [
-                {"symbol": symbol},
-                {"stock_code": symbol},
-                {"stock_symbol": symbol},
-            ]
-
-        if market_type:
-            query["parameters.market_type"] = market_type
-
-        # 时间范围查询
-        date_query = {}
-        if start_date:
-            try:
-                # 假设传入的是 YYYY-MM-DD
-                s_date = datetime.strptime(start_date, "%Y-%m-%d")
-                date_query["$gte"] = s_date
-            except Exception as e:
-                logger.debug(f"日期解析失败: start_date={start_date}: {e}")
-                pass
-        if end_date:
-            try:
-                e_date = datetime.strptime(end_date, "%Y-%m-%d")
-                # 结束日期加一天，包含当天
-                e_date = e_date.replace(hour=23, minute=59, second=59, microsecond=999999)
-                date_query["$lte"] = e_date
-            except Exception as e:
-                logger.debug(f"日期解析失败: end_date={end_date}: {e}")
-                pass
-
-        if date_query:
-            query["created_at"] = date_query
-
-        try:
-            db = get_mongo_db()
-
-            # 获取总数
-            total = await db.analysis_tasks.count_documents(query)
-
-            # 分页查询；历史页同样排除 result/workflow_snapshot 大字段（见 list_user_tasks）
-            skip = (page - 1) * page_size
-            cursor = (
-                db.analysis_tasks.find(query, {"result": 0, "workflow_snapshot": 0})
-                .sort("created_at", -1)
-                .skip(skip)
-                .limit(page_size)
-            )
-            db_tasks = await cursor.to_list(length=page_size)
-            enriched_tasks = self._enrich_stock_names(_public_task_rows(db_tasks))
-
-            return self._serialize_for_response(
-                {
-                    "tasks": enriched_tasks,
-                    "total": total,
-                    "page": page,
-                    "page_size": page_size,
-                }
-            )
-
-        except Exception as e:
-            logger.error(f"❌ 查询用户任务列表失败 (DB): {e}", exc_info=True)
-            # 降级处理：使用 list_user_tasks 获取并手动过滤（不太精确但可用）
-            all_tasks = await self.list_user_tasks(user_id, status, limit=1000)  # 获取最近1000条
-
-            # 手动过滤
-            filtered = []
-            for t in all_tasks:
-                if symbol:
-                    s = t.get("symbol") or t.get("stock_code") or t.get("stock_symbol")
-                    if s != symbol:
-                        continue
-                if market_type and t.get("parameters", {}).get("market_type") != market_type:
-                    continue
-                filtered.append(t)
-
-            # 手动分页
-            start = (page - 1) * page_size
-            paginated = filtered[start : start + page_size]
-
-            return self._serialize_for_response(
-                {
-                    "tasks": paginated,
-                    "total": len(filtered),
-                    "page": page,
-                    "page_size": page_size,
-                }
-            )
-
-    # -------------------------------------------------------------------------
-    # Router-facing Methods (added for analysis.py DB abstraction)
-    # -------------------------------------------------------------------------
     async def get_task_with_status_fallback(
         self,
         task_id: str,
@@ -914,75 +836,65 @@ class TasksMixin:
 
     async def get_analysis_stats(
         self,
+        user_id: str,
         start_date: Optional[str] = None,
         end_date: Optional[str] = None,
         market_type: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """
-        获取分析报告统计信息（总数、按日期、按市场分布）。
-        """
-        try:
-            db = get_mongo_db()
-            query: Dict[str, Any] = {}
-            if start_date or end_date:
-                date_query: Dict[str, Any] = {}
-                if start_date:
-                    date_query["$gte"] = start_date
-                if end_date:
-                    date_query["$lte"] = end_date
-                query["created_at"] = date_query
-            if market_type:
-                query["market_type"] = market_type
-
-            total = await db.analysis_reports.count_documents(query)
-            completed = await db.analysis_reports.count_documents({**query, "status": "completed"})
-            failed = await db.analysis_reports.count_documents({**query, "status": "failed"})
-
-            # 按日期统计
-            pipeline_date = [
-                {"$match": query},
-                {
-                    "$group": {
-                        "_id": {
-                            "$dateToString": {
-                                "format": "%Y-%m-%d",
-                                "date": "$created_at",
-                            }
-                        },
-                        "count": {"$sum": 1},
-                    }
-                },
-                {"$sort": {"_id": -1}},
-                {"$limit": 30},
-            ]
-            by_date = []
-            async for doc in db.analysis_reports.aggregate(pipeline_date):
-                by_date.append({"date": doc["_id"], "count": doc["count"]})
-
-            # 按市场统计
-            pipeline_market = [
-                {"$match": query},
-                {"$group": {"_id": "$market_type", "count": {"$sum": 1}}},
-                {"$sort": {"count": -1}},
-            ]
-            by_market = []
-            async for doc in db.analysis_reports.aggregate(pipeline_market):
-                by_market.append({"market": doc["_id"] or "未知", "count": doc["count"]})
-
-            return {
-                "total_analyses": total,
-                "successful_analyses": completed,
-                "failed_analyses": failed,
-                "avg_duration": 0,
-                "total_tokens": 0,
-                "total_cost": 0,
-                "popular_stocks": [],
-                "analysis_by_date": by_date,
-                "analysis_by_market": by_market,
-            }
-        except Exception as e:
-            logger.error(f"❌ get_analysis_stats 失败: {e}", exc_info=True)
-            raise
+        """按本人任务一次聚合统计。平均耗时仅含有完整有效起止时间的已完成任务，单位秒。"""
+        query = _user_task_filter(user_id, start_date, end_date, market_type)
+        completed = {"$eq": ["$status", "completed"]}
+        timed = {"$and": [
+            completed, {"$eq": [{"$type": "$started_at"}, "date"]},
+            {"$eq": [{"$type": "$completed_at"}, "date"]}, {"$gte": ["$completed_at", "$started_at"]},
+        ]}
+        seconds = {"$divide": [{"$subtract": ["$completed_at", "$started_at"]}, 1000]}
+        date = {"$dateToString": {"date": "$created_at", "format": "%Y-%m-%d", "timezone": _SHANGHAI.key}}
+        count = {"$sum": 1}
+        groups = {
+            "summary": [{"$group": {
+                "_id": None,
+                "total": count,
+                "completed": {"$sum": {"$cond": [completed, 1, 0]}},
+                "failed": {"$sum": {"$cond": [{"$eq": ["$status", "failed"]}, 1, 0]}},
+                "seconds": {"$avg": {"$cond": [timed, seconds, None]}},
+            }}],
+            "dates": [
+                {"$match": {"created_at": {"$type": "date"}}},
+                {"$group": {"_id": date, "count": count}},
+                {"$sort": {"_id": -1}}, {"$limit": 30},
+            ],
+            "markets": [
+                {"$group": {"_id": _MARKET, "count": count}},
+                {"$sort": {"count": -1, "_id": 1}},
+            ],
+            "stocks": [
+                {"$group": {
+                    "_id": {"$ifNull": ["$symbol", "$stock_code", "$stock_symbol"]},
+                    "name": {"$max": "$stock_name"}, "count": count,
+                }},
+                {"$match": {"_id": {"$nin": [None, ""]}}},
+                {"$sort": {"count": -1, "_id": 1}}, {"$limit": 5},
+            ],
+        }
+        cursor = get_mongo_db().analysis_tasks.aggregate([{"$match": query}, {"$facet": groups}])
+        result, = await cursor.to_list(length=1)
+        totals = next(iter(result["summary"]), {})
+        return {
+            "total_analyses": totals.get("total", 0),
+            "successful_analyses": totals.get("completed", 0),
+            "failed_analyses": totals.get("failed", 0),
+            "avg_duration": totals.get("seconds"),
+            # 用量需按实际记录与币种归并，任务本身不提供该口径。
+            "total_tokens": None,
+            "total_cost": None,
+            "popular_stocks": [
+                {"symbol": r["_id"], "name": r["name"] or r["_id"], "count": r["count"]}
+                for r in result["stocks"]
+            ],
+            "analysis_by_date": [{"date": r["_id"], "count": r["count"]} for r in result["dates"]],
+            "analysis_by_market": [{"market": r["_id"], "count": r["count"]} for r in result["markets"]],
+        }
 
     async def search_stock_basic_info(
         self,

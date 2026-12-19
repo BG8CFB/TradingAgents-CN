@@ -309,31 +309,6 @@ class MemoryStateManager:
                     result[tid] = task.to_dict()
             return result
 
-    async def list_user_tasks(
-        self,
-        user_id: str,
-        status: Optional[TaskStatus] = None,
-        limit: int = 20,
-        offset: int = 0
-    ) -> List[Dict[str, Any]]:
-        """获取用户的任务列表"""
-        with self._lock:
-            tasks = []
-            for task in self._tasks.values():
-                if task.user_id == user_id:
-                    if status is None or task.status == status:
-                        item = task.to_dict()
-                        # 兼容前端字段
-                        if 'stock_name' not in item or not item.get('stock_name'):
-                            item['stock_name'] = None
-                        tasks.append(item)
-
-            # 按开始时间倒序排列
-            tasks.sort(key=lambda x: x.get('start_time', ''), reverse=True)
-
-            # 分页
-            return tasks[offset:offset + limit]
-    
     async def delete_task(self, task_id: str) -> bool:
         """删除任务"""
         with self._lock:

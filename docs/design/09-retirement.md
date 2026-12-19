@@ -22,6 +22,7 @@
 | 真实测试 | 用 `tests/conftest.py::real_app_redis` 和每用例独立的 Docker MongoDB 取代 `tests/test_infra.py` 内存替身。使用本次创建的独有前缀，只清理本次测试创建的键和临时库。区分原生内存降级路径和 Redis 路径，后者核对实际 Redis 计数。保留既有行为断言和测试类型。 |
 | 进度与统计 | 用绑定任务的事件及生命周期进度替代根据全局日志关键字猜任务。用量页按所选筛选条件一次请求取汇总与分组，禁止用无过滤重复查询覆盖图表。保留原有后端查询协议。 |
 | 用量口径 | `/api/usage-statistics` 的明细、统计、每日费用统一为普通用户本人，管理员全量。保留 days 滚动时间窗，statistics 允许可选 ISO end_date 对齐明细，按上海日历日归组。时间无效返回 4xx，读取失败交路由报告。币种独立展示，历史总额仅兼容读取。合并重复分组代码，不改现存账目。 |
+| 统计入口 | `/reports/token` 和管理员 `/settings/usage` 共用一份视图。保留后者 7 天默认值、明细任务号精确查询与只在管理员设置可见的 90 天清理确认，前者默认 30 天。任务归组最多列最近 200，超限不得当作精确总量；缓存读占比须有明确分母。清理仅验取消，验收不删除数据。 |
 | 工作台 | 今日任务与任务列表均按本人、创建时间的上海自然日查询，可按市场筛选。完成率分母为已完成和失败，暂无结果留空，不按历史分析日或报告创建日替代。旧任务保留可读。 |
 
 ### 实测补充与契约冻结
@@ -51,3 +52,11 @@
 
 - `tests/data/conftest.py`、`tests/data/contract/` 和数据层仓储、调度、预计算、完整性测试使用 `tests/conftest.py::isolated_mongo_db`，校验实际文档读写、唯一索引、失败后的检查点和降级结果。分析、用户和标签服务同样走隔离库。每次仅清理该测试创建的内容。
 - 共 21 个测试文件增加 663 行、移除 933 行。用 `python -m pytest` 加本次提交中 `git diff-tree --no-commit-id --name-only -r <提交> -- tests` 所列文件及 `-m "not ai" -q --show-capture=no`，两次各 247 项通过（130.63 秒、120.93 秒）。全仓 Ruff 和四项导入契约通过。测试入口改变不涉及已有业务数据。
+
+### 工作台统计与历史筛选
+
+- 原始回归中，上海 11 月 9 日四条本人的任务，统计返回 0，历史列表返回 2。前者对报告集合按字符串取时间，后者用 UTC 零点。隔离库 54 条任务的创建字段均为 BSON date。按历史分析日筛选会错计本次运行。
+- `app/services/analysis/tasks.py::_user_task_filter` 统一身份（含旧 ObjectId）、状态、市场、代码及上海日期上下界。`list_user_tasks` 与 `query_user_tasks` 共用稳定排序、分页和投影，移除截断到最近 1000 条、丢失日期的降级分支以及 `memory_state_manager.py` 同名列表方法。计数来源为持久任务。数据库异常由路由报错，非法及倒置日期返回 400。
+- `app/routers/analysis.py` 的 `/stats` 和 `/user/history` 始终以当前用户查询，管理员的个人工作台也同此。服务 `get_analysis_stats` 一次聚合计数、有效完成耗时均值（秒）、日期（最近 30 个有记录日）、市场与前五股票。任务没有可核算的同币种成本或调用量，旧成本与 Token 字段保留为 null，调用账目走使用统计。
+- `frontend/src/api/analysis.ts`、`Dashboard/index.vue` 和 `utils/dashboardTasks.ts` 对齐实际响应，上海跨日重查。今日总数包含进行中与取消，执行成功率只用完成数除以完成和失败数之和。最近 5 条允许跨日，完成后进报告，其他状态进具体任务。此指标不衡量预测命中。
+- `python -m pytest tests/routers/test_analysis_task_stats.py tests/analysis tests/features/test_analysis_tasks.py tests/integration/test_task_overview_api.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_lifecycle.py tests/services/test_analysis_snapshot.py tests/routers/test_middleware.py -m "not ai" -q --show-capture=no` 97 项通过，批量持久化的两处 `dict` 改为 `model_dump` 后无警告。前端 150 项、类型、ESLint、构建和全仓 Ruff、4 条依赖契约通过。上海 12 月 20 日新账号实测初始 0/—，启动 000001 历史分析后 1/—，完成后 [手机 1/100%](../research/screenshots/process-dash-done-mobile.png)；桌面、手机均进入 `40f51aed-d23e-4ef1-882e-765b4a600679` 的报告。17 项计算成功，11 条事件，无交易决策，无结算。回退只需恢复对应代码，无数据迁移。

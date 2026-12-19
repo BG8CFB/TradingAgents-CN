@@ -714,18 +714,17 @@ async def get_user_analysis_history(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=100, description="每页大小")
 ):
-    """获取用户分析历史（支持基础筛选与分页）"""
-    try:
-        from app.services.analysis import get_analysis_service
-        query_symbol = symbol or stock_code
+    """按任务创建时的上海自然日查询本人分析历史，包含起止两日。"""
+    from app.services.analysis import get_analysis_service
+    from app.services.analysis.tasks import TaskDateError
 
-        # 使用新的 query_user_tasks 方法，支持数据库层面的筛选和分页
+    try:
         result = await get_analysis_service().query_user_tasks(
             user_id=user["id"],
             status=status,
             start_date=start_date,
             end_date=end_date,
-            symbol=query_symbol,
+            symbol=symbol or stock_code,
             market_type=market_type,
             page=page,
             page_size=page_size
@@ -736,9 +735,11 @@ async def get_user_analysis_history(
             "data": result,
             "message": "历史查询成功"
         }
-    except Exception as e:
-        logger.error(f"❌ 获取用户分析历史失败: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=safe_error_message(e, "获取分析历史失败"))
+    except TaskDateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("获取用户分析历史失败", exc_info=True)
+        raise HTTPException(status_code=500, detail="获取分析历史失败") from exc
 
 # WebSocket 端点
 async def _handle_task_ws_message(websocket, task_id: str, data: str) -> None:
@@ -1147,26 +1148,23 @@ async def get_analysis_stats(
     market_type: Optional[str] = Query(None, description="市场类型过滤"),
     user: dict = Depends(get_current_user)
 ):
-    """获取分析统计信息"""
-    try:
-        from app.services.analysis import get_analysis_service
-        svc = get_analysis_service()
+    """按本人任务创建时的上海自然日统计，包含起止两日。"""
+    from app.services.analysis import get_analysis_service
+    from app.services.analysis.tasks import TaskDateError
 
-        stats = await svc.get_analysis_stats(
+    try:
+        stats = await get_analysis_service().get_analysis_stats(
+            user_id=user["id"],
             start_date=start_date,
             end_date=end_date,
             market_type=market_type,
         )
-
-        return {
-            "success": True,
-            "data": stats,
-            "message": "统计获取成功"
-        }
-    except Exception as e:
-        logger.error(f"❌ 获取分析统计失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=safe_error_message(e, "获取分析统计失败"))
-
+        return {"success": True, "data": stats, "message": "统计获取成功"}
+    except TaskDateError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.error("获取分析统计失败", exc_info=True)
+        raise HTTPException(status_code=500, detail="获取分析统计失败") from exc
 
 @router.get("/search", response_model=Dict[str, Any])
 async def search_stocks(

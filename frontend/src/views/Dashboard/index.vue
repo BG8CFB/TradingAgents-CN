@@ -35,28 +35,30 @@
     </el-card>
 
     <!-- 数据概览卡片 -->
-    <el-row :gutter="16" class="stat-row">
+    <el-row :gutter="16" class="stat-row" :aria-busy="tasksLoading">
       <el-col :xs="12" :sm="12" :md="6">
         <div class="stat-card stat-card--blue" @click="router.push('/tasks')">
           <div class="stat-icon">
             <el-icon :size="24"><DataAnalysis /></el-icon>
           </div>
           <div class="stat-body">
-            <div class="stat-value">{{ stats.todayAnalyses }}</div>
-            <div class="stat-label">今日分析</div>
+            <div class="stat-value">{{ stats?.total ?? '—' }}</div>
+            <div class="stat-label">今日分析任务</div>
           </div>
         </div>
       </el-col>
       <el-col :xs="12" :sm="12" :md="6">
-        <div class="stat-card stat-card--green">
-          <div class="stat-icon">
-            <el-icon :size="24"><SuccessFilled /></el-icon>
+        <el-tooltip content="今日已完成任务数 ÷ 今日已完成和失败任务总数。仅衡量任务执行，与预测准确率无关。">
+          <div class="stat-card stat-card--green" tabindex="0">
+            <div class="stat-icon">
+              <el-icon :size="24"><SuccessFilled /></el-icon>
+            </div>
+            <div class="stat-body">
+              <div class="stat-value">{{ stats?.rate ?? '—' }}</div>
+              <div class="stat-label">任务执行成功率</div>
+            </div>
           </div>
-          <div class="stat-body">
-            <div class="stat-value">{{ stats.successRate }}%</div>
-            <div class="stat-label">分析成功率</div>
-          </div>
-        </div>
+        </el-tooltip>
       </el-col>
       <el-col :xs="12" :sm="12" :md="6">
         <div class="stat-card stat-card--orange" @click="router.push('/favorites')">
@@ -64,7 +66,7 @@
             <el-icon :size="24"><Star /></el-icon>
           </div>
           <div class="stat-body">
-            <div class="stat-value">{{ stats.favoriteCount }}</div>
+            <div class="stat-value">{{ favoritesStore.loaded ? favoritesStore.count : '—' }}</div>
             <div class="stat-label">自选股</div>
           </div>
         </div>
@@ -81,6 +83,9 @@
         </div>
       </el-col>
     </el-row>
+    <el-alert v-if="!tasksLoading && !stats" title="今日任务统计加载失败" type="error" :closable="false" show-icon>
+      <el-button link type="primary" @click="loadTasks">重新加载</el-button>
+    </el-alert>
 
     <!-- 主内容区域：左右分栏 -->
     <el-row :gutter="20" class="main-content">
@@ -96,7 +101,11 @@
               </el-button>
             </div>
           </template>
-          <div v-if="recentTasks.length === 0" class="empty-state">
+          <el-skeleton v-if="tasksLoading" :rows="4" animated aria-label="正在加载最近分析" />
+          <el-alert v-else-if="!recentTasks" title="最近分析加载失败" type="error" :closable="false" show-icon>
+            <el-button link type="primary" @click="loadTasks">重新加载</el-button>
+          </el-alert>
+          <div v-else-if="recentTasks.length === 0" class="empty-state">
             <el-empty description="暂无分析记录" :image-size="64">
               <el-button type="primary" @click="router.push('/analysis/single')">
                 开始第一次分析
@@ -104,26 +113,24 @@
             </el-empty>
           </div>
           <div v-else class="task-list">
-            <div
+            <button
               v-for="task in recentTasks"
               :key="task.task_id"
+              type="button"
               class="task-item"
-              @click="viewTask(task)"
+              :disabled="!task.to"
+              @click="task.to && router.push(task.to)"
             >
-              <div class="task-left">
-                <div class="task-symbol">{{ task.symbol || task.stock_code || '-' }}</div>
-                <div class="task-name">{{ task.stock_name || '-' }}</div>
-              </div>
-              <div class="task-center">
-                <el-tag :type="getStatusType(task.status)" size="small" effect="light">
-                  {{ getStatusText(task.status) }}
-                </el-tag>
-              </div>
-              <div class="task-right">
+              <span class="task-left">
+                <span class="task-symbol">{{ task.symbol || task.stock_code || task.stock_symbol || '—' }}</span>
+                <span class="task-name">{{ task.stock_name || '—' }}</span>
+              </span>
+              <el-tag class="task-center" :type="task.type" size="small" effect="light">{{ task.text }}</el-tag>
+              <span class="task-right">
                 <span class="task-time">{{ formatRelativeTime(task.created_at) }}</span>
-                <el-icon class="task-arrow"><ArrowRight /></el-icon>
-              </div>
-            </div>
+                <el-icon v-if="task.to" class="task-arrow"><ArrowRight /></el-icon>
+              </span>
+            </button>
           </div>
         </el-card>
 
@@ -185,7 +192,11 @@
               </el-button>
             </div>
           </template>
-          <div v-if="favoriteStocks.length === 0" class="empty-state-sm">
+          <el-alert v-if="favoritesFailed" type="error" title="自选股加载失败" :closable="false">
+            <el-button link type="primary" @click="loadFavoriteStocks">重新加载</el-button>
+          </el-alert>
+          <el-skeleton v-else-if="!favoritesStore.loaded" :rows="3" animated />
+          <div v-else-if="favoriteStocks.length === 0" class="empty-state-sm">
             <el-empty description="暂无自选股" :image-size="48">
               <el-button type="primary" size="small" @click="router.push('/favorites')">
                 添加自选股
@@ -231,7 +242,7 @@
 // 显式组件名：BasicLayout 的 keep-alive include 名单按组件名匹配，
 // script-setup 无显式名时推断名为文件名 index，缓存永不生效
 defineOptions({ name: 'Dashboard' })
-import { ref, computed, onMounted, onActivated } from 'vue'
+import { ref, computed, onMounted, onActivated, onDeactivated, onBeforeUnmount } from 'vue'
 import { useRouter } from 'vue-router'
 import {
   Search,
@@ -252,10 +263,11 @@ import MarketSelector from '@/components/Global/MarketSelector.vue'
 import MultiSourceSyncCard from '@/components/Dashboard/MultiSourceSyncCard.vue'
 import { useAppStore } from '@/stores/app'
 import { analysisApi } from '@/api/analysis'
+import type { FavoriteItem } from '@/api/favorites'
 import { useFavoritesStore } from '@/stores/favorites'
 import { newsApi } from '@/api/news'
-import { formatRelativeTime } from '@/utils/datetime'
-import type { AnalysisStatus } from '@/types/analysis'
+import { formatDate, formatRelativeTime } from '@/utils/datetime'
+import { dashboardDay, executionStats, recentTask } from '@/utils/dashboardTasks'
 
 const router = useRouter()
 const appStore = useAppStore()
@@ -282,104 +294,62 @@ const handleQuickAnalysis = () => {
 }
 
 // ==================== 数据概览 ====================
-const stats = ref({
-  todayAnalyses: 0,
-  successRate: 0,
-  favoriteCount: 0,
-})
+const stats = ref<ReturnType<typeof executionStats>>(null)
+const recentTasks = ref<ReturnType<typeof recentTask>[] | null>(null)
+const tasksLoading = ref(true)
+let latestLoad = 0
+let nextDay = 0
+let midnightTimer: ReturnType<typeof setTimeout> | undefined
 
-const loadStats = async () => {
-  try {
-    // 获取今日分析统计
-    const today = new Date().toISOString().slice(0, 10)
-    const res = await analysisApi.getAnalysisStats({ start_date: today, end_date: today })
-    const data = (res as any)?.data?.data || (res as any)?.data || {}
-    stats.value.todayAnalyses = data.total_analyses ?? data.daily_analyses ?? 0
-    const total = data.total_analyses ?? 0
-    const success = data.successful_analyses ?? 0
-    stats.value.successRate = total > 0 ? Math.round((success / total) * 100) : 0
-  } catch (err) {
-    console.error('加载分析统计失败:', err)
-  }
-
-  // 自选股数量从共享 store 读取（首屏已由 loadFavoriteStocks 触发 fetch）
-  stats.value.favoriteCount = favoritesStore.count
+// 页面保持打开时也要切换到新自然日。缓存页离开时停止计时，复活时按绝对时间重算。
+function scheduleMidnight() {
+  clearTimeout(midnightTimer)
+  if (!Number.isFinite(nextDay)) return
+  midnightTimer = setTimeout(loadTasks, Math.max(100, nextDay - Date.now() + 50))
 }
 
-// ==================== 最近分析 ====================
-const recentTasks = ref<any[]>([])
-
-const loadRecentTasks = async () => {
-  try {
-    const res = await analysisApi.getTaskList({ limit: 5, offset: 0 })
-    const body = (res as any)?.data?.data || (res as any)?.data || res || {}
-    recentTasks.value = body.tasks || []
-  } catch (err) {
-    console.error('加载最近分析失败:', err)
-    recentTasks.value = []
+async function loadTasks() {
+  const request = ++latestLoad
+  const { start_date, end_date, nextMidnight } = dashboardDay(formatDate(Date.now()))
+  nextDay = nextMidnight
+  scheduleMidnight()
+  tasksLoading.value = true
+  stats.value = null
+  recentTasks.value = null
+  const [overview, recent] = await Promise.allSettled([
+    analysisApi.getAnalysisStats({ start_date, end_date }),
+    analysisApi.getTaskList({ limit: 5, offset: 0 })
+  ])
+  if (request !== latestLoad) return
+  if (overview.status === 'fulfilled' && overview.value?.success) {
+    stats.value = executionStats(overview.value.data)
   }
-}
-
-const getStatusType = (status: string | AnalysisStatus): 'success' | 'info' | 'warning' | 'danger' => {
-  const map: Record<string, 'success' | 'info' | 'warning' | 'danger'> = {
-    pending: 'info',
-    processing: 'warning',
-    running: 'warning',
-    completed: 'success',
-    failed: 'danger',
-    cancelled: 'info',
+  if (recent.status === 'fulfilled' && recent.value?.success && Array.isArray(recent.value.data?.tasks)) {
+    recentTasks.value = recent.value.data.tasks.map(recentTask)
   }
-  return map[status] || 'info'
-}
-
-const getStatusText = (status: string | AnalysisStatus) => {
-  const map: Record<string, string> = {
-    pending: '等待中',
-    processing: '分析中',
-    running: '分析中',
-    completed: '已完成',
-    failed: '失败',
-    cancelled: '已取消',
-  }
-  return map[status] || String(status)
-}
-
-const viewTask = (task: any) => {
-  if (task.status === 'completed') {
-    router.push({ name: 'ReportDetail', params: { id: task.task_id } })
-  } else {
-    router.push('/tasks?tab=running')
-  }
+  tasksLoading.value = false
 }
 
 // ==================== 自选股 ====================
-const favoriteStocks = ref<any[]>([])
-
-const loadFavoriteStocks = async () => {
+const favoriteStocks = computed(() => favoritesStore.items)
+const favoritesFailed = ref(false)
+async function loadFavoriteStocks() {
+  favoritesFailed.value = false
   try {
-    // 通过共享 store 拉取（首屏唯一请求入口，loadStats 复用同一份数据）
-    const list = await favoritesStore.fetch()
-    favoriteStocks.value = list.map((item: any) => ({
-      stock_code: item.stock_code || item.symbol,
-      symbol: item.symbol,
-      stock_name: item.stock_name,
-      current_price: item.current_price || 0,
-      change_percent: item.change_percent || 0,
-    }))
-  } catch (err) {
-    console.error('加载自选股失败:', err)
+    await favoritesStore.fetch()
+  } catch {
+    favoritesFailed.value = true
   }
 }
 
-const goToAnalysis = (stock: any) => {
+const goToAnalysis = (stock: FavoriteItem) => {
   const code = stock.stock_code || stock.symbol || ''
   router.push(`/analysis/single?stock=${code}`)
 }
 
-const getPriceClass = (pct: number) => {
-  if (pct > 0) return 'price-up'
-  if (pct < 0) return 'price-down'
-  return 'price-flat'
+const getPriceClass = (pct?: number | null) => {
+  if (!pct) return 'price-flat'
+  return pct > 0 ? 'price-up' : 'price-down'
 }
 
 const formatChangePercent = (pct: number | null | undefined) => {
@@ -434,27 +404,21 @@ const shortcuts = [
 // ==================== 生命周期 ====================
 let lastLoadedAt = 0
 
-const loadDashboardData = async () => {
+function loadDashboardData() {
   lastLoadedAt = Date.now()
-  appStore.checkApiConnection()
-  // 先拉取自选股列表（store 缓存），loadStats 的 count 与 loadFavoriteStocks 的列表共享这一份
-  await favoritesStore.fetch()
-  await Promise.all([
-    loadStats(),
-    loadRecentTasks(),
-    loadFavoriteStocks(),
-    loadMarketNews(),
-  ])
+  void appStore.checkApiConnection()
+  void loadTasks()
+  void loadFavoriteStocks()
+  void loadMarketNews()
 }
 
 onMounted(loadDashboardData)
-
-// keep-alive 复活新鲜度：距上次加载超过 60s 才重新拉数据（数据本身分钟级更新）
 onActivated(() => {
-  if (Date.now() - lastLoadedAt > 60 * 1000) {
-    void loadDashboardData()
-  }
+  if (Date.now() - lastLoadedAt > 60_000 || Date.now() >= nextDay) loadDashboardData()
+  else scheduleMidnight()
 })
+onDeactivated(() => clearTimeout(midnightTimer))
+onBeforeUnmount(() => clearTimeout(midnightTimer))
 </script>
 
 <style lang="scss" scoped>
@@ -639,6 +603,11 @@ onActivated(() => {
 /* ========== 最近分析 ========== */
 .task-list {
   .task-item {
+    width: 100%;
+    border: 0;
+    background: transparent;
+    text-align: left;
+    font: inherit;
     display: flex;
     align-items: center;
     gap: 12px;
@@ -653,14 +622,17 @@ onActivated(() => {
 
     &:hover {
       background: var(--el-fill-color-lighter);
-      margin: 0 -20px;
-      padding: 12px 20px;
       border-radius: 8px;
     }
 
     .task-left {
       flex: 1;
       min-width: 0;
+
+      span {
+        display: block;
+        overflow-wrap: anywhere;
+      }
 
       .task-symbol {
         font-size: 14px;
@@ -886,7 +858,17 @@ onActivated(() => {
   }
 
   .stat-card {
-    padding: 16px;
+    padding: 14px 10px;
+    gap: 8px;
+
+    .stat-icon {
+      width: 32px;
+      height: 32px;
+    }
+
+    .stat-body .stat-label {
+      font-size: 12px;
+    }
 
     .stat-body .stat-value {
       font-size: 20px;
@@ -898,5 +880,9 @@ onActivated(() => {
       margin-bottom: 0;
     }
   }
+}
+
+@media (max-width: 420px) {
+  .stat-card .stat-icon { display: none; }
 }
 </style>

@@ -202,6 +202,19 @@ export interface AnalysisHistory {
   analyses: AnalysisResult[]
 }
 
+/** 当前用户按任务创建日汇总的执行统计。未统计的耗时、用量与成本返回 null。 */
+export interface AnalysisTaskStats {
+  total_analyses: number
+  successful_analyses: number
+  failed_analyses: number
+  avg_duration: number | null
+  total_tokens: number | null
+  total_cost: number | null
+  popular_stocks: Array<{ symbol: string; name: string; count: number }>
+  analysis_by_date: Array<{ date: string; count: number }>
+  analysis_by_market: Array<{ market: string; count: number }>
+}
+
 // 股票分析API
 export const analysisApi = {
   // 开始单股分析（使用后端期望的格式）
@@ -240,8 +253,9 @@ export const analysisApi = {
     return request.post('/api/analysis/batch', batchRequest)
   },
 
-  // 获取任务列表（新版 simple service）
-  getTaskList(params?: { status?: string; limit?: number; offset?: number }): Promise<any>{
+  /** 按创建时间倒序返回本人最近任务，total 是本次返回条数。 */
+  getTaskList(params?: { status?: string; limit?: number; offset?: number }):
+    Promise<ApiResponse<{ tasks: AnalysisTask[]; total: number; limit: number; offset: number }>> {
     return request.get('/api/analysis/tasks', { params })
   },
 
@@ -287,32 +301,12 @@ export const analysisApi = {
     return request.delete(`/api/analysis/tasks/${taskId}`)
   },
 
-  // 获取分析统计
+  /** 起止日期均为上海自然日 YYYY-MM-DD，可选市场过滤。 */
   getAnalysisStats(params?: {
     start_date?: string
     end_date?: string
     market_type?: string
-  }): Promise<{
-    total_analyses: number
-    successful_analyses: number
-    failed_analyses: number
-    avg_duration: number
-    total_tokens: number
-    total_cost: number
-    popular_stocks: Array<{
-      symbol: string
-      name: string
-      count: number
-    }>
-    analysis_by_date: Array<{
-      date: string
-      count: number
-    }>
-    analysis_by_market: Array<{
-      market: string
-      count: number
-    }>
-  }> {
+  }): Promise<ApiResponse<AnalysisTaskStats>> {
     return request.get('/api/analysis/stats', { params })
   }
 }
