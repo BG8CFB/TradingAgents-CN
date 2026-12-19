@@ -34,12 +34,12 @@ from app.services.progress.log_handler import (
 from app.services.progress.tracker import RedisProgressTracker
 from app.services.websocket_manager import get_websocket_manager
 from app.utils.dataflow_utils import get_trading_date_range
+from app.utils.report_scores import report_scores
 from app.utils.stock_utils import StockUtils
 from app.utils.timezone import format_date_short, now_config_tz, now_utc
 
 logger = logging.getLogger(__name__)
 
-_RISK_LEVEL_LABELS = {"low": "低", "medium": "中等", "high": "高"}
 _OWNERSHIP_POLL_SECONDS = 2.0
 _SAFE_FAILURE_MESSAGE = "分析任务执行失败，请稍后重试"
 
@@ -63,23 +63,13 @@ def _resolve_prefetch_as_of(request: Any) -> Optional[str]:
     return None
 
 
-def _derive_confidence_and_risk(decision: Any, structured_summary: Any) -> tuple:
-    """顶层 confidence_score / risk_level：优先旧决策字段，缺失时从结构化总结派生。
-
-    trader/terminal 结构化提交只有 confidence(0-1)/risk_score，不含旧字段
-    confidence_score/risk_level，直接读会让报告恒为 0.0 / 中等。
-    """
+def _derive_confidence_and_risk(decision: Any, structured_summary: Any) -> tuple[float | None, str | None]:
+    """为新任务写入同源百分制评分，兼容尚无最终信号的旧式决策。"""
     dec = decision if isinstance(decision, dict) else {}
     ss = structured_summary if isinstance(structured_summary, dict) else {}
-    confidence = dec.get("confidence_score")
-    if confidence is None:
-        confidence = ss.get("model_confidence")
-    risk_level = dec.get("risk_level")
-    if not risk_level:
-        risk = ss.get("risk_assessment")
-        level = str((risk or {}).get("level") or "").strip().lower() if isinstance(risk, dict) else ""
-        risk_level = _RISK_LEVEL_LABELS.get(level, "中等")
-    return (float(confidence) if confidence is not None else 0.0, risk_level or "中等")
+    if not ss.get("final_signal") and not ss.get("summary_fallback") and dec.get("confidence_score") is not None:
+        return report_scores({"decision": dec})
+    return report_scores({"decision": dec, "structured_summary": ss})
 
 
 class ExecutorMixin:

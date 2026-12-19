@@ -40,14 +40,29 @@ def _is_summary_field_path(path: str) -> bool:
     return "structured_summary" in (path or "").split(".")
 
 
+def _structured_decision(final_state: Dict[str, Any]) -> Dict[str, Any] | None:
+    """从已校验的结构化提交生成决策。终端与交易员整条择一，不跨阶段补分。"""
+    fields = final_state.get("final_decision_signal") or final_state.get("trader_decision_signal")
+    if not fields or not fields.get("action"):
+        return None
+    return {
+        "action": fields["action"],
+        "target_price": fields.get("target_price"),
+        "confidence": fields.get("confidence"),
+        "risk_score": fields.get("risk_score"),
+        "reasoning": fields.get("reasoning") or "基于结构化提交的投资决策",
+        "submission_source": "structured",
+    }
+
+
 def _no_terminal_decision() -> Dict[str, Any]:
     """终端无有效信号时的兼容占位决策：保留观望动作，标记兜底供下游过滤。"""
     reason = "未开启深度决策阶段，未生成最终决策"
     return {
         "action": "观望",
         "target_price": None,
-        "confidence": 0,
-        "risk_score": 0,
+        "confidence": None,
+        "risk_score": None,
         "risk_level": "未知",
         "reasoning": reason,
         "reason": reason,
@@ -262,16 +277,8 @@ class AnalysisRuntime:
         final_signal = _extract_final_signal(final_state, terminal)
         # 信号提取优先级翻转（P3 §4.8）：submit_report 的结构化决策参数为一手
         # 来源（终端 > trader），文本关键词/LLM 解析仅在 fallback_text 提交时启用
-        signal_fields = final_state.get("final_decision_signal") or final_state.get("trader_decision_signal")
-        if signal_fields and signal_fields.get("action"):
-            decision = {
-                "action": signal_fields["action"],
-                "target_price": signal_fields.get("target_price"),
-                "confidence": signal_fields.get("confidence", 0.7),
-                "risk_score": signal_fields.get("risk_score", 0.5),
-                "reasoning": signal_fields.get("reasoning") or "基于结构化提交的投资决策",
-                "submission_source": "structured",
-            }
+        decision = _structured_decision(final_state)
+        if decision is not None:
             if event_sink is not None:
                 await event_sink.emit("status", text="最终决策生成完毕")
         elif final_signal:
@@ -482,8 +489,8 @@ class AnalysisRuntime:
                 return {
                     "action": "持有",
                     "target_price": None,
-                    "confidence": 0.5,
-                    "risk_score": 0.5,
+                    "confidence": None,
+                    "risk_score": None,
                     "reasoning": "信号处理初始化失败",
                     "decision_fallback": True,
                 }

@@ -145,28 +145,29 @@
                   </el-tooltip>
                 </div>
                 <div class="risk-display">
-                  <div class="risk-stars">
+                  <div v-if="risk.level" class="risk-stars">
                     <el-icon
                       v-for="star in 5"
                       :key="star"
                       class="star-icon"
-                      :class="{ active: star <= getRiskStars(report.risk_level || '中等') }"
+                      :class="{ active: star <= getRiskStars(risk.level) }"
                     >
                       <StarFilled />
                     </el-icon>
                   </div>
-                  <div class="risk-label" :style="{ color: getRiskColor(report.risk_level || '中等') }">
-                    {{ report.risk_level || '中等' }}风险
+                  <div v-if="risk.level" class="risk-label" :style="{ color: getRiskColor(risk.level) }">
+                    {{ risk.level }}风险
                   </div>
+                  <div v-else-if="risk.score == null" class="metric-value">暂无</div>
                   <!-- 风险评估详情（原独立区块合并入卡片） -->
                   <div v-if="report.structured_summary?.risk_assessment" class="risk-detail">
-                    <div v-if="report.structured_summary.risk_assessment.score != null" class="risk-score-row">
-                      <span class="risk-score-label">评分 {{ report.structured_summary.risk_assessment.score }}/10</span>
+                    <div v-if="risk.score != null" class="risk-score-row">
+                      <span class="risk-score-label">评分 {{ risk.score }}/10</span>
                       <el-progress
                         class="risk-progress-bar"
-                        :percentage="(report.structured_summary.risk_assessment.score || 0) * 10"
+                        :percentage="risk.score * 10"
                         :stroke-width="8"
-                        :color="getRiskProgressColor(report.structured_summary.risk_assessment.score || 0)"
+                        :color="getRiskProgressColor(risk.score)"
                       />
                     </div>
                     <p v-if="report.structured_summary.risk_assessment.description" class="risk-detail-desc">
@@ -187,14 +188,14 @@
                     <el-icon style="margin-left: 4px; cursor: help; font-size: 14px;"><QuestionFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div v-if="integrity.fallback" class="metric-value">暂无</div>
+                <div v-if="confidencePoints == null" class="metric-value">暂无</div>
                 <div v-else class="confidence-display">
                   <el-progress
                     type="circle"
-                    :percentage="normalizeConfidenceScore(report.confidence_score || 0)"
+                    :percentage="confidencePoints"
                     :width="120"
                     :stroke-width="10"
-                    :color="getConfidenceColor(normalizeConfidenceScore(report.confidence_score || 0))"
+                    :color="getConfidenceColor(confidencePoints)"
                   >
                     <template #default="{ percentage }">
                       <span class="confidence-text">
@@ -203,7 +204,7 @@
                       </span>
                     </template>
                   </el-progress>
-                  <div class="confidence-label">{{ getConfidenceLabel(normalizeConfidenceScore(report.confidence_score || 0)) }}</div>
+                  <div class="confidence-label">{{ getConfidenceLabel(confidencePoints) }}</div>
                 </div>
               </div>
             </el-col>
@@ -441,6 +442,7 @@ import { downloadReportFile, getReportFormatName } from '@/utils/reportDownload'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { analysisIntegrity, readableReport } from '@/utils/analysisIntegrity'
+import { analysisPoints, riskDisplay } from '@/utils/analysisScores'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'
@@ -481,8 +483,8 @@ interface ReportData {
     degraded_domains?: string[]
   } | null
   reports?: Record<string, any>
-  risk_level?: string
-  confidence_score?: number | string
+  risk_level?: string | null
+  confidence_score?: number | string | null
   key_points?: string[]
   key_indicators?: any
   risk_assessment?: any
@@ -579,6 +581,12 @@ const structuredSummary = computed<Record<string, any> | null>(() => {
 const reportReferences = computed(() => normalizeReferences(structuredSummary.value?.analysis_reference))
 const experiences = computed(() => resolveReportExperiences(structuredSummary.value))
 const integrity = computed(() => analysisIntegrity(structuredSummary.value, report.value?.reports, report.value?.summary))
+const confidencePoints = computed(() => integrity.value.fallback
+  ? null
+  : analysisPoints(structuredSummary.value, report.value?.confidence_score))
+const risk = computed(() => integrity.value.fallback
+  ? { level: null, score: null }
+  : riskDisplay(structuredSummary.value, report.value?.risk_level))
 const reportFreshnessEntries = computed(() => {
   const f = structuredSummary.value?.freshness
   if (!f || typeof f !== 'object' || Array.isArray(f)) return []
@@ -964,18 +972,6 @@ const renderSafeMarkdown = (content: string): string => {
 }
 
 // 置信度评分相关函数
-// 将后端返回的 0-1 小数转换为 0-100 的百分制
-const normalizeConfidenceScore = (score: number | string): number => {
-  const num = typeof score === 'string' ? parseFloat(score) : score
-  if (isNaN(num)) return 0
-  // 如果已经是 0-100 的范围，直接返回
-  if (num > 1) {
-    return Math.round(num)
-  }
-  // 如果是 0-1 的小数，转换为百分制
-  return Math.round(num * 100)
-}
-
 const getConfidenceColor = (score: number) => {
   if (score >= 80) return 'var(--el-color-success)' // 较高 - 绿色
   if (score >= 60) return 'var(--el-color-primary)' // 中上 - 金色

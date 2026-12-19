@@ -320,6 +320,14 @@ async def get_task_result(
         try:
             reports = result_data.get('reports', {}) or {}
             decision = result_data.get('decision', {}) or {}
+            # 兼容占位保留在原文中，禁止将其动作或分析师的局部建议提升为最终操作。
+            fallback = isinstance(decision, dict) and decision.get("decision_fallback") is True
+            if fallback:
+                summary = result_data.get("structured_summary")
+                explicit = None
+                if isinstance(summary, dict) and summary.get("summary_fallback") is not True:
+                    explicit = summary.get("investment_recommendation")
+                result_data["recommendation"] = explicit or result_data.get("recommendation") or "本次未生成交易决策"
 
             # recommendation 优先使用决策摘要或报告中的决策
             if not result_data.get('recommendation'):
@@ -362,7 +370,7 @@ async def get_task_result(
                     result_data['summary'] = ("\n\n".join(sum_candidates))[:3000]
 
             # key_points 兜底
-            if not result_data.get('key_points'):
+            if not fallback and not result_data.get('key_points'):
                 kp = []
                 if isinstance(decision, dict):
                     if decision.get('action'):
@@ -482,8 +490,8 @@ async def get_task_result(
             "analysis_date": safe_string(result_data.get("analysis_date"), "2025-08-20"),
             "summary": safe_string(result_data.get("summary"), "分析摘要暂无"),
             "recommendation": safe_string(result_data.get("recommendation"), "投资建议暂无"),
-            "confidence_score": safe_number(result_data.get("confidence_score"), 0.0),
-            "risk_level": safe_string(result_data.get("risk_level"), "中等"),
+            "confidence_score": safe_number(result_data.get("confidence_score"), None),
+            "risk_level": safe_string(result_data.get("risk_level"), None),
             "key_points": safe_list(result_data.get("key_points")),
             "execution_time": safe_number(result_data.get("execution_time"), 0),
             "tokens_used": safe_number(result_data.get("tokens_used"), 0),

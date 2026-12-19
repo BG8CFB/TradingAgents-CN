@@ -228,16 +228,38 @@ class TestRegister:
         assert await get_settlement_service().register_from_result(task_id, "u1", result) is None
         assert await real_mongo_db["decision_settlements"].find_one({"task_id": task_id}) is None
 
-    async def test_register_skips_placeholder_signature(self, real_mongo_db):
-        # 兜底包签名：Hold + 置信度 0 → 不登记
+    @pytest.mark.parametrize("summary", [{"model_confidence": 0}, {**_summary("Hold", 0), "summary_fallback": True}])
+    async def test_register_skips_placeholder_signature(self, real_mongo_db, summary):
+        # 缺失方向或明确兜底才是占位；真实 Hold 可以是零分。
         task_id = _task_id("skip1")
         result = {
             "stock_symbol": FAKE_REGISTER,
             "market_type": "A股",
-            "structured_summary": _summary("Hold", 0),
+            "structured_summary": summary,
         }
         assert await get_settlement_service().register_from_result(task_id, "u1", result) is None
         assert await real_mongo_db["decision_settlements"].find_one({"task_id": task_id}) is None
+
+    @pytest.mark.parametrize(
+        ("summary", "signal", "score", "source"),
+        [
+            (_summary("Buy", 1), "Buy", 1, "summary"),
+            (_summary("Hold", 0), "Hold", 0, "summary"),
+            ({"final_signal": "Hold"}, "Hold", None, "summary"),
+            ({"final_signal": "Buy"}, "Buy", None, "summary"),
+            (_summary("Buy", 22, "系统错误：无法生成分析摘要"), "Sell", 100, "decision"),
+        ],
+    )
+    async def test_register_confidence_follows_signal(self, real_mongo_db, summary, signal, score, source):
+        task_id = _task_id("confidence")
+        result = {
+            "stock_symbol": FAKE_REGISTER,
+            "structured_summary": summary,
+            "decision": {"action": "Sell", "confidence": 1},
+        }
+        assert await get_settlement_service().register_from_result(task_id, "u1", result) == task_id
+        doc = await real_mongo_db["decision_settlements"].find_one({"task_id": task_id})
+        assert (doc["signal"], doc["stated_confidence"], doc["signal_source"]) == (signal, score, source)
 
     async def test_register_skips_failure_text(self, real_mongo_db):
         task_id = _task_id("skip2")
@@ -505,6 +527,30 @@ class TestSettle:
 
 
 class TestAggregate:
+    async def test_hold_only_counts_as_a_record_and_missing_score_only_affects_calibration(
+        self, real_mongo_db, trade_days
+    ):
+        await _seed_rising_quotes(real_mongo_db, FAKE_SCORE, trade_days[-14:])
+        service = get_settlement_service()
+        for signal, score in (("Buy", 60), ("Sell", 0), ("Buy", None), ("Hold", 55)):
+            result = {
+                "stock_symbol": FAKE_SCORE,
+                "analysis_date": trade_days[-15],
+                "structured_summary": {"final_signal": signal, "model_confidence": score},
+            }
+            task_id = _task_id("scorecard")
+            assert await service.register_from_result(task_id, "u1", result) == task_id
+        await service.settle_due()
+        card = await service.get_scorecard(channel="online", symbol=FAKE_SCORE)
+        assert card.total_registered == 4 and card.hold_count == 1 and card.settled_count == 3
+        assert card.hit_rate == 0.6667
+        assert card.by_horizon[0].count == 4
+        assert card.by_horizon[0].hit_rate == card.hit_rate
+        assert card.trend[-1].count == 3 and card.trend[-1].hit_rate == card.hit_rate
+        assert sum(bucket.count for bucket in card.calibration) == 2
+        low = next(bucket for bucket in card.calibration if bucket.bucket == "<60")
+        assert low.count == 1 and low.avg_confidence == 0.0 and low.hit_rate == 0.0
+
     async def test_scorecard_by_symbol(self, real_mongo_db, trade_days):
         db = real_mongo_db
         after = trade_days[-14:]

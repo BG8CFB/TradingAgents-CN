@@ -29,7 +29,8 @@ class TestProcessSignalInvalidInput:
         result = await sp.process_signal(None)
         assert result["action"] == "持有"
         assert result["target_price"] is None
-        assert result["confidence"] == 0.5
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
 
     async def test_empty_string_input(self):
         sp = _create_sp()
@@ -66,10 +67,46 @@ class TestExtractSimpleDecision:
         result = sp._extract_simple_decision("建议HOLD持有观望", True)
         assert result["action"] == "持有"
 
-    def test_default_confidence(self):
+    def test_qualitative_text_does_not_invent_scores(self):
         sp = _create_sp()
-        result = sp._extract_simple_decision("市场中性", True)
-        assert result["confidence"] == 0.7
+        result = sp._extract_simple_decision("建议持有，置信度较高，风险中等，目标价位：45.50", True)
+        assert result["action"] == "持有"
+        assert "decision_fallback" not in result
+        assert result["target_price"] == 45.50
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
+
+    @pytest.mark.parametrize(
+        ("text", "confidence", "risk"),
+        [
+            ("建议买入，置信度为0，风险评分：1", 0.0, 1.0),
+            ("建议卖出，决策信心 100%，风险评分 0%", 1.0, 0.0),
+            ('建议持有，"confidence": 0.72, "risk_score": null', 0.72, None),
+            ("建议持有，置信度：暂无，风险评分：0.35", None, 0.35),
+            ("建议持有，置信度：NaN，风险评分：Infinity", None, None),
+            ("建议持有，confidence: true, risk_score: false", None, None),
+            ("建议持有，风险评分 8/10，model_confidence: 30", None, 0.8),
+            ("建议持有，置信度 1/2，风险评分 0/0", 0.5, None),
+            ("建议持有，置信度 0.65 至 0.8，风险评分 0.3~0.4", None, None),
+            ("建议持有，无置信度 0.7，止损风险评分 0.3", None, None),
+            ("建议持有，例如：置信度 0.7，风险评分 0.5", None, None),
+            ("建议持有，置信度 12/18/2026，风险评分 0.6 元", None, None),
+            ("建议持有，置信度 0.3，置信度 0.6，风险评分 0.25", None, 0.25),
+            ("建议持有，摘要风险评分 8/10", None, None),
+            ("建议持有。示例：\n置信度 0.7\n风险评分 0.5", None, None),
+            ("建议持有，置信度75%，风险评分0.3", 0.75, 0.3),
+            ("建议持有，**置信度**：**85%**，**风险评分**：0", 0.85, 0.0),
+            ("建议持有，置信度：0.5*2，风险评分：1,200", None, None),
+            ("建议持有，置信度：1.8，风险评分：-0.3", 1.0, 0.0),
+            ("建议持有，置信度：1e999，风险评分：0.8", None, 0.8),
+            ('{"action":"持有","confidence":"90%","risk_score":0.4}', 0.9, 0.4),
+        ],
+    )
+    def test_explicit_scores_are_independent(self, text, confidence, risk):
+        result = _create_sp()._extract_simple_decision(text)
+        assert result["confidence"] == confidence
+        assert result["risk_score"] == risk
+        assert "decision_fallback" not in result
 
     def test_price_from_yuan_pattern(self):
         sp = _create_sp()
@@ -86,6 +123,8 @@ class TestDecisionFallbackMarking:
             result = await sp.process_signal(raw)
             assert result["action"] == "持有"
             assert result["decision_fallback"] is True
+            assert result["confidence"] is None
+            assert result["risk_score"] is None
 
     def test_real_hold_text_not_marked(self):
         sp = _create_sp()
@@ -95,9 +134,11 @@ class TestDecisionFallbackMarking:
 
     def test_no_direction_marked_fallback(self):
         sp = _create_sp()
-        result = sp._extract_simple_decision("市场中性，暂无明确的操作方向", True)
+        result = sp._extract_simple_decision("市场中性，暂无明确的操作方向，置信度 0.8，风险评分 0.6", True)
         assert result["action"] == "持有"
         assert result["decision_fallback"] is True
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
 
     def test_explicit_buy_sell_not_marked(self):
         sp = _create_sp()
@@ -135,8 +176,8 @@ class TestGetDefaultDecision:
         result = sp._get_default_decision()
         assert result["action"] == "持有"
         assert result["target_price"] is None
-        assert result["confidence"] == 0.5
-        assert result["risk_score"] == 0.5
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
         assert "reasoning" in result
 
 
@@ -149,6 +190,47 @@ class TestProcessSignalFallback:
         result = await sp.process_signal("建议买入，目标价位50元", stock_symbol="000001")
         assert result["action"] == "买入"
         assert result["target_price"] == 50.0
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
+
+
+class TestSignalResponse:
+    """二次提取不能成为新的评分来源，异常评分也不影响有效的方向或价格。"""
+
+    def test_json_response_cannot_supply_missing_scores(self):
+        result = _create_sp()._parse_response(
+            '{"action":"Sell","target_price":45,"confidence":0.7,"risk_score":0.5,"reasoning":"波动加大"}',
+            "波动加大，建议卖出，目标价45元，风险较高",
+            True,
+            "000001",
+        )
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
+        assert result["reasoning"] == "波动加大"
+        assert result["action"] == "卖出"
+        assert result["target_price"] == 45.0
+        assert "decision_fallback" not in result
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            '{"action":"Hold","confidence":null,"risk_score":true}',
+            "建议持有，置信度 0.7，风险评分 0.5",
+            '{"action":"Hold","confidence":',
+        ],
+    )
+    def test_original_scores_survive_json_and_text_paths(self, response):
+        result = _create_sp()._parse_response(response, "建议持有，置信度 0，风险评分 1", True, "000001")
+        assert result["action"] == "持有"
+        assert "decision_fallback" not in result
+        assert result["confidence"] == 0
+        assert result["risk_score"] == 1
+
+    def test_unknown_direction_discards_scores(self):
+        result = _create_sp()._parse_response('{"action":"unknown"}', "置信度 0.7，风险评分 0.5", True, "000001")
+        assert result["decision_fallback"] is True
+        assert result["confidence"] is None
+        assert result["risk_score"] is None
 
 
 class TestProcessSignalWithLLM:
@@ -172,5 +254,5 @@ class TestProcessSignalWithLLM:
             stock_symbol="000001",
         )
         assert result["action"] in ("买入", "持有")
-        assert isinstance(result["confidence"], float)
-        assert 0 <= result["confidence"] <= 1
+        assert result["confidence"] is None
+        assert result["risk_score"] is None

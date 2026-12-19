@@ -64,6 +64,7 @@ from app.services.settlement_service import (
     get_settlement_service,
     infer_board,
     normalize_signal,
+    select_signal_confidence,
     to_confidence,
     wilson_ci,
 )
@@ -189,31 +190,14 @@ def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
 
     degraded = normalize_strict_bool(summary.get("degraded"))
     degraded_inputs = normalize_degraded_inputs(summary.get("degraded_inputs"))
-    summary_fallback = normalize_strict_bool(summary.get("summary_fallback"))
+    signal, confidence, source, summary_fallback = select_signal_confidence(summary, decision_raw)
 
     if summary_fallback:
-        signal = normalize_signal(decision_raw.get("action") or decision_raw.get("signal"))
-        confidence = (
-            to_confidence(decision_raw.get("confidence"))
-            if decision_raw.get("confidence") is not None
-            else None
-        )
-        source = "decision" if signal is not None else None
         key_indicators: Dict[str, Any] = {}
         target_price = None
         stop_loss = None
         summary_text = decision_raw.get("summary") or decision_raw.get("reasoning") or ""
     else:
-        signal = normalize_signal(summary.get("final_signal"))
-        confidence = to_confidence(summary.get("model_confidence"))
-        source = "summary" if signal is not None else None
-        if signal is None:
-            signal = normalize_signal(decision_raw.get("action") or decision_raw.get("signal"))
-            if signal is not None:
-                source = "decision"
-        if confidence is None and decision_raw.get("confidence") is not None:
-            confidence = to_confidence(decision_raw.get("confidence"))
-
         key_indicators = {}
         if isinstance(summary.get("key_indicators"), dict):
             key_indicators = dict(summary["key_indicators"])
@@ -249,6 +233,13 @@ def extract_decision(result: Dict[str, Any]) -> Dict[str, Any]:
         "degraded_inputs": degraded_inputs,
         "summary_fallback": summary_fallback,
     }
+
+
+def _scoreable_signal(decision: Dict[str, Any]) -> Optional[str]:
+    """已入库的占位摘要只有独立交易员决策能替代，评分、统计与输出共用这一判断。"""
+    if decision.get("summary_fallback") is True and decision.get("signal_source") != "decision":
+        return None
+    return normalize_signal(decision.get("signal"))
 
 
 def _valid_quote_price(value: Any) -> Optional[float]:
@@ -445,6 +436,19 @@ class VerificationService:
             logger.warning(f"verification_tasks 索引创建失败(忽略): {e}")
 
     def _to_out(self, doc: Dict[str, Any]) -> VerificationTaskOut:
+        # 旧快照可能带有占位分数。只清理输出副本，保留原始记录、审核和客观行情。
+        decision = self._decision_of(doc)
+        prelim = self._prelim_of(doc)
+        signal = _scoreable_signal(decision)
+        if decision:
+            confidence = to_confidence(decision.get("confidence"), unit="percent") if signal else None
+            doc = {**doc, "decision": {**decision, "confidence": confidence}}
+        if prelim:
+            confidence = to_confidence(prelim.get("confidence"), unit="percent") if signal else None
+            cleaned = {**prelim, "confidence": confidence}
+            if confidence is None or signal == "Hold":
+                cleaned["confidence_calibrated"] = None
+            doc = {**doc, "prelim_score": cleaned}
         return VerificationTaskOut.model_validate(doc)
 
     @staticmethod
@@ -1077,10 +1081,8 @@ class VerificationService:
         as_of_date = doc["as_of_date"]
         horizon_days = doc.get("horizon_days") or horizon_days_of(doc.get("horizon")) or DEFAULT_HORIZON_DAYS
         decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
-        signal = normalize_signal(decision.get("signal"))
-        if signal is None or (
-            decision.get("summary_fallback") is True and decision.get("signal_source") != "decision"
-        ):
+        signal = _scoreable_signal(decision)
+        if signal is None:
             return self._score_stored_result(doc, reason="no_signal")
         board = infer_board(symbol) if market == "CN" else None
 
@@ -1110,7 +1112,7 @@ class VerificationService:
         params = doc.get("parameters") if isinstance(doc.get("parameters"), dict) else {}
         range_mode = params.get("range_mode") or "target_based"
         band_pct = float(params.get("return_band_pct") or 5.0)
-        confidence = to_confidence(decision.get("confidence"))
+        confidence = to_confidence(decision.get("confidence"), unit="percent")
 
         if eval_status == "unfillable":
             outcome: Dict[str, Any] = {
@@ -1435,18 +1437,18 @@ class VerificationService:
     def _hit_samples(docs: List[Dict[str, Any]], flag: str) -> List[Tuple[Dict[str, Any], bool]]:
         out: List[Tuple[Dict[str, Any], bool]] = []
         for d in docs:
-            sig = VerificationService._decision_of(d).get("signal")
+            sig = _scoreable_signal(VerificationService._decision_of(d))
             val = VerificationService._prelim_of(d).get(flag)
-            if sig in ("Buy", "Sell") and val is not None:
-                out.append((d, bool(val)))
+            if sig in ("Buy", "Sell") and isinstance(val, bool):
+                out.append((d, val))
         return out
 
     @staticmethod
     def _confidence_of(doc: Dict[str, Any]) -> Optional[float]:
         prelim = VerificationService._prelim_of(doc)
-        conf = to_confidence(prelim.get("confidence"))
+        conf = to_confidence(prelim.get("confidence"), unit="percent")
         if conf is None:
-            conf = to_confidence(VerificationService._decision_of(doc).get("confidence"))
+            conf = to_confidence(VerificationService._decision_of(doc).get("confidence"), unit="percent")
         return conf
 
     def _group_dim_stats(self, docs: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1553,7 +1555,7 @@ class VerificationService:
             for d in docs
             if self._review_of(d).get("review_status") == "reviewed" or d.get("status") == "reviewed"
         ]
-        hold_count = sum(1 for d in settled if self._decision_of(d).get("signal") == "Hold")
+        hold_count = sum(1 for d in settled if _scoreable_signal(self._decision_of(d)) == "Hold")
 
         hit_samples = self._hit_samples(settled, "direction_hit")
         hit_n = len(hit_samples)

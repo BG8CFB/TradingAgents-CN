@@ -17,7 +17,7 @@ import math
 import statistics
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 
 from app.core.database import get_mongo_db
 from app.core.horizons import horizon_days_of, max_wait_days
@@ -34,6 +34,7 @@ from app.models.settlement import (
     HorizonStatOut,
     TrendPointOut,
 )
+from app.utils.report_scores import is_placeholder_summary
 from app.utils.timezone import now_tz
 
 logger = logging.getLogger(__name__)
@@ -48,8 +49,6 @@ _SIGNAL_MAP = {
     "hold": "Hold", "持有": "Hold", "观望": "Hold", "中性": "Hold",
 }
 _BOARD_LIMIT_PCT = {"主板": 10.0, "创业板": 20.0, "科创板": 20.0, "北交所": 30.0}
-# summary 失败占位文案特征（兜底包不进结算样本）
-_PLACEHOLDER_KEYWORDS = ("解析失败", "系统错误", "数据获取失败", "无法生成")
 _CALIBRATION_BUCKETS = ("<60", "60-70", "70-80", "80+")
 # 推算昨收时向前多读的自然日数：入场日之前最近的一根日线通常就在前几天。
 # 按交易日历，相邻两个交易日最长相隔 13 天（2004 年春节；1990 年代到 2002 年
@@ -66,17 +65,43 @@ def normalize_signal(raw: Any) -> Optional[str]:
     return _SIGNAL_MAP.get(raw.strip().lower())
 
 
-def to_confidence(raw: Any) -> Optional[float]:
-    """置信度归一为 0-100；接受 0-1 分数（trader decision 口径）或 0-100。"""
-    if raw is None:
+def to_confidence(raw: Any, *, unit: Optional[Literal["ratio", "percent"]] = None) -> Optional[float]:
+    """归一为百分制，缺失、布尔或非有限值返回 None。
+
+    摘要及已落库分数用 percent，交易员用 ratio。旧交易员也可能直接给出大于 1
+    的百分值，保留原值。省略单位仅兼容旧单参数调用，仍按交易员口径处理。
+    """
+    if raw is None or isinstance(raw, bool):
         return None
     try:
         v = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
-    if 0 < v <= 1:
+    if not math.isfinite(v):
+        return None
+    if unit != "percent" and 0 < v <= 1:
         v *= 100
     return max(0.0, min(100.0, v))
+
+
+def select_signal_confidence(
+    summary: Dict[str, Any], decision: Dict[str, Any]
+) -> Tuple[Optional[str], Optional[float], Optional[str], bool]:
+    """从原始摘要和交易员决策选定信号，返回方向、同源百分制分数、来源及摘要占位标记。
+
+    缺分和零分都不影响方向优先级。旧摘要可能只留下失败文案，明确占位时
+    仍可采用交易员独立提交的方向。没有有效信号时，孤立分数不参与评分。
+    """
+    fallback = is_placeholder_summary(summary)
+    if not fallback:
+        signal = normalize_signal(summary.get("final_signal"))
+        if signal is not None:
+            return signal, to_confidence(summary.get("model_confidence"), unit="percent"), "summary", False
+    if decision.get("decision_fallback") is not True:
+        signal = normalize_signal(decision.get("action") or decision.get("signal"))
+        if signal is not None:
+            return signal, to_confidence(decision.get("confidence"), unit="ratio"), "decision", fallback
+    return None, None, None, fallback
 
 
 def board_limit_pct(board: Optional[str], is_st: bool) -> Optional[float]:
@@ -171,32 +196,13 @@ class SettlementService:
             summary = result.get("structured_summary")
             if not isinstance(summary, dict):
                 summary = {}
-            # 失败摘要的 Hold 是界面占位，不能遮住交易员独立提交的有效方向。
-            if summary.get("summary_fallback") is True:
-                summary = {}
-            signal = normalize_signal(summary.get("final_signal"))
-            confidence = to_confidence(summary.get("model_confidence"))
-            signal_source = "summary"
-
-            if signal is None:
-                decision = result.get("decision")
-                if isinstance(decision, dict) and decision.get("decision_fallback") is not True:
-                    signal = normalize_signal(decision.get("action") or decision.get("signal"))
-                    if signal is not None:
-                        confidence = to_confidence(decision.get("confidence"))
-                        signal_source = "decision"
-
+            decision = result.get("decision")
+            if not isinstance(decision, dict):
+                decision = {}
+            signal, confidence, signal_source, _ = select_signal_confidence(summary, decision)
             if signal is None:
                 logger.debug(f"结算登记跳过：无有效信号 task={task_id}")
                 return None
-
-            # 兜底包过滤：summary 失败占位的签名（Hold + 置信度 0/缺失）或失败文案
-            if signal_source == "summary":
-                if signal == "Hold" and confidence in (None, 0.0):
-                    return None
-                fail_text = str(summary.get("analysis_summary") or "")
-                if any(kw in fail_text for kw in _PLACEHOLDER_KEYWORDS):
-                    return None
 
             symbol = str(result.get("stock_symbol") or result.get("stock_code") or "").strip()
             if not symbol:
@@ -212,7 +218,7 @@ class SettlementService:
             if not isinstance(analysis_date, str) or len(analysis_date) < 10:
                 analysis_date = now_tz().strftime("%Y-%m-%d")
 
-            source_data = summary if signal_source == "summary" else result["decision"]
+            source_data = summary if signal_source == "summary" else decision
             reasoning = (
                 summary.get("analysis_summary") if signal_source == "summary"
                 else source_data.get("summary") or source_data.get("reasoning")
@@ -613,7 +619,7 @@ class SettlementService:
             "market": market,
             "decision_date": decision_date[:10],
             "signal": signal,
-            "stated_confidence": stated_confidence,
+            "stated_confidence": to_confidence(stated_confidence, unit="percent"),
             "key_prices": key_prices or {},
             "horizon_days": horizon_days or DEFAULT_HORIZON_DAYS,
             "channel": "backtest",
@@ -955,12 +961,24 @@ class SettlementService:
         window_start = (now_tz().date() - timedelta(days=30 * months)).isoformat()
         scoped = {**base, "decision_date": {"$gte": window_start}}
 
+        # 按信号和期限的总数保留 Hold；所有命中率只以已结算且可判方向的记录为分母。
+        directional = {
+            "$and": [
+                {"$eq": ["$status", "settled"]},
+                {"$in": ["$signal", ["Buy", "Sell"]]},
+                {"$eq": [{"$type": "$direction_hit"}, "bool"]},
+            ]
+        }
+        direction_counts = {
+            "hit_n": {"$sum": {"$cond": [directional, 1, 0]}},
+            "hits": {"$sum": {"$cond": [{"$and": [directional, "$direction_hit"]}, 1, 0]}},
+        }
         facet = {
             "counts": [
                 {"$group": {"_id": {"status": "$status", "signal": "$signal"}, "n": {"$sum": 1}}}
             ],
             "hit": [
-                {"$match": {"status": "settled", "signal": {"$in": ["Buy", "Sell"]}}},
+                {"$match": {"$expr": directional}},
                 {
                     "$group": {
                         "_id": None,
@@ -976,9 +994,8 @@ class SettlementService:
             "calibration": [
                 {
                     "$match": {
-                        "status": "settled",
-                        "signal": {"$in": ["Buy", "Sell"]},
-                        "stated_confidence": {"$ne": None},
+                        "$expr": directional,
+                        "stated_confidence": {"$type": "number", "$gte": 0, "$lte": 100},
                     }
                 },
                 {
@@ -1005,7 +1022,7 @@ class SettlementService:
                 },
             ],
             "trend": [
-                {"$match": {"status": "settled", "signal": {"$in": ["Buy", "Sell"]}}},
+                {"$match": {"$expr": directional}},
                 {
                     "$group": {
                         "_id": {"$substrCP": ["$decision_date", 0, 7]},
@@ -1023,7 +1040,7 @@ class SettlementService:
                     "$group": {
                         "_id": "$signal",
                         "n": {"$sum": 1},
-                        "hits": {"$sum": {"$cond": ["$direction_hit", 1, 0]}},
+                        **direction_counts,
                         "avg_ret": {"$avg": "$return_pct"},
                         "avg_alpha": {"$avg": "$alpha_pct"},
                     }
@@ -1037,8 +1054,7 @@ class SettlementService:
                         "_id": "$horizon_days",
                         "n": {"$sum": 1},
                         "pending": {"$sum": {"$cond": [{"$eq": ["$status", "pending"]}, 1, 0]}},
-                        "settled": {"$sum": {"$cond": [{"$eq": ["$status", "settled"]}, 1, 0]}},
-                        "hits": {"$sum": {"$cond": ["$direction_hit", 1, 0]}},
+                        **direction_counts,
                         "avg_ret": {"$avg": "$return_pct"},
                     }
                 },
@@ -1119,7 +1135,7 @@ class SettlementService:
             SignalStatOut(
                 signal=s["_id"],
                 count=s["n"],
-                hit_rate=round(s["hits"] / s["n"], 4) if s["n"] and s["_id"] != "Hold" else None,
+                hit_rate=round(s["hits"] / s["hit_n"], 4) if s["hit_n"] else None,
                 avg_return_pct=round(s["avg_ret"], 2) if s.get("avg_ret") is not None else None,
                 avg_alpha_pct=round(s["avg_alpha"], 2) if s.get("avg_alpha") is not None else None,
             )
@@ -1131,7 +1147,7 @@ class SettlementService:
                 horizon_days=h["_id"] or DEFAULT_HORIZON_DAYS,
                 count=h["n"],
                 pending=h["pending"],
-                hit_rate=round(h["hits"] / h["settled"], 4) if h.get("settled") else None,
+                hit_rate=round(h["hits"] / h["hit_n"], 4) if h["hit_n"] else None,
                 avg_return_pct=round(h["avg_ret"], 2) if h.get("avg_ret") is not None else None,
             )
             for h in row.get("by_horizon") or []

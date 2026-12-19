@@ -17,6 +17,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 
 from app.core.database import get_mongo_db, get_mongo_db_sync
 from app.utils.report_prefetch import normalize_prefetch_status as _normalize_prefetch_status
+from app.utils.report_scores import report_scores, summary_for_read
 from app.utils.timezone import now_utc, to_config_tz
 
 logger = logging.getLogger(__name__)
@@ -169,29 +170,18 @@ def _extract_reports_from_state(state: Dict[str, Any]) -> Dict[str, str]:
 # 辅助：提取结构化摘要中的置信度、风险等级、投资建议
 # ---------------------------------------------------------------------------
 
-_RISK_LEVEL_MAP = {"High": "高", "Medium": "中等", "Low": "低"}
-
-
 def _extract_structured_fields(doc: Dict[str, Any]) -> Dict[str, Any]:
     """
     从文档中提取结构化总结相关的字段，优先使用 structured_summary 中的值。
     返回包含 confidence_score / risk_level / recommendation / summary 的字典。
     """
-    structured_summary = doc.get("structured_summary") or {}
+    structured_summary = summary_for_read(doc.get("structured_summary"))
 
-    confidence_score = doc.get("confidence_score", 0.0)
-    risk_level = doc.get("risk_level", "中等")
+    confidence_score, risk_level = report_scores(doc, report_api=True)
     recommendation = doc.get("recommendation", "")
     summary = doc.get("summary", "")
 
-    if structured_summary:
-        if structured_summary.get("model_confidence"):
-            confidence_score = structured_summary.get("model_confidence", 0) / 100.0
-        if structured_summary.get("risk_assessment", {}).get("level"):
-            risk_level = _RISK_LEVEL_MAP.get(
-                structured_summary.get("risk_assessment", {}).get("level", "Medium"),
-                "中等"
-            )
+    if isinstance(structured_summary, dict):
         if structured_summary.get("investment_recommendation"):
             recommendation = structured_summary.get("investment_recommendation", "")
         if structured_summary.get("analysis_summary") and not summary:

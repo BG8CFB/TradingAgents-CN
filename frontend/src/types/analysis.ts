@@ -39,8 +39,8 @@ export interface AnalysisResult {
   analysis_id: string
   summary?: string
   recommendation?: string
-  confidence_score?: number
-  risk_level?: string
+  confidence_score?: number | null
+  risk_level?: string | null
   key_points: string[]
   detailed_analysis?: Record<string, any>
   charts: string[]

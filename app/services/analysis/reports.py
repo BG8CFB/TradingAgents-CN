@@ -18,6 +18,7 @@ from pymongo.errors import DuplicateKeyError
 from app.core.config import settings
 from app.core.database import get_mongo_db
 from app.services.reports_service import resolve_report_analysts
+from app.utils.report_scores import decision_percentage
 from app.utils.runtime_paths import get_analysis_results_dir
 from app.utils.timezone import format_date_short, format_iso, now_config_tz, now_utc
 
@@ -228,12 +229,14 @@ class ReportsMixin:
             decision = result.get("decision", {})
             if decision:
                 decision_content = f"# {stock_symbol} 最终投资决策\n\n"
-                if isinstance(decision, dict):
+                if isinstance(decision, dict) and decision.get("decision_fallback") is True:
+                    decision_content += "本次未生成交易决策，请查看各分析师原文。\n"
+                elif isinstance(decision, dict):
                     decision_content += "## 投资建议\n\n"
                     decision_content += f"**行动**: {decision.get('action', 'N/A')}\n\n"
-                    decision_content += f"**置信度**: {decision.get('confidence', 0):.1%}\n\n"
-                    decision_content += f"**风险评分**: {decision.get('risk_score', 0):.1%}\n\n"
-                    decision_content += f"**目标价位**: {decision.get('target_price', 'N/A')}\n\n"
+                    decision_content += f"**置信度**: {decision_percentage(decision.get('confidence'))}\n\n"
+                    decision_content += f"**风险评分**: {decision_percentage(decision.get('risk_score'))}\n\n"
+                    decision_content += f"**目标价位**: {decision.get('target_price') if decision.get('target_price') is not None else '暂无'}\n\n"
                     decision_content += f"## 分析推理\n\n{decision.get('reasoning', '暂无分析推理')}\n\n"
                 else:
                     decision_content += f"{str(decision)}\n\n"
@@ -362,8 +365,8 @@ class ReportsMixin:
             analysis_date = result.get("analysis_date") or timestamp.strftime("%Y-%m-%d")
             summary = result.get("summary", "")
             recommendation = result.get("recommendation", "")
-            risk_level = result.get("risk_level", "中等")
-            confidence_score = result.get("confidence_score", 0.0)
+            risk_level = result.get("risk_level")
+            confidence_score = result.get("confidence_score")
             key_points = result.get("key_points") or []
             analysts = result.get("analysts") or result.get("selected_analysts") or []
             model_info = result.get("model_info") or result.get("llm_model") or "Unknown"

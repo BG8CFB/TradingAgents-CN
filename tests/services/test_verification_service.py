@@ -303,7 +303,7 @@ class TestModelValidation:
             {
                 "structured_summary": {
                     "final_signal": "看多",
-                    "model_confidence": 0.82,
+                    "model_confidence": 82,
                     "key_indicators": {"target_price": "12.5元", "stop_loss": "9.8"},
                     "analysis_summary": "短中期看多",
                 }
@@ -320,6 +320,34 @@ class TestModelValidation:
         assert dec2["confidence"] == pytest.approx(60.0)
         assert dec2["signal_source"] == "decision"
 
+    @pytest.mark.parametrize(
+        ("summary", "trader", "expected"),
+        [
+            ({"final_signal": "Buy", "model_confidence": 0.82}, {}, ("Buy", 0.82, "summary")),
+            ({"final_signal": "Buy", "model_confidence": 1}, {}, ("Buy", 1, "summary")),
+            ({"final_signal": "Hold", "model_confidence": 0}, {}, ("Hold", 0, "summary")),
+            ({"final_signal": "Buy"}, {"action": "Sell", "confidence": 1}, ("Buy", None, "summary")),
+            ({"final_signal": "Buy"}, {"action": "Buy", "confidence": 1}, ("Buy", None, "summary")),
+            (
+                {"final_signal": "Buy", "model_confidence": 35, "analysis_summary": "新闻数据获取失败，行情仍支持买入"},
+                {"action": "Sell", "confidence": 1},
+                ("Buy", 35, "summary"),
+            ),
+            ({"model_confidence": 35}, {"action": "Sell", "confidence": 1}, ("Sell", 100, "decision")),
+            ({"model_confidence": 35}, {"action": "Sell"}, ("Sell", None, "decision")),
+            ({"model_confidence": 35}, {"confidence": 1}, (None, None, None)),
+            ({"summary_fallback": True}, {"confidence": 1}, (None, None, None)),
+            (
+                {"final_signal": "Hold", "model_confidence": 0, "analysis_summary": "系统错误：无法生成分析摘要"},
+                {"action": "Buy", "confidence": 0.6},
+                ("Buy", 60, "decision"),
+            ),
+        ],
+    )
+    def test_extract_confidence_follows_signal(self, summary, trader, expected):
+        decision = extract_decision({"structured_summary": summary, "decision": trader})
+        assert (decision["signal"], decision["confidence"], decision["signal_source"]) == expected
+
     def test_decision_placeholder_cannot_turn_summary_failure_into_a_prediction(self):
         for summary in ({}, {"final_signal": "Hold", "summary_fallback": True}):
             dec = extract_decision({
@@ -335,7 +363,7 @@ class TestModelValidation:
             {
                 "structured_summary": {
                     "final_signal": "Buy",
-                    "model_confidence": 0.8,
+                    "model_confidence": 80,
                     "key_indicators": {"target_price": "12.5", "stop_loss": "9.8"},
                     "analysis_summary": "部分输入失败但结论明确",
                     "degraded": True,
@@ -1303,6 +1331,37 @@ class TestScoreReviewEvidence:
 
 
 class TestStatistics:
+    async def test_historical_confidence_and_explicit_fallback(self, real_mongo_db):
+        """旧评分可仅在决策中存百分制分数，只有独立决策可以替代占位摘要。"""
+        db = real_mongo_db
+        service = VerificationService()
+        owner = _task_uid()
+        await _insert_task(db, symbol=FAKE_STATS, user_id=owner, decision={"signal": "Buy", "confidence": 1})
+        independent = await _insert_task(
+            db, symbol=FAKE_STATS, user_id=owner,
+            decision={"signal": "Sell", "confidence": 0, "summary_fallback": True, "signal_source": "decision"},
+            prelim_score={"direction_hit": False, "confidence": 0},
+        )
+        placeholder = await _insert_task(
+            db, symbol=FAKE_STATS, user_id=owner,
+            decision={"signal": "Buy", "confidence": 0, "summary_fallback": True, "signal_source": "summary"},
+            prelim_score={"direction_hit": True, "confidence": 0, "confidence_calibrated": False},
+            outcome={"settlement_status": "settled", "return_pct": 3.0},
+        )
+        original = await db.verification_tasks.find_one({"task_id": placeholder})
+        stats = await service.get_statistics(user_id=owner)
+        assert stats.total == stats.settled_count == 3 and stats.avg_return_pct == 5.0
+        assert stats.hit_n == stats.calibration_n == 2 and stats.hit_rate == 0.5
+        low = next(bucket for bucket in stats.calibration if bucket.bucket == "<60")
+        assert low.count == 2 and low.avg_confidence == 0.5
+        assert (await service.get_task(independent))["decision"]["confidence"] == 0
+        masked = await service.get_task(placeholder)
+        assert masked["outcome"]["return_pct"] == 3.0
+        assert masked["decision"]["confidence"] is None
+        assert masked["prelim_score"]["confidence"] is None
+        assert masked["prelim_score"]["confidence_calibrated"] is None
+        assert await db.verification_tasks.find_one({"task_id": placeholder}) == original
+
     async def _seed_stats_docs(self, db):
         docs = [
             # t1: Buy 85%, 命中/超额命中/区间命中, accurate
@@ -1648,6 +1707,7 @@ class TestExport:
         assert "输入完整性" in md
         assert "降级（degraded）：是" in md
         assert "汇总占位兜底（summary_fallback）：是" in md
+        assert "- 置信度：—" in md
         assert "技术分析报告" in md and "情绪报告" in md
         assert "提示：" in md and "占位信号" in md
 
@@ -1656,12 +1716,14 @@ class TestExport:
         assert rows[0]["degraded"] == "True"
         assert rows[0]["degraded_inputs"] == "技术分析报告,情绪报告"
         assert rows[0]["summary_fallback"] == "True"
+        assert rows[0]["confidence"] == ""
 
         json_text, _ = await svc.export_task(task_id, "json")
         payload = json.loads(json_text)
         assert payload["decision"]["degraded"] is True
         assert payload["decision"]["degraded_inputs"] == ["技术分析报告", "情绪报告"]
         assert payload["decision"]["summary_fallback"] is True
+        assert payload["decision"]["confidence"] is None
 
     async def test_export_invalid_format_and_missing(self, real_mongo_db):
         db = real_mongo_db

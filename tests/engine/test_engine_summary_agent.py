@@ -310,7 +310,8 @@ class TestInputHealthCheck:
         assert len(llm.calls) == 0
         structured = result["structured_summary"]
         assert structured["analysis_summary"] == "数据获取失败，无法生成报告"
-        assert structured["model_confidence"] == 0
+        assert structured["model_confidence"] is None
+        assert structured["risk_assessment"]["score"] is None
         assert structured["risk_assessment"]["description"] == "数据获取失败，无法生成报告"
         # 新契约字段在兜底结构中也必须齐全
         assert structured["data_cutoff"] == ""

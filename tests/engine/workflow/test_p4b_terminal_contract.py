@@ -17,7 +17,7 @@ BaseLLMClient 真实子类；记忆库用记录型真对象（add_situations 收
 
 import pytest
 
-from app.engine.runtime import AnalysisRuntime, _extract_final_signal, _no_terminal_decision
+from app.engine.runtime import AnalysisRuntime, _extract_final_signal, _no_terminal_decision, _structured_decision
 from app.engine.orchestrator.pipeline import PipelineDeps
 from app.engine.orchestrator.state import (
     append_round,
@@ -28,6 +28,7 @@ from app.engine.orchestrator.state import (
 from app.engine.orchestrator.workflow.compiler import CompileParams, compile_workflow
 from app.engine.orchestrator.workflow.executor import run_compiled
 from app.engine.orchestrator.workflow.loader import load_default_spec
+from app.engine.orchestrator.workflow.submission import validate_submission
 from app.engine.orchestrator.workflow.spec import (
     DebateStage,
     Execution,
@@ -141,12 +142,48 @@ class TestExtractFinalSignal:
         assert _extract_final_signal(state, terminal) == "Buy"
 
 
+class TestStructuredDecision:
+    """真实提交校验到运行时出口，确保可选分数只来自选中的节点。"""
+
+    def test_hold_without_scores_is_independent_of_summary(self):
+        state = {
+            "trader_decision_signal": validate_submission("trader", "持有", {"action": "持有"}),
+            "structured_summary": {"model_confidence": 30, "risk_assessment": {"score": 8}},
+        }
+        decision = _structured_decision(state)
+        assert decision["action"] == "持有"
+        assert decision["submission_source"] == "structured"
+        assert "decision_fallback" not in decision
+        assert decision["confidence"] is None
+        assert decision["risk_score"] is None
+
+    @pytest.mark.parametrize("confidence, risk", [(0, 1), (1, 0), (None, 0.25), (0.7, None)])
+    def test_terminal_never_borrows_trader_scores(self, confidence, risk):
+        state = {
+            "trader_decision_signal": validate_submission(
+                "trader", "持有", {"action": "持有", "confidence": 0.9, "risk_score": 0.8}
+            ),
+            "final_decision_signal": validate_submission(
+                "terminal", "获利卖出",
+                {"action": "Sell", "confidence": confidence, "risk_score": risk, "target_price": 45, "reasoning": "获利"},
+            ),
+        }
+        decision = _structured_decision(state)
+        assert decision["action"] == "卖出"
+        assert decision["target_price"] == 45
+        assert decision["reasoning"] == "获利"
+        assert decision["confidence"] == confidence
+        assert decision["risk_score"] == risk
+
+
 class TestNoTerminalDecision:
     def test_placeholder_marked_fallback(self):
         """无有效终端结果的兼容占位决策保留观望动作并标记兜底"""
         decision = _no_terminal_decision()
         assert decision["action"] == "观望"
         assert decision["target_price"] is None
+        assert decision["confidence"] is None
+        assert decision["risk_score"] is None
         assert decision["reasoning"] == "未开启深度决策阶段，未生成最终决策"
         assert decision["decision_fallback"] is True
 

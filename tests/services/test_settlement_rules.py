@@ -165,6 +165,21 @@ class TestNormalizeSignal:
 
 
 class TestToConfidence:
+    def test_units_are_explicit_at_the_shared_boundary(self):
+        assert to_confidence(1) == 100.0  # 旧单参调用
+        assert to_confidence(1, unit="ratio") == 100.0
+        assert to_confidence(1, unit="percent") == 1.0
+        assert to_confidence("0.82", unit="percent") == 0.82
+        assert to_confidence(0, unit="ratio") == 0.0
+        assert to_confidence(0, unit="percent") == 0.0
+        assert to_confidence(74, unit="ratio") == 74.0  # 旧交易员已写入百分值
+
+    @pytest.mark.parametrize("value", [True, False, "NaN", float("inf"), float("-inf"), 10**400])
+    def test_invalid_scores_are_missing(self, value):
+        assert to_confidence(value) is None
+        assert to_confidence(value, unit="percent") is None
+        assert to_confidence(value, unit="ratio") is None
+
     def test_fraction_scaled_to_100(self):
         assert to_confidence(0.85) == 85.0
 

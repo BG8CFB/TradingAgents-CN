@@ -1,6 +1,7 @@
 """信号提取（自 graph/signal_processing.py 迁移，async 化并统一走 invoker 会话循环）"""
 
 import json
+import math
 import re
 
 
@@ -74,6 +75,42 @@ _ACTION_ALIASES = {
 }
 
 
+# 只接受完整的单项标注，避免把价格、时间、区间端点或摘要的 model_confidence 当成交易员评分。
+_SCORE_ENTRY = re.compile(
+    r"""['"]?(?:(?P<confidence>置信度|决策信心|信心度|confidence)|风险评分|风险分数|risk[_ ]score)['"]?(?:\*\*)?"""
+    r"""(?:\s*[:：=为]\s*|\s+|(?<=[度心分数]))(?:\*\*)?['"]?(?P<number>[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)"""
+    r"""\s*(?:(?P<percent>[%％])|[/／]\s*(?P<total>\d+(?:\.\d+)?))?['"]?""",
+    re.IGNORECASE,
+)
+_NON_DECISION = re.compile(
+    r"示例|举例|例如|比如|假如|假设|如果|若|否认|并非|摘要|总结|\b(?:example|if|(?:structured_)?summary)\b", re.I
+)
+
+
+def _text_scores(text: str) -> dict[str, float | None]:
+    """仅采信交易员原文中明确标注的比例、百分数或分数。同一项存在冲突时留空。"""
+    values: dict[str, set[float]] = {"confidence": set(), "risk_score": set()}
+    for sentence in re.split(r"[。！？!?;；]|\n\s*\n", text):
+        if _NON_DECISION.search(sentence):
+            continue
+        for item in re.split(r"[，、{}|\n]|,(?!\d)", sentence):
+            match = _SCORE_ENTRY.fullmatch(item.strip().removeprefix("- ").strip("* "))
+            if not match:
+                continue
+            value = float(match["number"])
+            if match["total"]:
+                total = float(match["total"])
+                if not math.isfinite(total) or total <= 0:
+                    continue
+                value /= total
+            elif match["percent"]:
+                value /= 100
+            if math.isfinite(value):
+                key = "confidence" if match["confidence"] else "risk_score"
+                values[key].add(max(0.0, min(1.0, value)))
+    return {key: next(iter(scores)) if len(scores) == 1 else None for key, scores in values.items()}
+
+
 def _resolve_action(raw_action):
     """将模型返回的 action 归一为中文动作。
 
@@ -115,8 +152,8 @@ class SignalProcessor:
             return {
                 'action': '持有',
                 'target_price': None,
-                'confidence': 0.5,
-                'risk_score': 0.5,
+                'confidence': None,
+                'risk_score': None,
                 'reasoning': '输入信号无效，默认持有建议',
                 'decision_fallback': True,
             }
@@ -148,23 +185,19 @@ class SignalProcessor:
 {{
     "action": "买入/持有/卖出",
     "target_price": 数字({currency}价格，**必须提供具体数值，不能为null**),
-    "confidence": 数字(0-1之间，如果没有明确提及则为0.7),
-    "risk_score": 数字(0-1之间，如果没有明确提及则为0.5),
     "reasoning": "决策的主要理由摘要"
 }}
 
 请确保：
 1. action字段必须是"买入"、"持有"或"卖出"之一（绝对不允许使用英文buy/hold/sell）
 2. target_price必须是具体的数字,target_price应该是合理的{currency}价格数字（使用{currency_symbol}符号）
-3. confidence和risk_score应该在0-1之间
+3. 仅提取上述三个字段，不得推测置信度或风险评分
 4. reasoning应该是简洁的中文摘要
 5. 所有内容必须使用中文，不允许任何英文投资建议
 
 特别注意：
 - 股票代码 {stock_symbol or '未知'} 是{market_info['market_name']}，使用{currency}计价
-- 目标价格必须与股票的交易货币一致（{currency_symbol}）
-
-如果某些信息在报告中没有明确提及，请使用合理的默认值。"""
+- 目标价格必须与股票的交易货币一致（{currency_symbol}）"""
         )
 
         # 全量注入，不截断：截断会丢失决策依据的尾部内容
@@ -185,8 +218,14 @@ class SignalProcessor:
                 user_id=self.user_id,
             )
             logger.debug(f"🔍 [SignalProcessor] LLM响应: {response[:200]}...")
+            return self._parse_response(response, full_signal, is_china, stock_symbol)
+        except Exception as e:
+            logger.error(f"信号处理错误: {e}", exc_info=True, extra={'stock_symbol': stock_symbol})
+            return self._extract_simple_decision(full_signal, is_china)
 
-            # 提取JSON部分
+    def _parse_response(self, response: str, full_signal: str, is_china: bool, stock_symbol: str | None) -> dict:
+        """从二次提取结果读取方向、价格和理由，分数只读取交易员原文。"""
+        try:
             json_text = _extract_json(response)
             if json_text:
                 logger.debug(f"🔍 [SignalProcessor] 提取的JSON: {json_text}")
@@ -231,21 +270,10 @@ class SignalProcessor:
                         target_price = None
                         logger.warning("🔍 [SignalProcessor] 价格转换失败，设置为None")
 
-                # 值域校验：LLM 可能返回百分比形式（如 95）或异常值（如 -0.5、1.5）
-                raw_confidence = float(decision_data.get('confidence', 0.7))
-                raw_risk_score = float(decision_data.get('risk_score', 0.5))
-                confidence = max(0.0, min(1.0, raw_confidence))
-                risk_score = max(0.0, min(1.0, raw_risk_score))
-                if confidence != raw_confidence:
-                    logger.warning(f"confidence 值 {raw_confidence} 超出 [0,1]，已裁剪至 {confidence}")
-                if risk_score != raw_risk_score:
-                    logger.warning(f"risk_score 值 {raw_risk_score} 超出 [0,1]，已裁剪至 {risk_score}")
-
                 result = {
                     'action': action,
                     'target_price': target_price,
-                    'confidence': confidence,
-                    'risk_score': risk_score,
+                    **_text_scores(full_signal if not action_fallback else ""),
                     'reasoning': decision_data.get('reasoning', '基于综合分析的投资建议')
                 }
                 if action_fallback:
@@ -256,17 +284,17 @@ class SignalProcessor:
                 return result
             else:
                 # 如果无法解析JSON，使用简单的文本提取
-                return self._extract_simple_decision(response, is_china)
+                return self._extract_simple_decision(response, is_china, score_source=full_signal)
 
-        except Exception as e:
-            logger.error(f"信号处理错误: {e}", exc_info=True, extra={'stock_symbol': stock_symbol})
-            # 回退到简单提取
+        except json.JSONDecodeError:
+            logger.warning("信号提取响应不是有效 JSON，回退到交易员原文")
             return self._extract_simple_decision(full_signal, is_china)
 
-    def _extract_simple_decision(self, text: str, is_china: bool = True) -> dict:
+    def _extract_simple_decision(self, text: str, is_china: bool = True, *, score_source: str | None = None) -> dict:
         """简单的决策提取方法作为备用
 
         优先级：卖出 > 买入 > 持有（保守策略，明确卖出信号优先处理）
+        text 为二次提取的模型输出时，评分仍须回查 score_source 中的交易员原文。
         """
         action = '持有'
         has_direction = False
@@ -293,11 +321,11 @@ class SignalProcessor:
                 except ValueError:
                     continue
 
+        original = text if score_source is None else score_source
         decision = {
             'action': action,
             'target_price': target_price,
-            'confidence': 0.7,
-            'risk_score': 0.5,
+            **_text_scores(original if has_direction else ""),
             'reasoning': '基于综合分析的投资建议'
         }
         if not has_direction:
@@ -309,8 +337,8 @@ class SignalProcessor:
         return {
             'action': '持有',
             'target_price': None,
-            'confidence': 0.5,
-            'risk_score': 0.5,
+            'confidence': None,
+            'risk_score': None,
             'reasoning': '输入数据无效，默认持有建议',
             'decision_fallback': True,
         }

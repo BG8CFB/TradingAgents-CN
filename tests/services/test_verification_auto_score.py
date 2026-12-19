@@ -104,6 +104,38 @@ async def _analyzed(db, owner, *, symbol="000001", as_of=_AS_OF, horizon="short"
 
 
 class TestScoreDueTasks:
+    async def test_percent_confidence_survives_scoring_and_calibration(self, price_window, queue_user):
+        """真实七日窗口上涨，只有 Buy 命中。0 和 1 均为有效百分制分数，缺分不做校准。"""
+        db, _ = price_window
+        service = VerificationService()
+        for signal, score, hit, calibrated in (
+            ("Buy", 1, True, False),
+            ("Sell", 0, False, True),
+            ("Buy", None, True, None),
+            ("Hold", 0, None, None),
+        ):
+            task = await _analyzed(db, queue_user, signal=signal, confidence=score)
+            task_id = task["task_id"]
+            assert task["decision"]["confidence"] == score
+            result = await service.score_task(task_id, owner_id=queue_user)
+            assert result["scored"]
+            stored = await db.verification_tasks.find_one({"task_id": task_id})
+            assert stored["prelim_score"]["confidence"] == score
+            assert stored["prelim_score"]["direction_hit"] is hit
+            assert stored["prelim_score"]["confidence_calibrated"] is calibrated
+            record = await db.decision_settlements.find_one({"task_id": task_id, "channel": "backtest"})
+            assert record["stated_confidence"] == score
+            assert record["direction_hit"] is hit
+
+        stats = await service.get_statistics(user_id=queue_user)
+        assert stats.settled_count == 4 and stats.hold_count == 1
+        assert stats.hit_n == 3 and stats.hit_rate == pytest.approx(0.6667)
+        assert stats.calibration_n == 2
+        bucket = next(b for b in stats.calibration if b.bucket == "<60")
+        assert bucket.count == 2 and bucket.avg_confidence == 0.5 and bucket.hit_rate == 0.5
+        assert stats.brier_score == pytest.approx((0.01 - 1) ** 2 / 2, abs=1e-4)
+        assert stats.ece == pytest.approx(0.495)
+
     async def test_due_task_scored_and_second_run_idempotent(self, real_mongo_db, known_window, queue_user):
         db = real_mongo_db
         svc = VerificationService()

@@ -44,7 +44,15 @@
         show-icon
       />
       <!-- 最终决策卡（structured_summary 优先，decision 兜底） -->
-      <div v-if="result?.structured_summary || result?.decision" class="decision-section">
+      <el-alert
+        v-if="!hasDecision"
+        class="decision-missing"
+        title="本次未生成交易决策，请查看下方分析报告。"
+        type="info"
+        :closable="false"
+        show-icon
+      />
+      <div v-else class="decision-section">
         <h4 class="section-title">🎯 分析参考</h4>
         <div class="decision-card">
           <div class="decision-main">
@@ -66,7 +74,7 @@
               </div>
               <div class="metric-item">
                 <span class="label">风险评分:</span>
-                <span class="value">{{ structured?.risk_assessment?.level || formatPercentage(decision?.risk_score) }}</span>
+                <span class="value">{{ riskText }}</span>
               </div>
               <div v-if="structured?.data_cutoff" class="metric-item">
                 <span class="label">数据截止:</span>
@@ -120,11 +128,11 @@
         <div class="overview-card">
           <div v-if="structured?.analysis_summary || result?.summary" class="overview-summary">
             <h5>分析摘要:</h5>
-            <p style="white-space: pre-wrap;">{{ readableReport(structured?.analysis_summary || result?.summary) }}</p>
+            <div class="markdown-body" v-html="formatReportContent(readableReport(structured?.analysis_summary || result?.summary))"></div>
           </div>
-          <div v-if="structured?.investment_recommendation || result?.recommendation" class="overview-recommendation">
+          <div v-if="hasDecision && (usableSummary?.investment_recommendation || result?.recommendation)" class="overview-recommendation">
             <h5>投资建议:</h5>
-            <p style="white-space: pre-wrap;">{{ readableReport(structured?.investment_recommendation || result?.recommendation) }}</p>
+            <p style="white-space: pre-wrap;">{{ readableReport(usableSummary?.investment_recommendation || result?.recommendation) }}</p>
           </div>
           <div v-if="structured?.uncertainty" class="overview-summary">
             <h5>不确定性说明:</h5>
@@ -224,6 +232,7 @@ import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
 import { analysisIntegrity, readableReport } from '@/utils/analysisIntegrity'
+import { analysisPoints, confidenceLabel, hasSummary, riskDisplay } from '@/utils/analysisScores'
 import { resolveReportExperiences } from '@/utils/reportExperiences'
 import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 import { resolveReportDataEvidence } from '@/utils/reportDataEvidence'
@@ -240,21 +249,21 @@ interface TaskResultData {
   decision?: {
     action?: string
     decision_fallback?: boolean
-    confidence?: number
+    confidence?: number | null
     target_price?: string | number
-    risk_score?: number
+    risk_score?: number | null
     reasoning?: string
     reason?: string
   } | Record<string, never>
   structured_summary?: {
     final_signal?: string
-    model_confidence?: number
+    model_confidence?: number | null
     degraded?: boolean
     degraded_inputs?: string[]
     summary_fallback?: boolean
     analysis_summary?: string
     investment_recommendation?: string
-    risk_assessment?: { level?: string; description?: string }
+    risk_assessment?: { level?: string | null; score?: number | null; description?: string }
     key_indicators?: {
       target_price?: string | number
       entry_price?: string | number
@@ -351,16 +360,16 @@ const actionTagType = computed((): 'primary' | 'success' | 'warning' | 'info' | 
   }
   return actionTypes[finalSignal.value] || 'info'
 })
+const usableSummary = computed(() => integrity.value.fallback ? null : structured.value)
+const hasDecision = computed(() => Boolean(finalSignal.value || hasSummary(usableSummary.value) || decision.value))
 const confidenceText = computed(() =>
-  structured.value && !integrity.value.fallback
-    ? formatPercentage(structured.value.model_confidence === undefined ? undefined : structured.value.model_confidence / 100)
-    : formatPercentage(decision.value?.confidence),
+  confidenceLabel(analysisPoints(usableSummary.value, decision.value?.confidence)),
 )
-
-function formatPercentage(value: number | null | undefined): string {
-  if (value === null || value === undefined || Number.isNaN(value)) return '暂无'
-  return `${(value * 100).toFixed(1)}%`
-}
+const riskText = computed(() => {
+  if (!hasSummary(usableSummary.value)) return confidenceLabel(analysisPoints(null, decision.value?.risk_score))
+  const { level, score } = riskDisplay(usableSummary.value)
+  return [level ? level + '风险' : null, score != null ? score + '/10' : null].filter(Boolean).join(' · ') || '暂无'
+})
 
 interface AnalysisReferenceItem {
   title: string

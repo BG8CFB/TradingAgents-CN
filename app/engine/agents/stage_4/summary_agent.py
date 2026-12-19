@@ -16,6 +16,7 @@ from app.engine.report_integrity import (
     assess_summary_inputs,
     classify_summary_input as classify_summary_input,
 )
+from app.utils.report_scores import optional_score
 
 logger = logging.getLogger(__name__)
 
@@ -29,8 +30,8 @@ _DEFAULT_STRUCTURED_DATA = {
         "support_level": "N/A",
         "resistance_level": "N/A",
     },
-    "model_confidence": 0,
-    "risk_assessment": {"level": "High", "score": 10.0, "description": "生成失败"},
+    "model_confidence": None,
+    "risk_assessment": {"level": None, "score": None, "description": "生成失败"},
     "analysis_summary": "系统错误：无法生成分析摘要",
     "investment_recommendation": "暂无建议",
     "analysis_reference": [],
@@ -66,6 +67,7 @@ def _ensure_required_fields(
     """
     # 必须在补齐字段前识别缺省决策，避免下游将界面兼容用的 Hold 当成有效预测。
     missing_signal = not str(data.get("final_signal") or "").strip()
+    raw_risk = data.get("risk_assessment")
     defaults = _default_structured_data(state)
     for key, default_val in defaults.items():
         if key not in data or data.get(key) is None:
@@ -89,6 +91,15 @@ def _ensure_required_fields(
         except Exception as e:  # noqa: BLE001 - 兜底解析路径不因字段归一中断
             logger.warning(f"⚠️ [Summary Agent] analysis_reference 归一失败，保留原值: {e}")
     data["non_investment_advice"] = True
+    # 旧文本 JSON 绕过工具的数值校验。占位方向不能附上貌似有效的评分。
+    data["model_confidence"] = None if missing_signal else optional_score(data.get("model_confidence"))
+    risk = raw_risk if isinstance(raw_risk, dict) else {}
+    data["risk_assessment"] = {
+        **risk,
+        "level": None if missing_signal else risk.get("level"),
+        "score": None if missing_signal else optional_score(risk.get("score"), 10),
+        "description": risk.get("description", ""),
+    }
     data["summary_fallback"] = missing_signal
     data["degraded_inputs"] = list(degraded_inputs or [])
     data["degraded"] = missing_signal or bool(degraded_inputs)
@@ -317,7 +328,7 @@ def _evidence_failure_summary(
     """核验失败时只保留固定说明，不展示未经核准的数字。"""
     return {
         **_default_structured_data(state),
-        "risk_assessment": {"level": "High", "score": 10.0, "description": reason},
+        "risk_assessment": {"level": None, "score": None, "description": reason},
         "analysis_summary": reason,
         "investment_recommendation": "无建议",
         "degraded": True,
@@ -394,8 +405,8 @@ def create_summary_agent(
                     "analysis_summary": "数据获取失败，无法生成报告",
                     "investment_recommendation": "无建议",
                     "risk_assessment": {
-                        "level": "High",
-                        "score": 10.0,
+                        "level": None,
+                        "score": None,
                         "description": "数据获取失败，无法生成报告",
                     },
                     "degraded_inputs": list(degraded_inputs),
@@ -431,11 +442,9 @@ def create_summary_agent(
         except json.JSONDecodeError as e:
             logger.error(f"❌ [Summary Agent] JSON 解析失败: {e}", exc_info=True)
             logger.debug("摘要解析失败，响应字符数 %d", len(submission.content) if submission else 0)
-            # 回退默认值（口径与其他兜底一致：confidence=0 / risk=High，
-            # 不再给 50/Medium 的"看似正常"数值）
             structured_data = {
                 **_default_structured_data(state),
-                "risk_assessment": {"level": "High", "score": 10.0, "description": "解析失败，无法生成分析摘要"},
+                "risk_assessment": {"level": None, "score": None, "description": "解析失败，无法生成分析摘要"},
                 "analysis_summary": "JSON解析失败，无法生成分析摘要",
                 "degraded": True,
                 "degraded_inputs": list(degraded_inputs),

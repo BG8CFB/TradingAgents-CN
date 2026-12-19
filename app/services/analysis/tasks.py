@@ -28,6 +28,7 @@ from app.models.analysis import (
 from app.services.config_provider import provider as config_provider
 from app.services.memory_state_manager import TaskStatus
 from app.services.progress.tracker import get_progress_by_id
+from app.utils.report_scores import report_scores, summary_for_read
 from app.utils.timezone import now_utc
 
 logger = logging.getLogger(__name__)
@@ -780,6 +781,7 @@ class TasksMixin:
         # 1) 从 analysis_reports 获取
         mongo_result = await self._find_report_by_task_id(task_id, user_id)
         if mongo_result:
+            confidence_score, risk_level = report_scores(mongo_result)
             result_data = {
                 "analysis_id": mongo_result.get("analysis_id"),
                 "stock_symbol": mongo_result.get("stock_symbol"),
@@ -787,8 +789,8 @@ class TasksMixin:
                 "analysis_date": mongo_result.get("analysis_date"),
                 "summary": mongo_result.get("summary", ""),
                 "recommendation": mongo_result.get("recommendation", ""),
-                "confidence_score": mongo_result.get("confidence_score", 0.0),
-                "risk_level": mongo_result.get("risk_level", "中等"),
+                "confidence_score": confidence_score,
+                "risk_level": risk_level,
                 "key_points": mongo_result.get("key_points", []),
                 "execution_time": mongo_result.get("execution_time", 0),
                 "tokens_used": mongo_result.get("tokens_used", 0),
@@ -798,7 +800,7 @@ class TasksMixin:
                 "updated_at": mongo_result.get("updated_at"),
                 "status": mongo_result.get("status", "completed"),
                 "decision": mongo_result.get("decision", {}),
-                "structured_summary": mongo_result.get("structured_summary", {}),
+                "structured_summary": summary_for_read(mongo_result.get("structured_summary")),
                 "detailed_analysis": mongo_result.get("detailed_analysis", {}),
                 "state": mongo_result.get("state", {}),
                 "source": "mongodb",
@@ -820,6 +822,7 @@ class TasksMixin:
             )
             if tasks_doc and tasks_doc.get("result"):
                 r = tasks_doc["result"] or {}
+                confidence_score, risk_level = report_scores(r)
                 symbol = (
                     tasks_doc.get("symbol")
                     or tasks_doc.get("stock_code")
@@ -833,8 +836,8 @@ class TasksMixin:
                     "analysis_date": r.get("analysis_date"),
                     "summary": r.get("summary", ""),
                     "recommendation": r.get("recommendation", ""),
-                    "confidence_score": r.get("confidence_score", 0.0),
-                    "risk_level": r.get("risk_level", "中等"),
+                    "confidence_score": confidence_score,
+                    "risk_level": risk_level,
                     "key_points": r.get("key_points", []),
                     "execution_time": r.get("execution_time", 0),
                     "tokens_used": r.get("tokens_used", 0),
@@ -846,7 +849,7 @@ class TasksMixin:
                     "updated_at": tasks_doc.get("completed_at"),
                     "status": r.get("status", "completed"),
                     "decision": r.get("decision", {}),
-                    "structured_summary": r.get("structured_summary", {}),
+                    "structured_summary": summary_for_read(r.get("structured_summary")),
                     "source": "analysis_tasks",
                 }
         except Exception as e:

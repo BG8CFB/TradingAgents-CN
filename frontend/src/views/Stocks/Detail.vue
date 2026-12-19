@@ -126,14 +126,9 @@
           </div>
         </el-card>
 
-        <!-- 详细分析结果（方案B）：仅在进行中或有结果时显示 -->
-        <el-card v-if="analysisStatus==='running' || lastAnalysis" shadow="hover" class="analysis-detail-card" id="analysis-detail">
+        <el-card v-if="lastAnalysis" shadow="hover" class="analysis-detail-card" id="analysis-detail">
           <template #header><div class="card-hd">详细分析结果</div></template>
-          <div v-if="analysisStatus==='running'" class="running">
-            <el-progress :percentage="analysisProgress" :text-inside="true" style="width:100%" />
-            <div class="hint">{{ analysisMessage || '正在生成分析报告…' }}</div>
-          </div>
-          <div v-else class="detail">
+          <div class="detail">
             <!-- 分析时间和信心度 -->
             <div class="analysis-meta">
               <span class="analysis-time">
@@ -142,7 +137,7 @@
               </span>
               <span class="confidence">
                 <el-icon><TrendCharts /></el-icon>
-                信心度：{{ fmtConf(lastAnalysis?.confidence_score ?? lastAnalysis?.overall_score) }}
+                信心度：{{ confidenceText }}
               </span>
             </div>
 
@@ -359,7 +354,9 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { TrendCharts, Star, Refresh, Link, Document, Clock, Reading, Delete, Loading } from '@element-plus/icons-vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { stocksApi } from '@/api/stocks'
-import { analysisApi } from '@/api/analysis'
+import { analysisApi, type AnalysisTask } from '@/api/analysis'
+import { analysisPoints, confidenceLabel } from '@/utils/analysisScores'
+import { analysisIntegrity } from '@/utils/analysisIntegrity'
 import { stockSyncApi } from '@/api/stockSync'
 import { SYNC_HISTORY_DAYS_MAX } from '@/constants/sync'
 import { clearAllCache } from '@/api/cache'
@@ -381,12 +378,8 @@ const route = useRoute()
 const router = useRouter()
 
 
-// 分析状态
-const analysisStatus = ref<'idle' | 'running' | 'completed' | 'failed'>('idle')
-const analysisProgress = ref(0)
-const analysisMessage = ref('')
 const lastAnalysis = ref<any | null>(null)
-const lastTaskInfo = ref<any | null>(null) // 保存任务信息（包含 end_time 等）
+const lastTaskInfo = ref<AnalysisTask | null>(null)
 
 // 报告对话框
 const showReportsDialog = ref(false)
@@ -750,7 +743,6 @@ onMounted(async () => {
     fetchKline(),
     fetchNews(),
     checkFavorite(),
-    fetchLatestAnalysis(),  // 获取最新的历史分析报告
     fetchSyncStatus()  // 获取同步状态
   ])
   // 每30秒刷新一次报价
@@ -917,66 +909,26 @@ async function onToggleFavorite() {
     ElMessage.error(e?.message || '自选操作失败')
   }
 }
-// 获取最新的历史分析报告
-async function fetchLatestAnalysis() {
+// 个股详情只读本人最近一次已完成的分析。切股后不复用上一标的的结果或异步响应。
+watch(symbol, async (current, _, onCleanup) => {
+  let outdated = false
+  onCleanup(() => { outdated = true })
+  lastAnalysis.value = null
+  lastTaskInfo.value = null
+  showReportsDialog.value = false
+  if (!current) return
   try {
-    console.log('🔍 [fetchLatestAnalysis] 开始获取历史分析报告, symbol:', symbol.value)
-
-    const resp: any = await analysisApi.getHistory({
-      symbol: symbol.value,
-      stock_code: symbol.value,  // 兼容字段
-      page: 1,
-      page_size: 1,
-      status: 'completed'
-    })
-
-    console.log('🔍 [fetchLatestAnalysis] API响应:', resp)
-    console.log('🔍 [fetchLatestAnalysis] resp.data:', resp?.data)
-    console.log('🔍 [fetchLatestAnalysis] resp.data.data:', resp?.data?.data)
-
-    // 修复：API返回格式是 { success: true, data: { tasks: [...] } }
-    // 所以需要先取 resp.data，再取 data.tasks
-    const responseData = resp?.data || resp
-    console.log('🔍 [fetchLatestAnalysis] responseData:', responseData)
-
-    // 如果responseData有success字段，说明是标准响应格式，需要再取一层data
-    const actualData = responseData?.success ? responseData.data : responseData
-    console.log('🔍 [fetchLatestAnalysis] actualData:', actualData)
-
-    const tasks = actualData?.tasks || actualData?.analyses || []
-    console.log('🔍 [fetchLatestAnalysis] tasks:', tasks)
-    console.log('🔍 [fetchLatestAnalysis] tasks.length:', tasks?.length)
-    console.log('🔍 [fetchLatestAnalysis] tasks && tasks.length > 0:', tasks && tasks.length > 0)
-
-    if (tasks && tasks.length > 0) {
-      const latestTask = tasks[0]
-      console.log('✅ [fetchLatestAnalysis] 找到任务:', latestTask)
-
-      // 保存任务信息（包含 end_time 等）
-      lastTaskInfo.value = latestTask
-
-      // 列表接口已瘦身（列表项不含 result/result_data），统一经 getTaskResult 拉全量报告
-      if (latestTask.task_id) {
-        console.log('🔍 [fetchLatestAnalysis] 通过task_id获取结果:', latestTask.task_id)
-        try {
-          const resultResp: any = await analysisApi.getTaskResult(latestTask.task_id)
-          console.log('🔍 [fetchLatestAnalysis] getTaskResult响应:', resultResp)
-          lastAnalysis.value = resultResp?.data || resultResp
-          analysisStatus.value = 'completed'
-          console.log('✅ 通过 task_id 加载分析报告成功:', lastAnalysis.value)
-          console.log('🔍 [fetchLatestAnalysis] lastAnalysis.value.reports:', lastAnalysis.value?.reports)
-        } catch (e) {
-          console.warn('⚠️ 获取任务结果失败:', e)
-        }
-      }
-    } else {
-      console.log('ℹ️ 该股票暂无历史分析报告')
-      console.log('🔍 [fetchLatestAnalysis] 判断条件: tasks=', tasks, ', tasks.length=', tasks?.length)
-    }
-  } catch (e) {
-    console.warn('⚠️ 获取历史分析报告失败:', e)
+    const { data } = await analysisApi.getHistory({ symbol: current, page: 1, page_size: 1, status: 'completed' })
+    const task = data?.tasks[0]
+    if (outdated || !task?.task_id) return
+    const result = await analysisApi.getTaskResult(task.task_id)
+    if (outdated) return
+    lastAnalysis.value = result.data
+    lastTaskInfo.value = task
+  } catch (error) {
+    if (!outdated) console.warn('获取历史分析报告失败', error)
   }
-}
+}, { immediate: true })
 
 // 格式化
 function fmtPrice(v: any) { const n = Number(v); return Number.isFinite(n) ? n.toFixed(2) : '-' }
@@ -1046,12 +998,12 @@ function formatSyncInterval(seconds: number): string {
     return `(每${hours}小时)`
   }
 }
-function fmtConf(v: any) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '-'
-  const pct = n <= 1 ? n * 100 : n
-  return `${Math.round(pct)}%`
-}
+const confidenceText = computed(() => {
+  const data = lastAnalysis.value
+  if (!data || analysisIntegrity(data.structured_summary, data.reports, data.summary).fallback) return '暂无'
+  const trader = data.decision?.decision_fallback ? null : data.decision?.confidence ?? data.confidence_score
+  return confidenceLabel(analysisPoints(data.structured_summary, trader))
+})
 
 import { formatDateTimeWithRelative, formatDateTime } from '@/utils/datetime'
 
@@ -1152,7 +1104,7 @@ function exportReport() {
 
   fullReport += `**分析时间**: ${reportTime}\n`
   fullReport += `**分析参考**: ${lastAnalysis.value.recommendation}\n`
-  fullReport += `**信心度**: ${fmtConf(lastAnalysis.value.confidence_score)}\n\n`
+  fullReport += `**信心度**: ${confidenceText.value}\n\n`
   fullReport += `---\n\n`
 
   for (const [key, content] of Object.entries(lastAnalysis.value.reports)) {
@@ -1386,8 +1338,9 @@ function exportReport() {
 /* 分析时间元信息 */
 .analysis-meta {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 24px;
+  gap: 6px 24px;
   padding: 8px 12px;
   background: var(--el-fill-color-lighter);
   border-radius: 6px;
@@ -1398,6 +1351,8 @@ function exportReport() {
 .analysis-meta .analysis-time,
 .analysis-meta .confidence {
   display: flex;
+  max-width: 100%;
+  overflow-wrap: anywhere;
   align-items: center;
   gap: 6px;
 }
