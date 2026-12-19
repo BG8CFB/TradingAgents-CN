@@ -294,15 +294,18 @@ async def run_pipeline(
             # 不影响在跑任务；随 state 导出，由服务层持久化到 workflow_snapshot 字段
             state["_plan_snapshot"] = plan.snapshot()
 
-            await run_compiled(
-                plan,
-                deps,
-                state,
-                event_sink=event_sink,
-                mcp_tools=mcp_tools,
-                node_timings=node_timings,
-                progress_range=progress_range,
-            )
+            from .agents import analyst_preload_scope
+
+            with analyst_preload_scope():
+                await run_compiled(
+                    plan,
+                    deps,
+                    state,
+                    event_sink=event_sink,
+                    mcp_tools=mcp_tools,
+                    node_timings=node_timings,
+                    progress_range=progress_range,
+                )
 
             # 记录实际执行过的分析师 slug（编译计划成员且已落入 node_timings），
             # 与候选名单 params.selected_nodes 分开，供报告持久化核定参与者

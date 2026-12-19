@@ -12,6 +12,8 @@ import asyncio
 import inspect
 import json
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
@@ -197,6 +199,99 @@ def _format_daily_review_table(entries: List[dict]) -> str:
     return "\n" + "\n".join(lines) + "\n"
 
 
+# ── 同次分析的预加载复用 ────────────────────────────────────────────────────
+
+_PRELOAD_TIMEOUT_SECONDS = 30.0
+_PRELOAD_CACHEABLE_TOOL_IDS = frozenset({"daily_quotes", "market_quotes"})
+
+
+@dataclass
+class _PreloadCacheEntry:
+    """按请求串行读取。不同分析师只共享不可变载荷，证据与引用独立生成。"""
+
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    payload: Optional[str] = None
+
+
+_PRELOAD_CACHE: ContextVar[Optional[Dict[tuple, _PreloadCacheEntry]]] = ContextVar(
+    "analyst_preload_cache", default=None
+)
+
+
+@contextmanager
+def analyst_preload_scope():
+    """单次分析任务的预加载复用容器（ContextVar 隔离，异步子任务共享）。
+
+    内层作用域退出后恢复外层容器；容器只存在于作用域期间，不写入 state
+    或历史输出。
+    """
+    cache: Dict[tuple, _PreloadCacheEntry] = {}
+    token = _PRELOAD_CACHE.set(cache)
+    try:
+        yield
+    finally:
+        cache.clear()
+        _PRELOAD_CACHE.reset(token)
+
+
+def _is_cacheable_preload_spec(spec) -> bool:
+    """仅内置数据源注册表中的 daily_quotes / market_quotes 参与复用。"""
+    if getattr(spec, "tool_id", None) not in _PRELOAD_CACHEABLE_TOOL_IDS:
+        return False
+    from app.engine.tools.datasources.registry import get_spec_by_id
+
+    return spec is get_spec_by_id(spec.tool_id)
+
+
+async def _fetch_preload_payload(spec, tool_args: Dict[str, Any]) -> tuple[str, str]:
+    """沿用同步工具的工作线程桥，返回预加载原文及可用性分类。"""
+    if inspect.iscoroutinefunction(_get_real_fn(spec.fn)):
+        result = await spec.fn(**tool_args)
+    else:
+        result = await asyncio.to_thread(spec.fn, **tool_args)
+    if isinstance(result, (dict, list)):
+        result_str = json.dumps(result, ensure_ascii=False, indent=2)
+    else:
+        result_str = str(result)
+    return result_str, _classify_preload_payload(result_str)
+
+
+async def _load_preload_payload(
+    spec, tool_args: Dict[str, Any], context: Dict[str, str]
+) -> tuple[str, str]:
+    """加载单个预注入载荷，作用域内复用可缓存工具的成功文本。
+
+    同键并发经 asyncio.Lock 串行，取得锁后复查缓存；等待与调用合计受
+    30 秒上限约束。异常、取消、超时、no_data、error 不写入缓存，后续
+    调用可继续尝试。
+    """
+    cache = _PRELOAD_CACHE.get()
+
+    async def load() -> tuple[str, str]:
+        if cache is None or not _is_cacheable_preload_spec(spec):
+            return await _fetch_preload_payload(spec, tool_args)
+
+        key = (
+            spec.tool_id,
+            context.get("ticker", ""),
+            context.get("trade_date", ""),
+            json.dumps(tool_args, sort_keys=True, ensure_ascii=False),
+        )
+        entry = cache.setdefault(key, _PreloadCacheEntry())
+        async with entry.lock:
+            if entry.payload is not None:
+                return entry.payload, "success"
+            payload, status = await _fetch_preload_payload(spec, tool_args)
+            if status == "success":
+                entry.payload = payload
+            return payload, status
+
+    try:
+        return await asyncio.wait_for(load(), timeout=_PRELOAD_TIMEOUT_SECONDS)
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(f"预加载超时（{_PRELOAD_TIMEOUT_SECONDS:g} 秒）") from exc
+
+
 async def build_tool_data(
     agent_name: str,
     inject_specs: List[Any],
@@ -227,15 +322,7 @@ async def build_tool_data(
             continue
         try:
             logger.info(f"💉 [{agent_name}] 预加载数据: {spec.display_name}({tool_args})")
-            if inspect.iscoroutinefunction(_get_real_fn(spec.fn)):
-                result = await spec.fn(**tool_args)
-            else:
-                result = await asyncio.wait_for(asyncio.to_thread(spec.fn, **tool_args), timeout=30)
-            if isinstance(result, (dict, list)):
-                result_str = json.dumps(result, ensure_ascii=False, indent=2)
-            else:
-                result_str = str(result)
-            payload_status = _classify_preload_payload(result_str)
+            result_str, payload_status = await _load_preload_payload(spec, tool_args, context)
             title = f"### {spec.display_name}"
             if evidence is not None and payload_status == "success":
                 entry = build_data_evidence(

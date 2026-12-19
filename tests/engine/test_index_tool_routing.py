@@ -183,3 +183,222 @@ async def test_legacy_overview_matches_new_three_index_view(iso_db):
     for text in (new["data"], old_text):
         assert all(token in text for token in ("3000.0", "10000.0", "2001.0", AS_OF))
         assert all(token not in text for token in ("9999", "8888", "11.85", "2222"))
+
+
+# ── 同次分析预加载一致性（analyst_preload_scope） ──────────────────────────
+
+TICKER = "300750"
+BENCHMARK = "399006.SZ"
+DAILY_COLL = get_collection_name("daily_quotes", "CN")
+PRELOAD_DAYS = ("2026-01-12", "2026-01-13", "2026-01-14", "2026-01-15")
+PRELOAD_TOOLS = ("daily_quotes", "market_quotes")
+
+
+async def _write_market(db, stock_base=100.0, index_base=2000.0):
+    """按真实集合结构写入 300750 日线与 399006.SZ 基准日线。"""
+    for collection, symbol, base, daily in (
+        (DAILY_COLL, TICKER, stock_base, True),
+        (INDEX_COLL, BENCHMARK, index_base, False),
+    ):
+        await db[collection].delete_many({"symbol": symbol})
+        records = []
+        for i, day in enumerate(PRELOAD_DAYS):
+            price = base + i
+            row = {
+                "symbol": symbol,
+                "data_source": "test",
+                "trade_date": day,
+                "open": price,
+                "high": price + 1,
+                "low": price - 1,
+                "close": price,
+                "volume": (1000.0 if daily else 2000.0) * (i + 1),
+                "amount": (100000.0 if daily else 2000000.0) * (i + 1),
+            }
+            if daily:
+                row.update(period="daily", pre_close=price - 0.5, pct_chg=0.5, turnover_rate=1.0)
+            records.append(row)
+        await db[collection].insert_many(records)
+
+
+async def _preload_for(slug, trade_date=AS_OF):
+    """按真实种子与注册表装配分析师预加载工具，收集本节点证据。"""
+    from app.engine.orchestrator.agents import build_tool_data
+    from app.engine.orchestrator.workflow.seeds import agent_seed_by_slug
+    from app.engine.tools.datasources.registry import get_spec_by_id
+
+    tools = agent_seed_by_slug()[slug]["spec"]["data_tools"]
+    present = [tool_id for tool_id in PRELOAD_TOOLS if tool_id in tools]
+    assert present == list(PRELOAD_TOOLS), (slug, tools)
+    specs = [get_spec_by_id(tool_id) for tool_id in present]
+    assert all(spec is not None for spec in specs)
+    evidence = []
+    content = await build_tool_data(
+        slug, specs, [], {"ticker": TICKER, "trade_date": trade_date}, evidence=evidence
+    )
+    return content, evidence
+
+
+def _evidence_sig(evidence):
+    return sorted((e["tool_id"], e["ref"], e["sha256"], e["as_of"]) for e in evidence)
+
+
+def test_agent_seeds_offer_daily_and_benchmark_tools_for_both_analysts():
+    from app.engine.orchestrator.workflow.seeds import agent_seed_by_slug
+
+    seeds = agent_seed_by_slug()
+    market_tools = seeds["market-analyst"]["spec"]["data_tools"]
+    short_tools = seeds["short-term-capital-analyst"]["spec"]["data_tools"]
+    assert {"daily_quotes", "intraday_quotes", "market_quotes", "daily_indicators"} <= set(
+        market_tools
+    )
+    assert {
+        "daily_quotes",
+        "intraday_quotes",
+        "market_quotes",
+        "money_flow",
+        "margin_trade",
+        "dragon_tiger",
+        "block_trade",
+        "china_market",
+    } <= set(short_tools)
+
+
+@pytest.mark.integration
+async def test_preload_scope_reuses_first_record_for_both_analysts_until_new_scope(iso_db):
+    from app.engine.orchestrator.agents import analyst_preload_scope
+
+    await _write_market(iso_db)
+    with database_reads_only():
+        with analyst_preload_scope():
+            market_content, market_ev = await _preload_for("market-analyst")
+            assert {e["tool_id"] for e in market_ev} == set(PRELOAD_TOOLS)
+            first_sig = _evidence_sig(market_ev)
+            by_tool = {e["tool_id"]: e for e in market_ev}
+            assert "103.0" in by_tool["daily_quotes"]["excerpt"]
+            assert "2003.0" in by_tool["market_quotes"]["excerpt"]
+
+            await _write_market(iso_db, stock_base=300.0, index_base=5000.0)
+            short_content, short_ev = await _preload_for("short-term-capital-analyst")
+            assert _evidence_sig(short_ev) == first_sig
+            assert all(e["ref"] in short_content and e["ref"] in market_content for e in short_ev)
+            assert all("303.0" not in e["excerpt"] and "5003.0" not in e["excerpt"] for e in short_ev)
+            assert short_ev is not market_ev
+            market_by_tool = {e["tool_id"]: e for e in market_ev}
+            for entry in short_ev:
+                assert entry is not market_by_tool[entry["tool_id"]]
+                entry["excerpt"] += "<mutated>"
+            assert all("<mutated>" not in e["excerpt"] for e in market_ev)
+
+        fresh_content, fresh_ev = await _preload_for("market-analyst")
+    assert _evidence_sig(fresh_ev) != first_sig
+    by_tool = {e["tool_id"]: e for e in fresh_ev}
+    assert "303.0" in by_tool["daily_quotes"]["excerpt"]
+    assert "5003.0" in by_tool["market_quotes"]["excerpt"]
+    assert all(e["ref"] in fresh_content for e in fresh_ev)
+
+
+@pytest.mark.integration
+async def test_preload_scope_shares_concurrent_and_subtask_loads(iso_db):
+    from app.engine.orchestrator.agents import analyst_preload_scope
+
+    await _write_market(iso_db)
+    with database_reads_only():
+        with analyst_preload_scope():
+            (content_a, ev_a), (content_b, ev_b) = await asyncio.gather(
+                _preload_for("market-analyst"),
+                _preload_for("short-term-capital-analyst"),
+            )
+            assert _evidence_sig(ev_a) == _evidence_sig(ev_b)
+            assert content_a and content_b
+            assert ev_a is not ev_b and all(x is not y for x, y in zip(ev_a, ev_b))
+            first_sig = _evidence_sig(ev_a)
+
+            await _write_market(iso_db, stock_base=300.0, index_base=5000.0)
+            subtask_content, subtask_ev = await asyncio.create_task(
+                _preload_for("short-term-capital-analyst")
+            )
+            assert _evidence_sig(subtask_ev) == first_sig
+            assert all(
+                "303.0" not in e["excerpt"] and "5003.0" not in e["excerpt"] for e in subtask_ev
+            )
+            assert all(e["ref"] in subtask_content for e in subtask_ev)
+
+
+@pytest.mark.integration
+async def test_preload_scope_retries_after_no_data_is_filled(iso_db):
+    from app.engine.orchestrator.agents import analyst_preload_scope
+
+    with database_reads_only():
+        with analyst_preload_scope():
+            empty_content, empty_ev = await _preload_for("market-analyst")
+            assert empty_ev == []
+            assert "no_data" in empty_content
+            await _write_market(iso_db)
+            filled_content, filled_ev = await _preload_for("short-term-capital-analyst")
+            assert {e["tool_id"] for e in filled_ev} == set(PRELOAD_TOOLS)
+            assert filled_content != empty_content
+
+
+@pytest.mark.integration
+async def test_preload_scope_separates_cache_by_cutoff_date(iso_db):
+    from app.engine.orchestrator.agents import analyst_preload_scope
+
+    await _write_market(iso_db)
+    with database_reads_only():
+        with analyst_preload_scope():
+            _, day15_ev = await _preload_for("market-analyst", trade_date=AS_OF)
+            _, day14_ev = await _preload_for("short-term-capital-analyst", trade_date="2026-01-14")
+            assert len(day15_ev) == len(day14_ev) == len(PRELOAD_TOOLS)
+            assert _evidence_sig(day15_ev) != _evidence_sig(day14_ev)
+            assert all(e["as_of"] == AS_OF and "2026-01-15" in e["excerpt"] for e in day15_ev)
+            assert all(
+                e["as_of"] == "2026-01-14" and "2026-01-15" not in e["excerpt"] for e in day14_ev
+            )
+
+
+@pytest.mark.integration
+async def test_preload_scope_restores_outer_after_inner_exception(iso_db):
+    from app.engine.orchestrator.agents import analyst_preload_scope
+
+    await _write_market(iso_db)
+    with database_reads_only():
+        with analyst_preload_scope():
+            _, outer_ev = await _preload_for("market-analyst")
+            outer_sig = _evidence_sig(outer_ev)
+            await _write_market(iso_db, stock_base=700.0, index_base=8000.0)
+            with pytest.raises(RuntimeError, match="preload boom"):
+                with analyst_preload_scope():
+                    raise RuntimeError("preload boom")
+            _, still_outer_ev = await _preload_for("short-term-capital-analyst")
+            assert _evidence_sig(still_outer_ev) == outer_sig
+        _, fresh_ev = await _preload_for("market-analyst")
+    assert _evidence_sig(fresh_ev) != outer_sig
+    by_tool = {e["tool_id"]: e for e in fresh_ev}
+    assert "703.0" in by_tool["daily_quotes"]["excerpt"]
+    assert "8003.0" in by_tool["market_quotes"]["excerpt"]
+
+
+@pytest.mark.integration
+async def test_cancelled_waiter_does_not_disturb_a_completed_preload(iso_db):
+    """同次任务有等待方退出时，既有证据仍可复用，下次任务重新取数。"""
+    from app.engine.orchestrator.agents import _PRELOAD_CACHE, analyst_preload_scope
+
+    await _write_market(iso_db)
+    with database_reads_only():
+        with analyst_preload_scope():
+            _, first = await _preload_for("market-analyst")
+            cache = _PRELOAD_CACHE.get()
+            assert len(first) == len(cache) == len(PRELOAD_TOOLS)
+            daily = next(entry for key, entry in cache.items() if key[0] == "daily_quotes")
+            # 用实际缓存条目的锁保持读取挂起，外层期限触发真实协程取消。
+            async with daily.lock:
+                with pytest.raises(asyncio.TimeoutError):
+                    await asyncio.wait_for(_preload_for("short-term-capital-analyst"), 0.1)
+            await _write_market(iso_db, stock_base=600.0)
+            _, cached = await asyncio.wait_for(_preload_for("market-analyst"), 2)
+            assert _evidence_sig(cached) == _evidence_sig(first)
+        with analyst_preload_scope():
+            _, fresh = await _preload_for("market-analyst")
+            assert len(fresh) == len(first)
+            assert _evidence_sig(fresh) != _evidence_sig(first)
