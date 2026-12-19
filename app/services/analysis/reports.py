@@ -14,6 +14,7 @@ from typing import Any, Dict, Optional
 
 from app.core.config import settings
 from app.core.database import get_mongo_db
+from app.services.reports_service import resolve_report_analysts
 from app.utils.runtime_paths import get_analysis_results_dir
 from app.utils.timezone import format_date_short, format_iso, now_config_tz, now_utc
 
@@ -242,11 +243,13 @@ class ReportsMixin:
                 saved_files["final_trade_decision"] = str(decision_file)
 
             # 保存分析元数据文件 - 完全按照web目录的方式
+            report_analysts, basis = resolve_report_analysts(result)
             metadata = {
                 "stock_symbol": stock_symbol,
                 "analysis_date": analysis_date_str,
                 "timestamp": format_iso(now_config_tz()),
-                "analysts": result.get("analysts", []),
+                "analysts": report_analysts,
+                "analysts_basis": basis,
                 "status": "completed",
                 "reports_count": len(saved_files),
                 "report_types": list(saved_files.keys()),
@@ -419,6 +422,10 @@ class ReportsMixin:
                 except Exception as owner_err:  # noqa: BLE001 - 归属兜底查询失败不阻断保存
                     logger.warning(f"⚠️ 报告归属 user_id 兜底查询失败 task={task_id}: {owner_err}")
 
+            resolved_analysts, analysts_basis = resolve_report_analysts(
+                {"analysts": analysts, "workflow_snapshot": workflow_snapshot}
+            )
+
             document = {
                 "analysis_id": analysis_id,
                 "user_id": report_user_id,
@@ -438,13 +445,15 @@ class ReportsMixin:
                 "confidence_score": confidence_score,
                 "risk_level": risk_level,
                 "key_points": key_points,
-                "analysts": analysts,
+                "analysts": resolved_analysts,
+                "analysts_basis": analysts_basis,
                 "model_info": model_info,
                 "tokens_used": tokens_used,
                 "token_usage_detail": token_usage_detail,
                 "execution_time": execution_time,
                 "source": result.get("source", "analysis_service"),
             }
+
             if workflow_snapshot is not None:
                 document["workflow_snapshot"] = workflow_snapshot
             if isinstance(result.get("prefetch_status"), dict):

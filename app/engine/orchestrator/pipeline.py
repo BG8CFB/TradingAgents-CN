@@ -292,6 +292,24 @@ async def run_pipeline(
                 progress_range=progress_range,
             )
 
+            # 记录实际执行过的分析师 slug（编译计划成员且已落入 node_timings），
+            # 与候选名单 params.selected_nodes 分开，供报告持久化核定参与者
+            from .workflow.plan import PlannedBatch
+
+            snapshot = state.get("_plan_snapshot")
+            if isinstance(snapshot, dict):
+                executed_analysts: List[str] = []
+                seen_slugs = set()
+                for stage in plan.stages:
+                    if not isinstance(stage, PlannedBatch):
+                        continue
+                    for slug in stage.slugs:
+                        node_name = registry.format_analyst_node(registry.analyst_internal_key(slug))
+                        if node_name in node_timings and slug not in seen_slugs:
+                            seen_slugs.add(slug)
+                            executed_analysts.append(slug)
+                state["_plan_snapshot"] = {**snapshot, "executed_analysts": executed_analysts}
+
             # reports 字典回填顶层 *_report 字段（支持自定义智能体，与旧逻辑一致）
             for report_key, report_content in (state.get("reports") or {}).items():
                 if report_key.endswith("_report") and report_content and not state.get(report_key):

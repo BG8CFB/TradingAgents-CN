@@ -301,6 +301,9 @@ class TestGoldenEquivalence:
         )
         assert str(snap.get("spec_hash", "")).startswith("sha256:"), f"[{scenario_name}] 快照缺 spec_hash"
         assert "params" in snap and "compiled_at" in snap, f"[{scenario_name}] 快照字段不全: {sorted(snap)}"
+        participants = snap["executed_analysts"]
+        assert len(participants) == len(set(participants))
+        assert set(participants) == set(SCENARIOS[scenario_name]["selected"])
 
 
 @pytest.mark.usefixtures("workflow_replay_db")

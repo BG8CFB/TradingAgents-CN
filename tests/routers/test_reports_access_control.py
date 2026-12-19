@@ -79,6 +79,8 @@ async def reports_env(real_mongo_db):
         "market_type": "A股",
         "status": "completed",
         "reports": {"market_report": "市场分析内容"},
+        "analysts": ["market-analyst", "news-analyst"],
+        "workflow_snapshot": {"executed_analysts": ["market-analyst"]},
         "summary": "摘要",
         "created_at": now_utc(),
         "updated_at": now_utc(),
@@ -225,6 +227,12 @@ async def test_download_scoped_by_owner(reports_env):
         resp = await ac.get(f"/api/reports/{env['report_a1_id']}/download")
         assert resp.status_code == 200
         assert resp.headers["content-type"].startswith("text/markdown")
+        assert "**实际执行的分析师**: market-analyst" in resp.text
+        assert "news-analyst" not in resp.text
+        exported = await ac.get(f"/api/reports/{env['report_a1_id']}/download?format=json")
+        assert exported.status_code == 200
+        assert exported.json()["analysts"] == ["market-analyst"]
+        assert exported.json()["analysts_basis"] == "executed"
 
 
 async def test_detail_restore_from_tasks_scoped_by_owner(reports_env):

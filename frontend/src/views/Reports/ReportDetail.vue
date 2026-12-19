@@ -19,14 +19,14 @@
               <el-tag type="primary">{{ report.stock_symbol }}</el-tag>
               <el-tag v-if="report.stock_name && report.stock_name !== report.stock_symbol" type="info">{{ report.stock_name }}</el-tag>
               <el-tag type="success">{{ getStatusText(report.status) }}</el-tag>
-              <SettlementBadge :task-id="String(route.params.id)" style="margin-left: 8px;" />
+              <SettlementBadge v-if="report.task_id" :key="report.task_id" :task-id="report.task_id" style="margin-left: 8px;" />
               <span class="meta-item">
                 <el-icon><Calendar /></el-icon>
                 {{ formatTime(report.created_at) }}
               </span>
               <span class="meta-item">
                 <el-icon><User /></el-icon>
-                {{ formatAnalysts(report.analysts) }}
+                <span>{{ analystBasisLabel }} {{ formatAnalysts(report.analysts) || '无记录' }}</span>
               </span>
               <span v-if="report.model_info && report.model_info !== 'Unknown'" class="meta-item">
                 <el-icon><Cpu /></el-icon>
@@ -435,7 +435,9 @@ interface ReportData {
   stock_symbol?: string
   status?: string
   created_at?: string
+  task_id?: string
   analysts?: string | string[]
+  analysts_basis?: 'executed' | 'planned' | 'selected'
   model_info?: string
   recommendation?: string
   summary?: string
@@ -729,6 +731,13 @@ const formatTime = (time: string | undefined) => {
   return new Date(time).toLocaleString('zh-CN')
 }
 
+// 旧报告只能证明当时的计划或选择，不能据此声称节点实际执行。
+const analystBasisLabel = computed(() => {
+  if (report.value?.analysts_basis === 'executed') return '实际执行的分析师'
+  if (report.value?.analysts_basis === 'planned') return '计划分析师'
+  return '候选分析师'
+})
+
 // 将分析师英文名称转换为中文（使用统一的映射）
 const formatAnalysts = (analysts: string | string[] | undefined) => {
   if (!analysts) return ''
@@ -933,6 +942,8 @@ onMounted(() => {
 
             .meta-item {
               display: flex;
+              min-width: 0;
+              overflow-wrap: anywhere;
               align-items: center;
               gap: 4px;
               color: var(--el-text-color-regular);

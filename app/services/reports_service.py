@@ -8,6 +8,7 @@ import asyncio
 import logging
 import re
 from collections import OrderedDict
+from datetime import date, datetime
 from threading import Lock
 from typing import Any, Dict, List, Optional
 
@@ -225,6 +226,135 @@ def _infer_market_type(stock_code: str) -> str:
         return "A股"
 
 
+# ---------------------------------------------------------------------------
+# 辅助：兼容历史报告时间与参与分析师的记录格式
+# ---------------------------------------------------------------------------
+
+def _report_timestamp(value: Any) -> str:
+    """按显示时区输出报告时间。旧文档仅存日期时保留其精度，缺失或损坏时不虚构时间。"""
+    if isinstance(value, str):
+        raw = value.strip()
+        try:
+            if len(raw) == 10:
+                return date.fromisoformat(raw).isoformat()
+            value = datetime.fromisoformat(raw)
+        except ValueError:
+            return ""
+    if not isinstance(value, datetime):
+        return ""
+    return to_config_tz(value).isoformat()
+
+
+def _canonical_analyst_key(value: Any) -> Optional[str]:
+    """分析师 slug 别名归一：去 -analyst 后缀、下划线转连字符、小写。"""
+    if not isinstance(value, str):
+        return None
+    key = value.strip().lower().replace("_", "-")
+    if key.endswith("-analyst"):
+        key = key[: -len("-analyst")]
+    return key or None
+
+
+def _planned_analysts_from_snapshot(snapshot: Dict[str, Any]) -> Optional[List[str]]:
+    """从冻结快照可靠推导计划参与者；含动态池或结构不完整时返回 None。"""
+    spec = snapshot.get("spec")
+    params = snapshot.get("params")
+    if not isinstance(spec, dict) or not isinstance(params, dict):
+        return None
+    stages = spec.get("stages")
+    if not isinstance(stages, list):
+        return None
+    overrides = params.get("stage_overrides", {})
+    if overrides is None:
+        overrides = {}
+    if not isinstance(overrides, dict):
+        return None
+    selected = params.get("selected_nodes", [])
+    if selected is None:
+        selected = []
+    if not isinstance(selected, list) or not all(isinstance(s, str) for s in selected):
+        return None
+    selected_keys = {_canonical_analyst_key(s) for s in selected}
+    selected_keys.discard(None)
+
+    found_explicit_batch = False
+    planned: List[str] = []
+    seen = set()
+    for stage in stages:
+        if not isinstance(stage, dict) or stage.get("mode") != "parallel_batch":
+            continue
+        if stage.get("pool"):
+            return None  # 动态池分组无法按快照静态过滤
+        nodes = stage.get("nodes")
+        if not isinstance(nodes, list):
+            return None
+        found_explicit_batch = True
+        override = overrides.get(stage.get("id")) if isinstance(stage.get("id"), str) else None
+        if override is not None:
+            if not isinstance(override, dict):
+                return None
+            if override.get("enabled") is False:
+                continue
+        refs: List[str] = []
+        for node in nodes:
+            if not isinstance(node, dict):
+                return None
+            ref = node.get("ref")
+            if not isinstance(ref, str) or not ref:
+                return None
+            if node.get("disabled") is True:
+                continue
+            refs.append(ref)
+        if selected_keys:
+            refs = [r for r in refs if _canonical_analyst_key(r) in selected_keys]
+            if not refs:
+                return None  # 与编译期子集化非空约束冲突，视为不可靠
+        for ref in refs:
+            key = _canonical_analyst_key(ref)
+            if key and key not in seen:
+                seen.add(key)
+                planned.append(ref)
+    if not found_explicit_batch:
+        return None
+    return planned
+
+
+def resolve_report_analysts(doc: Dict[str, Any]) -> tuple[List[str], str]:
+    """按执行记录、冻结计划、候选名单的优先级返回名称与依据，不查询当前工作流。"""
+    snapshot = doc.get("workflow_snapshot")
+    if not isinstance(snapshot, dict):
+        state = doc.get("state")
+        snapshot = state.get("_plan_snapshot") if isinstance(state, dict) else None
+    if not isinstance(snapshot, dict):
+        snapshot = {}
+    executed = snapshot.get("executed_analysts")
+    if isinstance(executed, list) and all(isinstance(s, str) and s.strip() for s in executed):
+        # 明确的空数组也有意义，不能被用户提交的候选人覆盖。
+        return list(dict.fromkeys(executed)), "executed"
+
+    original = doc.get("analysts")
+    if not isinstance(original, (str, list)):
+        original = doc.get("selected_analysts")
+    if isinstance(original, str):
+        original = [original]
+    candidates = [s.strip() for s in original if isinstance(s, str) and s.strip()] if isinstance(original, list) else []
+    basis = doc.get("analysts_basis")
+    if basis in ("executed", "planned") and isinstance(doc.get("analysts"), list):
+        return candidates, basis
+    planned = _planned_analysts_from_snapshot(snapshot)
+    if planned is None:
+        return candidates, "selected"
+    # 有些旧报告保留的是简写名。优先沿用其显示顺序，遗漏者按快照补全。
+    remaining = {_canonical_analyst_key(s): s for s in planned}
+    participants = []
+    for item in candidates:
+        key = _canonical_analyst_key(item)
+        if key in remaining:
+            participants.append(item)
+            remaining.pop(key)
+    return participants + list(remaining.values()), "planned"
+
+
 # ===================================================================
 # ReportsService
 # ===================================================================
@@ -425,7 +555,7 @@ class ReportsService:
         user_id 非 None 时归属过滤并入查询（默认拒绝），None 为管理员直通。
 
         Returns:
-            原始报告文档字典（ObjectId 已转为字符串），或 None
+            报告文档副本（ObjectId 转为字符串，附参与分析师和名单依据），或 None
         """
         query = _build_report_query(report_id, user_id)
         doc = await self.db.analysis_reports.find_one(query)
@@ -436,7 +566,7 @@ class ReportsService:
         # 序列化 ObjectId
         if "_id" in doc:
             doc["_id"] = str(doc["_id"])
-
+        doc["analysts"], doc["analysts_basis"] = resolve_report_analysts(doc)
         return doc
 
     # ------------------------------------------------------------------
@@ -499,8 +629,7 @@ class ReportsService:
         if not market_type:
             market_type = _infer_market_type(stock_code)
 
-        created_at = doc.get("created_at", now_utc())
-        created_at_tz = to_config_tz(created_at)
+        analysts, analysts_basis = resolve_report_analysts(doc)
 
         return {
             "id": str(doc["_id"]),
@@ -513,9 +642,10 @@ class ReportsService:
             "type": "single",
             "format": "markdown",
             "status": doc.get("status", "completed"),
-            "created_at": created_at_tz.isoformat() if created_at_tz else str(created_at),
+            "created_at": _report_timestamp(doc.get("created_at")),
             "analysis_date": doc.get("analysis_date", ""),
-            "analysts": doc.get("analysts", []),
+            "analysts": analysts,
+            "analysts_basis": analysts_basis,
             "summary": doc.get("summary", ""),
             "file_size": len(str(doc.get("reports", {}))),
             "source": doc.get("source", "unknown"),
@@ -532,11 +662,6 @@ class ReportsService:
         if not stock_name:
             stock_name = await _get_stock_name_async(stock_symbol)
 
-        created_at = doc.get("created_at", now_utc())
-        updated_at = doc.get("updated_at", now_utc())
-        created_at_tz = to_config_tz(created_at)
-        updated_at_tz = to_config_tz(updated_at)
-
         # 尝试修复空报告：从 analysis_tasks 中的 state 恢复
         reports = doc.get("reports", {})
         if not reports and doc.get("task_id"):
@@ -544,6 +669,7 @@ class ReportsService:
 
         # 提取结构化字段
         extracted = _extract_structured_fields(doc)
+        analysts, analysts_basis = resolve_report_analysts(doc)
 
         return {
             "id": str(doc["_id"]),
@@ -553,9 +679,10 @@ class ReportsService:
             "model_info": doc.get("model_info", "Unknown"),
             "analysis_date": doc.get("analysis_date", ""),
             "status": doc.get("status", "completed"),
-            "created_at": created_at_tz.isoformat() if created_at_tz else str(created_at),
-            "updated_at": updated_at_tz.isoformat() if updated_at_tz else str(updated_at),
-            "analysts": doc.get("analysts", []),
+            "created_at": _report_timestamp(doc.get("created_at")),
+            "updated_at": _report_timestamp(doc.get("updated_at")),
+            "analysts": analysts,
+            "analysts_basis": analysts_basis,
             "summary": extracted["summary"],
             "reports": reports,
             "source": doc.get("source", "unknown"),
@@ -605,15 +732,6 @@ class ReportsService:
             if reports:
                 logger.info(f"从 state 中恢复了 {len(reports)} 个报告模块")
 
-        # 时区转换
-        created_at_tz = to_config_tz(created_at)
-        updated_at_tz = to_config_tz(updated_at)
-
-        def _to_iso(x: Any) -> str:
-            if hasattr(x, "isoformat"):
-                return x.isoformat()
-            return x or ""
-
         stock_symbol = r.get("stock_symbol", r.get("stock_code", tasks_doc.get("stock_code", "")))
         stock_name = r.get("stock_name")
         if not stock_name:
@@ -621,6 +739,7 @@ class ReportsService:
 
         # 提取结构化字段
         extracted = _extract_structured_fields(r)
+        analysts, analysts_basis = resolve_report_analysts(r)
 
         return {
             "id": tasks_doc.get("task_id", report_id),
@@ -630,9 +749,10 @@ class ReportsService:
             "model_info": r.get("model_info", "Unknown"),
             "analysis_date": r.get("analysis_date", ""),
             "status": r.get("status", "completed"),
-            "created_at": _to_iso(created_at_tz),
-            "updated_at": _to_iso(updated_at_tz),
-            "analysts": r.get("analysts", []),
+            "created_at": _report_timestamp(created_at),
+            "updated_at": _report_timestamp(updated_at),
+            "analysts": analysts,
+            "analysts_basis": analysts_basis,
             "summary": r.get("summary", "") or extracted.get("summary", ""),
             "reports": reports,
             "source": "analysis_tasks",

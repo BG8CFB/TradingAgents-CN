@@ -167,3 +167,19 @@
 | 两种报告视图共用解释，不在提示中回显异常详情 | `frontend/src/utils/analysisIntegrity.ts`，`frontend/src/components/Analysis/TaskReportPanel.vue`，`frontend/src/views/Reports/ReportDetail.vue` | 在 frontend 运行 `node --test tests/analysisIntegrity.test.ts` |
 
 复验用 `python -m pytest tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py tests/engine/workflow/test_p4b_terminal_contract.py -m "not ai" -q`。这些检查覆盖程序分支，真实生成质量另按独立评审量表记录。
+
+## 报告中分析师名单的证据（2026-12-19）
+
+同一份旧报告 `600519_20261219_005141` 有五名候选人。快速工作流明确安排市场技术与短线资金两名分析师。即使完成计时，节点仍可能输出失败说明，因此分别报告参与情况与内容完整性。
+
+同一版页面分别读取更改前后的服务，见 [旧接口返回五名候选](../research/screenshots/report-head-before.png) 和 [新接口核定两名计划参与者](../research/screenshots/report-head-after.png)。该报告生成早于执行名单字段，不能凭计划将其标为实际执行。
+
+### 文档—代码对应表
+
+| 数据口径 | 实现 | 验收 |
+|---|---|---|
+| 新任务保存执行过的分析师 | `app/engine/orchestrator/pipeline.py::run_pipeline` 用编译后批阶段和节点计时填充 `workflow_snapshot.executed_analysts` | 空数组明确表示没有执行记录，保留 `params.selected_nodes` |
+| 新报告、旧报告与任务还原 | `app/services/analysis/reports.py` 两条保存路径和 `app/services/reports_service.py::resolve_report_analysts` | `analysts_basis` 依次取 executed、planned、selected。旧快照只按冻结的显式节点、开关和选择核定计划。动态池或信息不足保留候选口径。日期字符串兼容读取，原记录不改写 |
+| 列表、详情、导出 | `ReportsService.download_report`、`app/routers/reports.py`、`frontend/src/views/Reports/ReportDetail.vue` | Markdown 与 JSON 使用同一名单。结算信息使用任务编号，路由中的报告编号只用于取报告 |
+
+回归命令 `python -m pytest tests/services/test_report_analyst_participation.py tests/engine/workflow/test_golden_equivalence.py tests/services/test_report_injection_snapshots.py tests/services/test_experience_refs_backfill.py tests/routers/test_reports_access_control.py -q`，32 项通过。浏览器分别在 1440 和 375 像素宽度复核旧报告，没有控制台报错或页面横向溢出。

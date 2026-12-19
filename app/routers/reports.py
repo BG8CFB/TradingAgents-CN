@@ -188,7 +188,9 @@ async def download_report(
             # 添加标题
             content_parts.append(f"# {stock_symbol} 分析报告")
             content_parts.append(f"**分析日期**: {analysis_date}")
-            content_parts.append(f"**分析师**: {', '.join(doc.get('analysts', []))}")
+            basis = doc.get("analysts_basis")
+            label = {"executed": "实际执行的分析师", "planned": "计划分析师"}.get(basis, "候选分析师")
+            content_parts.append(f"**{label}**: {', '.join(doc.get('analysts', [])) or '无记录'}")
             content_parts.append("")
 
             # 添加摘要
