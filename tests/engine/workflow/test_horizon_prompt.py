@@ -96,6 +96,13 @@ class TestAnchorBuilder:
             assert "60 日均线" not in a
             assert "季度" not in a
 
+    @pytest.mark.parametrize("horizon", ["short", "mid", "long"])
+    def test_price_conditions_are_consistent_across_horizons(self, horizon):
+        plan = build_horizon_anchor(horizon, "trader")
+        assert "0 < stop_loss < entry_low <= entry_high < target_price" in plan
+        assert "分日安排沿用同一入场区间" in plan and "止损位一律取实际触发线" in plan
+        assert "尚未触发的情景" in build_horizon_anchor(horizon, "summary")
+
     def test_short_trader_plan_constraints(self):
         t = build_horizon_anchor("short", "trader")
         # 角色定义硬文案按 7 日重解读，卖出窗口落在第 5–7 个交易日

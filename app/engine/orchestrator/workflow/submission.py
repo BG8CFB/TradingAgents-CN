@@ -20,6 +20,7 @@ API 级强制。
 """
 
 import logging
+import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
 
@@ -131,9 +132,12 @@ def _coerce_number(value: Any, label: str) -> float:
     if isinstance(value, bool) or value is None:
         raise SubmissionError(f"参数 {label} 必须是数字（收到: {value!r}）")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise SubmissionError(f"参数 {label} 必须是数字（收到: {value!r}）") from None
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        raise SubmissionError(f"参数 {label} 必须是数字") from None
+    if not math.isfinite(number):
+        raise SubmissionError(f"参数 {label} 必须是有限数字")
+    return number
 
 
 def _clamp(value: float, lo: float, hi: float) -> float:
@@ -205,7 +209,19 @@ _DECISION_PROPS: Dict[str, Any] = {
     },
     "target_price": {
         "type": "number",
-        "description": "目标价（本币计价的具体数值；报告中未给出则省略）",
+        "description": "第一目标价（本币）。没有可靠依据时省略，不得填零。",
+    },
+    "entry_low": {
+        "type": "number",
+        "description": "可执行做多计划的入场下沿。和上沿、止损触发价、第一目标价同时给出。",
+    },
+    "entry_high": {
+        "type": "number",
+        "description": "同一计划的入场上沿。单一入场价时等于入场下沿。",
+    },
+    "stop_loss": {
+        "type": "number",
+        "description": "做多计划实际触发止损的价格。须满足 0 < stop_loss < entry_low <= entry_high < target_price。",
     },
     "confidence": {
         "type": "number",
@@ -422,6 +438,22 @@ def validate_submission(node_type: str, content: str, fields: Dict[str, Any]) ->
         }
         if fields.get("target_price") is not None:
             normalized["target_price"] = _coerce_number(fields["target_price"], "target_price")
+            if normalized["target_price"] <= 0:
+                raise SubmissionError("target_price 须为正数，没有依据时请省略")
+        # 兼容仅含 action 或单一目标价的旧提交。新点位不可拆分，以免核验时错用不同计划的价格。
+        entry_keys = ("stop_loss", "entry_low", "entry_high")
+        if any(fields.get(key) is not None for key in entry_keys):
+            if normalized["action"] != "买入":
+                raise SubmissionError("只有买入计划可提交做多入场区间，观望时请省略入场与止损字段")
+            if "target_price" not in normalized or any(fields.get(key) is None for key in entry_keys):
+                raise SubmissionError("同一做多计划须同时给出 stop_loss、entry_low、entry_high 和 target_price")
+            stop, low, high = (_coerce_number(fields[key], key) for key in entry_keys)
+            if not 0 < stop < low <= high < normalized["target_price"]:
+                raise SubmissionError(
+                    "价格顺序无效，须满足 0 < stop_loss < entry_low <= entry_high < target_price，"
+                    "请核对正文与实际触发价后重新提交，禁止为通过校验虚构点位"
+                )
+            normalized.update(stop_loss=stop, entry_low=low, entry_high=high)
         if fields.get("confidence") is not None:
             normalized["confidence"] = _clamp(_coerce_number(fields["confidence"], "confidence"), 0.0, 1.0)
         if fields.get("risk_score") is not None:

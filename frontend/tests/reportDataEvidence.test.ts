@@ -43,6 +43,39 @@ test('相同 ref 与完整指纹合并，并按 report_key 保留使用情况', 
   assert.equal(items[0].sha256, SHA_A)
 })
 
+test('历史日线复核只展示真实窗口，兼容旧快照并剔除跨日、无效数字及重复项', () => {
+  const stat = {
+    days: 5, start_date: '2024-12-25', end_date: '2024-12-31', mean_close: 10,
+    mean_volume: 0, latest_volume: 0, latest_volume_ratio: null,
+  }
+  const items = parseReportDataEvidence([
+    entry(),
+    entry({ daily_stats: [
+      { ...stat, days: 10, mean_close: Number.NaN },
+      { ...stat, days: 20, end_date: '2025-01-01' },
+      { ...stat, days: 60, start_date: '2024-11-31' },
+      stat, stat,
+    ] }),
+  ])
+  assert.deepEqual(items[0].daily_stats, [stat])
+  assert.equal(parseReportDataEvidence([entry()])[0].daily_stats, undefined)
+  assert.equal(parseReportDataEvidence([entry({ tool_id: 'money_flow', daily_stats: [stat] })])[0].daily_stats, undefined)
+})
+
+test('均价窗口与收益基期分列，错误基期和无法复算的涨幅不展示', () => {
+  const stat = {
+    days: 3, start_date: '2024-12-27', end_date: '2024-12-31', mean_close: 10,
+    mean_volume: 100, latest_volume: 100, latest_volume_ratio: 1,
+  }
+  const change = { base_date: '2024-12-26', base_close: 10, end_close: 9, pct: -10 }
+  const read = (price_change: unknown) =>
+    parseReportDataEvidence([entry({ daily_stats: [{ ...stat, price_change }] })])[0].daily_stats?.[0]
+  assert.deepEqual(read(change)?.price_change, change)
+  for (const invalid of [{ base_date: stat.start_date }, { base_close: 0 }, { pct: 10 }, { end_close: NaN }]) {
+    assert.deepEqual(read({ ...change, ...invalid }), stat)
+  }
+})
+
 test('同报告先出现未引用后出现引用时 cited 取或', () => {
   const items = parseReportDataEvidence([
     entry({ report_key: 'market_report', cited: false }),

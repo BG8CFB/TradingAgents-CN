@@ -168,6 +168,28 @@ class TestValidation:
         with pytest.raises(SubmissionError, match="target_price"):
             validate_submission("trader", "计划", {"action": "买入", "target_price": "约12元"})
 
+    @pytest.mark.parametrize("role", ["trader", "terminal"])
+    def test_long_entry_requires_one_consistent_range(self, role):
+        prices = {"stop_loss": 9, "entry_low": 10, "entry_high": 11, "target_price": 12}
+        assert prices.keys() <= build_params_schema(role)["properties"].keys()
+        normalized = validate_submission(role, "回踩计划", {"action": "buy", **prices})
+        assert all(normalized[k] == v for k, v in prices.items())
+        single = validate_submission(role, "单一参考价", {"action": "买入", **prices, "entry_high": "10"})
+        assert single["entry_low"] == single["entry_high"] == 10
+        for patch in [
+            {"stop_loss": 10}, {"entry_low": 8}, {"entry_low": 11.1},
+            {"entry_high": 12}, {"target_price": None}, {"action": "持有"},
+            {"stop_loss": -0.2}, {"entry_high": "inf"}, {"target_price": float("nan")},
+        ]:
+            with pytest.raises(SubmissionError):
+                validate_submission(role, "不一致的做多计划", {"action": "买入", **prices, **patch})
+
+    @pytest.mark.parametrize("invalid", ["NaN", "inf", "-Infinity", 10**400, False])
+    def test_nonfinite_decision_values_rejected(self, invalid):
+        for key in ["target_price", "risk_score", "confidence"]:
+            with pytest.raises(SubmissionError, match=key):
+                validate_submission("trader", "计划", {"action": "买入", key: invalid})
+
     def test_summarizer_missing_fields_listed(self):
         with pytest.raises(SubmissionError, match="model_confidence"):
             raw = _summarizer_fields()

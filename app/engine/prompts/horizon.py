@@ -130,6 +130,14 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
                 stop_anchor=_STOP_ANCHOR.get(n, "20 日均线破位"),
                 long_extra=_LONG_EXTRA if n >= 60 else "",
             )
+        body += (
+            "\n全期只保留一套以原始价格计价的条件计划。分日安排沿用同一入场区间，"
+            "禁止按固定百分比平移支撑位、贴着止损价抬高一档或另列第二组逐日价格。"
+            "止损位一律取实际触发线。当前做多条件满足时，正文和 submit_report 保持"
+            " 0 < stop_loss < entry_low <= entry_high < target_price，使用第一目标价。"
+            "条件未满足时以观望为当前结论，写明反例、缺少的证据和重新评估条件。"
+            "无法核实未来开市日时仅标注交易日序号。"
+        )
     elif role in ("debater", "judge"):
         body = _DEBATER_OVERRIDE.format(n=n, label=label)
         if n == 7:
@@ -146,6 +154,7 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
     elif role == "summary":
         template = _SHORT_SUMMARY_OVERRIDE if n == 7 else _SUMMARY_OVERRIDE
         body = template.format(n=n, label=label)
+        body += "\n分清当前结论与尚未触发的情景。点位仅摘录最终获采纳的同一方案，未提供时标为缺失。"
     else:
         body = _ANALYST_OVERRIDE.format(n=n, label=label, focus=_TIER_FOCUS.get(n, ""))
     return f"\n\n{head}{body}"

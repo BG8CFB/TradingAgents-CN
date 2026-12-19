@@ -8,7 +8,9 @@
 
 import hashlib
 import json
+import math
 import re
+from datetime import date, datetime
 from typing import Any, Optional
 
 ALLOWED_TOOL_IDS = frozenset(
@@ -23,6 +25,7 @@ ALLOWED_TOOL_IDS = frozenset(
 )
 
 MAX_EXCERPT_CHARS = 1000
+DAILY_STATS_WINDOWS = (3, 5, 10, 20, 60)
 
 _CITATION_RE = re.compile(r"\[(D[0-9a-f]{8})\](?!\()")
 _UNSAFE_TEXT_RE = re.compile(
@@ -170,6 +173,149 @@ def _fit_excerpt(header: list[str], body: list[str], limit: int = MAX_EXCERPT_CH
     return header_text + "\n" + "\n".join(selected)
 
 
+def _parse_trade_date(value: Any) -> Optional[date]:
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if len(text) == 8 and text.isdigit():
+        text = f"{text[:4]}-{text[4:6]}-{text[6:8]}"
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _parse_number(value: Any) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _daily_records(data: Any) -> Optional[list]:
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(data, dict):
+        data = [data]
+    if isinstance(data, list) and data and all(isinstance(row, dict) for row in data):
+        return data
+    return None
+
+
+def _valid_daily_row(row: dict, as_of: date) -> Optional[tuple[date, float, float]]:
+    """标准日线行 → (日期, 收盘价, 成交量)；字段缺失、非日线、越界或数值非法返回 None。"""
+    period = row.get("period")
+    if period not in (None, "", "daily"):
+        return None
+    day = _parse_trade_date(row.get("trade_date"))
+    if day is None or day > as_of:
+        return None
+    close = _parse_number(row.get("close"))
+    volume = _parse_number(row.get("volume"))
+    if close is None or close <= 0 or volume is None or volume < 0:
+        return None
+    return day, close, volume
+
+
+def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list[dict]]:
+    """仅对单股、有序且截至基准日有效的标准日线计算完整窗口的可复算统计。
+
+    支持 JSON 字符串记录或直接列表；日期须严格升序或严格倒序且不重复，出现
+    晚于基准日的记录则整体不出统计。从最新一侧起取连续有效行，遇到首个无效行
+    即停止，不跳过无效行拼接更早记录；不足窗口天数的窗口不生成。
+    """
+    if tool_id != "daily_quotes":
+        return None
+    records = _daily_records(data)
+    if not records:
+        return None
+    symbols = {
+        str(row.get("symbol")).strip()
+        for row in records
+        if row.get("symbol") not in (None, "")
+    }
+    if len(symbols) > 1:
+        return None
+    as_of_day = _parse_trade_date(as_of)
+    if as_of_day is None:
+        return None
+
+    dated: list[Optional[date]] = []
+    for row in records:
+        day = _parse_trade_date(row.get("trade_date"))
+        if day is not None and day > as_of_day:
+            return None
+        dated.append(day)
+    known = [day for day in dated if day is not None]
+    descending = len(known) >= 2 and known[0] > known[-1]
+    if len(known) >= 2:
+        ordered = (
+            all(a > b for a, b in zip(known, known[1:]))
+            if descending
+            else all(a < b for a, b in zip(known, known[1:]))
+        )
+        if not ordered:
+            return None
+
+    source = records if descending else reversed(records)
+    tail: list[tuple[date, float, float]] = []
+    for row in source:
+        parsed = _valid_daily_row(row, as_of_day)
+        if parsed is None:
+            break
+        tail.append(parsed)
+        # N 期收盘价涨跌幅需要第 N+1 根日线作为基价，均值仍只取末 N 根。
+        if len(tail) == DAILY_STATS_WINDOWS[-1] + 1:
+            break
+    if len(tail) < DAILY_STATS_WINDOWS[0]:
+        return None
+    tail.reverse()
+
+    stats: list[dict] = []
+    for days in DAILY_STATS_WINDOWS:
+        if len(tail) < days:
+            continue
+        window = tail[-days:]
+        mean_close = sum(row[1] for row in window) / days
+        mean_volume = sum(row[2] for row in window) / days
+        if not math.isfinite(mean_close) or not math.isfinite(mean_volume):
+            continue
+        latest_volume = window[-1][2]
+        ratio = None if mean_volume == 0 else round(latest_volume / mean_volume, 4)
+        stat = {
+            "days": days,
+            "start_date": window[0][0].isoformat(),
+            "end_date": window[-1][0].isoformat(),
+            "mean_close": round(mean_close, 4),
+            "mean_volume": round(mean_volume, 4),
+            "latest_volume": round(latest_volume, 4),
+            "latest_volume_ratio": ratio,
+        }
+        if len(tail) > days:
+            base_date, base_close, _ = tail[-days - 1]
+            end_close = window[-1][1]
+            pct = (end_close / base_close - 1) * 100
+            if math.isfinite(pct):
+                stat["price_change"] = {
+                    "base_date": base_date.isoformat(),
+                    "base_close": base_close,
+                    "end_close": end_close,
+                    "pct": round(pct, 4),
+                }
+        stats.append(stat)
+    return stats or None
+
+
 def build_data_evidence(
     *,
     tool_id: str,
@@ -213,7 +359,7 @@ def build_data_evidence(
     if not label or _is_unsafe(label):
         label = tool_id
 
-    return {
+    entry = {
         "ref": ref,
         "tool_id": tool_id,
         "label": label,
@@ -222,6 +368,10 @@ def build_data_evidence(
         "sha256": digest,
         "excerpt": excerpt,
     }
+    daily_stats = compute_daily_stats(envelope.get("data"), tool_id=tool_id, as_of=day)
+    if daily_stats:
+        entry["daily_stats"] = daily_stats
+    return entry
 
 
 def validate_data_citations(text: str, evidence: list[dict]) -> tuple[str, list[str]]:

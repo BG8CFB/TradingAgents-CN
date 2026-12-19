@@ -22,6 +22,18 @@ export interface ReportDataEvidenceUse {
   cited: boolean
 }
 
+/** 原始日线窗口的服务端复核值，末日成交量与日均量沿用相同的标准库单位。 */
+export interface DailyWindowStats {
+  days: number
+  start_date: string
+  end_date: string
+  mean_close: number
+  mean_volume: number
+  latest_volume: number
+  latest_volume_ratio: number | null
+  price_change?: { base_date: string; base_close: number; end_close: number; pct: number }
+}
+
 export interface ReportDataEvidenceItem {
   ref: string
   tool_id: string
@@ -30,6 +42,7 @@ export interface ReportDataEvidenceItem {
   as_of: string
   sha256: string
   excerpt: string
+  daily_stats?: DailyWindowStats[]
   uses: ReportDataEvidenceUse[]
 }
 
@@ -45,6 +58,50 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 
 function toText(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+const validDay = (value: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false
+  const day = new Date(value)
+  return Number.isFinite(day.getTime()) && day.toISOString().slice(0, 10) === value
+}
+
+function nonnegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function parseDailyStats(raw: unknown, asOf: string): DailyWindowStats[] {
+  if (!Array.isArray(raw) || !validDay(asOf)) return []
+  const windows = new Map<number, DailyWindowStats>()
+  for (const row of raw) {
+    const obj = asRecord(row)
+    if (!obj) continue
+    const { days, mean_close, mean_volume, latest_volume, latest_volume_ratio } = obj
+    const start = toText(obj.start_date)
+    const end = toText(obj.end_date)
+    if (typeof days !== 'number' || ![3, 5, 10, 20, 60].includes(days) || windows.has(days)) continue
+    if (!validDay(start) || !validDay(end) || start >= end || end > asOf) continue
+    if (!nonnegative(mean_close) || !nonnegative(mean_volume) || !nonnegative(latest_volume)) continue
+    if (latest_volume_ratio !== null && !nonnegative(latest_volume_ratio)) continue
+    const stats: DailyWindowStats = {
+      days, start_date: start, end_date: end, mean_close, mean_volume, latest_volume, latest_volume_ratio,
+    }
+    const change = asRecord(obj.price_change)
+    if (change) {
+      const base = toText(change.base_date)
+      const { base_close, end_close, pct } = change
+      if (
+        validDay(base) && base < start &&
+        nonnegative(base_close) && base_close > 0 && nonnegative(end_close) && end_close > 0 &&
+        typeof pct === 'number' && Number.isFinite(pct) &&
+        Math.abs((end_close / base_close - 1) * 100 - pct) <= 0.0000501
+      ) {
+        stats.price_change = { base_date: base, base_close, end_close, pct }
+      }
+    }
+    windows.set(days, stats)
+  }
+  return [...windows.values()].sort((a, b) => a.days - b.days)
 }
 
 /** 解析并合并 data_evidence；非数组或畸形条目忽略。 */
@@ -93,6 +150,10 @@ export function parseReportDataEvidence(raw: unknown): ReportDataEvidenceItem[] 
       if (!item.excerpt) item.excerpt = excerpt
     }
 
+    if (item.tool_id === 'daily_quotes' && toolId === item.tool_id && !item.daily_stats?.length) {
+      const stats = parseDailyStats(obj.daily_stats, item.as_of)
+      if (stats.length) item.daily_stats = stats
+    }
     if (reportKey) {
       const existing = item.uses.find((use) => use.report_key === reportKey)
       if (existing) {

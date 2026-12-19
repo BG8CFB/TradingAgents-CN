@@ -196,3 +196,25 @@
 | 阅读 | `frontend/src/utils/reportDataEvidence.ts`、`components/Analysis/ReportDataEvidence.vue`、`TaskReportPanel.vue`、`views/Reports/ReportDetail.vue` | 短编号与完整指纹同时相同才合并，逐份显示已引用或仅提供。内容为纯文本，不产生外链。参见[质量复核](../research/2026-12-19-analysis-quality.md) |
 
 复验时在 Miniconda 的 tradingagents 环境用独立开发测试库运行 `python -m pytest tests/engine/test_data_evidence.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow/test_golden_equivalence.py -m "not ai" -q`。前端目录运行 `node --test tests/reportDataEvidence.test.ts`。
+
+### 日线量价复核契约 v1.2（2026-12-19）
+
+真实报告中两位分析师为同日给出不同的 20 日成交量比，交叉评审后按库内原始成交量复算，确认有一方混用了指标。证据的 `ref`、`sha256` 和原始节选向后兼容。仅对有序、日期不晚于截止日且字段有效的标准日线计算可选 `daily_stats`。每个完整窗口写入 `days/start_date/end_date/mean_close/mean_volume/latest_volume_ratio`。收盘价沿用原始价格，成交量沿用原始单位，量比明确为末行成交量除以含当日在内的窗口均量。缺值不补齐，均量为零时比值为空。汇总交给分析师，随证据落库并供报告核验。
+
+### 交易计划一致性契约 v1.3（2026-12-19）
+
+实测发现旧交易员指令在无依据时仍要求逐日给价，且以固定百分比偏移支撑位，生成了低于止损触发线的分日买入区。内置角色改为一套有证据的条件方案。对明确的做多计划，`submit_report` 使用同一组本币价格，`stop_loss < entry_low <= entry_high < target_price`，其中止损价是实际触发线，目标价是第一目标。四个值均须为正、有限值。动作不成立或依据不足时明确观望或写出缺失条件，不臆造入场区间。保留只提交动作或原有单一目标价的旧客户端兼容性，传入任一新点位字段即校验完整性及顺序。数值校验只覆盖结构化计划，报告正文仍需复核。
+
+#### 收盘价窗口与收益期 v1.4
+
+交叉评审实测两位分析师用同一个“20 日”标签分别代表 20 个收盘价和 20 段收盘收益，导致两项都可由原价算出、区间却不同。均值仍使用截至末日的 N 根有效日线。N 期涨跌幅使用这 N 根的最后收盘价与窗口前一根收盘价，明确基期、基价、末价及百分数，不能用均值窗口的首日冒充基期。使用未复权价格，不含分红，不能解释为持仓回报。如历史不足 N+1 根，原有均价、均量仍有效，涨跌幅留空。按可见有效日线根数计，不推测停牌或缺失交易日。仅在 `daily_stats` 内新增可选的 `price_change`（`base_date/base_close/end_close/pct`），百分数保留四位小数。保持原始行情指纹与旧报告可读性，不改稿，不回填。
+
+#### 文档—代码对应表与验证
+
+| 约束 | 实现 | 验证 |
+|---|---|---|
+| 日线、均量口径、独立基期、缺失值 | `app/engine/orchestrator/data_evidence.py::compute_daily_stats`、`agents.py::build_tool_data` | `tests/engine/test_daily_evidence_stats.py`、`test_tool_asof_isolation.py`，含真实日线工具和 MongoDB |
+| 四个角色的证据约束和交易计划 | `config/seeds/agents.json` 中市场、基本面、短线资金、交易员的角色定义，`app/engine/prompts/horizon.py::build_horizon_anchor`、`app/engine/orchestrator/workflow/submission.py::validate_submission` | `tests/engine/workflow/test_horizon_prompt.py`、`test_submission.py`，包含缺失、倒置及非有限数值 |
+| 两处报告显示相同量价口径 | `frontend/src/utils/reportDataEvidence.ts::parseReportDataEvidence`、`frontend/src/components/Analysis/ReportDataEvidence.vue` | `frontend/tests/reportDataEvidence.test.ts`、[真实样本与交叉评审](../research/2026-12-19-analysis-quality.md) |
+
+运行 `python -m pytest tests/engine/test_daily_evidence_stats.py tests/engine/test_data_evidence.py tests/engine/test_tool_asof_isolation.py tests/engine/test_tool_layer_states.py tests/engine/workflow tests/llm/test_tool_markup.py tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py -m "not ai" -q`，另在前端执行 `node --test tests/*.test.ts` 和 `npm run build`。存量报告没有基期时只显示原有证据。新角色通过现有种子更新流程进入内置库，不覆盖自定义角色。撤回代码后旧消费者忽略新增的可选汇总字段。

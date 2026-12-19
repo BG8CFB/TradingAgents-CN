@@ -98,6 +98,44 @@ async def test_evidence_identifies_only_the_injected_historical_daily_quotes(too
     assert "2026-01-16" not in content and "2026-01-16" not in entry["excerpt"]
 
 
+@pytest.mark.asyncio
+async def test_build_tool_data_injects_numbered_daily_stats(tool_db):
+    """历史任务使用真实日线工具，从同一证据为分析师生成复核表。"""
+    from datetime import date, timedelta
+
+    from app.data.core.interface import database_reads_only
+    from app.engine.orchestrator.agents import build_tool_data
+    from app.engine.tools.datasources.registry import get_spec_by_id
+
+    symbol = SYMS[0]
+    as_of = "2024-03-05"
+    await tool_db[get_collection_name("daily_quotes", "CN")].insert_many([
+        {
+            "symbol": symbol, "period": "daily", "data_source": "fixture",
+            "trade_date": (date(2024, 1, 1) + timedelta(days=idx)).isoformat(),
+            "close": idx + 1.0, "volume": (idx + 1) * 100.0,
+        }
+        for idx in range(66)
+    ])
+    evidence = []
+    with database_reads_only():
+        content = await build_tool_data(
+            "市场分析", [get_spec_by_id("daily_quotes")], [],
+            {"ticker": symbol, "trade_date": as_of}, evidence=evidence,
+        )
+    assert len(evidence) == 1
+    entry = evidence[0]
+    assert [s["days"] for s in entry["daily_stats"]] == [3, 5, 10, 20, 60]
+    assert "【日线量价复核表】" in content
+    assert "2024-03-06" not in content
+    ref = entry["ref"]
+    assert f"| 1 | [{ref}] | 3日 | 2024-03-03~2024-03-05 | 64.0000 | 6400.0000 | 6500.0000 | 1.0156 |" in content
+    assert f"| 5 | [{ref}] | 60日 | 2024-01-06~2024-03-05 | 35.5000 | 3550.0000 | 6500.0000 | 1.8310 |" in content
+    assert "非分时量比" in content and "禁止凭空归因" in content
+    assert "2024-03-02 @ 62.0000" in content and "+4.8387%" in content
+    assert "2024-01-05 @ 5.0000" in content and "+1200.0000%" in content
+
+
 def test_registry_injects_analysis_date_into_guarded_tools():
     from app.engine.orchestrator.agents import _resolve_inject_args
     from app.engine.tools.datasources.registry import get_spec_by_id

@@ -35,6 +35,35 @@
                 <dd class="digest"><code>{{ row.item.sha256 }}</code></dd>
               </div>
             </dl>
+            <div v-if="row.item.daily_stats?.length" class="stats">
+              <strong>日线量价复核</strong>
+              <p class="hint">
+                均值包含末日。相对倍数为末日成交量除以日均量，均量为零时留空。
+                N 期涨跌幅从窗口前一根日线收盘算起，按原价计算，不含分红。
+              </p>
+              <dl v-for="stat in row.item.daily_stats" :key="stat.days" class="stat-window">
+                <div class="stat-days">
+                  <dt>{{ stat.days }} 日均值窗口</dt>
+                  <dd>{{ stat.start_date }} 至 {{ stat.end_date }}</dd>
+                </div>
+                <div><dt>平均收盘价</dt><dd>{{ numberText(stat.mean_close) }}</dd></div>
+                <div><dt>日均量</dt><dd>{{ numberText(stat.mean_volume) }}</dd></div>
+                <div><dt>末日成交量</dt><dd>{{ numberText(stat.latest_volume) }}</dd></div>
+                <div>
+                  <dt>相对倍数</dt>
+                  <dd>{{ stat.latest_volume_ratio === null ? '—' : stat.latest_volume_ratio.toFixed(4) + ' 倍' }}</dd>
+                </div>
+                <template v-if="stat.price_change">
+                  <div class="stat-days">
+                    <dt>{{ stat.days }} 期涨跌幅</dt>
+                    <dd>{{ stat.price_change.base_date }} 至 {{ stat.end_date }}</dd>
+                  </div>
+                  <div><dt>基期收盘价</dt><dd>{{ numberText(stat.price_change.base_close) }}</dd></div>
+                  <div><dt>末日收盘价</dt><dd>{{ numberText(stat.price_change.end_close) }}</dd></div>
+                  <div><dt>原价涨跌幅</dt><dd>{{ stat.price_change.pct.toFixed(4) }}%</dd></div>
+                </template>
+              </dl>
+            </div>
             <div v-if="row.lines.length" class="excerpt-block">
               <div class="excerpt-title">截至当时的数据文本</div>
               <div class="excerpt" tabindex="0" role="region" aria-label="数据证据原文">
@@ -70,6 +99,8 @@ const props = defineProps<{
   items: ReportDataEvidenceItem[]
   reportTitles?: Record<string, string>
 }>()
+
+const numberText = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 }).format
 
 const rows = computed(() =>
   props.items.map((item) => ({
@@ -201,6 +232,24 @@ dd {
   font-size: 12px;
   white-space: normal;
   word-break: break-all;
+}
+
+.stats { container-type: inline-size; margin: 12px 0; }
+.stat-window {
+  display: grid;
+  grid-template-columns: minmax(222px, 1.9fr) repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  padding: 8px 0;
+  margin: 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  font-variant-numeric: tabular-nums;
+}
+.stat-window dt { color: var(--el-text-color-secondary); font-size: 12px; }
+.stat-window dd { margin: 2px 0 0; }
+.stat-days dt { color: var(--el-text-color-primary); font-weight: 600; }
+@container (max-width: 750px) {
+  .stat-window { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stat-days { grid-column: 1 / -1; }
 }
 
 .excerpt-title {
