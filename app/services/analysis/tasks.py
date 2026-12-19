@@ -6,9 +6,10 @@
 """
 # data-access-exempt: 应用层集合（analysis_tasks/analysis_batches）直查属架构豁免（与原 analysis_service 同口径）
 
+import asyncio
 import logging
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from app.core.database import get_mongo_db
@@ -35,6 +36,7 @@ _TASK_STATUS_MESSAGES: Dict[str, str] = {
     "pending": "任务排队中…",
     "queued": "任务排队中…",
     "running": "任务分析中…",
+    "processing": "任务分析中…",
     "completed": "任务已完成",
     "failed": "任务执行失败",
     "cancelled": "任务已取消",
@@ -57,8 +59,17 @@ def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
 class TasksMixin:
     """任务 CRUD/查询/统计/搜索与结果回退 mixin。"""
 
-    async def create_analysis_task(self, user_id: str, request: SingleAnalysisRequest) -> Dict[str, Any]:
-        """创建分析任务（立即返回，不执行分析）"""
+    async def create_analysis_task(
+        self,
+        user_id: str,
+        request: SingleAnalysisRequest,
+        batch_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """创建分析任务（立即返回，不执行分析）。
+
+        batch_id 非空时在任务落库时一并写入批次归属；该写入失败直接抛出，
+        由批量提交方清理已创建任务，不吞掉异常留下无批次归属的待执行任务。
+        """
         try:
             task_id = str(uuid.uuid4())
             stock_code = request.get_symbol()
@@ -89,25 +100,29 @@ class TasksMixin:
             name = stock_name
             try:
                 db = get_mongo_db()
+                task_doc = {
+                    "task_id": task_id,
+                    "user_id": user_id,
+                    "stock_code": code,
+                    "stock_symbol": code,
+                    "stock_name": name,
+                    "status": "pending",
+                    "progress": 0,
+                    "created_at": now_utc(),
+                    "parameters": parameters,
+                }
+                if batch_id:
+                    task_doc["batch_id"] = batch_id
                 await db.analysis_tasks.update_one(
                     {"task_id": task_id},
-                    {
-                        "$setOnInsert": {
-                            "task_id": task_id,
-                            "user_id": user_id,
-                            "stock_code": code,
-                            "stock_symbol": code,
-                            "stock_name": name,
-                            "status": "pending",
-                            "progress": 0,
-                            "created_at": now_utc(),
-                            "parameters": parameters,
-                        }
-                    },
+                    {"$setOnInsert": task_doc},
                     upsert=True,
                 )
             except Exception as e:
                 logger.error(f"❌ 创建任务时写入MongoDB失败: {e}", exc_info=True)
+                if batch_id:
+                    await self.memory_manager.remove_task(task_id)
+                    raise
 
             return {
                 "task_id": task_id,
@@ -210,6 +225,128 @@ class TasksMixin:
         except Exception as e:
             logger.error(f"提交批量分析任务失败: {e}", exc_info=True)
             raise
+
+    async def create_direct_batch(
+        self,
+        user_id: str,
+        request: BatchAnalysisRequest,
+        batch_id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """为 /api/analysis/batch 直提路径创建子任务并持久化批次清单。
+
+        与 submit_batch_analysis（旧队列入口）相互独立：只创建 analysis_tasks
+        子任务并写入 analysis_batches 清单，不向 Redis 队列投递。参数校验在
+        创建任何任务之前完成；任何一步失败都会把本批已创建且未启动的子任务
+        标记为失败并保留原因，再向上抛出异常，不删除历史记录。
+
+        batch_id 仅供内部调用方在需要复现/恢复时指定，默认生成新 UUID。
+        """
+        symbols = request.get_symbols()
+        if not symbols:
+            raise ValueError("股票代码列表不能为空")
+        if len(symbols) > 10:
+            raise ValueError(f"批量分析最多支持 10 个股票，当前提交了 {len(symbols)} 个")
+        single_requests = request.single_requests()
+
+        resolved_batch_id = batch_id or str(uuid.uuid4())
+        task_ids: List[str] = []
+        mapping: List[Dict[str, str]] = []
+        try:
+            for single_req in single_requests:
+                symbol = single_req.get_symbol()
+                create_res = await self.create_analysis_task(
+                    user_id, single_req, batch_id=resolved_batch_id
+                )
+                task_id = create_res.get("task_id")
+                if not task_id:
+                    raise RuntimeError(f"创建任务失败：未返回task_id (symbol={symbol})")
+                task_ids.append(task_id)
+                mapping.append({"symbol": symbol, "stock_code": symbol, "task_id": task_id})
+
+            db = get_mongo_db()
+            await db.analysis_batches.insert_one(
+                {
+                    "_id": resolved_batch_id,
+                    "batch_id": resolved_batch_id,
+                    "user_id": user_id,
+                    "title": request.title,
+                    "description": request.description,
+                    "created_at": now_utc(),
+                    "task_ids": list(task_ids),
+                }
+            )
+        except (Exception, asyncio.CancelledError):
+            await self.fail_unstarted_batch_tasks(task_ids)
+            raise
+
+        return {
+            "batch_id": resolved_batch_id,
+            "total_tasks": len(task_ids),
+            "task_ids": task_ids,
+            "mapping": mapping,
+            "requests": single_requests,
+        }
+
+    async def fail_unstarted_batch_tasks(self, task_ids: List[str]) -> None:
+        """批次未成功提交时，终止当前提交创建的待处理任务，保留已有终态。"""
+        reason = "批量提交中断: 未能启动本批分析，请重新提交"
+        for task_id in task_ids:
+            try:
+                now = now_utc()
+                result = await get_mongo_db().analysis_tasks.update_one(
+                    {"task_id": task_id, "status": "pending"},
+                    {"$set": {
+                        "status": "failed", "last_error": reason,
+                        "updated_at": now, "completed_at": now,
+                    }},
+                )
+                if result.modified_count:
+                    await self.memory_manager.update_task_status(
+                        task_id=task_id, status=TaskStatus.FAILED, message=reason, error_message=reason
+                    )
+            except Exception:
+                logger.error("未能记录批量提交中断，任务 %s", task_id, exc_info=True)
+
+    async def get_batch_manifest(
+        self,
+        batch_id: str,
+        user_id: str,
+    ) -> Optional[Dict[str, Any]]:
+        """读取属于该用户的直提批次清单，返回兼容旧 Redis 批次的响应形状。
+
+        按 _id + user_id 查询；清单不存在或归属不符返回 None，由调用方
+        继续回退旧 Redis 队列记录。tasks 保持提交时的原始顺序。
+        """
+        db = get_mongo_db()
+        if not user_id:
+            return None
+        doc = await db.analysis_batches.find_one({"_id": batch_id, "user_id": user_id})
+        if not doc:
+            return None
+
+        raw_task_ids = doc.get("task_ids")
+        task_ids = list(raw_task_ids) if isinstance(raw_task_ids, list) else []
+
+        created_at = doc.get("created_at")
+        if isinstance(created_at, datetime):
+            if created_at.tzinfo is None:
+                created_at = created_at.replace(tzinfo=timezone.utc)
+            created_at_seconds = int(created_at.timestamp())
+        elif isinstance(created_at, (int, float)):
+            created_at_seconds = int(created_at)
+        else:
+            created_at_seconds = 0
+
+        return {
+            "id": doc.get("batch_id") or batch_id,
+            "user": doc.get("user_id"),
+            "submitted": len(task_ids),
+            "created_at": created_at_seconds,
+            "tasks": task_ids,
+            "status": "submitted",
+            "title": doc.get("title"),
+            "description": doc.get("description"),
+        }
 
     async def cancel_task(self, task_id: str) -> bool:
         """取消任务"""
@@ -537,7 +674,7 @@ class TasksMixin:
             end_time = task_result.get("completed_at")
             elapsed_time = 0.0
             # 仅对进行中的任务计算已耗时长；已完成/失败/取消任务用 start/end 区间
-            if start_time and status in {"pending", "running"}:
+            if start_time and status in {"pending", "running", "processing", "queued"}:
                 end_ref = end_time or now_utc()
                 elapsed_time = (end_ref - start_time).total_seconds()
             elif start_time and end_time:
@@ -559,6 +696,7 @@ class TasksMixin:
                 "symbol": task_result.get("symbol") or task_result.get("stock_code"),
                 "stock_code": task_result.get("symbol") or task_result.get("stock_code"),
                 "stock_symbol": task_result.get("symbol") or task_result.get("stock_code"),
+                "error_message": "本次分析未能完成，请查看任务详情" if status == "failed" else None,
                 "source": "mongodb_tasks",
             }
             return status_dict, task_result

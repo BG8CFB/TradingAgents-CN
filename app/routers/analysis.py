@@ -4,9 +4,8 @@
 """
 
 from fastapi import APIRouter, HTTPException, Depends, Query, BackgroundTasks, WebSocket, WebSocketDisconnect
-from typing import List, Optional, Dict, Any
+from typing import Optional, Dict, Any
 import logging
-import uuid
 import asyncio
 
 from app.routers.auth_db import get_current_user
@@ -590,129 +589,90 @@ async def submit_batch_analysis(
     request: BatchAnalysisRequest,
     user: dict = Depends(get_current_user)
 ):
-    """提交批量分析任务（真正的并发执行）
+    """先保存有序清单，再把分析交给现有线程池，不重复投递到旧队列。"""
+    from app.services.analysis import get_analysis_service
 
-    ⚠️ 注意：不使用 BackgroundTasks，因为它是串行执行的！
-    改用 asyncio.create_task 实现真正的并发执行。
-    """
     await _bind_workflow(request)
+    service = get_analysis_service()
+    user_id = user["id"]
     try:
-        logger.info(f"🎯 [批量分析] 收到批量分析请求: title={request.title}")
+        created = await service.create_direct_batch(user_id, request)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail="批量参数有误，请核对股票列表") from exc
+    except Exception as exc:
+        logger.error("未能保存分析批次", exc_info=True)
+        raise HTTPException(status_code=503, detail="批次保存失败，请稍后重试") from exc
 
-        # 延迟导入，避免循环引用
-        from app.services.analysis import get_analysis_service
-        simple_service = get_analysis_service()
-        
-        batch_id = str(uuid.uuid4())
-        task_ids: List[str] = []
-        mapping: List[Dict[str, str]] = []
+    requests = created.pop("requests")
+    task_ids = created["task_ids"]
+    batch_id = created["batch_id"]
 
-        # 获取股票代码列表 (兼容旧字段)
-        stock_symbols = request.get_symbols()
-        logger.info(f"📊 [批量分析] 股票代码列表: {stock_symbols}")
+    async def run_concurrent_analysis() -> None:
+        """隔离单只股票的运行失败，等待其余任务正常结束。"""
+        try:
+            results = await asyncio.gather(
+                *(service.execute_analysis_background(tid, user_id, req)
+                  for tid, req in zip(task_ids, requests, strict=True)),
+                return_exceptions=True,
+            )
+            for tid, outcome in zip(task_ids, results, strict=True):
+                if isinstance(outcome, BaseException):
+                    logger.error("批次 %s 子任务 %s 异常退出", batch_id, tid, exc_info=outcome)
+                    await service.fail_unstarted_batch_tasks([tid])
+        except asyncio.CancelledError:
+            await service.fail_unstarted_batch_tasks(task_ids)
+            raise
 
-        # 验证股票代码列表
-        if not stock_symbols:
-            raise ValueError("股票代码列表不能为空")
+    work = run_concurrent_analysis()
+    try:
+        bg_task = asyncio.create_task(work)
+    except Exception as exc:
+        work.close()
+        await service.fail_unstarted_batch_tasks(task_ids)
+        logger.error("批次 %s 无法启动", batch_id, exc_info=True)
+        raise HTTPException(status_code=503, detail="批次启动失败，请稍后重试") from exc
+    _background_tasks.add(bg_task)
 
-        # 🔧 限制批量分析的股票数量（最多10个）
-        MAX_BATCH_SIZE = 10
-        if len(stock_symbols) > MAX_BATCH_SIZE:
-            raise ValueError(f"批量分析最多支持 {MAX_BATCH_SIZE} 个股票，当前提交了 {len(stock_symbols)} 个")
+    def on_batch_done(task: asyncio.Task) -> None:
+        _background_tasks.discard(task)
+        if task.cancelled():
+            logger.warning("批次 %s 后台执行已取消", batch_id)
+        elif (exc := task.exception()) is not None:
+            logger.error("批次 %s 后台执行失败", batch_id, exc_info=exc)
 
-        requests = request.single_requests()
-        for i, single_req in enumerate(requests):
-            symbol = single_req.get_symbol()
-            logger.debug("创建批量分析任务 %s/%s: %s", i + 1, len(requests), symbol)
+    bg_task.add_done_callback(on_batch_done)
+    logger.info("已提交分析批次 %s，共 %d 个任务", batch_id, len(task_ids))
+    return {
+        "success": True,
+        "data": {**created, "status": "submitted"},
+        "message": f"已提交 {len(task_ids)} 个分析任务",
+    }
 
-            try:
-                create_res = await simple_service.create_analysis_task(user["id"], single_req)
-                task_id = create_res.get("task_id")
-                if not task_id:
-                    raise RuntimeError(f"创建任务失败：未返回task_id (symbol={symbol})")
-                task_ids.append(task_id)
-                mapping.append({"symbol": symbol, "stock_code": symbol, "task_id": task_id})
-                logger.info(f"✅ [批量分析] 已创建任务: {task_id} - {symbol}")
-            except Exception as create_error:
-                logger.error(f"❌ [批量分析] 创建任务失败: {symbol}, 错误: {create_error}", exc_info=True)
-                raise
-
-        # 🔧 使用 asyncio.create_task 实现真正的并发执行
-        # 不使用 BackgroundTasks，因为它是串行执行的
-        async def run_concurrent_analysis():
-            """并发执行所有分析任务"""
-            # 延迟导入，避免循环引用
-            try:
-                from app.services.analysis import get_analysis_service
-                simple_service = get_analysis_service()
-            except Exception as svc_err:
-                logger.error(f"❌ [批量分析] 获取分析服务失败，{len(task_ids)} 个任务无法执行: {svc_err}", exc_info=True)
-                return
-
-            tasks = []
-            for task_id, single_req in zip(task_ids, requests, strict=True):
-                symbol = single_req.get_symbol()
-
-                # 创建异步任务
-                async def run_single_analysis(tid: str, req: SingleAnalysisRequest, uid: str):
-                    try:
-                        logger.info(f"🚀 [并发任务] 开始执行: {tid} - {req.stock_code}")
-                        await simple_service.execute_analysis_background(tid, uid, req)
-                        logger.info(f"✅ [并发任务] 执行完成: {tid}")
-                    except Exception as e:
-                        logger.error(f"❌ [并发任务] 执行失败: {tid}, 错误: {e}", exc_info=True)
-
-                # 添加到任务列表
-                task = asyncio.create_task(run_single_analysis(task_id, single_req, user["id"]))
-                tasks.append(task)
-                logger.info(f"✅ [批量分析] 已创建并发任务: {task_id} - {symbol}")
-
-            # 等待所有任务完成；return_exceptions=True 防止单个任务异常取消其他任务
-            results = await asyncio.gather(*tasks, return_exceptions=True)
-            # 检查 gather 返回值中是否有未被内部 try/except 捕获的异常（如 CancelledError）
-            for idx, result in enumerate(results):
-                if isinstance(result, Exception):
-                    tid = task_ids[idx] if idx < len(task_ids) else f"index_{idx}"
-                    logger.error(f"❌ [批量分析] Task 级异常: tid={tid}, error={result}", exc_info=result)
-            logger.info(f"🎉 [批量分析] 所有任务执行完成: batch_id={batch_id}")
-
-        # 在后台启动并发任务（不等待完成），保存引用防止 GC 回收
-        bg_task = asyncio.create_task(run_concurrent_analysis())
-        _background_tasks.add(bg_task)
-
-        def _on_batch_done(task: asyncio.Task) -> None:
-            _background_tasks.discard(task)
-            if task.cancelled():
-                logger.warning(f"⚠️ [批量分析] 后台任务被取消: batch_id={batch_id}")
-                return
-            exc = task.exception()
-            if exc is not None:
-                logger.error(f"❌ [批量分析] 后台任务异常退出: batch_id={batch_id}, error={exc}", exc_info=exc)
-
-        bg_task.add_done_callback(_on_batch_done)
-        logger.info(f"🚀 [批量分析] 已启动 {len(task_ids)} 个并发任务")
-
-        return {
-            "success": True,
-            "data": {
-                "batch_id": batch_id,
-                "total_tasks": len(task_ids),
-                "task_ids": task_ids,
-                "mapping": mapping,
-                "status": "submitted"
-            },
-            "message": f"批量分析任务已提交，共{len(task_ids)}个股票，正在并发执行"
-        }
-    except Exception as e:
-        logger.error(f"❌ [批量分析] 提交失败: {e}", exc_info=True)
-        raise HTTPException(status_code=400, detail=safe_error_message(e, "批量分析提交失败"))
 
 @router.get("/batches/{batch_id}")
-async def get_batch(batch_id: str, user: dict = Depends(get_current_user), svc: QueueService = Depends(get_queue_service)):
-    b = await svc.get_batch(batch_id)
-    if not b or b.get("user") != user["id"]:
-        raise HTTPException(status_code=404, detail="batch not found")
-    return b
+async def get_batch(batch_id: str, user: dict = Depends(get_current_user)):
+    """按登录人读取已提交的批次。旧 Redis 批次只在无清单时查询。"""
+    from app.services.analysis import get_analysis_service
+
+    lookup_failed = False
+    try:
+        manifest = await get_analysis_service().get_batch_manifest(batch_id, user["id"])
+        if manifest is not None:
+            return manifest
+    except Exception:
+        logger.warning("无法读取批次 %s 清单，尝试旧队列", batch_id, exc_info=True)
+        lookup_failed = True
+    try:
+        legacy = await get_queue_service().get_batch(batch_id)
+    except Exception:
+        logger.warning("无法查询旧队列批次 %s", batch_id, exc_info=True)
+        lookup_failed = True
+        legacy = None
+    if legacy and legacy.get("user") and legacy["user"] == user["id"]:
+        return legacy
+    if lookup_failed:
+        raise HTTPException(status_code=503, detail="批次查询暂不可用，请重试")
+    raise HTTPException(status_code=404, detail="批次不存在或不可见")
 
 @router.post("/tasks/{task_id}/cancel")
 async def cancel_task(
