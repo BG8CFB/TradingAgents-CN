@@ -318,6 +318,8 @@ class TestCnActionsSparseEmptyResult:
         assert result.success is False
         assert result.no_data is False
         assert "失败" in result.error
+        assert "全部跳过" in result.error
+        assert skipped not in result.error
         assert router._health_monitor.get_health(
             "CN", skipped, "corporate_actions"
         ) is None

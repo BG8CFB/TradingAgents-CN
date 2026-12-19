@@ -33,6 +33,30 @@ class TestFetchResult:
         assert result.source is None
         assert result.error is None
 
+    def test_all_skipped_is_not_a_checked_empty_window(self):
+        result = FetchResult()
+        result.finish_without_records("CN", "corporate_actions", [], [])
+        assert not result.success and not result.no_data
+        assert result.source is result.fallback_from is None
+        assert result.error == "获取失败: CN/corporate_actions 无可执行来源（全部跳过）"
+
+    def test_failed_and_empty_are_separate_without_losing_failure(self):
+        result = FetchResult()
+        result.finish_without_records("CN", "corporate_actions", ["tushare"], ["akshare"])
+        assert not result.success and not result.no_data
+        assert result.source is None
+        assert result.error == "失败源: tushare，无数据源: akshare"
+
+    @pytest.mark.parametrize(
+        ("domain", "expected"), [("corporate_actions", "akshare"), ("daily_quotes", None)],
+    )
+    def test_only_checked_empty_can_supply_event_watermark(self, domain, expected):
+        result = FetchResult()
+        result.finish_without_records("CN", domain, [], ["tushare", "akshare"])
+        assert not result.success and result.no_data
+        assert result.source == expected
+        assert result.error == "所有源均无数据: tushare, akshare"
+
 
 class TestFallbackRouterBasic:
     """基本 fetch 测试。"""

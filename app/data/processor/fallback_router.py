@@ -95,6 +95,23 @@ class FetchResult:
         # 与「源故障」区分，供刷新服务把结果标成 no_data 而非 failed
         self.no_data: bool = False
 
+    def finish_without_records(
+        self, market: str, domain: str, failed: List[str], empty: List[str],
+    ) -> None:
+        """汇总已实际执行的来源。没有执行过的来源不能证明无数据，也不算失败。"""
+        if failed:
+            if empty:
+                self.error = f"失败源: {', '.join(failed)}，无数据源: {', '.join(empty)}"
+            else:
+                self.error = f"所有源失败: {', '.join(failed)}"
+        elif empty:
+            self.no_data = True
+            if _is_cn_corporate_actions(market, domain):
+                self.source = empty[-1]
+            self.error = f"所有源均无数据: {', '.join(empty)}"
+        else:
+            self.error = f"获取失败: {market}/{domain} 无可执行来源（全部跳过）"
+
     @property
     def data(self) -> List[Dict]:
         return self.records
@@ -246,7 +263,6 @@ class FallbackRouter:
 
         fallback_chain = []
         no_data_sources: List[str] = []
-        skipped_sources: List[str] = []
         default_exchange = {"CN": "SSE", "HK": "HKEX", "US": "NYSE"}.get(market, "SSE")
 
         for source_name in sources:
@@ -266,7 +282,6 @@ class FallbackRouter:
                 no_data_sources.append(source_name)
                 continue
             if status == "skip":
-                skipped_sources.append(source_name)
                 continue
 
             result.success = True
@@ -279,14 +294,7 @@ class FallbackRouter:
                 result.fallback_from = " → ".join(fallback_chain)
             return result
 
-        if no_data_sources and not fallback_chain:
-            # 全部可用源都「正常但无数据」：不是故障，标记 no_data 供下游区分
-            result.no_data = True
-            if _is_cn_corporate_actions(market, domain):
-                result.source = no_data_sources[-1]
-            result.error = f"所有源均无数据: {', '.join(no_data_sources)}"
-        else:
-            result.error = f"所有源失败: {', '.join(fallback_chain + no_data_sources + skipped_sources)}"
+        result.finish_without_records(market, domain, fallback_chain, no_data_sources)
         result.latency_ms = int((time.time() - start) * 1000)
         return result
 

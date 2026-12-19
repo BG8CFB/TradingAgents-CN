@@ -80,3 +80,13 @@
 | 路由到标准库 | 同目录 `provider.py`、`api/compat.py`、`app/data/processor/normalizer.py::DOMAIN_METHOD_MAP` | 日历与指数均经过 Normalizer，重复写入不产生重复主键 |
 
 本机隔离库从路由拉取 2026-05-01 至 2026-12-17 数据，SSE 日历写入和读回均为 231 行，000300.SH 指数日线均为 155 行。首次实测暴露了标准化映射缺项，已修复并将两组真实读写回归改为经过 Normalizer。复验命令为 `python -m pytest tests/data/test_akshare_market_reference.py tests/data/test_akshare_compat.py tests/data/test_akshare_adapter_units.py tests/data/test_capability_registry.py tests/data/test_daily_gaps.py tests/routers/test_cn_daily_gaps.py -q`，87 项通过。
+
+### 无成功记录时的来源分类 v1.1
+
+真实全仓回归发现，原本将跳过和业务空一起拼到“所有源失败”，与回退链、熔断和事件检查点对跳过的约定冲突。调整 `app/data/processor/fallback_router.py` 的 FallbackRouter.fetch 与 FetchResult 汇总，不改选择顺序、公开参数、单源判定和成功时的 fallback_from。没有注册源和全部跳过均不可伪造已查询，全部跳过只给汇总原因，不记录跳过者为故障。全部可执行源为空才有 no_data，其中 CN 公司行为保留最后一次完整核查的来源。真实故障与空并存时仍失败，错误描述分别列出失败源和正常空源。无需迁移，回退只需恢复汇总方法和调用点。用真实 FetchResult 的状态组合测试与原有不支持、熔断、检查点回归核对。
+
+| 分支 | 实现 | 主控验证 |
+|---|---|---|
+| 未执行、仅业务空、失败与空混合、事件来源 | `FetchResult.finish_without_records` 与 `FallbackRouter.fetch` | `tests/data/test_fallback_router.py`、`tests/data/test_cn_actions_sync.py`、`tests/data/test_review_fixes_v2.py` |
+
+全仓运行的两项不支持能力错误在独立运行中复现。收窄普通调用参数后，一项旧空结果测试恢复，另外两项仍失败，故直接修复汇总语义。重新执行 `python -m pytest tests/data/test_fallback_router.py tests/data/test_fallback_router_empty_results.py tests/data/test_review_fixes_v2.py tests/data/test_fallback_router_trade_dates.py tests/data/test_processor_fallback.py tests/data/test_scheduler_failure_semantics.py tests/data/test_sync_checkpoint_fix.py tests/data/test_cn_actions_sync.py tests/data/test_baostock_isolation.py tests/data/test_pr4_data_platform.py tests/data/sources/test_s_group_fixes.py tests/data/test_review_fixes.py -q --disable-warnings --tb=short --durations=6`，424 passed、1 warning、116.21 秒。包含真实来源的测试在 BaoStock 阻塞修复后完成。Ruff 及 lint-imports 的四条约束通过。
