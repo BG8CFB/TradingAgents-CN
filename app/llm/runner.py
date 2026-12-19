@@ -16,13 +16,13 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
 """
 
 import inspect
-import re
 import time
-import unicodedata
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
 import logging
+
+from app.utils.tool_markup import has_tool_markup
 
 from .compact.auto_compactor import AutoCompactor, CompactConfig
 from .compact.token_counter import TokenCounter
@@ -64,25 +64,6 @@ TOOL_MARKUP_RECOVERY_INSTRUCTION = (
     "请直接输出正式报告正文，不要输出工具调用标记。"
     "如需调用工具，请通过协议提供的工具调用机制发起。"
 )
-_DSML_TAG = re.compile(
-    r"<\s*/?\s*\|?\s*dsml(?=[\s|:_/>-]|$)[\s|:_-]*((?:function[\s_:-]+)?[a-z_]*)",
-    re.IGNORECASE,
-)
-_DSML_CONTROLS = ("functioncalls", "calls", "call", "invoke", "invokes", "parameter", "parameters")
-
-
-def has_tool_markup(text: str) -> bool:
-    """识别模型输出中的 DSML 控制标签，含全角及截断形式。绝不解析或执行其中的调用。"""
-    if not text or ("<" not in text and "＜" not in text):
-        return False
-    normalized = unicodedata.normalize("NFKC", text).lower()
-    for match in _DSML_TAG.finditer(normalized):
-        word = re.sub(r"[\s_:-]", "", match[1])
-        if word in _DSML_CONTROLS:
-            return True
-        if match.end() == len(normalized) and any(name.startswith(word) for name in _DSML_CONTROLS):
-            return True
-    return False
 
 
 def _terminal_tool_succeeded(

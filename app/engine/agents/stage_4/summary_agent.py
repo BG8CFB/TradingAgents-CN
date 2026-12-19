@@ -4,8 +4,7 @@ import logging
 
 from app.engine.orchestrator.invoker import run_node_turn
 from app.engine.orchestrator.workflow.submission import (
-    BLOCK_AMOUNT_FAILURE,
-    MA_COMPARISON_FAILURE,
+    SUBMISSION_FAILURES,
     SUBMISSION_FALLBACK,
     Submission,
     commit_submission,
@@ -352,7 +351,7 @@ async def _process_summary_result(
     JSONDecodeError，由调用方按原逻辑降级为 JSON 解析失败结构。
     """
     content = (submission.content or "").strip()
-    if content in (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE):
+    if content in SUBMISSION_FAILURES:
         await _emit_structured_summary_failed(state, content)
         return _evidence_failure_summary(state, degraded_inputs, content)
     if submission.fields:

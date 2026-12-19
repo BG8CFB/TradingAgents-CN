@@ -19,6 +19,39 @@ test('旧报告的未执行工具请求独立于旧降级清单，保留正常�
   assert.equal(readableReport('已用 calc_batch 计算均线。'), '已用 calc_batch 计算均线。')
 })
 
+test('多竖线的工具请求在旧正文、摘要和历史就绪事件中均判为未完成', () => {
+  const originals = [
+    '<｜｜DSML｜｜ calls>\n<｜｜DSML｜｜ invoke name="calc_batch">\n</｜｜DSML｜｜ calls>',
+    '分析正文＜／｜｜ＤＳＭＬ｜｜ parameter name="tasks"＞',
+    '正常开头</|||dsml|||function_calls>',
+    '<|||DSML:para',
+    '</｜｜DSML｜｜ inv',
+  ]
+  for (const raw of originals) {
+    assert.equal(reportFailureReason(raw), 'invalid_report')
+    assert.match(analysisIntegrity({ degraded: false, degraded_inputs: [] }, { market_report: raw }).notice, /市场报告/)
+    assert.equal(analysisIntegrity({}, {}, raw).fallback, true)
+    assert.equal(analysisIntegrity({ analysis_summary: raw }).fallback, true)
+    assert.doesNotMatch(String(readableReport(raw)), /calc_batch|DSML/)
+    const previous = applyReportEvent([], {
+      event_type: 'report_ready', agent_key: 'market', seq: 27,
+      payload: { report_key: 'market_report', content: raw, submission: 'fallback_text' },
+    })
+    assert.equal(previous[0].status, 'failed')
+    assert.equal(previous[0].content, '')
+    const revised = applyReportEvent(previous, {
+      event_type: 'report_ready', agent_key: 'market', seq: 28,
+      payload: { report_key: 'market_report', content: '正式结论', submission: 'structured' },
+    })
+    assert.equal(revised[0].status, 'ready')
+    assert.equal(revised[0].content, '正式结论')
+  }
+  for (const normal of ['| DSML | 调用 |\n|---|---|', '2 < 3，名称 invoke', '<dsmlchart>正常</dsmlchart>', '<||DSML|| custom>']) {
+    assert.equal(reportFailureReason(normal), null)
+    assert.equal(readableReport(normal), normal)
+  }
+})
+
 test('未选阶段和局部失败的正文不构成整篇失败', () => {
   assert.equal(analysisIntegrity(null).notice, '')
   assert.equal(analysisIntegrity({ degraded: false }, {

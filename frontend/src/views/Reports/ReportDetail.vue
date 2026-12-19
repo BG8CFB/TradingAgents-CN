@@ -127,7 +127,7 @@
                     <el-icon style="margin-left: 4px; cursor: help; font-size: 14px;"><QuestionFilled /></el-icon>
                   </el-tooltip>
                 </div>
-                <div class="recommendation-value markdown-content" v-html="renderSafeMarkdown(integrity.fallback ? '暂无汇总结论' : report.recommendation || '暂无')"></div>
+                <div class="recommendation-value markdown-content" v-html="renderSafeMarkdown(integrity.fallback ? '暂无汇总结论' : readableReport(report.recommendation || '暂无'))"></div>
                 <div style="margin-top: 8px;">
                   <el-tag type="info" size="small">仅供参考</el-tag>
                 </div>
@@ -170,7 +170,7 @@
                       />
                     </div>
                     <p v-if="report.structured_summary.risk_assessment.description" class="risk-detail-desc">
-                      {{ report.structured_summary.risk_assessment.description }}
+                      {{ readableReport(report.structured_summary.risk_assessment.description) }}
                     </p>
                   </div>
                 </div>
@@ -361,7 +361,7 @@
             <span>执行摘要</span>
           </div>
         </template>
-        <div class="summary-content markdown-content" v-html="renderSafeMarkdown(report.summary)"></div>
+        <div class="summary-content markdown-content" v-html="renderSafeMarkdown(readableReport(report.summary))"></div>
       </el-card>
 
       <!-- 报告模块 -->
@@ -578,7 +578,7 @@ const structuredSummary = computed<Record<string, any> | null>(() => {
 })
 const reportReferences = computed(() => normalizeReferences(structuredSummary.value?.analysis_reference))
 const experiences = computed(() => resolveReportExperiences(structuredSummary.value))
-const integrity = computed(() => analysisIntegrity(structuredSummary.value, report.value?.reports))
+const integrity = computed(() => analysisIntegrity(structuredSummary.value, report.value?.reports, report.value?.summary))
 const reportFreshnessEntries = computed(() => {
   const f = structuredSummary.value?.freshness
   if (!f || typeof f !== 'object' || Array.isArray(f)) return []

@@ -78,7 +78,7 @@
           <div class="decision-reasoning">
             <h5>分析依据:</h5>
             <p v-if="structured?.risk_assessment?.description">
-              {{ structured.risk_assessment.description }}
+              {{ readableReport(structured.risk_assessment.description) }}
             </p>
             <p v-else>{{ decision?.reasoning || decision?.reason || '暂无分析依据' }}</p>
 
@@ -120,11 +120,11 @@
         <div class="overview-card">
           <div v-if="structured?.analysis_summary || result?.summary" class="overview-summary">
             <h5>分析摘要:</h5>
-            <p style="white-space: pre-wrap;">{{ structured?.analysis_summary || result?.summary }}</p>
+            <p style="white-space: pre-wrap;">{{ readableReport(structured?.analysis_summary || result?.summary) }}</p>
           </div>
           <div v-if="structured?.investment_recommendation || result?.recommendation" class="overview-recommendation">
             <h5>投资建议:</h5>
-            <p style="white-space: pre-wrap;">{{ structured?.investment_recommendation || result?.recommendation }}</p>
+            <p style="white-space: pre-wrap;">{{ readableReport(structured?.investment_recommendation || result?.recommendation) }}</p>
           </div>
           <div v-if="structured?.uncertainty" class="overview-summary">
             <h5>不确定性说明:</h5>
@@ -337,7 +337,7 @@ const decision = computed(() => {
   return d && d.decision_fallback !== true && Object.keys(d).length ? d : null
 })
 const SIGNAL_LABELS: Record<string, string> = { Buy: '买入', Sell: '卖出', Hold: '持有' }
-const integrity = computed(() => analysisIntegrity(structured.value, result.value?.reports))
+const integrity = computed(() => analysisIntegrity(structured.value, result.value?.reports, result.value?.summary))
 const finalSignal = computed(() => {
   const raw = (!integrity.value.fallback && structured.value?.final_signal) || decision.value?.action || ''
   return SIGNAL_LABELS[raw] || raw

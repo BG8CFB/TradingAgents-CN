@@ -2,6 +2,8 @@
 
 import re
 
+from app.utils.tool_markup import has_tool_markup
+
 MAX_EXCERPT_CHARS = 1000
 
 _UNSAFE_TEXT_RE = re.compile(
@@ -15,4 +17,4 @@ _UNSAFE_TEXT_RE = re.compile(
 
 def is_unsafe_evidence_text(text: str) -> bool:
     """标识不应保留在本地数值证据里的链接、标记、凭据和错误上下文。"""
-    return bool(_UNSAFE_TEXT_RE.search(text))
+    return has_tool_markup(text) or bool(_UNSAFE_TEXT_RE.search(text))

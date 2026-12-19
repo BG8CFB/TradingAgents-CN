@@ -58,3 +58,75 @@ def test_docx_generation_real_output():
     content = report_exporter.generate_docx_report(_sample_doc())
     assert content[:2] == b"PK"
     assert len(content) > 1000
+
+
+def _tool_markup_marker() -> str:
+    return "<｜｜DSML｜｜ calls>rawrequest"
+
+
+def test_unfinished_summary_is_replaced_and_warns():
+    doc = _sample_doc()
+    doc["summary"] = "原始摘要正文" + _tool_markup_marker()
+    md = report_exporter.generate_markdown_report(doc)
+    assert "部分分析未完成" in md
+    assert "未执行" in md
+    assert md.index("部分分析未完成") < md.index("## 执行摘要")
+    assert "## 执行摘要" in md
+    assert "原始摘要正文" not in md
+    assert _tool_markup_marker() not in md
+    assert "市场分析" in md
+    assert "技术分析内容" in md
+
+
+def test_unfinished_module_is_replaced_and_retains_heading():
+    doc = _sample_doc()
+    doc["reports"]["technical_analysis"] = "技术分析原始正文" + _tool_markup_marker()
+    md = report_exporter.generate_markdown_report(doc)
+    assert "部分分析未完成" in md
+    assert "未执行" in md
+    assert "📈 技术分析" in md
+    assert "技术分析原始正文" not in md
+    assert _tool_markup_marker() not in md
+    assert "测试摘要" in md
+    assert "市场分析" in md
+
+
+def test_unfinished_mixed_keeps_normal_content():
+    doc = _sample_doc()
+    doc["summary"] = "原始摘要正文" + _tool_markup_marker()
+    doc["reports"]["technical_analysis"] = "技术分析原始正文" + _tool_markup_marker()
+    doc["reports"]["market_report"] = "## 市场分析\n正常保留内容"
+    md = report_exporter.generate_markdown_report(doc)
+    assert md.count("部分分析未完成") == 1
+    assert "未执行" in md
+    assert md.index("部分分析未完成") < md.index("## 执行摘要")
+    assert "原始摘要正文" not in md
+    assert "技术分析原始正文" not in md
+    assert _tool_markup_marker() not in md
+    assert "正常保留内容" in md
+    assert "## 执行摘要" in md
+    assert "📈 技术分析" in md
+
+
+def test_markdown_generation_does_not_mutate_input():
+    doc = _sample_doc()
+    doc["summary"] = "原始摘要正文" + _tool_markup_marker()
+    doc["reports"]["technical_analysis"] = "技术分析原始正文" + _tool_markup_marker()
+    before = {
+        "summary": doc["summary"],
+        "reports": dict(doc["reports"]),
+        "keys": sorted(doc.keys()),
+    }
+    report_exporter.generate_markdown_report(doc)
+    assert doc["summary"] == before["summary"]
+    assert doc["reports"] == before["reports"]
+    assert sorted(doc.keys()) == before["keys"]
+
+
+def test_unfinished_legacy_heading_must_not_restore_request_text():
+    doc = _sample_doc()
+    doc["reports"]["market_report"] = "## " + _tool_markup_marker() + "\n未执行参数"
+    md = report_exporter.generate_markdown_report(doc)
+    assert "部分分析未完成" in md and "未执行" in md
+    assert "rawrequest" not in md and "未执行参数" not in md
+    assert "技术分析内容" in md

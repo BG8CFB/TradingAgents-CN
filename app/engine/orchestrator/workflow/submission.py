@@ -30,7 +30,7 @@ from typing import Any, Dict, List, Optional
 from app.engine.orchestrator.block_trade_review import block_amount_issue
 from app.engine.orchestrator.ma_review import ma_comparison_issue
 from app.llm.core.types import ToolDef
-from app.llm.runner import has_tool_markup
+from app.utils.tool_markup import has_tool_markup
 
 from . import node_types as node_types_mod
 from .node_types import SubmissionSchema
@@ -42,7 +42,7 @@ SUBMISSION_FALLBACK = "fallback_text"
 
 TOOL_NAME = "submit_report"
 
-# 未成功提交文本仍含可证实的数值冲突时的固定占位（不含错误数字，归入 report_failed）
+# 未成功提交时公开固定原因，避免将工具请求原文或未核准的数字作为结果
 BLOCK_AMOUNT_FAILURE = (
     "❌ 分析失败：报告中的大宗交易金额与分项合计或同源证据不一致，"
     "未通过提交校验，请核对原始逐笔数据后重试。"
@@ -51,6 +51,9 @@ MA_COMPARISON_FAILURE = (
     "❌ 分析失败：收盘价与均线的百分比比较与同源日线不一致，"
     "未通过提交校验，请核对方向与分母后重试。"
 )
+TOOL_MARKUP_FAILURE = "❌ 分析失败：该节点输出了未执行的工具请求，未形成有效报告。"
+SUBMISSION_FAILURES = (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE, TOOL_MARKUP_FAILURE)
+
 # trader/terminal 的 action 规范值（SignalProcessor 消费的中文枚举为 canonical）
 _ACTION_CANONICAL = ("买入", "持有", "卖出")
 _ACTION_ALIASES = {
@@ -487,12 +490,18 @@ def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
     )
 
 
-def _evidence_conflict(
+def _submission_conflict(
     content: str, fields: Dict[str, Any], evidence: Any
 ) -> Optional[tuple[str, str]]:
     """逐个文本值核对，不跨字段拼数字。返回模型可用的纠错提示及降级时公开的占位。"""
+    tool_error = ("报告中含未执行的工具请求，请核对实际结果并提交正式正文", TOOL_MARKUP_FAILURE)
+    if has_tool_markup(content):
+        return tool_error
     obj = parse_submission_object(content)
     for text in _iter_text_leaves((content if obj is None else obj, fields)):
+        # 嵌套字段与 JSON 转义后的值在解码后才能判断。
+        if text is not content and has_tool_markup(text):
+            return tool_error
         if issue := block_amount_issue(text, evidence):
             return issue, BLOCK_AMOUNT_FAILURE
         if issue := ma_comparison_issue(text, evidence):
@@ -515,11 +524,9 @@ def validate_submission(
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")
-    if has_tool_markup(content):
-        raise SubmissionError("报告中含未执行的工具请求，请核对实际结果并提交正式正文")
     if not node_types_mod.is_registered_node_type(node_type):
         raise SubmissionError(f"未知节点类型: {node_type!r}（支持: {SUPPORTED_NODE_TYPES}）")
-    if conflict := _evidence_conflict(content, fields, evidence):
+    if conflict := _submission_conflict(content, fields, evidence):
         raise SubmissionError(conflict[0])
     if node_type in ("analyst", "debater", "judge"):
         return {}
@@ -703,14 +710,14 @@ def finalize_submission(
 
     降级路径（可靠性保证，§4.6b）：content = final_text，结构化字段回退
     调用方传入的文本解析结果（SignalProcessor / summary JSON 提取），
-    标记 fallback_text。降级文本仍有可证实的数值冲突时，改为固定失败占位
+    标记 fallback_text。降级文本含未执行工具请求或可证实的数值冲突时，改为固定失败占位
     并清空结构化字段，交由 report_failed 机制处理。
     """
     if box.value is not None:
         return box.value
     text = (final_text or "").strip()
     fields = dict(fallback_fields or {})
-    if conflict := _evidence_conflict(text, fields, box.evidence):
+    if conflict := _submission_conflict(text, fields, box.evidence):
         return Submission(
             content=conflict[1],
             fields={},

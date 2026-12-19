@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 
 from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text
 from app.utils.report_prefetch import normalize_prefetch_status
+from app.utils.tool_markup import has_tool_markup
 
 logger = logging.getLogger(__name__)
 
@@ -383,6 +384,10 @@ def _build_evidence_appendix(report_doc: Dict[str, Any]) -> List[str]:
     return lines
 
 
+_UNFINISHED_SECTION_NOTICE = "模型返回了未执行的工具请求，未生成有效正文。请重新运行分析。"
+_UNFINISHED_WARNING = "> **部分分析未完成**。以下已标出缺少有效正文的部分，请在复核前暂停使用相关结论。"
+
+
 class ReportExporter:
     """报告导出器 - 支持 Markdown、Word、PDF 格式"""
 
@@ -443,6 +448,13 @@ class ReportExporter:
         if not isinstance(reports, dict):
             reports = {}
         summary = report_doc.get("summary", "")
+        summary_unfinished = isinstance(summary, str) and has_tool_markup(summary)
+        reports_unfinished = {
+            key
+            for key, body in reports.items()
+            if isinstance(key, str) and isinstance(body, str) and has_tool_markup(body)
+        }
+        has_unfinished = summary_unfinished or bool(reports_unfinished)
 
         basis = report_doc.get("analysts_basis")
         basis_label = {"executed": "实际执行的分析师", "planned": "计划分析师"}.get(basis, "候选分析师")
@@ -461,14 +473,17 @@ class ReportExporter:
         content_parts.append("---")
         content_parts.append("")
 
+        if has_unfinished:
+            content_parts.extend([_UNFINISHED_WARNING, "", "---", ""])
+
         # 数据截止与刷新说明（只采信持久化字段）
         content_parts.extend(_build_data_status_section(report_doc))
 
-        # 执行摘要
+        # 执行摘要：含未执行工具标记时整段替换，不展示原文
         if isinstance(summary, str) and summary:
             content_parts.append("## 执行摘要")
             content_parts.append("")
-            content_parts.append(summary)
+            content_parts.append(_UNFINISHED_SECTION_NOTICE if summary_unfinished else summary)
             content_parts.append("")
             content_parts.append("---")
             content_parts.append("")
@@ -488,6 +503,14 @@ class ReportExporter:
             if not isinstance(key, str) or not isinstance(body, str) or not body.strip():
                 continue
             title = module_titles.get(key)
+            if key in reports_unfinished:
+                # 旧稿的首行标题也可能含请求原文，仅用模块名定位。
+                if not title and not has_tool_markup(key):
+                    title = {"market_report": "市场报告", "short_term_capital_report": "短线资金报告"}.get(
+                        key, _md_text(key)
+                    )
+                content_parts.extend([f"## {title or '未命名模块'}", "", _UNFINISHED_SECTION_NOTICE, "", "---", ""])
+                continue
             if title or not re.match(r"^#{1,3}\s", body.lstrip()):
                 content_parts.extend([f"## {title or _md_text(key) or '未命名模块'}", ""])
             content_parts.extend([body, "", "---", ""])

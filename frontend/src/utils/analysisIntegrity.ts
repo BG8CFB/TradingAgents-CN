@@ -11,7 +11,17 @@ const knownReports: Record<string, string> = {
 /** 判断历史报告是否含有模型写入的工具控制标签，不把请求参数当作分析结果。 */
 function hasToolMarkup(value: unknown): boolean {
   if (typeof value !== 'string' || !/[<＜]/u.test(value)) return false
-  return /<\s*\/?\s*\|?\s*dsml(?=[\s|:_/>-]|$)[\s|:_-]*(?:(?:function[\s_:-]*)?calls?\b|invokes?\b|parameters?\b|(?:inv|par)?$)/iu.test(value.normalize('NFKC'))
+  // NFKC 保留竖线数量。完整控制词或输入末尾的残缺前缀均按未执行请求处理。
+  const normalized = value.normalize('NFKC').toLowerCase()
+  const tags = /<\s*(?:\/\s*)?(?:\|+\s*)?dsml(?=[\s|:_/>-]|$)[\s|:_-]*((?:function[\s_:-]+)?[a-z_]*)/gu
+  const controls = ['functioncalls', 'calls', 'call', 'invoke', 'invokes', 'parameter', 'parameters']
+  let match: RegExpExecArray | null
+  while ((match = tags.exec(normalized)) !== null) {
+    const word = match[1].replace(/[\s_:-]/gu, '')
+    if (controls.includes(word)) return true
+    if (tags.lastIndex === normalized.length && controls.some(name => name.startsWith(word))) return true
+  }
+  return false
 }
 
 /** 旧版失败占位报告的整篇失败前缀（失败说明开头，可附免责声明） */
@@ -106,9 +116,14 @@ export function applyReportEvent(reports: ReportEntry[], event: ReportEventInput
 }
 
 /** 合并服务端完整性清单和旧报告中的明确失败标记，未选择的可选阶段不算失败。 */
-export function analysisIntegrity(raw: unknown, reports?: Record<string, unknown> | null) {
+export function analysisIntegrity(
+  raw: unknown,
+  reports?: Record<string, unknown> | null,
+  summary?: unknown,
+) {
   const source = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {}
   const fallback = source.summary_fallback === true
+    || [summary, source.analysis_summary, source.investment_recommendation, source.final_signal].some(hasToolMarkup)
   const inputs = source.degraded_inputs
   const labels = new Set<string>()
   if (Array.isArray(inputs)) {

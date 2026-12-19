@@ -6,13 +6,13 @@
 - 短于阈值且含失败关键字：整体失败说明，而非正常长篇中的个别小节失败
 - 空白内容/None：视为空报告
 
-依赖方向：本模块只依赖 app.llm，不反向依赖 app.engine 其它模块，避免循环导入。
+依赖方向：本模块只依赖 app.llm 与公共工具，不反向依赖 app.engine 其它模块，避免循环导入。
 """
 
 from typing import Any
 
 from app.llm.events import REPORT_CONTENT_MAX_CHARS
-from app.llm.runner import has_tool_markup
+from app.utils.tool_markup import has_tool_markup
 
 # 输入体检：占位/失败报告的确定性识别（不依赖 LLM 判断）
 _PLACEHOLDER_PREFIXES = ("⚠️ 分析师未生成有效报告", "❌ 分析失败")
