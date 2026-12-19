@@ -19,7 +19,7 @@ import tempfile
 from datetime import date
 from typing import Any, Dict, List, Optional
 
-from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text
+from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text, parse_rsi14
 from app.utils.report_prefetch import normalize_prefetch_status
 from app.utils.tool_markup import has_tool_markup
 
@@ -203,6 +203,28 @@ def _format_evidence_windows(item: Dict[str, Any]) -> List[str]:
     ]
 
 
+def _format_decimal(value: float, digits: int) -> str:
+    """按给定小数位输出有限数值并去掉无意义的尾随零。"""
+    text = f"{value:.{digits}f}".rstrip("0").rstrip(".")
+    return text if text not in ("", "-0") else "0"
+
+
+def _format_evidence_rsi14(item: Dict[str, Any]) -> List[str]:
+    """输出适合 PDF 的单行 RSI(14) 复算摘要；未通过解析时不展示。"""
+    rsi = item.get("rsi14")
+    if not isinstance(rsi, dict):
+        return []
+    gain, loss, value = rsi.get("gain_sum"), rsi.get("loss_sum"), rsi.get("value")
+    if any(isinstance(v, bool) or not isinstance(v, (int, float)) for v in (gain, loss, value)):
+        return []
+    return [
+        f"- RSI(14)（原始收盘，简单平均法）：基日 {rsi.get('base_date')}；"
+        f"变动区间 {rsi.get('start_date')} 至 {rsi.get('end_date')}；"
+        f"涨跌额合计 涨 {_format_decimal(float(gain), 8)} / 跌 {_format_decimal(float(loss), 8)}；"
+        f"结果 {float(value):.4f}"
+    ]
+
+
 def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
     """按编号与完整指纹聚合快照，保留独立摘录与各报告是否实际引用的记录。"""
     if not isinstance(raw, list):
@@ -235,6 +257,11 @@ def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
                 stats = _parse_evidence_windows(entry.get(field), entry.get("as_of"), index=index)
                 if stats:
                     item[field] = stats
+        # RSI 只来自单股日线记录，使用该记录自己的截止日核对，不跨记录补日期。
+        if tool == "daily_quotes" and item["symbol"] and metadata["symbol"] and not item.get("rsi14"):
+            rsi14 = parse_rsi14(entry.get("rsi14"), entry.get("as_of"))
+            if rsi14:
+                item["rsi14"] = rsi14
 
         # 旧报告可能早于生成端过滤规则，不能靠 Markdown 围栏隐藏原始异常。
         excerpt = entry.get("excerpt")
@@ -363,6 +390,9 @@ def _build_evidence_appendix(report_doc: Dict[str, Any]) -> List[str]:
         window_lines = _format_evidence_windows(item)
         if window_lines:
             lines.extend(["", "**复算窗口（仅展示已通过校验的字段）**：", *window_lines])
+        rsi_lines = _format_evidence_rsi14(item)
+        if rsi_lines:
+            lines.extend(["", "**RSI(14) 指标（仅展示已通过校验的字段）**：", *rsi_lines])
         lines.append("")
 
         excerpts = item["excerpts"]

@@ -1,6 +1,8 @@
 """Markdown 导出中真实数据证据附录的验收测试。"""
+import inspect
 import json
 import re
+from datetime import date, timedelta
 
 from app.engine.orchestrator.data_evidence import build_data_evidence
 from app.engine.tools.common.tool_result import format_tool_result, success_result
@@ -329,3 +331,153 @@ def test_export_applies_shared_percentage_tolerance_to_daily_and_index_windows()
     assert "3期：" in md and "5期：" in md
     assert "10期：" not in md and "20期：" not in md
     assert md.count("涨跌幅 10.0001%") == 2
+
+
+_RSI_AS_OF = "2024-01-08"
+_RSI_SYMBOL = "000001.SZ"
+_EXACT_CLOSES = [
+    100.0, 103.0, 102.0, 104.0, 100.0, 105.0, 103.0, 104.0,
+    103.0, 107.0, 104.0, 106.0, 104.0, 107.0, 102.0,
+]
+_RSI_LINE = (
+    "- RSI(14)（原始收盘，简单平均法）：基日 2023-12-25；"
+    "变动区间 2023-12-26 至 2024-01-08；涨跌额合计 涨 20 / 跌 18；结果 52.6316"
+)
+
+
+def _rsi_rows(closes=_EXACT_CLOSES, *, start=date(2023, 12, 25)):
+    return [
+        {
+            "symbol": _RSI_SYMBOL,
+            "trade_date": (start + timedelta(days=idx)).isoformat(),
+            "close": float(close),
+            "volume": 100.0,
+        }
+        for idx, close in enumerate(closes)
+    ]
+
+
+def _rsi_evidence(rows=None):
+    payload = format_tool_result(success_result(json.dumps(rows or _rsi_rows())))
+    item = build_data_evidence(
+        tool_id="daily_quotes", display_name="日线行情",
+        symbol=_RSI_SYMBOL, as_of=_RSI_AS_OF, payload=payload,
+    )
+    assert item is not None
+    return item
+
+
+def _without_rsi(ev):
+    return {key: value for key, value in ev.items() if key != "rsi14"}
+
+
+def _rsi_markdown(evidence):
+    return report_exporter.generate_markdown_report(_doc(evidence))
+
+
+def test_export_rsi14_shows_raw_close_sma_dates_sums_and_value():
+    ev = _rsi_evidence()
+    assert ev["rsi14"]["gain_sum"] == 20.0 and ev["rsi14"]["loss_sum"] == 18.0
+    md = _rsi_markdown([{**ev, "report_key": "market_report", "cited": True}])
+    assert _RSI_LINE in md
+    assert ev["ref"] in md and ev["sha256"] in md and "market_report" in md
+    for token in ("gain_sum", "loss_sum", "base_date", "start_date", "end_date", "rsi14"):
+        assert token not in md
+    assert re.search(r"^### \[D[0-9a-f]{8}\]", md, re.MULTILINE)
+
+
+def test_all_three_file_exports_share_markdown_generation():
+    md = _rsi_markdown([{**_rsi_evidence(), "report_key": "market_report", "cited": True}])
+    html = report_exporter._markdown_to_html(md)
+    assert "RSI(14)" in html and "52.6316" in html and "原始收盘" in html
+    for method in (report_exporter.generate_docx_report, report_exporter.generate_pdf_report):
+        assert "self.generate_markdown_report(report_doc)" in inspect.getsource(method)
+
+
+def test_export_rsi14_remains_optional_for_old_and_missing_evidence():
+    old = _evidence()
+    md_old = _rsi_markdown([{**old, "report_key": "market_report", "cited": True}])
+    assert "RSI(14)" not in md_old and "复算窗口" not in md_old
+    assert "数据证据附录" in md_old and old["ref"] in md_old
+
+    short = _rsi_evidence(_rsi_rows(_EXACT_CLOSES[:14]))
+    assert "rsi14" not in short
+    flat = _rsi_evidence(_rsi_rows([10.0] * 15))
+    assert "rsi14" not in flat
+    for ev in (short, flat):
+        md = _rsi_markdown([{**ev, "report_key": "market_report", "cited": True}])
+        assert "RSI(14)" not in md and "复算窗口" in md
+
+
+def test_export_rsi14_skips_wrong_values_and_malformed_windows():
+    ev = _rsi_evidence()
+    rsi = ev["rsi14"]
+    invalid = [
+        None, "bad", 7, {}, [],
+        {**rsi, "value": 52.6317},
+        {**rsi, "gain_sum": 20.0001},
+        {**rsi, "gain_sum": True},
+        {**rsi, "loss_sum": -18.0},
+        {**rsi, "gain_sum": float("nan")},
+        {**rsi, "method": "wilder"},
+        {**rsi, "periods": 6},
+        {**rsi, "base_date": "2023-12-25T00:00:00"},
+        {**rsi, "base_date": "2023-12-26"},
+        {**rsi, "start_date": "2024-01-08"},
+        {**rsi, "end_date": "2024-01-06"},
+        {**rsi, "end_date": "2024-01-09"},
+        {**rsi, "end_date": "2024-02-30"},
+        {k: v for k, v in rsi.items() if k != "loss_sum"},
+    ]
+    for bad in invalid:
+        md = _rsi_markdown([{**ev, "rsi14": bad, "report_key": "market_report", "cited": True}])
+        assert "RSI(14)" not in md and ev["ref"] in md
+
+
+def test_export_rsi14_only_from_daily_quotes_with_symbol_and_own_cutoff():
+    ev = _rsi_evidence()
+    index_entry = {**ev, "tool_id": "market_quotes", "report_key": "market_report", "cited": True}
+    md = _rsi_markdown([index_entry])
+    assert "RSI(14)" not in md and ev["ref"] in md
+
+    no_symbol = {**ev, "symbol": "", "report_key": "market_report", "cited": True}
+    md = _rsi_markdown([no_symbol])
+    assert "RSI(14)" not in md and ev["ref"] in md
+
+    merged = _rsi_markdown([
+        {**_without_rsi(ev), "report_key": "market_report", "cited": True},
+        {**ev, "as_of": "", "report_key": "capital_report", "cited": False},
+    ])
+    assert "RSI(14)" not in merged and "capital_report" in merged
+
+    merged = _rsi_markdown([
+        {**_without_rsi(ev), "report_key": "market_report", "cited": True},
+        {**ev, "symbol": "", "report_key": "capital_report", "cited": False},
+    ])
+    assert "RSI(14)" not in merged and "capital_report" in merged
+
+
+def test_export_rsi14_merges_per_fingerprint_and_formats_precision():
+    ev = _rsi_evidence()
+    md = _rsi_markdown([
+        {**_without_rsi(ev), "report_key": "market_report", "cited": True},
+        {**ev, "report_key": "capital_report", "cited": False},
+    ])
+    assert md.count(ev["ref"]) == 1 and md.count(_RSI_LINE) == 1
+    assert "market_report" in md and "capital_report" in md
+
+    closes = [100.0]
+    for idx in range(14):
+        closes.append(closes[-1] + (0.123456784 if idx % 2 == 0 else -0.123456784))
+    precise = _rsi_evidence(_rsi_rows(closes))
+    assert precise["rsi14"]["gain_sum"] == 0.86419749
+    md_precise = _rsi_markdown([{**precise, "report_key": "market_report", "cited": True}])
+    assert "涨 0.86419749 / 跌 0.86419749；结果 50.0000" in md_precise
+
+def test_rsi_midpoint_cannot_be_rounded_down_or_given_extra_precision():
+    ev = _rsi_evidence(_rsi_rows([200, 201] + [74] * 13))
+    assert ev["rsi14"]["value"] == 0.7813
+    assert "0.7813" in _rsi_markdown([ev])
+    for changes in ({"value": 0.7812}, {"value": 0.78125}, {"gain_sum": 1.000000001}):
+        damaged = {**ev, "rsi14": {**ev["rsi14"], **changes}}
+        assert "RSI(14)" not in _rsi_markdown([damaged])

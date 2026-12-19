@@ -21,6 +21,7 @@ from app.engine.orchestrator.registry import report_title
 from app.engine.orchestrator.workflow.submission import (
     BLOCK_AMOUNT_FAILURE,
     MA_COMPARISON_FAILURE,
+    WINDOW_FAILURE,
     SUBMISSION_FALLBACK,
     SUBMISSION_STRUCTURED,
     Submission,
@@ -532,3 +533,42 @@ async def test_summary_ma_nested_json_failure_and_fallback_emit_once(event_task_
         (1, "report_failed", "invalid_report")
     ]
     assert "20.6336%" not in str(summary) and "20.6336%" not in str(events)
+
+
+@pytest.mark.requires_db
+async def test_window_evidence_checks_analyst_and_nested_summary_before_publish(event_task_id):
+    """真实报告的数字正确但窗口错写。修正前不能发布，也不能借降级保留错误文字。"""
+    entry = _ma_entry()
+    entry["rsi14"] = {
+        "method": "sma", "periods": 14,
+        "base_date": "2026-10-20", "start_date": "2026-10-21", "end_date": AS_OF,
+        "gain_sum": 52.58, "loss_sum": 63.02, "value": 45.4844,
+    }
+    state = {"reports": {}, "_data_evidence": {"market": [entry]}, "trade_date": AS_OF}
+    sink = _make_sink(event_task_id)
+    box = SubmissionBox(evidence=(entry,))
+    tool = make_submit_report_tool(
+        box, node_type="analyst", report_key="market_report", state=state,
+        event_sink=sink, agent_key="market", phase="analysts",
+    )
+    wrong = "| RSI(14) | 14日涨跌幅度累加，2026-10-27~11-09 | 45.4844 | [D62390bf9] |"
+    with pytest.raises(SubmissionError, match="2026-10-21"):
+        await tool.handler(content=wrong)
+    assert box.value is None and not state["reports"]
+    assert await load_events(event_task_id) == []
+    corrected = wrong.replace("10-27", "10-21")
+    await tool.handler(content=corrected)
+    assert state["reports"]["market_report"] == corrected
+
+    summary_box = SubmissionBox()
+    submit = make_submit_report_tool(summary_box, node_type="summarizer", state=state)
+    bad = _summary_long_json("观察窗口 2026-11-13（第 5 个交易日）：确认 243.34 支撑。")
+    with pytest.raises(SubmissionError, match="交易日"):
+        await submit.handler(content=bad)
+    assert summary_box.value is None
+    fallback = finalize_submission(summary_box, final_text=bad)
+    assert fallback.content == WINDOW_FAILURE and not fallback.fields
+    result = await _process_summary_result(fallback, state)
+    assert result["degraded"] and result["analysis_summary"] == WINDOW_FAILURE
+    assert "2026-11-13" not in str(result)
+    assert [row["event_type"] for row in await load_events(event_task_id)] == ["report_ready"]

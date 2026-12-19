@@ -64,6 +64,32 @@
                 </template>
               </dl>
             </div>
+            <div v-if="row.rsi" class="stats">
+              <strong>RSI(14) 复核</strong>
+              <p class="hint">
+                根据 15 根原始收盘价计算 14 次变动。RSI = 100 × 上涨合计 ÷（上涨合计 + 下跌绝对额合计）。
+              </p>
+              <dl class="stat-window">
+                <div class="stat-days">
+                  <dt>RSI(14) 变动区间</dt>
+                  <dd>{{ row.rsi.start_date }} 至 {{ row.rsi.end_date }}</dd>
+                </div>
+                <div>
+                  <dt>计算方法</dt>
+                  <dd>原始收盘 · 简单平均法（SMA，{{ row.rsi.periods }} 期）</dd>
+                </div>
+                <div><dt>基日</dt><dd>{{ row.rsi.base_date }}</dd></div>
+                <div>
+                  <dt>上涨合计</dt>
+                  <dd>{{ rsiAmountText(row.rsi.gain_sum) }}</dd>
+                </div>
+                <div>
+                  <dt>下跌绝对额合计</dt>
+                  <dd>{{ rsiAmountText(row.rsi.loss_sum) }}</dd>
+                </div>
+                <div><dt>RSI 结果</dt><dd>{{ row.rsi.value.toFixed(4) }}</dd></div>
+              </dl>
+            </div>
             <div v-if="row.item.index_stats?.length" class="stats">
               <strong>指数窗口涨跌复核</strong>
               <p class="hint">
@@ -156,11 +182,13 @@ const props = defineProps<{
 }>()
 
 const numberText = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 4 }).format
+const rsiAmountText = new Intl.NumberFormat('zh-CN', { maximumFractionDigits: 8 }).format
 
 const rows = computed(() =>
   props.items.map((item) => ({
     item,
     usage: formatEvidenceUsage(item, props.reportTitles),
+    rsi: item.rsi14,
     indexRows: parseIndexEvidenceRows(item),
     lines: item.excerpt ? item.excerpt.split(/\r?\n/) : [],
   })),

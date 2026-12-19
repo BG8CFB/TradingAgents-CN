@@ -7,6 +7,7 @@ import {
   labelForReportKey,
   parseIndexEvidenceRows,
   parseReportDataEvidence,
+  parseRsi14,
   resolveReportDataEvidence,
 } from '../src/utils/reportDataEvidence.ts'
 
@@ -491,4 +492,139 @@ test('前后端百分数容差统一为 0.000051 个百分点', () => {
     price_change: { base_date: '2024-12-11', base_close: 100, end_close: 110, pct: 10.0000511 },
   })
   assert.deepEqual(parseIndexStats([indexRejected, indexAccepted]).index_stats, [indexAccepted])
+})
+
+const RSI_AS_OF = '2024-01-08'
+const rsiSample = (overrides: Record<string, unknown> = {}) => ({
+  method: 'sma',
+  periods: 14,
+  base_date: '2023-12-25',
+  start_date: '2023-12-26',
+  end_date: '2024-01-08',
+  gain_sum: 20,
+  loss_sum: 18,
+  value: 52.6316,
+  ...overrides,
+})
+const parseRsiItem = (rsi14: unknown, overrides: Record<string, unknown> = {}) =>
+  parseReportDataEvidence([
+    entry({ as_of: RSI_AS_OF, rsi14, ...overrides }),
+  ])[0].rsi14
+
+test('RSI(14) 按真实字段解析跨年快照并只保留八个契约字段', () => {
+  const expected = rsiSample()
+  assert.deepEqual(parseRsiItem({ ...rsiSample(), extra: 'x' }), expected)
+  assert.deepEqual(parseRsi14(rsiSample(), RSI_AS_OF), expected)
+  // 旧证据没有 rsi14 字段时正常展示且不生成空对象。
+  assert.equal(parseRsiItem(undefined), undefined)
+  assert.equal(parseRsiItem(null), undefined)
+})
+
+test('RSI(14) 接受单边涨跌、同涨同跌与最小自然日跨度', () => {
+  const up = rsiSample({ gain_sum: 14, loss_sum: 0, value: 100 })
+  assert.deepEqual(parseRsiItem(up), up)
+  const down = rsiSample({ gain_sum: 0, loss_sum: 14, value: 0 })
+  assert.deepEqual(parseRsiItem(down), down)
+  const balanced = rsiSample({ gain_sum: 0.86419749, loss_sum: 0.86419749, value: 50 })
+  assert.deepEqual(parseRsiItem(balanced), balanced)
+  const minSpan = rsiSample({
+    base_date: '2024-01-01',
+    start_date: '2024-01-02',
+    end_date: '2024-01-15',
+    gain_sum: 6,
+    loss_sum: 6,
+    value: 50,
+  })
+  const item = parseReportDataEvidence([
+    entry({ as_of: '2024-01-15', rsi14: minSpan }),
+  ])[0]
+  assert.deepEqual(item.rsi14, minSpan)
+})
+
+test('RSI(14) 拒绝非日线工具、缺失标的与超过截止日的快照', () => {
+  const rsi = rsiSample()
+  assert.equal(parseRsiItem(rsi, { tool_id: 'daily_indicators' }), undefined)
+  assert.equal(parseRsiItem(rsi, { tool_id: 'money_flow' }), undefined)
+  assert.equal(parseRsiItem(rsi, { symbol: '' }), undefined)
+  assert.equal(parseRsiItem(rsi, { as_of: '2024-01-07' }), undefined)
+  assert.equal(parseRsiItem(rsi, { as_of: '' }), undefined)
+  assert.equal(parseRsiItem(rsiSample({ end_date: '2024-01-09' })), undefined)
+  assert.equal(parseRsi14(rsi, '2024-13-01'), null)
+  assert.equal(parseRsi14(rsi, '20240108'), null)
+})
+
+test('RSI(14) 拒绝方法错误、错日期与不足自然日跨度', () => {
+  const bad: Record<string, unknown>[] = [
+    rsiSample({ method: 'wilder' }),
+    rsiSample({ method: 'SMA' }),
+    rsiSample({ periods: 6 }),
+    rsiSample({ periods: '14' }),
+    rsiSample({ base_date: '2024-02-30' }),
+    rsiSample({ start_date: '2023-12-25' }),
+    rsiSample({ start_date: '2024-01-08' }),
+    rsiSample({ base_date: '2023-12-26', start_date: '2023-12-25' }),
+    rsiSample({ base_date: '2024-01-01', start_date: '2024-01-02', end_date: '2024-01-14' }),
+    rsiSample({ base_date: '2024-01-01', start_date: '2024-01-03', end_date: '2024-01-15' }),
+    rsiSample({ base_date: '20240101' }),
+  ]
+  for (const rsi of bad) {
+    assert.equal(parseRsiItem(rsi), undefined)
+  }
+})
+
+test('RSI(14) 拒绝同价零合计、非有限负数、越界与复算不符的数值', () => {
+  const bad: Record<string, unknown>[] = [
+    rsiSample({ gain_sum: 0, loss_sum: 0, value: 50 }),
+    rsiSample({ gain_sum: 0, loss_sum: 0, value: 0 }),
+    rsiSample({ gain_sum: -1, loss_sum: 18, value: 52.6316 }),
+    rsiSample({ gain_sum: 20, loss_sum: -1, value: 52.6316 }),
+    rsiSample({ gain_sum: Number.NaN }),
+    rsiSample({ gain_sum: Number.MAX_VALUE, loss_sum: Number.MAX_VALUE, value: 50 }),
+    rsiSample({ loss_sum: Number.POSITIVE_INFINITY }),
+    rsiSample({ value: Number.NaN }),
+    rsiSample({ value: -1 }),
+    rsiSample({ value: 100.0001 }),
+    rsiSample({ value: 52.6317 }),
+    rsiSample({ value: 52.63 }),
+    rsiSample({ gain_sum: '20' }),
+    rsiSample({ loss_sum: '18' }),
+    rsiSample({ value: '52.6316' }),
+    rsiSample({ gain_sum: 14, loss_sum: 0, value: 99.9999 }),
+  ]
+  for (const rsi of bad) {
+    assert.equal(parseRsiItem(rsi), undefined)
+  }
+  assert.equal(parseRsiItem('bad'), undefined)
+  assert.equal(parseRsiItem([]), undefined)
+  // 4 位舍入容差内接受，超出容差拒绝。
+  assert.equal(parseRsi14(rsiSample(), RSI_AS_OF)?.value, 52.6316)
+  assert.equal(parseRsi14(rsiSample({ value: 52.6317 }), RSI_AS_OF), null)
+})
+
+test('RSI(14) 只用记录自身截止日，冲突记录与其他工具不挂载', () => {
+  const rsi = rsiSample()
+  const firstWithout = entry({ as_of: RSI_AS_OF, rsi14: rsi })
+  const conflict = entry({ symbol: '600000.SH', as_of: RSI_AS_OF, rsi14: rsi, report_key: 'capital_report' })
+  const items = parseReportDataEvidence([firstWithout, conflict])
+  assert.equal(items.length, 1)
+  assert.deepEqual(items[0].rsi14, rsi)
+
+  const borrowed = parseReportDataEvidence([
+    entry({ as_of: '', excerpt: '', rsi14: rsi }),
+    entry({ as_of: RSI_AS_OF, rsi14: rsi }),
+  ])[0]
+  assert.deepEqual(borrowed.rsi14, rsi)
+
+  const nonDaily = parseReportDataEvidence([entry({ as_of: RSI_AS_OF, tool_id: 'daily_indicators', rsi14: rsi })])[0]
+  assert.equal(nonDaily.rsi14, undefined)
+})
+
+test('RSI 只接受按已披露合计四舍五入的四位结果，拒绝中点向下和额外精度', () => {
+  const rsi = rsiSample({ gain_sum: 1, loss_sum: 127, value: 0.7813 })
+  assert.equal(parseRsi14(rsi, RSI_AS_OF)?.value, 0.7813)
+  for (const changes of [{ value: 0.7812 }, { value: 0.78125 }, { gain_sum: 1.000000001 }]) {
+    assert.equal(parseRsi14({ ...rsi, ...changes }, RSI_AS_OF), null)
+  }
+  const tiny = rsiSample({ gain_sum: 1e-8, loss_sum: 1.27e-6, value: 0.7813 })
+  assert.equal(parseRsi14(tiny, RSI_AS_OF)?.value, 0.7813)
 })

@@ -103,6 +103,13 @@ class TestAnchorBuilder:
         assert "分日安排沿用同一入场区间" in plan and "止损位一律取实际触发线" in plan
         assert "尚未触发的情景" in build_horizon_anchor(horizon, "summary")
 
+    @pytest.mark.parametrize("horizon", ["short", "mid", "long"])
+    def test_observation_date_rule_reaches_all_roles(self, horizon):
+        for role in ROLES:
+            anchor = build_horizon_anchor(horizon, role)
+            assert anchor.count("无法核实未来开市日时仅标注交易日序号") == 1
+            assert "基准日不计入" in anchor
+
     def test_short_trader_plan_constraints(self):
         t = build_horizon_anchor("short", "trader")
         # 角色定义硬文案按 7 日重解读，卖出窗口落在第 5–7 个交易日

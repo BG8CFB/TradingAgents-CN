@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from app.engine.orchestrator.block_trade_review import block_amount_issue
 from app.engine.orchestrator.ma_review import ma_comparison_issue
+from app.engine.orchestrator.window_review import window_issue
 from app.llm.core.types import ToolDef
 from app.utils.tool_markup import has_tool_markup
 
@@ -52,7 +53,11 @@ MA_COMPARISON_FAILURE = (
     "未通过提交校验，请核对方向与分母后重试。"
 )
 TOOL_MARKUP_FAILURE = "❌ 分析失败：该节点输出了未执行的工具请求，未形成有效报告。"
-SUBMISSION_FAILURES = (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE, TOOL_MARKUP_FAILURE)
+WINDOW_FAILURE = (
+    "❌ 分析失败：指标区间或观察日序号与日线证据不符，"
+    "请核对计算基日、变化次数和预测起算日后重试。"
+)
+SUBMISSION_FAILURES = (BLOCK_AMOUNT_FAILURE, MA_COMPARISON_FAILURE, TOOL_MARKUP_FAILURE, WINDOW_FAILURE)
 
 # trader/terminal 的 action 规范值（SignalProcessor 消费的中文枚举为 canonical）
 _ACTION_CANONICAL = ("买入", "持有", "卖出")
@@ -470,7 +475,7 @@ def parse_submission_object(text: str) -> Optional[dict]:
 
 
 def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
-    """收集能用于逐笔金额或均线比较的证据，各自按业务规则判断能否唯一匹配。"""
+    """收集能用于逐笔金额、均线比较和日期核验的证据，各自按业务规则判断能否唯一匹配。"""
     raw = state.get("_data_evidence") if isinstance(state, dict) else None
     entries: List[Any] = []
     if isinstance(raw, dict):
@@ -485,7 +490,7 @@ def _state_evidence(state: Optional[Dict[str, Any]]) -> tuple:
         if isinstance(entry, dict)
         and (
             entry.get("tool_id") == "block_trade"
-            or (entry.get("tool_id") == "daily_quotes" and entry.get("daily_stats"))
+            or (entry.get("tool_id") == "daily_quotes" and (entry.get("daily_stats") or entry.get("rsi14")))
         )
     )
 
@@ -506,6 +511,8 @@ def _submission_conflict(
             return issue, BLOCK_AMOUNT_FAILURE
         if issue := ma_comparison_issue(text, evidence):
             return issue, MA_COMPARISON_FAILURE
+        if issue := window_issue(text, evidence):
+            return issue, WINDOW_FAILURE
     return None
 
 
@@ -520,7 +527,7 @@ def validate_submission(
 
     required 缺失 / 枚举非法 / 数值不可解析 → SubmissionError（错误信息面向模型，
     指明修正方向）；数值越界做宽容裁剪（与 SignalProcessor/summary 现状一致）。
-    大宗金额或均线比较出现确定冲突时，先于按类型分支抛出 SubmissionError，覆盖正文与结构化字段的文本值。
+    对正文与结构化字段的文本值统一检查工具残片、大宗金额、均线比较和日期窗口，确定冲突先抛出 SubmissionError。
     """
     if not isinstance(content, str) or not content.strip():
         raise SubmissionError("缺少必填参数 content（完整报告 markdown 正文）")

@@ -22,6 +22,7 @@ _HEADER = (
     "【投资期限指令｜优先级高于角色定义中的一切周期表述】\n"
     "本次分析的投资期限为 {n} 个交易日（{label}口径）。"
     "持有期自决策日后的首个交易日起算，至第 {n} 个交易日收盘结束。"
+    "基准日不计入持有期，无法核实未来开市日时仅标注交易日序号。"
 )
 
 _TRADER_OVERRIDE = """
@@ -136,7 +137,6 @@ def build_horizon_anchor(horizon: Optional[str], role: HorizonRole) -> str:
             "止损位一律取实际触发线。当前做多条件满足时，正文和 submit_report 保持"
             " 0 < stop_loss < entry_low <= entry_high < target_price，使用第一目标价。"
             "条件未满足时以观望为当前结论，写明反例、缺少的证据和重新评估条件。"
-            "无法核实未来开市日时仅标注交易日序号。"
         )
     elif role in ("debater", "judge"):
         body = _DEBATER_OVERRIDE.format(n=n, label=label)

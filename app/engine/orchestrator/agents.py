@@ -21,6 +21,7 @@ from typing import Any, Dict, List, Optional
 from app.llm.core.types import Message, Role, ToolDef
 from app.llm.message_queue import AgentMessageInbox
 from app.llm.runner import run_conversation
+from app.utils.report_evidence import parse_rsi14
 from app.engine.orchestrator.block_trade_review import format_block_review
 from app.engine.orchestrator.data_evidence import build_data_evidence, validate_data_citations
 from app.engine.orchestrator.invoker import empty_response_reason
@@ -161,7 +162,7 @@ def _get_real_fn(fn):
 
 
 def _format_daily_review_table(entries: List[dict]) -> str:
-    """将带 daily_stats / index_stats 的证据汇总为紧凑中文复核表（编号行，供分析师直接引用）。"""
+    """把日线与指数证据转成复核表，附经复算的个股 RSI 区间与数值。"""
     lines = [
         "【日线量价复核表】仅对通过校验的标准日线按原始 close/volume 复算；"
         "「相对N日均量」= 末日成交量 ÷ 含当日在内的 N 日均量（均量为 0 时为空），"
@@ -198,6 +199,28 @@ def _format_daily_review_table(entries: List[dict]) -> str:
                 f"| {index} | [{entry['ref']}] | {stat['days']}日 | {stat['start_date']}~{stat['end_date']} | "
                 f"{metrics} | {change_text} | {symbol_text} |"
             )
+    rsi_lines = []
+    for entry in entries:
+        if entry.get("tool_id") != "daily_quotes":
+            continue
+        rsi = parse_rsi14(entry.get("rsi14"), entry.get("as_of"))
+        if rsi is None:
+            continue
+        gain = f"{rsi['gain_sum']:.8f}".rstrip("0").rstrip(".")
+        loss = f"{rsi['loss_sum']:.8f}".rstrip("0").rstrip(".")
+        rsi_lines.append(
+            f"- [{entry['ref']}] {entry['symbol']} 基日 {rsi['base_date']}，"
+            f"14 次变动 {rsi['start_date']} 至 {rsi['end_date']}，"
+            f"上涨合计 {gain}，下跌绝对额合计 {loss}，RSI(14) = {rsi['value']:.4f}。"
+        )
+    if rsi_lines:
+        lines.extend([
+            "",
+            "【RSI(14)】取 15 根原始收盘价，用简单平均法。"
+            "数值 = 100 × 上涨合计 ÷（上涨合计 + 下跌绝对额合计）。"
+            "引用时区分基日与首个变动日，不用自然日倒推。与平滑或复权算法分开标注。",
+            *rsi_lines,
+        ])
     return "\n" + "\n".join(lines) + "\n"
 
 

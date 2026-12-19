@@ -11,12 +11,13 @@ import json
 import math
 import re
 from datetime import date, datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any, Optional
 
 from app.data.core.index_universe import index_quote_window, resolve_index_target
 from app.engine.orchestrator.block_trade_review import build_block_facts
 from app.engine.tools.common.index_snapshot import index_daily_row, index_row
-from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text as _is_unsafe
+from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text as _is_unsafe, rsi14_value
 
 ALLOWED_TOOL_IDS = frozenset(
     {
@@ -30,6 +31,8 @@ ALLOWED_TOOL_IDS = frozenset(
 )
 
 DAILY_STATS_WINDOWS = (3, 5, 10, 20, 60)
+RSI_PERIODS = 14
+RSI_TAIL_ROWS = RSI_PERIODS + 1
 
 _CITATION_RE = re.compile(r"\[(D[0-9a-f]{8})\](?!\()")
 _SENSITIVE_KEY_RE = re.compile(
@@ -272,12 +275,14 @@ def _valid_daily_row(row: dict, as_of: date) -> Optional[tuple[date, float, floa
     return day, close, volume
 
 
-def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list[dict]]:
-    """仅对单股、有序且截至基准日有效的标准日线计算完整窗口的可复算统计。
+def _valid_daily_tail(
+    data: Any, *, tool_id: str, as_of: str, limit: int
+) -> Optional[list[tuple[date, float, float]]]:
+    """校验单股有序标准日线并从最新一侧取连续有效行，返回按日期升序的尾部。
 
     支持 JSON 字符串记录或直接列表；日期须严格升序或严格倒序且不重复，出现
-    晚于基准日的记录则整体不出统计。从最新一侧起取连续有效行，遇到首个无效行
-    即停止，不跳过无效行拼接更早记录；不足窗口天数的窗口不生成。
+    晚于基准日的记录则整体返回 None。从最新一侧起取连续有效行，遇到首个无效
+    行即停止，不跳过无效行拼接更早记录；至多取 limit 根。
     """
     if tool_id != "daily_quotes":
         return None
@@ -319,12 +324,29 @@ def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list
         if parsed is None:
             break
         tail.append(parsed)
-        # N 期收盘价涨跌幅需要第 N+1 根日线作为基价，均值仍只取末 N 根。
-        if len(tail) == DAILY_STATS_WINDOWS[-1] + 1:
+        if len(tail) == limit:
             break
-    if len(tail) < DAILY_STATS_WINDOWS[0]:
-        return None
     tail.reverse()
+    return tail
+
+
+def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list[dict]]:
+    """仅对单股、有序且截至基准日有效的标准日线计算完整窗口的可复算统计。
+
+    支持 JSON 字符串记录或直接列表；日期须严格升序或严格倒序且不重复，出现
+    晚于基准日的记录则整体不出统计。从最新一侧起取连续有效行，遇到首个无效行
+    即停止，不跳过无效行拼接更早记录；不足窗口天数的窗口不生成。
+    """
+    # N 期收盘价涨跌幅需要第 N+1 根日线作为基价，均值仍只取末 N 根。
+    tail = _valid_daily_tail(
+        data, tool_id=tool_id, as_of=as_of, limit=DAILY_STATS_WINDOWS[-1] + 1
+    )
+    return _stats_from_tail(tail)
+
+
+def _stats_from_tail(tail: Optional[list[tuple[date, float, float]]]) -> Optional[list[dict]]:
+    if not tail or len(tail) < DAILY_STATS_WINDOWS[0]:
+        return None
 
     stats: list[dict] = []
     for days in DAILY_STATS_WINDOWS:
@@ -359,6 +381,59 @@ def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list
                 }
         stats.append(stat)
     return stats or None
+
+
+def compute_rsi14(data: Any, *, tool_id: str, as_of: str) -> Optional[dict]:
+    """对单股有效日线末尾 15 根收盘按简单平均法计算 RSI(14)。
+
+    取 14 次收盘变动，正变化求和为 gain_sum、负变化绝对值求和为 loss_sum；
+    value = 100 × gain_sum ÷ (gain_sum + loss_sum)。单边涨为 100、单边跌为 0；
+    两合计保留至多 8 位小数，value 按所示合计四舍五入至 4 位。全平、非有限、
+    舍入后合计为零（精度不足）或末尾有效行不足 15 根时返回 None；过滤与排序
+    规则与 compute_daily_stats 一致，不跨过无效行拼接。
+    """
+    tail = _valid_daily_tail(data, tool_id=tool_id, as_of=as_of, limit=RSI_TAIL_ROWS)
+    return _rsi14_from_tail(tail)
+
+
+def _rsi14_from_tail(tail: Optional[list[tuple[date, float, float]]]) -> Optional[dict]:
+    if not tail or len(tail) < RSI_TAIL_ROWS:
+        return None
+    window = tail[-RSI_TAIL_ROWS:]
+    base_day = window[0][0]
+    end_day = window[-1][0]
+    if (end_day - base_day).days < RSI_PERIODS:
+        return None
+
+    # 从价格显示值计算，用已披露的合计复算比例，十进制中点按四舍五入处理。
+    closes = [Decimal(str(row[1])) for row in window]
+    gain = loss = Decimal(0)
+    for prev, curr in zip(closes, closes[1:]):
+        if curr > prev:
+            gain += curr - prev
+        else:
+            loss += prev - curr
+    try:
+        gain = gain.quantize(Decimal("1e-8"), rounding=ROUND_HALF_UP)
+        loss = loss.quantize(Decimal("1e-8"), rounding=ROUND_HALF_UP)
+    except InvalidOperation:
+        # 超大价格在当前精度下无法保留所需的小数位，不对外报告近似指标。
+        return None
+    gain_sum, loss_sum = float(gain), float(loss)
+    value = rsi14_value(gain_sum, loss_sum)
+    if value is None:
+        return None
+
+    return {
+        "method": "sma",
+        "periods": RSI_PERIODS,
+        "base_date": base_day.isoformat(),
+        "start_date": window[1][0].isoformat(),
+        "end_date": end_day.isoformat(),
+        "gain_sum": gain_sum,
+        "loss_sum": loss_sum,
+        "value": value,
+    }
 
 
 INDEX_SERIES_TOOL_ID = "market_quotes"
@@ -511,9 +586,16 @@ def build_data_evidence(
         "sha256": digest,
         "excerpt": excerpt,
     }
-    daily_stats = compute_daily_stats(envelope.get("data"), tool_id=tool_id, as_of=day)
-    if daily_stats:
-        entry["daily_stats"] = daily_stats
+    if tool_id == "daily_quotes":
+        # 同一份载荷只解析一次，均值与 RSI 共享完全相同的有效尾部。
+        tail = _valid_daily_tail(
+            envelope.get("data"), tool_id=tool_id, as_of=day,
+            limit=max(DAILY_STATS_WINDOWS[-1] + 1, RSI_TAIL_ROWS),
+        )
+        if daily_stats := _stats_from_tail(tail):
+            entry["daily_stats"] = daily_stats
+        if rsi14 := _rsi14_from_tail(tail):
+            entry["rsi14"] = rsi14
     if tool_id == "block_trade":
         # 必须从生成此编号的原始结果核验，不能以截断后的摘录计算逐笔合计。
         facts = build_block_facts(envelope, symbol=sym, as_of=day)

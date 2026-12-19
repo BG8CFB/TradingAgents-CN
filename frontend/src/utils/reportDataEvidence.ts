@@ -8,7 +8,9 @@
  * - 同一 ref 与同一完整 sha256 合并为一条，使用情况按 report_key 保留（同报告多次出现
  *   时 cited 取或）；ref 相同但 sha256 不同视为不同快照，不合并；
  * - 非数组、非对象与畸形项安全忽略，excerpt 超过 1000 字截断；
- * - `market_quotes` 的 index_stats 只保留通过日期、正有限点位与涨跌幅关系校验的窗口。
+ * - `market_quotes` 的 index_stats 只保留通过日期、正有限点位与涨跌幅关系校验的窗口；
+ * - `daily_quotes` 的可选 rsi14 只保留简单平均法 14 期、日期跨度与涨跌额复算均通过的条目，
+ *   旧证据缺少该字段时正常展示。
  *
  * 本文件不依赖任何运行时模块或路径别名，可由 node --test 直接加载 TypeScript。
  */
@@ -42,6 +44,18 @@ export interface IndexWindowStats {
   price_change: { base_date: string; base_close: number; end_close: number; pct: number }
 }
 
+/** 标准库日线原始收盘末尾 15 根的简单平均 RSI(14) 复核值。 */
+export interface Rsi14Stats {
+  method: 'sma'
+  periods: 14
+  base_date: string
+  start_date: string
+  end_date: string
+  gain_sum: number
+  loss_sum: number
+  value: number
+}
+
 export interface ReportDataEvidenceItem {
   ref: string
   tool_id: string
@@ -52,6 +66,7 @@ export interface ReportDataEvidenceItem {
   excerpt: string
   daily_stats?: DailyWindowStats[]
   index_stats?: IndexWindowStats[]
+  rsi14?: Rsi14Stats
   uses: ReportDataEvidenceUse[]
 }
 
@@ -99,6 +114,57 @@ function nonnegative(value: unknown): value is number {
 }
 
 const PCT_TOLERANCE = 0.000051
+const RSI_PERIODS = 14
+const DAY_MS = 86400000
+
+const dayNumber = (value: string) => Date.parse(`${value}T00:00:00Z`)
+
+/** 用十进制有效数字恢复以亿分之一为单位的合计，同样支持 1e-8 形式的小额变动。 */
+function rsiUnits(value: number): bigint | null {
+  const [mantissa, exponent] = value.toExponential().split('e')
+  const digits = mantissa.replace('.', '')
+  const places = 8 + Number(exponent) - (digits.length - 1)
+  return places < 0 ? null : BigInt(digits + '0'.repeat(places))
+}
+
+/**
+ * 解析日线证据的 rsi14：仅接受简单平均法 14 期，基日 < 首变动日 < 末日 ≤ 截止日，
+ * 基日至末日相差不足 14 个自然日或首变动日至末日不足 13 日即拒绝；涨跌额合计
+ * 为有限非负且合计为正，value 为 0–100 且与按合计复算的结果一致到 4 位小数。
+ */
+export function parseRsi14(raw: unknown, asOf: string): Rsi14Stats | null {
+  const obj = asRecord(raw)
+  if (!obj || !validDay(asOf)) return null
+  if (obj.method !== 'sma' || obj.periods !== RSI_PERIODS) return null
+  const base = toText(obj.base_date)
+  const start = toText(obj.start_date)
+  const end = toText(obj.end_date)
+  if (!validDay(base) || !validDay(start) || !validDay(end)) return null
+  if (!(base < start && start < end && end <= asOf)) return null
+  if ((dayNumber(end) - dayNumber(base)) / DAY_MS < RSI_PERIODS) return null
+  if ((dayNumber(end) - dayNumber(start)) / DAY_MS < RSI_PERIODS - 1) return null
+  const { gain_sum, loss_sum, value } = obj
+  if (!nonnegative(gain_sum) || !nonnegative(loss_sum)) return null
+  const total = gain_sum + loss_sum
+  if (!Number.isFinite(total) || !(total > 0) || !nonnegative(value) || value > 100) return null
+  const gain = rsiUnits(gain_sum)
+  const loss = rsiUnits(loss_sum)
+  if (gain === null || loss === null) return null
+  const units = gain + loss
+  // 与导出使用同一整数公式，精确到万分之一，中点向上。
+  const scaled = (gain * BigInt(1_000_000) + units / BigInt(2)) / units
+  if (value !== Number(scaled) / 10_000) return null
+  return {
+    method: 'sma',
+    periods: RSI_PERIODS,
+    base_date: base,
+    start_date: start,
+    end_date: end,
+    gain_sum,
+    loss_sum,
+    value,
+  }
+}
 
 function parseDailyStats(raw: unknown, asOf: string): DailyWindowStats[] {
   if (!Array.isArray(raw) || !validDay(asOf)) return []
@@ -223,6 +289,10 @@ export function parseReportDataEvidence(raw: unknown): ReportDataEvidenceItem[] 
     if (symbol && toolId === 'market_quotes' && !item.index_stats?.length) {
       const stats = parseIndexStats(obj.index_stats, asOf)
       if (stats.length) item.index_stats = stats
+    }
+    if (symbol && toolId === 'daily_quotes' && !item.rsi14) {
+      const rsi = parseRsi14(obj.rsi14, asOf)
+      if (rsi) item.rsi14 = rsi
     }
     if (reportKey) {
       const existing = item.uses.find((use) => use.report_key === reportKey)
