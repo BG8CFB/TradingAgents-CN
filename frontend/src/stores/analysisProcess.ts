@@ -3,18 +3,13 @@ import { ref, computed } from 'vue'
 import { analysisApi, type AgentEvent } from '@/api/analysis'
 import { useAuthStore } from '@/stores/auth'
 import { buildChatMessages, type ChatMessage } from '@/components/Analysis/ChatTimeline/buildChatMessages'
+import { applyReportEvent, type ReportEntry } from '@/utils/analysisIntegrity'
 
 export { buildChatMessages }
 export type { ChatMessage }
 
-/** report_ready 事件产物：智能体完成时生成的报告（按到达序） */
-export interface AgentReport {
-  key: string
-  title: string
-  content: string
-  /** 提交来源（P3 submit_report 协议）：structured = 工具参数提交；fallback_text = 回复文本降级；'' = 旧事件无标记 */
-  submission: 'structured' | 'fallback_text' | ''
-}
+/** 实时报告条目（report_ready / report_failed 归并结果，按首次到达序） */
+export type AgentReport = ReportEntry
 
 /** 计数式实时进度（来自 agent_event 流中的 progress 事件，完成驱动） */
 export interface ProgressInfo {
@@ -67,9 +62,8 @@ export const useAnalysisProcessStore = defineStore('analysisProcess', () => {
   const loadingReplay = ref(false)
   /** 计数式实时进度（WS progress 事件驱动；5s 轮询值在 TaskDetail 侧兜底） */
   const progressInfo = ref<ProgressInfo | null>(null)
-  /** report_ready 产物（智能体实时报告），按到达序，report_key 去重 */
+  /** report_ready / report_failed 归并后的实时报告（按首次到达序） */
   const reports = ref<AgentReport[]>([])
-  const seenReportKeys = new Set<string>()
 
   // ── 渲染窗口 state ──
   /** 渲染窗口大小：store.events 全量保存，每个 agent 各取最近 RENDER_WINDOW 条（per-agent 窗口，
@@ -220,32 +214,14 @@ export const useAnalysisProcessStore = defineStore('analysisProcess', () => {
         && echoText.includes(String((p.payload as Record<string, unknown> | undefined)?.text ?? '\x00')),
       )
       if (idx >= 0) pendingMessages.value.splice(idx, 1)
-    } else if (ev.event_type === 'report_ready') {
-      // 智能体报告就绪：按 report_key 去重、按到达序追加（WS 实时与回放重建共用此路径）。
-      // 同 key 重复到达 → 就地更新内容（辩手报告为累积视图，逐轮发言刷新；
-      // 提交来源标记随最新事件覆盖，旧事件无标记时保留原值）
-      const p = (ev.payload ?? {}) as Record<string, unknown>
-      const key = typeof p.report_key === 'string' && p.report_key
-        ? p.report_key
-        : `${ev.agent_key}:${ev.seq}`
-      const content = typeof p.content === 'string' ? p.content : ''
-      const submission =
-        p.submission === 'structured' || p.submission === 'fallback_text' ? p.submission : ''
-      if (seenReportKeys.has(key)) {
-        const existing = reports.value.find(r => r.key === key)
-        if (existing) {
-          existing.content = content
-          if (submission) existing.submission = submission
-        }
-      } else {
-        seenReportKeys.add(key)
-        reports.value.push({
-          key,
-          title: typeof p.title === 'string' && p.title ? p.title : key,
-          content,
-          submission,
-        })
-      }
+    } else if (ev.event_type === 'report_ready' || ev.event_type === 'report_failed') {
+      // 报告事件归并：同 report_key 按序号接受最新（WS 实时、断线回放、完整回放共用此路径）
+      reports.value = applyReportEvent(reports.value, {
+        event_type: ev.event_type,
+        agent_key: ev.agent_key,
+        seq: ev.seq,
+        payload: (ev.payload ?? {}) as Record<string, unknown>,
+      })
     }
   }
 
@@ -569,7 +545,6 @@ export const useAnalysisProcessStore = defineStore('analysisProcess', () => {
     pendingMessages.value = []
     reports.value = []
     progressInfo.value = null
-    seenReportKeys.clear()
     seenEventKeys.clear()
     pendingReceipts.clear()
   }

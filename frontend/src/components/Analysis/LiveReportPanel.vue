@@ -12,7 +12,14 @@
             <span class="report-tab-label">
               {{ r.title }}
               <el-tooltip
-                v-if="r.submission === 'fallback_text'"
+                v-if="r.status === 'failed'"
+                content="该报告未形成有效正文"
+                placement="bottom"
+              >
+                <el-tag size="small" type="danger" effect="plain" class="fallback-tag">未形成有效报告</el-tag>
+              </el-tooltip>
+              <el-tooltip
+                v-else-if="r.submission === 'fallback_text'"
                 content="模型未调用提交工具，正文由回复文本降级生成"
                 placement="bottom"
               >
@@ -20,8 +27,12 @@
               </el-tooltip>
             </span>
           </template>
+          <div v-if="r.status === 'failed'" class="report-failed" role="status">
+            <strong>{{ r.title }}未形成有效报告</strong>
+            <p>{{ r.reason === 'empty_report' ? '没有收到正文。' : '该节点未返回可用的分析内容。' }}可在“实时过程”查看记录。</p>
+          </div>
           <!-- eslint-disable-next-line vue/no-v-html -- DOMPurify 消毒后的 markdown HTML（memoize 缓存） -->
-          <div class="report-body md-bubble chat-md" v-html="cachedMarkdown(r.content)"></div>
+          <div v-else class="report-body md-bubble chat-md" v-html="cachedMarkdown(r.content)"></div>
         </el-tab-pane>
       </el-tabs>
     </template>
@@ -101,6 +112,19 @@ const emptyText = computed(() =>
   line-height: 1.7;
   color: var(--el-text-color-primary);
   word-break: break-word;
+}
+
+.report-failed {
+  padding: 24px 8px;
+  font-size: 14px;
+  color: var(--el-text-color-primary);
+  text-align: center;
+  line-height: 1.65;
+}
+
+.report-failed p {
+  margin: 6px 0;
+  color: var(--el-text-color-secondary);
 }
 
 .report-empty {

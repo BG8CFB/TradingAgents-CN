@@ -103,29 +103,30 @@ async def _emit_report_ready(
     before_reports: Dict[str, Any],
     display_name: str = "",
 ) -> None:
-    """对比合并前后 reports 字典，为本次 update 中新增/内容变化的报告发射 report_ready。
+    """对比合并前后 reports 字典，为本次 update 中新增/内容变化的报告发射事件。
 
-    前端据此逐份即时展示报告，无需等整阶段结束。事件失败不阻断流水线。
+    有效稿发 report_ready（沿用原字段与顺序）；空内容、占位/失败说明与工具控制
+    标签仅发 report_failed（含固定 reason，不含原文）。未变化项跳过。事件失败
+    不阻断流水线。
     """
     if event_sink is None:
         return
     try:
-        from app.llm.events import REPORT_CONTENT_MAX_CHARS
+        from app.engine.report_integrity import emit_report_event
 
         reports_update = (update or {}).get("reports")
         if not isinstance(reports_update, dict) or not reports_update:
             return
         for report_key, content in reports_update.items():
-            if before_reports.get(report_key) == content:
+            if report_key in before_reports and before_reports.get(report_key) == content:
                 continue  # 本次 update 未新增也未变化
-            text = content if isinstance(content, str) else str(content)
-            await event_sink.emit(
-                "report_ready",
+            await emit_report_event(
+                event_sink,
                 agent_key=agent_key,
                 phase=phase,
                 report_key=report_key,
                 title=_report_display_title(report_key, display_name),
-                content=text[:REPORT_CONTENT_MAX_CHARS],
+                content=content,
             )
     except Exception as e:  # noqa: BLE001 - 事件发射失败不阻断节点合并
         logger.warning(f"⚠️ [orchestrator] report_ready 发射失败: {e}")

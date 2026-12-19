@@ -1,14 +1,16 @@
 import copy
 import json
 import logging
+
 from app.engine.orchestrator.invoker import run_node_turn
-from app.llm.runner import has_tool_markup
+from app.engine.prompts.parts import SUMMARY_SYSTEM_PROMPT as SYSTEM_PROMPT
+from app.engine.report_integrity import (
+    _is_invalid_report as _is_invalid_report,
+    assess_summary_inputs,
+    classify_summary_input as classify_summary_input,
+)
 
-logger = logging.getLogger("default")
-
-
-# System prompt 常量收敛至 prompts/parts.py（唯一来源，注入安全约束见该文件注释）
-from app.engine.prompts.parts import SUMMARY_SYSTEM_PROMPT as SYSTEM_PROMPT  # noqa: E402
+logger = logging.getLogger(__name__)
 
 
 # 结构完整性兜底默认值（与 submit_report summarizer schema 的 structured_summary 契约一致）
@@ -36,97 +38,6 @@ _DEFAULT_STRUCTURED_DATA = {
     "degraded_inputs": [],
     "summary_fallback": True,
 }
-
-# 输入体检：占位/失败报告的确定性识别（不依赖 LLM 判断）
-_PLACEHOLDER_PREFIXES = ("⚠️", "❌")
-_FAILURE_KEYWORDS = (
-    "数据获取失败",
-    "获取数据失败",
-    "工具调用失败",
-    "分析失败",
-)
-# 短于该长度且含失败关键字 → 整体失败说明；长报告仅个别小节失败不算无效
-_INVALID_REPORT_MAX_LEN = 200
-_MISSING_PLACEHOLDER = "（该项数据缺失）"
-_INPUT_MISSING = "missing"
-_INPUT_FAILED = "failed"
-_INPUT_VALID = "valid"
-
-
-def _is_invalid_report(text: str) -> bool:
-    """判断报告是否为占位/整体失败说明。
-
-    - 去除首部空白后以 `⚠️` / `❌` 开头：上游节点降级或显式失败时写入的说明文本
-      （如"分析师未生成有效报告（工具调用轮数达到上限）"、
-      "❌ 分析失败：带工具模式下模型输出不是合法 JSON"）
-    - 含失败关键字且长度低于阈值：整体即为失败说明，而非正常报告中个别小节失败
-    """
-    if not text or not isinstance(text, str):
-        return True
-    stripped = text.strip()
-    if not stripped:
-        return True
-    if stripped.startswith(_PLACEHOLDER_PREFIXES) or has_tool_markup(stripped):
-        return True
-    if len(stripped) < _INVALID_REPORT_MAX_LEN and any(k in stripped for k in _FAILURE_KEYWORDS):
-        return True
-    return False
-
-
-def classify_summary_input(text: object) -> str:
-    """确定性区分摘要输入的三类状态：未选/空槽、显式失败、有效分析。
-
-    空字符串、纯空白、None 视为未配置或未选阶段的空槽，不计入失败；
-    非空且命中占位/失败特征（如首部空白 + `❌ 分析失败`）视为显式失败；
-    其余视为有效分析。长文本仅局部出现失败字样时仍按有效处理。
-    """
-    if text is None:
-        return _INPUT_MISSING
-    if not isinstance(text, str):
-        text = str(text)
-    if not text.strip():
-        return _INPUT_MISSING
-    if _is_invalid_report(text):
-        return _INPUT_FAILED
-    return _INPUT_VALID
-
-
-def assess_summary_inputs(entries: list[tuple[str, object]]) -> dict:
-    """对一组摘要输入做确定性体检（纯函数，摘要节点与单测共用）。
-
-    entries 为 (标签, 原始文本) 列表，保持顺序。返回：
-    - sanitized：标签 → 写入 prompt 的文本；缺失/失败项替换为 _MISSING_PLACEHOLDER，
-      有效项原样保留，避免把异常细节送给模型
-    - missing_labels：缺失与失败项标签（供提示词说明数据缺失）
-    - degraded_inputs：仅实际非空失败项标签（如 ["市场报告"]），空槽不计入
-    - all_non_empty_failed：存在非空输入且全部为显式失败，用于跳过 LLM 直接降级
-    """
-    sanitized: dict[str, str] = {}
-    missing_labels: list[str] = []
-    degraded_inputs: list[str] = []
-    non_empty_count = 0
-    failed_count = 0
-    for label, raw in entries:
-        status = classify_summary_input(raw)
-        if status == _INPUT_MISSING:
-            sanitized[label] = _MISSING_PLACEHOLDER
-            missing_labels.append(label)
-            continue
-        non_empty_count += 1
-        if status == _INPUT_FAILED:
-            failed_count += 1
-            degraded_inputs.append(label)
-            missing_labels.append(label)
-            sanitized[label] = _MISSING_PLACEHOLDER
-        else:
-            sanitized[label] = raw if isinstance(raw, str) else str(raw)
-    return {
-        "sanitized": sanitized,
-        "missing_labels": missing_labels,
-        "degraded_inputs": degraded_inputs,
-        "all_non_empty_failed": non_empty_count > 0 and failed_count == non_empty_count,
-    }
-
 
 def _default_structured_data(state: dict | None = None) -> dict:
     """构造一份独立的兜底结构；data_cutoff 回退 state 的 trade_date。"""

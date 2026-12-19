@@ -515,29 +515,34 @@ async def commit_submission(
     phase: str = "",
     display_name: str = "",
 ) -> None:
-    """提交落黑板 + 发 report_ready（携带 submission 来源标记）。
+    """提交落黑板 + 按统一完整性规则发报告事件（携带 submission 来源标记）。
 
     report_key 为空（debater 例外）时不写黑板不发事件——提交内容由辩论组
-    rounds[side] 管理。事件发射失败不阻断节点（与 pipeline._emit_report_ready
-    同语义）；merge 侧 diff 发射因黑板已有同值内容而自然跳过，不会双发。
+    rounds[side] 管理。有效稿发 report_ready；空内容/占位失败/工具控制标签
+    仅发 report_failed（不含原文，不携带 submission 标记）。与黑板已有内容
+    相同的未变化稿件不产生新事件。事件发射失败不阻断节点（与 pipeline
+    _emit_report_ready 同语义）；merge 侧 diff 发射因黑板已有同值内容而自然跳过。
     """
     if not report_key:
         return
+    unchanged = False
     if state is not None:
-        state.setdefault("reports", {})[report_key] = submission.content
-    if event_sink is None:
+        reports = state.setdefault("reports", {})
+        unchanged = report_key in reports and reports.get(report_key) == submission.content
+        reports[report_key] = submission.content
+    if event_sink is None or unchanged:
         return
     try:
         from app.engine.orchestrator import registry
-        from app.llm.events import REPORT_CONTENT_MAX_CHARS
+        from app.engine.report_integrity import emit_report_event
 
-        await event_sink.emit(
-            "report_ready",
+        await emit_report_event(
+            event_sink,
             agent_key=agent_key,
             phase=phase,
             report_key=report_key,
             title=registry.report_title(report_key, display_name),
-            content=submission.content[:REPORT_CONTENT_MAX_CHARS],
+            content=submission.content,
             submission=submission.source,
         )
     except Exception as e:  # noqa: BLE001 - 事件失败不阻断提交
