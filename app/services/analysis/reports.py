@@ -35,99 +35,107 @@ def _without_unverified_injected_experiences(summary: Dict[str, Any]) -> Dict[st
     return cleaned
 
 
+_DEBATE_REPORTS = {
+    "investment_debate_state": {
+        "bull_history": "bull_researcher",
+        "bear_history": "bear_researcher",
+        "judge_decision": "research_team_decision",
+    },
+    "risk_debate_state": {
+        "risky_history": "risky_analyst",
+        "safe_history": "safe_analyst",
+        "neutral_history": "neutral_analyst",
+        "judge_decision": "risk_management_decision",
+    },
+}
+_REPORT_KEYS = {
+    "trader_investment_plan", "investment_plan", "final_trade_decision", "risk_manager_decision",
+    *(key for mapping in _DEBATE_REPORTS.values() for key in mapping.values()),
+}
+
+
+def _report_text(value: Any) -> str:
+    """旧状态可能保留消息对象或已序列化的 content；空结构与工具调用不是正文。"""
+    if not isinstance(value, str):
+        role = value.get("role") if isinstance(value, dict) else getattr(value, "role", None)
+        if role is not None and role != "assistant":
+            return ""
+        value = value.get("content") if isinstance(value, dict) else getattr(value, "content", None)
+    return value.strip() if isinstance(value, str) else ""
+
+
 class ReportsMixin:
     """报告抽取与持久化 mixin。"""
 
-    # -------------------------------------------------------------------------
-    # Report Extraction Helper
-    # -------------------------------------------------------------------------
-    def _extract_reports_from_state(self, state: dict) -> dict:
-        """从 LangGraph 状态中提取所有报告（5 层提取策略）。"""
-        reports = {}
+    @staticmethod
+    def _extract_reports_from_state(state: dict) -> dict[str, str]:
+        """统一读取根级报告、辩论记录、动态报告和旧版具名助手消息。"""
         if not isinstance(state, dict):
-            return reports
+            return {}
+        reports = {
+            key: text for key, value in state.items()
+            if (key.endswith("_report") or key in _REPORT_KEYS) and (text := _report_text(value))
+        }
+        for field, mapping in _DEBATE_REPORTS.items():
+            debate = state.get(field)
+            if isinstance(debate, dict):
+                for name, key in mapping.items():
+                    if text := _report_text(debate.get(name)):
+                        reports[key] = text
 
-        # 1. 动态发现所有 *_report 字段和已知非 _report 后缀的报告字段
-        known_non_report_keys = [
-            "trader_investment_plan",
-            "investment_plan",
-            "final_trade_decision",
-        ]
+        dynamic = state.get("reports")
+        if isinstance(dynamic, dict):
+            for key, value in dynamic.items():
+                if key not in reports and (text := _report_text(value)):
+                    reports[key] = text
 
-        report_keys_found = [k for k in state.keys() if k.endswith("_report") or k in known_non_report_keys]
-        logger.info(f"[报告提取] state中发现的报告键: {report_keys_found}")
-
-        for key in state.keys():
-            if key.endswith("_report") or key in known_non_report_keys:
-                content = state[key]
-                if content:
-                    if isinstance(content, str):
-                        reports[key] = content
-                    elif hasattr(content, "content") and isinstance(content.content, str):
-                        reports[key] = content.content
-                    else:
-                        try:
-                            reports[key] = str(content)
-                        except Exception as e:
-                            logger.warning(f"[报告提取] 无法提取报告 {key}: 类型={type(content)}, 错误: {e}")
-
-        logger.info(f"[报告提取] 根级报告: {list(reports.keys())}")
-
-        # 2. 提取 investment_debate_state (多空博弈)
-        if "investment_debate_state" in state and isinstance(state["investment_debate_state"], dict):
-            inv_state = state["investment_debate_state"]
-            for state_key, report_key in {
-                "bull_history": "bull_researcher",
-                "bear_history": "bear_researcher",
-                "judge_decision": "research_team_decision",
-            }.items():
-                if state_key in inv_state and inv_state[state_key]:
-                    reports[report_key] = inv_state[state_key]
-
-        # 3. 提取 risk_debate_state (风险管理)
-        if "risk_debate_state" in state and isinstance(state["risk_debate_state"], dict):
-            risk_state = state["risk_debate_state"]
-            for state_key, report_key in {
-                "risky_history": "risky_analyst",
-                "safe_history": "safe_analyst",
-                "neutral_history": "neutral_analyst",
-                "judge_decision": "risk_management_decision",
-            }.items():
-                if state_key in risk_state and risk_state[state_key]:
-                    reports[report_key] = risk_state[state_key]
-
-        # 4. 从 reports 字典中提取 (动态添加的智能体)
-        if "reports" in state and isinstance(state["reports"], dict):
-            dynamic_reports = state["reports"]
-            logger.info(f"[报告提取] 从 reports 字典发现 {len(dynamic_reports)} 个: {list(dynamic_reports.keys())}")
-            for key, content in dynamic_reports.items():
-                if key not in reports and content:
-                    reports[key] = content if isinstance(content, str) else str(content)
-
-        # 5. 从 messages 列表中提取 (最终兜底)
-        if "messages" in state and isinstance(state["messages"], list):
-            from app.llm.core.types import Message, Role
-
-            messages_reports_count = 0
-            for msg in reversed(state["messages"]):
-                # 新层 Message 无 name 字段；命名报告消息（若上游附加）作兜底提取
-                msg_name = getattr(msg, "name", "")
-                if (
-                    isinstance(msg, Message)
-                    and msg.role == Role.ASSISTANT
-                    and msg_name
-                    and msg_name.endswith("_report")
-                ):
-                    report_key = msg.name
-                    if report_key not in reports:
-                        content = msg.content
-                        if content and isinstance(content, str):
-                            reports[report_key] = content
-                            messages_reports_count += 1
-            if messages_reports_count > 0:
-                logger.info(f"[报告提取] 从消息历史中恢复了 {messages_reports_count} 个报告")
-
+        messages = state.get("messages")
+        if isinstance(messages, list):
+            for message in reversed(messages):
+                role = message.get("role") if isinstance(message, dict) else getattr(message, "role", None)
+                name = message.get("name") if isinstance(message, dict) else getattr(message, "name", None)
+                if role == "assistant" and isinstance(name, str) and name.endswith("_report"):
+                    if name not in reports and (text := _report_text(message)):
+                        reports[name] = text
         return reports
+
+    @classmethod
+    def _result_reports(cls, result: dict) -> dict[str, str]:
+        """读取已有正文，旧档依次尝试 state 和原始长文本，不改写存档。"""
+        raw = result.get("reports")
+        if isinstance(raw, dict):
+            reports = {key: text for key, value in raw.items() if (text := _report_text(value))}
+            if reports:
+                return reports
+        if reports := cls._extract_reports_from_state(result.get("state")):
+            return reports
+        detail = result.get("detailed_analysis")
+        if isinstance(detail, str):
+            detail = {"detailed_analysis": detail}
+        if isinstance(detail, dict):
+            return {key: value.strip() for key, value in detail.items() if isinstance(value, str) and len(value.strip()) > 20}
+        return {}
+
+    @classmethod
+    async def _archive_reports(cls, db, archive: dict, task_id: str | None) -> dict[str, str]:
+        """空档仅从同一任务、同一归属的结果恢复。即使管理员查看也不跨用户拼接。"""
+        from app.services.analysis.tasks import _task_owner_filter
+
+        reports = cls._result_reports(archive)
+        owner = archive.get("user_id")
+        if reports or not task_id or not owner:
+            return reports
+        task = await db.analysis_tasks.find_one(
+            _task_owner_filter(task_id, str(owner)),
+            {"result.reports": 1, "result.state": 1, "result.detailed_analysis": 1, "result.analysis_id": 1},
+        )
+        result = (task or {}).get("result")
+        if not isinstance(result, dict):
+            return {}
+        # 重试后的同名任务可能已经指向新一轮结果，不能借用其正文。
+        if archive.get("analysis_id") and result.get("analysis_id") and archive["analysis_id"] != result["analysis_id"]:
+            return {}
+        return cls._result_reports(result)
 
     async def _save_analysis_results_complete(
         self,
@@ -507,25 +515,23 @@ class ReportsMixin:
         """
         try:
             db = get_mongo_db()
-            filter_doc: Dict[str, Any] = {"task_id": task_id}
-            if user_id is not None:
-                filter_doc["user_id"] = user_id
-            report = await db.analysis_reports.find_one(filter_doc)
+            from app.services.analysis.tasks import _stored_owner, _task_owner_filter
+
+            query = _task_owner_filter(task_id, user_id)
+            report = await db.analysis_reports.find_one(query)
             if report:
                 return report
 
-            # 兼容旧数据：回退到 analysis_tasks 查 analysis_id（同样带归属过滤）
-            tasks_filter: Dict[str, Any] = {"task_id": task_id}
-            if user_id is not None:
-                tasks_filter["user_id"] = user_id
-            tasks_doc = await db.analysis_tasks.find_one(tasks_filter, {"result.analysis_id": 1})
-            if tasks_doc:
-                analysis_id = tasks_doc.get("result", {}).get("analysis_id")
-                if analysis_id:
-                    report_query: Dict[str, Any] = {"analysis_id": analysis_id}
-                    if user_id is not None:
-                        report_query["user_id"] = user_id
-                    return await db.analysis_reports.find_one(report_query)
+            # 旧任务可能只记录 analysis_id。管理员可查看无主旧档，也须按任务原归属连接。
+            task = await db.analysis_tasks.find_one(query, {"result.analysis_id": 1, "user_id": 1})
+            result = (task or {}).get("result")
+            analysis_id = result.get("analysis_id") if isinstance(result, dict) else None
+            if isinstance(analysis_id, str) and analysis_id:
+                owner = task.get("user_id")
+                return await db.analysis_reports.find_one({
+                    "analysis_id": analysis_id,
+                    "user_id": _stored_owner(str(owner)) if owner is not None else None,
+                })
         except Exception as e:
             logger.warning(f"⚠️ _find_report_by_task_id 失败: {e}")
         return None

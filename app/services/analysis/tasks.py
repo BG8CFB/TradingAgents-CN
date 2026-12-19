@@ -8,6 +8,8 @@ analysis_tasks → 内存 → analysis_reports 的状态与结果回退、所有
 
 import asyncio
 import logging
+import math
+import re
 import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
@@ -172,6 +174,68 @@ def _task_owner_filter(task_id: str, user_id: Optional[str]) -> Dict[str, Any]:
     if user_id is not None:
         filter_doc["user_id"] = _stored_owner(user_id)
     return filter_doc
+
+
+def _result_summary(result: dict, reports: dict[str, str], structured: dict) -> str:
+    """旧档缺摘要时优先拼接主要分析师正文，再读历史详细分析。"""
+    summary = result.get("summary") or structured.get("analysis_summary")
+    if summary:
+        return str(summary)
+    core = ("market_report", "fundamentals_report", "sentiment_report", "news_report")
+    texts = [reports[key] for key in core if len(reports.get(key, "")) > 50]
+    if len(texts) < 2:
+        texts.extend(text for key, text in reports.items() if key.endswith("_report") and key not in core and len(text) > 50)
+    if texts:
+        return "\n\n".join(texts[:4])[:3000]
+    detail = result.get("detailed_analysis")
+    if isinstance(detail, str):
+        return detail.strip()[:3000]
+    if isinstance(detail, dict):
+        return max((v.strip() for v in detail.values() if isinstance(v, str)), key=len, default="")[:3000]
+    return "分析摘要暂无" if result.get("summary", "") is None else ""
+
+
+def _result_advice(result: dict, reports: dict[str, str], decision: dict, structured: dict) -> tuple[str, list]:
+    """保留显式建议与要点。占位决策不能把研究员的局部观点提升为交易建议。"""
+    points = result.get("key_points") if isinstance(result.get("key_points"), list) else []
+    explicit = None if structured.get("summary_fallback") else structured.get("investment_recommendation")
+    recommendation = result.get("recommendation")
+    if decision.get("decision_fallback") is True:
+        return str(explicit or recommendation or "本次未生成交易决策"), points
+
+    action = decision.get("action")
+    parts = []
+    if decision.get("target_price"):
+        parts.append(f"目标价: {decision['target_price']}")
+    if decision.get("confidence") is not None:
+        parts.append(f"置信度: {decision['confidence']}")
+    plans = [reports[key] for key in ("final_trade_decision", "investment_plan") if len(reports.get(key, "")) > 10]
+    if not points:
+        points = ([f"操作建议: {action}"] if action else []) + parts + [text[:120] for text in reversed(plans)]
+    if recommendation or explicit:
+        return str(recommendation or explicit), points
+    if action:
+        plans.insert(0, "；".join([f"操作: {action}", *parts]))
+    if plans:
+        return max(plans, key=len)[:2000], points
+    detail = result.get("detailed_analysis")
+    if isinstance(detail, str) and (match := re.search(r"(投资建议|建议|结论)[:：]?\s*(.+)", detail)):
+        return match[0][:2000], points
+    if isinstance(detail, dict):
+        for key in ("final_trade_decision", "investment_plan", "结论", "建议"):
+            value = detail.get(key)
+            if isinstance(value, str) and len(value.strip()) > 10:
+                return value.strip()[:2000], points
+    return ("投资建议暂无" if result.get("recommendation", "") is None else ""), points
+
+
+def _usage_number(value: Any) -> int | float:
+    """兼容旧记录的数字字符串，避免非有限值导致整个响应序列化失败。"""
+    try:
+        number = value if isinstance(value, (float, int)) else float(value)
+        return number if math.isfinite(number) else 0
+    except (TypeError, ValueError, OverflowError):
+        return 0
 
 
 class ActiveTaskError(RuntimeError):
@@ -697,98 +761,64 @@ class TasksMixin:
         task_id: str,
         user_id: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
+        """优先返回归档报告，旧档回退到同归属持久化任务结果。管理员传 None。
+
+        完成态内存只保留摘要，缺少任务标识的本地导出也不能用于还原正文。
         """
-        获取任务的完整分析结果数据。
-
-        查询顺序：analysis_reports（按 task_id / analysis_id）→ analysis_tasks.result。
-        不走内存：完成态内存仅存摘要（无 reports 全量），所有权校验由
-        DB 查询的 user_id 过滤承担。
-
-        Args:
-            task_id: 任务 ID
-            user_id: 可选用户 ID，非 None 时仅返回该用户拥有的任务结果（admin 传 None）。
-
-        Returns:
-            结果字典（含 "source" 标记），或 None。
-        """
-        # 1) 从 analysis_reports 获取
-        mongo_result = await self._find_report_by_task_id(task_id, user_id)
-        if mongo_result:
-            confidence_score, risk_level = report_scores(mongo_result)
-            result_data = {
-                "analysis_id": mongo_result.get("analysis_id"),
-                "stock_symbol": mongo_result.get("stock_symbol"),
-                "stock_code": mongo_result.get("stock_symbol"),
-                "analysis_date": mongo_result.get("analysis_date"),
-                "summary": mongo_result.get("summary", ""),
-                "recommendation": mongo_result.get("recommendation", ""),
-                "confidence_score": confidence_score,
-                "risk_level": risk_level,
-                "key_points": mongo_result.get("key_points", []),
-                "execution_time": mongo_result.get("execution_time", 0),
-                "tokens_used": mongo_result.get("tokens_used", 0),
-                "analysts": mongo_result.get("analysts", []),
-                "reports": mongo_result.get("reports", {}),
-                "created_at": mongo_result.get("created_at"),
-                "updated_at": mongo_result.get("updated_at"),
-                "status": mongo_result.get("status", "completed"),
-                "decision": mongo_result.get("decision", {}),
-                "structured_summary": summary_for_read(mongo_result.get("structured_summary")),
-                "detailed_analysis": mongo_result.get("detailed_analysis", {}),
-                "state": mongo_result.get("state", {}),
-                "source": "mongodb",
-            }
-            return result_data
-
-        # 2) 从 analysis_tasks.result 兜底（同样带 user_id 过滤）
-        try:
-            db = get_mongo_db()
-            tasks_doc = await db.analysis_tasks.find_one(
+        db = get_mongo_db()
+        archive = await self._find_report_by_task_id(task_id, user_id)
+        task = {}
+        if archive:
+            result = archive
+            reports = await self._archive_reports(db, archive, task_id)
+        else:
+            task = await db.analysis_tasks.find_one(
                 _task_owner_filter(task_id, user_id),
                 {
-                    "result": 1,
-                    "symbol": 1,
-                    "stock_code": 1,
-                    "created_at": 1,
-                    "completed_at": 1,
+                    "result": 1, "symbol": 1, "stock_code": 1, "stock_symbol": 1,
+                    "created_at": 1, "completed_at": 1, "parameters.analysis_date": 1,
                 },
             )
-            if tasks_doc and tasks_doc.get("result"):
-                r = tasks_doc["result"] or {}
-                confidence_score, risk_level = report_scores(r)
-                symbol = (
-                    tasks_doc.get("symbol")
-                    or tasks_doc.get("stock_code")
-                    or r.get("stock_symbol")
-                    or r.get("stock_code")
-                )
-                return {
-                    "analysis_id": r.get("analysis_id"),
-                    "stock_symbol": symbol,
-                    "stock_code": symbol,
-                    "analysis_date": r.get("analysis_date"),
-                    "summary": r.get("summary", ""),
-                    "recommendation": r.get("recommendation", ""),
-                    "confidence_score": confidence_score,
-                    "risk_level": risk_level,
-                    "key_points": r.get("key_points", []),
-                    "execution_time": r.get("execution_time", 0),
-                    "tokens_used": r.get("tokens_used", 0),
-                    "analysts": r.get("analysts", []),
-                    "reports": r.get("reports", {}),
-                    "state": r.get("state", {}),
-                    "detailed_analysis": r.get("detailed_analysis", {}),
-                    "created_at": tasks_doc.get("created_at"),
-                    "updated_at": tasks_doc.get("completed_at"),
-                    "status": r.get("status", "completed"),
-                    "decision": r.get("decision", {}),
-                    "structured_summary": summary_for_read(r.get("structured_summary")),
-                    "source": "analysis_tasks",
-                }
-        except Exception as e:
-            logger.warning(f"⚠️ get_task_result_data 从 analysis_tasks.result 兜底失败: {e}")
+            result = (task or {}).get("result")
+            if not isinstance(result, dict) or not result:
+                return None
+            reports = self._result_reports(result)
 
-        return None
+        symbol = str(
+            task.get("symbol") or task.get("stock_code") or task.get("stock_symbol")
+            or result.get("stock_symbol") or result.get("stock_code") or result.get("symbol") or "UNKNOWN"
+        )
+        parameters = task.get("parameters")
+        date = result.get("analysis_date")
+        if not date and isinstance(parameters, dict):
+            date = parameters.get("analysis_date")
+        decision = result.get("decision") if isinstance(result.get("decision"), dict) else {}
+        structured = summary_for_read(result.get("structured_summary"))
+        recommendation, points = _result_advice(result, reports, decision, structured)
+        confidence_score, risk_level = report_scores(result)
+        return {
+            "analysis_id": str(result.get("analysis_id") or "unknown"),
+            "stock_symbol": symbol,
+            "stock_code": symbol,
+            "analysis_date": str(date or ""),
+            "summary": _result_summary(result, reports, structured),
+            "recommendation": recommendation,
+            "confidence_score": confidence_score,
+            "risk_level": risk_level,
+            "key_points": points,
+            "execution_time": _usage_number(result.get("execution_time")),
+            "tokens_used": _usage_number(result.get("tokens_used")),
+            "analysts": result["analysts"] if isinstance(result.get("analysts"), list) else [],
+            "reports": reports,
+            "state": result["state"] if isinstance(result.get("state"), dict) else {},
+            "detailed_analysis": result["detailed_analysis"] if isinstance(result.get("detailed_analysis"), dict) else {},
+            "decision": decision,
+            "structured_summary": structured,
+            "created_at": (archive or task).get("created_at"),
+            "updated_at": archive.get("updated_at") if archive else task.get("completed_at"),
+            "status": result.get("status", "completed"),
+            "source": "mongodb" if archive else "analysis_tasks",
+        }
 
     async def mark_task_failed(self, task_id: str, error_message: str = "用户手动标记为失败") -> bool:
         """仅允许将尚未进入保存阶段的活跃任务标记为失败，不能覆盖终态。"""

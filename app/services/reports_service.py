@@ -132,41 +132,6 @@ def _build_report_query(report_id: str, user_id: Optional[str]) -> Dict[str, Any
 
 
 # ---------------------------------------------------------------------------
-# 辅助：从 state 中动态提取报告模块
-# ---------------------------------------------------------------------------
-
-# 已知的非 *_report 后缀的报告字段名
-_KNOWN_REPORT_KEYS = {
-    "bull_researcher", "bear_researcher", "research_team_decision",
-    "trader_investment_plan",
-    "risky_analyst", "safe_analyst", "neutral_analyst", "risk_management_decision", "risk_manager_decision",
-}
-
-
-def _extract_reports_from_state(state: Dict[str, Any]) -> Dict[str, str]:
-    """动态发现 state 中所有报告字段并提取内容。"""
-    reports: Dict[str, str] = {}
-    if not isinstance(state, dict):
-        return reports
-
-    for key in state.keys():
-        if key.endswith("_report") or key in _KNOWN_REPORT_KEYS:
-            content = state[key]
-            if content:
-                if isinstance(content, str):
-                    reports[key] = content
-                elif hasattr(content, "content") and isinstance(content.content, str):
-                    reports[key] = content.content
-                else:
-                    try:
-                        reports[key] = str(content)
-                    except Exception as e:
-                        logger.debug(f"读取报告内容失败: {e}")
-                        pass
-    return reports
-
-
-# ---------------------------------------------------------------------------
 # 辅助：提取结构化摘要中的置信度、风险等级、投资建议
 # ---------------------------------------------------------------------------
 
@@ -653,10 +618,9 @@ class ReportsService:
         if not stock_name:
             stock_name = await _get_stock_name_async(stock_symbol)
 
-        # 尝试修复空报告：从 analysis_tasks 中的 state 恢复
-        reports = doc.get("reports", {})
-        if not reports and doc.get("task_id"):
-            reports = await self._recover_reports_from_task_state(doc["task_id"])
+        from app.services.analysis.reports import ReportsMixin
+
+        reports = await ReportsMixin._archive_reports(self.db, doc, doc.get("task_id"))
 
         # 提取结构化字段
         extracted = _extract_structured_fields(doc)
@@ -702,30 +666,26 @@ class ReportsService:
         当 analysis_reports 中没有找到时使用。
         user_id 非 None 时任务查询同样并入归属过滤（默认拒绝），None 为管理员直通。
         """
+        from app.services.analysis.reports import ReportsMixin
+        from app.services.analysis.tasks import _stored_owner
+
         tasks_query: Dict[str, Any] = {
             "$or": [{"task_id": report_id}, {"result.analysis_id": report_id}],
         }
         if user_id is not None:
-            tasks_query["user_id"] = user_id
+            tasks_query["user_id"] = _stored_owner(user_id)
         tasks_doc = await self.db.analysis_tasks.find_one(
             tasks_query,
             {"result": 1, "task_id": 1, "stock_code": 1, "created_at": 1, "completed_at": 1}
         )
 
-        if not tasks_doc or not tasks_doc.get("result"):
+        r = (tasks_doc or {}).get("result")
+        if not isinstance(r, dict) or not r:
             return None
 
-        r = tasks_doc["result"] or {}
         created_at = tasks_doc.get("created_at")
         updated_at = tasks_doc.get("completed_at") or created_at
-
-        # 尝试从 state 中恢复 reports
-        reports = r.get("reports", {})
-        if not reports and "state" in r:
-            state = r["state"]
-            reports = _extract_reports_from_state(state)
-            if reports:
-                logger.info(f"从 state 中恢复了 {len(reports)} 个报告模块")
+        reports = ReportsMixin._result_reports(r)
 
         stock_symbol = r.get("stock_symbol", r.get("stock_code", tasks_doc.get("stock_code", "")))
         stock_name = r.get("stock_name")
@@ -765,36 +725,6 @@ class ReportsService:
         if prefetch_status is not None:
             detail["prefetch_status"] = prefetch_status
         return detail
-
-    async def _recover_reports_from_task_state(
-        self,
-        task_id: str,
-    ) -> Dict[str, str]:
-        """
-        尝试从 analysis_tasks 中查找 task_id 对应的 state，恢复报告模块。
-        当 analysis_reports 中报告内容为空时使用。
-        """
-        try:
-            task_doc = await self.db.analysis_tasks.find_one(
-                {"task_id": task_id},
-                {"result.state": 1}
-            )
-            if not task_doc or not task_doc.get("result"):
-                return {}
-
-            state = task_doc["result"].get("state")
-            if not isinstance(state, dict):
-                return {}
-
-            reports = _extract_reports_from_state(state)
-            if reports:
-                logger.info(f"从任务 state 中恢复了 {len(reports)} 个报告模块")
-            return reports
-
-        except Exception as e:
-            logger.warning(f"尝试恢复报告失败: {e}")
-            return {}
-
 
 # ===================================================================
 # 全局服务实例与工厂函数
