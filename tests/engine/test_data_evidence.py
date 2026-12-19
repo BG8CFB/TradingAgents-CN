@@ -1,5 +1,6 @@
 """本地结构化数据证据与引用核验纯函数测试。"""
 
+import hashlib
 import json
 import re
 from datetime import date, timedelta
@@ -130,7 +131,8 @@ class TestBuildDataEvidence:
         assert first == second
 
     def test_as_of_change_produces_different_ref(self):
-        payload = _quotes_payload()
+        # 只改变截止日，两次都能合法看见同一批输入。
+        payload = _quotes_payload(_ROWS[:1])
         ev_a = _build(as_of="2024-12-30", payload=payload)
         ev_b = _build(as_of="2024-12-31", payload=payload)
         assert ev_a is not None and ev_b is not None
@@ -219,6 +221,145 @@ class TestBuildDataEvidence:
         assert "获取失败" not in ev_text["excerpt"]
         assert "secret.py" not in ev_text["excerpt"]
 
+    def test_descending_titled_markdown_excerpt_keeps_latest_rows(self):
+        latest = date(2024, 11, 9)
+        lines = [
+            "# 300750 Indicators",
+            "",
+            "| trade_date | pb | pe_ttm | total_mv |",
+            "| --- | --- | --- | --- |",
+        ]
+        for offset in range(31):
+            day = (latest - timedelta(days=offset)).isoformat()
+            pb = "2.97" if offset == 0 else f"{3.0 + offset / 100:.2f}"
+            pe = "13.12" if offset == 0 else f"{14.0 + offset / 100:.2f}"
+            lines.append(f"| {day} | {pb} | {pe} | {100000 + offset} |")
+        payload = format_tool_result(success_result("\n".join(lines)))
+        ev = _build(
+            tool_id="daily_indicators",
+            display_name="估值指标",
+            symbol="300750.SZ",
+            as_of="2024-11-10",
+            payload=payload,
+        )
+        assert ev is not None
+        assert len(ev["excerpt"]) <= MAX_EXCERPT_CHARS
+        assert "# 300750 Indicators" in ev["excerpt"]
+        assert "| trade_date | pb | pe_ttm | total_mv |" in ev["excerpt"]
+        assert "| --- | --- | --- | --- |" in ev["excerpt"]
+        assert "2024-11-09" in ev["excerpt"]
+        assert "2.97" in ev["excerpt"] and "13.12" in ev["excerpt"]
+        assert "2024-10-10" not in ev["excerpt"]
+
+    def test_unordered_json_selects_rows_by_trade_date_within_cutoff(self):
+        rows = [
+            {"trade_date": "2024-01-05", "close": 15.0, "volume": 500},
+            {"trade_date": "2024-01-12", "close": 22.0, "volume": 900},
+            {"trade_date": "2024-01-03", "close": 13.0, "volume": 300},
+            {"trade_date": "bad-date", "close": 99.0, "volume": 1},
+            {"trade_date": "2024-01-20", "close": 77.0, "volume": 1},
+            {"trade_date": "2024-01-12", "close": 23.0, "volume": 950},
+            {"trade_date": "2024-01-08", "close": 18.0, "volume": 800},
+        ]
+        ev = _build(as_of="2024-01-12", payload=_quotes_payload(rows))
+        assert ev is not None
+        excerpt = ev["excerpt"]
+        assert "2024-01-20" not in excerpt and "77.0" not in excerpt
+        assert "bad-date" not in excerpt and "99.0" not in excerpt
+        assert (
+            excerpt.index("2024-01-03")
+            < excerpt.index("2024-01-05")
+            < excerpt.index("2024-01-08")
+            < excerpt.index("2024-01-12")
+        )
+        assert excerpt.count("2024-01-12") == 2
+        assert excerpt.index("22.0") < excerpt.index("23.0")
+
+    def test_unordered_rows_keep_latest_under_char_limit(self):
+        rows = [
+            {
+                "trade_date": (date(2024, 1, 1) + timedelta(days=offset)).isoformat(),
+                "close": float(offset + 1),
+                "volume": 100 + offset,
+            }
+            for offset in range(40)
+        ]
+        ev = _build(payload=_quotes_payload(list(reversed(rows))))
+        assert ev is not None
+        assert len(ev["excerpt"]) <= MAX_EXCERPT_CHARS
+        assert "2024-02-09" in ev["excerpt"]
+        assert "2024-01-01" not in ev["excerpt"]
+
+    def test_date_filtering_keeps_compliant_fingerprint_and_ref(self):
+        rows = [
+            {"trade_date": "2024-12-30", "close": 10.2, "volume": 100},
+            {"trade_date": "2024-12-31", "close": 10.8, "volume": 120},
+        ]
+        ev = _build(payload=_quotes_payload(rows))
+        assert ev is not None
+        lines = [
+            "| trade_date | close | volume |",
+            "| --- | --- | --- |",
+            "| 2024-12-30 | 10.2 | 100 |",
+            "| 2024-12-31 | 10.8 | 120 |",
+        ]
+        digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+        binding = "\x00".join(("daily_quotes", "000001.SZ", "2024-12-31", digest)).encode("utf-8")
+        assert ev["sha256"] == digest
+        assert ev["ref"] == "D" + hashlib.sha256(binding).hexdigest()[:8]
+
+        markdown = (
+            "# 300750 Indicators\n\n"
+            "| trade_date | pb | pe_ttm |\n"
+            "| --- | --- | --- |\n"
+            "| 2024-11-08 | 3.01 | 13.50 |\n"
+            "| 2024-11-09 | 2.97 | 13.12 |\n"
+        )
+        md_ev = _build(
+            tool_id="daily_indicators",
+            display_name="估值指标",
+            symbol="300750.SZ",
+            as_of="2024-11-09",
+            payload=format_tool_result(success_result(markdown)),
+        )
+        assert md_ev is not None
+        md_lines = [
+            "# 300750 Indicators",
+            "| trade_date | pb | pe_ttm |",
+            "| --- | --- | --- |",
+            "| 2024-11-08 | 3.01 | 13.50 |",
+            "| 2024-11-09 | 2.97 | 13.12 |",
+        ]
+        md_digest = hashlib.sha256("\n".join(md_lines).encode("utf-8")).hexdigest()
+        md_binding = "\x00".join(("daily_indicators", "300750.SZ", "2024-11-09", md_digest)).encode("utf-8")
+        assert md_ev["sha256"] == md_digest
+        assert md_ev["ref"] == "D" + hashlib.sha256(md_binding).hexdigest()[:8]
+
+    def test_dated_table_without_rows_within_cutoff_has_no_evidence(self):
+        rows = [
+            {"trade_date": "2025-01-02", "close": 1.0},
+            {"trade_date": "bad-date", "close": 2.0},
+        ]
+        assert _build(as_of="2024-12-31", payload=_quotes_payload(rows)) is None
+
+    def test_after_cutoff_record_cannot_change_header_or_fingerprint(self):
+        row = {"trade_date": "2024-12-31", "close": 10.8}
+        future = {"trade_date": "2025-01-01", "close": 10.9, "future_only": "not public"}
+        baseline = _build(payload=_quotes_payload([row]))
+        assert baseline is not None
+        assert _build(payload=_quotes_payload([future, row])) == baseline
+        assert _build(as_of="invalid", payload=_quotes_payload([row])) is None
+
+    def test_non_date_table_keeps_existing_tail_excerpt(self):
+        lines = ["# Notes", "| name | value |", "| --- | --- |"]
+        lines.extend(f"| row{i:02d} | {i} |" for i in range(120))
+        payload = format_tool_result(success_result("\n".join(lines)))
+        ev = _build(payload=payload)
+        assert ev is not None
+        assert len(ev["excerpt"]) <= MAX_EXCERPT_CHARS
+        assert "row119" in ev["excerpt"]
+        assert "row00" not in ev["excerpt"]
+
 
 def test_structured_excerpt_ignores_nested_metadata_and_nonpublic_columns():
     rows = [
@@ -226,7 +367,7 @@ def test_structured_excerpt_ignores_nested_metadata_and_nonpublic_columns():
          "https://example.org/": "unrelated"},
         {"trade_date": "2025-01-01", "close": 10.9, "metadata": [{"key": "non-scalar"}]},
     ]
-    ev = _build(payload=_quotes_payload(rows))
+    ev = _build(as_of="2025-01-01", payload=_quotes_payload(rows))
     assert ev is not None
     assert "10.8" in ev["excerpt"] and "10.9" in ev["excerpt"]
     assert "suppressed-field" not in ev["excerpt"] and "non-scalar" not in ev["excerpt"]

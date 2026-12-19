@@ -56,9 +56,15 @@ def _cell_text(value: Any) -> str:
     return str(value)
 
 
-def _from_records(records: list) -> Optional[tuple[list[str], list[str]]]:
+def _from_records(records: list, as_of: str) -> Optional[tuple[list[str], list[str]]]:
     """标准化记录列表为 Markdown 表头与大表体（未截断）；无可用行返回 None。"""
     rows = [row for row in records if isinstance(row, dict)]
+    if any("trade_date" in row for row in rows):
+        # 先过滤再确定列，避免未来记录独有的字段名或类型泄露到历史表头。
+        cutoff = _parse_trade_date(as_of)
+        if not cutoff:
+            return None
+        rows = [row for row in rows if (day := _parse_trade_date(row.get("trade_date"))) and day <= cutoff]
     if not rows:
         return None
 
@@ -99,6 +105,51 @@ def _is_table_separator(line: str) -> bool:
     return bool(stripped) and "|" in stripped and "-" in stripped and set(stripped) <= set("|-: ")
 
 
+def _split_table_cells(line: str) -> list[str]:
+    """拆分 Markdown 表格行，保留转义竖线所在的单元格。"""
+    stripped = line.strip()
+    if stripped.startswith("|"):
+        stripped = stripped[1:]
+    if stripped.endswith("|") and not stripped.endswith(r"\|"):
+        stripped = stripped[:-1]
+    return [cell.strip() for cell in re.split(r"(?<!\\)\|", stripped)]
+
+
+def _trade_date_column(header: list[str]) -> Optional[int]:
+    """从标准化表格表头定位 trade_date 列；非表格或没有该列返回 None。"""
+    if len(header) < 2 or not _is_table_separator(header[-1]):
+        return None
+    for idx, cell in enumerate(_split_table_cells(header[-2])):
+        if cell == "trade_date":
+            return idx
+    return None
+
+
+def _evidence_bodies(
+    header: list[str], body: list[str], as_of: str
+) -> Optional[tuple[list[str], list[str]]]:
+    """有效行按原始顺序生成指纹、按交易日稳定升序展示；普通文本不调整顺序。"""
+    column = _trade_date_column(header)
+    if column is None:
+        return body, body
+    cutoff = _parse_trade_date(as_of)
+    if not cutoff:
+        return None
+    dated: list[tuple[date, str]] = []
+    for line in body:
+        cells = _split_table_cells(line)
+        if column >= len(cells):
+            continue
+        day = _parse_trade_date(cells[column])
+        if day is not None and day <= cutoff:
+            dated.append((day, line))
+    if not dated:
+        return None
+    original = [line for _, line in dated]
+    dated.sort(key=lambda item: item[0])
+    return original, [line for _, line in dated]
+
+
 def _from_text(raw: str) -> Optional[tuple[list[str], list[str]]]:
     """标准化文本/表格数据主体：保留表头（含标题）与数据行，跳过不安全行。"""
     lines = [line.rstrip() for line in raw.splitlines() if line.strip() and not _is_unsafe(line)]
@@ -110,12 +161,12 @@ def _from_text(raw: str) -> Optional[tuple[list[str], list[str]]]:
     return [lines[0]], lines[1:]
 
 
-def _standardize_data(data: Any) -> Optional[tuple[list[str], list[str]]]:
+def _standardize_data(data: Any, as_of: str) -> Optional[tuple[list[str], list[str]]]:
     if isinstance(data, (dict, list)):
         records = [data] if isinstance(data, dict) else data
         if not records:
             return None
-        return _from_records(records)
+        return _from_records(records, as_of)
 
     if not isinstance(data, str):
         return None
@@ -131,7 +182,7 @@ def _standardize_data(data: Any) -> Optional[tuple[list[str], list[str]]]:
         records = [parsed] if isinstance(parsed, dict) else parsed
         if not records:
             return None
-        return _from_records(records)
+        return _from_records(records, as_of)
     if parsed is None:
         return None
     return _from_text(raw)
@@ -357,7 +408,7 @@ def build_data_evidence(
     走独立的 index_snapshot 白名单分支，不使用 data 正文。ref 与 sha256 均绑定
     标准化后的完整数据内容，ref 额外绑定 tool_id/symbol/as_of。
     excerpt 最多 MAX_EXCERPT_CHARS 字，保留列头与最近行，跳过含凭据、外部
-    URL 或内部异常的行。
+    URL 或内部异常的行；表格可识别 trade_date 时按日期取截至基准日的最近行。
     """
     if not isinstance(payload, str) or (tool_id not in ALLOWED_TOOL_IDS and tool_id != INDEX_SNAPSHOT_TOOL_ID):
         return None
@@ -372,12 +423,16 @@ def build_data_evidence(
         standardized = _standardize_index_rows(envelope.get("index_snapshot"), as_of)
         display_name = INDEX_SNAPSHOT_LABEL
     else:
-        standardized = _standardize_data(envelope.get("data"))
+        standardized = _standardize_data(envelope.get("data"), as_of)
     if standardized is None:
         return None
     header, body = standardized
-    full_content = "\n".join([*header, *body])
-    excerpt = _fit_excerpt(header, body)
+    bodies = _evidence_bodies(header, body, as_of)
+    if bodies is None:
+        return None
+    original, excerpt_body = bodies
+    full_content = "\n".join([*header, *original])
+    excerpt = _fit_excerpt(header, excerpt_body)
     if not full_content or not excerpt:
         return None
 

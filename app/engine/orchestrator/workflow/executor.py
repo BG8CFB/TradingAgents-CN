@@ -559,6 +559,7 @@ async def run_compiled(
         node_ctx = replace(
             base_context,
             role=ROLE_SINGLE,
+            stage=stage,
             phase=stage.event_phase,
             terminal_field=terminal_field,
         )

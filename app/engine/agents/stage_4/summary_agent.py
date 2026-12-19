@@ -113,6 +113,7 @@ def _build_user_message(
     missing_labels: list[str] | None = None,
     trade_date: str = "",
     extra_inputs: dict | None = None,
+    omitted_fields: set[str] | None = None,
 ) -> str:
     """构建用户消息：可控内容用 XML 边界符包裹，便于 LLM 区分指令与数据。
 
@@ -121,7 +122,9 @@ def _build_user_message(
     trade_date 为分析基准日，供模型填写 data_cutoff。
     extra_inputs: 工作流声明的任意输入槽（非核心四报告/三字段），追加为
     <extra_inputs> 段纳入汇总。
+    omitted_fields: 本次计划中未启用的字段名（如 risk_debate），不输出对应空标签。
     """
+    omitted = omitted_fields or set()
     parts = [f"请为以下公司生成结构化总结数据：{company_name}\n"]
     if trade_date:
         parts.append(f"分析基准日：{trade_date}（data_cutoff 请使用该日期或报告中的数据截止时间）\n")
@@ -131,13 +134,20 @@ def _build_user_message(
             '请基于现有有效数据正常生成总结，缺失项对应字段填 "N/A"，'
             "并在 risk_assessment.description 中简要注明数据缺失。"
         )
-    parts.append(f"<trader_plan>{_truncate(trader_plan, 1500)}</trader_plan>")
-    parts.append(f"<final_decision>{_truncate(final_decision, 1500)}</final_decision>")
-    parts.append(f"<market_report>{_truncate(market_report, 500)}</market_report>")
-    parts.append(f"<news_report>{_truncate(news_report, 500)}</news_report>")
-    parts.append(f"<fundamentals_report>{_truncate(fundamentals_report, 500)}</fundamentals_report>")
-    parts.append(f"<sentiment_report>{_truncate(sentiment_report, 500)}</sentiment_report>")
-    parts.append(f"<risk_debate>{_truncate(risk_debate_history, 1500)}</risk_debate>")
+    if "trader_plan" not in omitted:
+        parts.append(f"<trader_plan>{_truncate(trader_plan, 1500)}</trader_plan>")
+    if "final_decision" not in omitted:
+        parts.append(f"<final_decision>{_truncate(final_decision, 1500)}</final_decision>")
+    if "market_report" not in omitted:
+        parts.append(f"<market_report>{_truncate(market_report, 500)}</market_report>")
+    if "news_report" not in omitted:
+        parts.append(f"<news_report>{_truncate(news_report, 500)}</news_report>")
+    if "fundamentals_report" not in omitted:
+        parts.append(f"<fundamentals_report>{_truncate(fundamentals_report, 500)}</fundamentals_report>")
+    if "sentiment_report" not in omitted:
+        parts.append(f"<sentiment_report>{_truncate(sentiment_report, 500)}</sentiment_report>")
+    if "risk_debate" not in omitted:
+        parts.append(f"<risk_debate>{_truncate(risk_debate_history, 1500)}</risk_debate>")
     if other_reports:
         extra_lines = []
         for k, v in other_reports.items():
@@ -155,9 +165,7 @@ def _is_debate_state(value: object) -> bool:
     """判断输入槽值是否为辩论 state（rounds/judge_decision/history 结构）。"""
     if not isinstance(value, dict) or not value:
         return False
-    if all(isinstance(v, str) for v in value.values()):
-        return False
-    return any(k in value for k in ("rounds", "judge_decision", "history"))
+    return any(key in value for key in ("rounds", "judge_decision", "history"))
 
 
 def _debate_state_text(value: object) -> str:
@@ -184,6 +192,97 @@ def _debate_state_text(value: object) -> str:
     return "\n\n".join(parts)
 
 
+_CORE_REPORTS = {
+    "market_report": ("市场报告",),
+    "news_report": ("新闻报告", "financial_news_report"),
+    "fundamentals_report": ("基本面报告",),
+    "sentiment_report": ("情绪报告", "social_media_report"),
+}
+
+
+def prepare_summary_input(
+    state: dict, input_scope: dict[str, tuple[str, ...]] | None = None
+) -> tuple[str, dict]:
+    """只汇总本次连线的输入，返回提示词与缺项体检结果。无计划时兼容原有七个必查字段。"""
+    inputs = state.get("_stage_inputs") or {}
+    expected = input_scope or {}
+    if input_scope is not None:
+        # 重跑时黑板可能留有已关闭阶段的旧值。连线存在也不能绕过本轮编译结果。
+        inputs = {slot: inputs.get(slot) for slot, keys in expected.items() if keys}
+    reports: dict[str, str] = {}
+    extra: dict[str, str] = {}
+    histories: list[str] = []
+    risk_text = _debate_state_text(inputs.get("risk_debate_history"))
+    if risk_text:
+        histories.append(risk_text)
+    # 列表绑定在 resolve_inputs 时会省略空值。仅对本次启用的报告补回空项。
+    for slot, value in inputs.items():
+        if slot in ("trader_plan", "final_decision", "risk_debate_history"):
+            continue
+        keys = expected.get(slot, ())
+        if _is_debate_state(value) and not any(key in value for key in keys):
+            history = _debate_state_text(value)
+            if history:
+                histories.append(history)
+            elif expected.get(slot):
+                extra[slot] = ""
+        elif isinstance(value, dict) or (value is None and slot == "analyst_reports"):
+            bundle = value or {}
+            for key in keys:
+                reports.setdefault(key, "")
+            for key, text in bundle.items():
+                if input_scope is not None and key not in keys:
+                    continue
+                if isinstance(text, str):
+                    reports[key] = text
+                elif text is not None:
+                    extra[f"{slot}.{key}"] = str(text)
+        elif value is not None or expected.get(slot):
+            extra[slot] = str(value) if value is not None else ""
+
+    # 标签用于稳定的提示词结构，缺失、失败与未选择保持三种语义。
+    fields: dict[str, tuple[str, str]] = {
+        "trader_plan": ("交易计划", str(inputs.get("trader_plan") or "")),
+        "final_decision": ("最终决策", str(inputs.get("final_decision") or "")),
+    }
+    enabled = {slot for slot, keys in expected.items() if keys}
+    for key, (label, *aliases) in _CORE_REPORTS.items():
+        candidates = (key, *aliases)
+        if any(name in reports for name in candidates):
+            enabled.add(key)
+        source = next((name for name in candidates if reports.get(name)), key)
+        fields[key] = (label, reports.pop(source, ""))
+        for name in candidates:
+            if not reports.get(name):
+                reports.pop(name, None)
+    fields["risk_debate"] = ("风险辩论", "\n\n".join(histories))
+    if expected.get("risk_debate_history"):
+        enabled.add("risk_debate")
+    omitted = {
+        key for key, (_, value) in fields.items()
+        if input_scope is not None and key not in enabled and not value
+    }
+    entries = [pair for key, pair in fields.items() if key not in omitted]
+    assessment = assess_summary_inputs([*entries, *reports.items(), *extra.items()])
+    clean = assessment["sanitized"]
+    prompt = _build_user_message(
+        company_name=state.get("company_of_interest", "Unknown"),
+        trader_plan=clean.get("交易计划", ""),
+        final_decision=clean.get("最终决策", ""),
+        market_report=clean.get("市场报告", ""),
+        news_report=clean.get("新闻报告", ""),
+        fundamentals_report=clean.get("基本面报告", ""),
+        sentiment_report=clean.get("情绪报告", ""),
+        risk_debate_history=clean.get("风险辩论", ""),
+        other_reports={k: clean[k] for k in reports},
+        extra_inputs={k: clean[k] for k in extra},
+        missing_labels=assessment["missing_labels"],
+        trade_date=str(state.get("trade_date") or ""),
+        omitted_fields=omitted,
+    )
+    return prompt, assessment
+
+
 def build_summary_system_prompt(horizon: str | None = None) -> str:
     """结构化总结 system prompt：基础提示词 + 投资期限锚点（显式选择期限时注入）。"""
     from app.engine.prompts.horizon import build_horizon_anchor
@@ -191,7 +290,9 @@ def build_summary_system_prompt(horizon: str | None = None) -> str:
     return SYSTEM_PROMPT + build_horizon_anchor(horizon, role="summary")
 
 
-def create_summary_agent(llm, horizon: str | None = None):
+def create_summary_agent(
+    llm, horizon: str | None = None, *, input_scope: dict[str, tuple[str, ...]] | None = None
+):
     """
     创建结构化总结智能体，负责生成前端展示所需的 JSON 数据
     """
@@ -201,105 +302,9 @@ def create_summary_agent(llm, horizon: str | None = None):
     async def summary_node(state):
         logger.info("📊 [Summary Agent] 开始生成结构化总结数据...")
 
-        # 1. 收集上下文（stage.inputs 声明化消费，P3 §4.6：输入可见性 = 声明集；
-        #    不硬编码槽名：任意报告集合槽并入汇总，标量槽作为额外输入，辩论
-        #    state 槽派生历史；既有 analyst_reports/trader_plan/final_decision/
-        #    risk_debate_history 四槽行为逐字兼容）
-        company_name = state.get("company_of_interest", "Unknown")
-
-        stage_inputs = state.get("_stage_inputs") or {}
-        all_reports: dict = {}
-        extra_inputs: dict = {}
-        debate_histories: list[str] = []
-        for _slot_name, _value in stage_inputs.items():
-            if _slot_name == "risk_debate_history":
-                continue  # 既有辩论历史槽单独处理（保持旧文案顺序）
-            if isinstance(_value, dict):
-                if _is_debate_state(_value):
-                    text = _debate_state_text(_value)
-                    if text:
-                        debate_histories.append(text)
-                else:
-                    for k, v in _value.items():
-                        if isinstance(v, str):
-                            if v:
-                                all_reports[k] = v
-                        elif v is not None:
-                            extra_inputs[f"{_slot_name}.{k}"] = str(v)
-            elif _value is not None and _slot_name not in ("trader_plan", "final_decision"):
-                extra_inputs[_slot_name] = str(_value)
-
-        # 核心报告（固定四键仍在对应标签位；缺项走输入体检的缺失占位）
-        # 内置 default-4stage 的分析师报告键为 financial_news_report /
-        # social_media_report，旧键 news_report / sentiment_report 保留兼容。
-        _core_aliases = {
-            "market_report": (),
-            "news_report": ("financial_news_report",),
-            "fundamentals_report": (),
-            "sentiment_report": ("social_media_report",),
-        }
-        core_reports: dict = {}
-        consumed_report_keys: set = set()
-        for canonical_key, aliases in _core_aliases.items():
-            value = all_reports.get(canonical_key, "")
-            if value:
-                consumed_report_keys.add(canonical_key)
-            else:
-                for alias in aliases:
-                    if all_reports.get(alias):
-                        value = all_reports[alias]
-                        consumed_report_keys.add(alias)
-                        break
-            core_reports[canonical_key] = value
-        market_report = core_reports["market_report"]
-        news_report = core_reports["news_report"]
-        fundamentals_report = core_reports["fundamentals_report"]
-        sentiment_report = core_reports["sentiment_report"]
-
-        # 交易计划与最终决策（field 槽）
-        trader_plan = str(stage_inputs.get("trader_plan") or "")
-        final_decision = str(stage_inputs.get("final_decision") or "")
-
-        # 辩论历史（槽绑定 debate_state 整体；canonical 无 history 存储，
-        # 经派生视图读取；旧形状透传；任意额外辩论 state 槽追加）
-        legacy_history = _debate_state_text(stage_inputs.get("risk_debate_history"))
-        risk_debate_history = "\n\n".join(t for t in [legacy_history, *debate_histories] if t)
-
-        # 其他报告（剔除已占用核心槽的报告键，避免同一报告重复注入）
-        other_reports = {
-            k: v for k, v in all_reports.items() if k not in consumed_report_keys
-        }
-
-        # 输入体检（代码层确定性判断，不依赖 LLM）：
-        # 占位/显式失败的报告替换为缺失占位，避免 LLM 见到失败字样或异常细节后
-        # 按"真实性检查"规则把整个总结判死（历史回归：多空辩论 8k+ 字符
-        # 完整，仅因市场报告为空响应占位 + 新闻小节失败即整体输出失败）。
-        # 空槽（未配置/未选阶段）只记缺失，不计入 degraded_inputs。
-        input_entries: list[tuple[str, object]] = [
-            ("交易计划", trader_plan),
-            ("最终决策", final_decision),
-            ("市场报告", market_report),
-            ("新闻报告", news_report),
-            ("基本面报告", fundamentals_report),
-            ("情绪报告", sentiment_report),
-            ("风险辩论", risk_debate_history or ""),
-            *other_reports.items(),
-            *extra_inputs.items(),
-        ]
-        assessment = assess_summary_inputs(input_entries)
-        sanitized = assessment["sanitized"]
+        user_prompt, assessment = prepare_summary_input(state, input_scope)
         missing_labels = assessment["missing_labels"]
         degraded_inputs = assessment["degraded_inputs"]
-
-        trader_plan_s = sanitized["交易计划"]
-        final_decision_s = sanitized["最终决策"]
-        market_report_s = sanitized["市场报告"]
-        news_report_s = sanitized["新闻报告"]
-        fundamentals_report_s = sanitized["基本面报告"]
-        sentiment_report_s = sanitized["情绪报告"]
-        risk_debate_s = sanitized["风险辩论"]
-        other_reports_s = {k: sanitized[k] for k in other_reports}
-        extra_inputs_s = {k: sanitized[k] for k in extra_inputs}
 
         # 全部非空输入均显式失败 → 不调 LLM，直接返回诚实失败结构。
         # 输入全为空（如上游未产出任何报告）时不短路，仍交给 LLM 按
@@ -320,23 +325,7 @@ def create_summary_agent(llm, horizon: str | None = None):
                 }
             }
 
-        # 2. 构建 HumanMessage：可控内容用 XML 边界符包裹，便于 LLM 区分指令与数据
-        user_prompt = _build_user_message(
-            company_name=company_name,
-            trader_plan=trader_plan_s,
-            final_decision=final_decision_s,
-            market_report=market_report_s,
-            news_report=news_report_s,
-            fundamentals_report=fundamentals_report_s,
-            sentiment_report=sentiment_report_s,
-            risk_debate_history=risk_debate_s,
-            other_reports=other_reports_s,
-            missing_labels=missing_labels,
-            trade_date=str(state.get("trade_date") or ""),
-            extra_inputs=extra_inputs_s or None,
-        )
-
-        # 3. 调用 LLM（submit_report 提交协议：structured_summary 的 8 字段
+        # 调用 LLM（submit_report 提交协议：structured_summary 的 8 字段
         #    schema 前置到工具参数，字段级校验由工具层强制；模型未调用工具 →
         #    fallback_text 降级，正文 JSON 解析降为 fallback 分支）
         try:

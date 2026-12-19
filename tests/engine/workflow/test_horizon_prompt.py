@@ -255,5 +255,20 @@ class TestRiskManagerAndSummaryInjection:
 
         src = inspect.getsource(node_types)
         assert "create_risk_manager(\n            deps.debate_client, deps.risk_manager_memory, horizon=_horizon(deps)" in src
-        assert "create_summary_agent(deps.debate_client, horizon=_horizon(deps))" in src
         assert "side=_BUILTIN_RISK_SIDES[node.slug],\n            group=context.group,\n            horizon=horizon," in src
+
+    @pytest.mark.parametrize(("horizon", "days"), [("short", 7), ("long", 60)])
+    def test_summary_materializer_applies_horizon(self, horizon, days):
+        """用实际物化得到的系统提示检查期限，避免依赖工厂调用的换行或参数顺序。"""
+        import inspect
+
+        from app.engine.orchestrator.workflow import node_types
+        from app.engine.orchestrator.workflow.plan import PlannedNode
+
+        node = PlannedNode(slug="summary", kind="summarizer", node_name="Summary", event_key="summary")
+        deps = PipelineDeps(
+            analyst_client=None, debate_client=None, toolkit=None, config={"horizon": horizon}
+        )
+        agent = node_types._materialize_summarizer(node, deps, node_types.NodeMaterializeContext())
+        prompt = inspect.getclosurevars(agent).nonlocals["summary_system_prompt"]
+        assert ANCHOR_MARK in prompt and f"{days} 个交易日" in prompt

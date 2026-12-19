@@ -163,7 +163,9 @@ class TestDailyStats:
         ev = _evidence(rows, as_of="2024-01-05")
         assert ev is not None
         assert "daily_stats" not in ev
-        assert "2024-01-10" in ev["excerpt"]
+        assert "2024-01-05" in ev["excerpt"]
+        assert "2024-01-06" not in ev["excerpt"]
+        assert "2024-01-10" not in ev["excerpt"]
 
     def test_duplicate_or_unordered_dates_reject_stats(self):
         duplicated = _rows(5)

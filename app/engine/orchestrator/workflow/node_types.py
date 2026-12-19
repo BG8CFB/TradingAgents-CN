@@ -78,6 +78,7 @@ class NodeMaterializeContext:
     terminal_field: str = ""
     event_sink: Any = None
     mcp_tools: List[Any] = field(default_factory=list)
+    stage: Any = None  # 已编译单节点，供物化时核实实际启用的上游输入
 
 
 # ── 注册表存储 ──────────────────────────────────────────────────────────────
@@ -355,7 +356,13 @@ def _materialize_summarizer(node, deps, context: NodeMaterializeContext):
     if context.role == ROLE_SINGLE and node.slug == "summary":
         from app.engine.agents.stage_4.summary_agent import create_summary_agent
 
-        return create_summary_agent(deps.debate_client, horizon=_horizon(deps))
+        from .inputs import planned_input_keys
+
+        return create_summary_agent(
+            deps.debate_client,
+            horizon=_horizon(deps),
+            input_scope=planned_input_keys(context.plan, context.stage),
+        )
     if context.role == ROLE_DEBATE_SIDE:
         return _materialize_debater(node, deps, context)
     if context.role == ROLE_DEBATE_JUDGE:

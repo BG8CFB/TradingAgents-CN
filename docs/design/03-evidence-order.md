@@ -1,0 +1,40 @@
+# 分析证据的展示顺序与缺项说明 v1.0
+
+## 问题与证据
+
+`300750_20261219_043610` 的 `D220abf78` 是带标题、空行、表头和分隔线的 Markdown 降序表。载荷按日期倒序返回，摘录从末尾装入，最后一行落在 10 月 20 日，只能看到截至 11 月 4 日的值。查询标准库能核实 11 月 9 日 PE TTM 13.12 / PB 2.97，单靠摘录无法验证。日线表本来是升序，不能全局反转。相同日线证据还因两个研究员分别调用而在报告重复出现。快速工作流没有启用风险辩论，总结却收到与已执行失败相似的提示。
+
+## 冻结范围
+
+1. 证据摘要按可识别的 `trade_date` 选择最近的行。支持 JSON 记录、带标题和空行的 Markdown 表、升序和降序及混排。日期可确认时排除截止日之后的记录，忽略无法当作有效日期使用的行，不得让未来数据进入摘录或区间统计。保留标题、表头与分隔线，同日行的原有相对次序不变。沿用原字符上限及脱敏白名单。其他非日期的正文仍用现有流程，不重新解释任意数字。保持原始合规输入的摘要指纹、引用编号、日线统计口径和旧报告不变。
+2. 重复引用按报告维度展示一次，保留每位分析师的来源归属，原始记录可回溯。不修改旧库或用户自定义工作流。不同摘要或引用碰撞不得合并。
+3. 仅从本次执行计划或明确绑定中判断哪些阶段未启用。未选阶段不计为失败或获取数据失败，已启用但为空、失败、降级的输入继续提示。无可靠计划时保留旧输入约定。指数工具缺行和单次访问失败分别表达，不能把工具一次取数失败扩写成全市场均无数据。
+4. 主控运行真实代码验证升序、降序、跨日、限长、重复、降级和旧版兼容，并用实际样本对照日期与数值。新生成的报告才使用新摘录，旧报告不会自动获得已省略的字段。
+
+### 截止日与指纹 v1.1
+
+原 `test_date_after_as_of_rejects_stats` 禁止计算混入未来数据的统计却要求展示未来行，和历史隔离相冲突。保留其拒绝统计的断言，增加截至日仍可见、之后不可见、变更未来内容不改变合法证据身份的断言。结构化数据先过滤再确定列，避免未来独有的字段进入表头。合规内容指纹仍按输入顺序生成，展示按日期稳定排序。含日期列却无法确认截止日期时不生成证据。无日期表格保留原逻辑。
+
+### 导出范围 v1.2
+
+复查发现网页详情与任务面板均已通过 `frontend/src/utils/reportDataEvidence.ts` 按同一编号和完整指纹合并，分研究员保存 uses。保留该逻辑。Markdown 下载在 `app/routers/reports.py` 逐段拼接，Word 和 PDF 使用 `app/utils/report_exporter.py`，两处均未包含证据快照，无法仅靠离线文件核对数据引用。统一使用 ReportExporter.generate_markdown_report 产生三种格式的正文，JSON 保持原始完整快照。
+
+1. 保留股票代码、分析日期、已执行/计划/候选分析师标识、原摘要与各模块，不抹去已有免责声明。新加简短的数据截止与刷新说明。只能采信持久化 prefetch_status 和结构化摘要中的实际字段，缺失时明确未记录，禁止从分析日期推定所有数据已更新。
+2. 证据附录按网页规则校验编号、完整指纹和归属。相同 ref 与完整散列只列一次，保留各报告实际引用/仅取得的差别，若同身份出现不同非空摘录须显式区分。保留来源工具、标的、截止日、指纹与限定长度摘录。严禁输出内部状态、原始工具入参、调试异常、HTML 或活动链接。异常旧条目不阻断导出。
+3. 测试用真实导出方法与数据库接口。主控检查实际样本、Markdown 下载，以及 DOCX 与 PDF 的可读性。
+
+### 已选择的总结输入 v1.3
+
+编译后 `PlannedBatch.members`、`PlannedDebate`、`PlannedSingle` 是本次实际选择的唯一来源。由 `workflow.inputs.planned_input_keys(plan, stage)` 返回本次总结节点各槽位与此前各阶段产出交集，形状为 `dict[str, tuple[str, ...]]`，缺少计划或当前阶段时返回 None。槽名通过节点物化上下文传给总结工厂，不写入黑板，不读取原始快照重新编译。兼容旧式批次、点路径和 all_upstream。原报告数据已明确输入时保留，不从未声明的旁路引入报告。
+
+`summary_agent.prepare_summary_input(state, input_scope=None)` 返回 `(user_prompt: str, assessment: dict)`。未选择的核心字段不生成标签和缺项提醒，已选择但空缺的报告仍有提示，失败占位仍算降级。任意自定义报告键遵守同样规则。缺少可靠计划保留原处理方式。
+
+## 编译、取数和总结的文档—代码对应表
+
+| 规则 | 运行位置 | 验收 |
+| --- | --- | --- |
+| 先排除未来记录及其独有字段，再按日期摘录，原始合规行顺序用于指纹 | `app/engine/orchestrator/data_evidence.py` 的 `_from_records`、`_evidence_bodies` 和 `_fit_excerpt` | `tests/engine/test_data_evidence.py`、`tests/engine/test_daily_evidence_stats.py` |
+| 只处理本次选中且在总结之前的产出 | `app/engine/orchestrator/workflow/executor.py` 的 `_run_single_stage` 传入当前阶段，`node_types.py` 的 `_materialize_summarizer` 调用 `inputs.py` 的 `planned_input_keys` | `tests/engine/workflow/test_summary_input_scope.py` 覆盖默认和快速工作流、点路径、全上游、自定义报告与关闭阶段残值 |
+| 缺项提示、已失败占位、别名和期限 | `app/engine/agents/stage_4/summary_agent.py` 的 `prepare_summary_input`、`create_summary_agent` | 同上，另见 `tests/engine/workflow/test_horizon_prompt.py` 短线与长线实际提示词 |
+
+在隔离库运行 `python -m pytest tests/engine/test_engine_summary_agent.py tests/engine/workflow tests/engine/test_data_evidence.py tests/engine/test_daily_evidence_stats.py -m "not ai" -q`，397 项通过、1 项模型测试未选中。首次新增的自定义计划与重复执行用例暴露了旧报告穿透，已将明确声明但来源未执行的槽位也纳入过滤。没有可识别计划时仍用旧规则。仅影响新执行的分析，回退可恢复原代码，无需迁移记录。

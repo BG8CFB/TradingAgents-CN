@@ -16,7 +16,7 @@ import re
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from .plan import CompiledPlan, PlannedBatch, PlannedDebate, PlannedSingle
-from .spec import ALL_UPSTREAM, InputBinding, InputSlot, WorkflowSpec
+from .spec import ALL_UPSTREAM, InputBinding, InputSlot, NodeType, WorkflowSpec
 
 # 占位符默认降级文案（missing_policy 未声明时）
 DEFAULT_MISSING_TEXT = "暂无相关输入。"
@@ -85,6 +85,54 @@ def resolve_inputs(
         else:
             resolved[slot] = resolve_reports(state, binding)
     return resolved
+
+
+def planned_input_keys(
+    plan: Optional[CompiledPlan], stage: Optional[PlannedSingle]
+) -> Optional[Dict[str, Tuple[str, ...]]]:
+    """返回总结阶段与上游已选产出的交集，未知上下文或其他节点返回 None。
+
+    这里仅计算预期来源，不改变 resolve_inputs 的真实取值。报告可能因为
+    未选择而从计划中消失，也可能已安排执行却未返回，二者不能混作缺失。
+    """
+    if not plan or not isinstance(stage, PlannedSingle) or stage.node.kind != NodeType.SUMMARIZER:
+        return None
+    from ..registry import analyst_internal_key
+
+    reports: Dict[str, None] = {}
+    fields: Set[str] = set()
+    for upstream in plan.stages:
+        if upstream is stage:
+            break
+        if isinstance(upstream, PlannedBatch):
+            members = {m.slug: m.report_keys for m in upstream.members}
+            for slug in upstream.slugs:
+                keys = members.get(slug) or (f"{analyst_internal_key(slug)}_report",)
+                reports.update(dict.fromkeys(keys))
+            continue
+        if isinstance(upstream, PlannedDebate):
+            fields.add(upstream.state_key)
+            nodes = (*upstream.sides, upstream.judge)
+        else:
+            nodes = (upstream.node,)
+        for node in nodes:
+            reports.update(dict.fromkeys(node.report_keys or ((node.report_key,) if node.report_key else ())))
+            if node.terminal and plan.terminal:
+                fields.add(plan.terminal.decision_field)
+    else:
+        return None
+
+    result: Dict[str, Tuple[str, ...]] = {}
+    for slot, binding in stage.inputs:
+        if binding == ALL_UPSTREAM:
+            result[slot] = tuple(reports)
+        elif isinstance(binding, str):
+            root, _, path = binding.partition(".")
+            in_plan = root in fields or root in reports or (root == "reports" and path in reports)
+            result[slot] = (binding,) if in_plan else ()
+        else:
+            result[slot] = tuple(key for key in binding if key in reports)
+    return result
 
 
 def missing_value(slot: Optional[InputSlot]) -> str:
