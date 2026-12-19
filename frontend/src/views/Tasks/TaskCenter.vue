@@ -19,7 +19,20 @@
 
     <!-- 筛选表单 -->
     <el-card class="filter-card" shadow="never">
-      <el-form :inline="true" @submit.prevent>
+      <div v-if="isMobile" class="filter-toggle-row">
+        <el-button
+          class="filter-toggle"
+          :aria-expanded="mobileFiltersOpen"
+          aria-controls="task-filter-form"
+          @click="mobileFiltersOpen = !mobileFiltersOpen"
+        >
+          <el-icon><Filter /></el-icon>
+          <span>筛选</span>
+          <span class="filter-count" :class="{ 'has-value': activeFilterCount > 0 }">已选 {{ activeFilterCount }}</span>
+          <el-icon class="filter-arrow" :class="{ 'is-open': mobileFiltersOpen }"><ArrowDown /></el-icon>
+        </el-button>
+      </div>
+      <el-form v-show="!isMobile || mobileFiltersOpen" id="task-filter-form" class="filter-form" :inline="true" @submit.prevent>
         <el-form-item label="时间范围">
           <el-date-picker v-model="filters.dateRange" type="daterange" range-separator="至" start-placeholder="开始日期" end-placeholder="结束日期" format="YYYY-MM-DD" value-format="YYYY-MM-DD" style="width: 260px" />
         </el-form-item>
@@ -37,39 +50,50 @@
             <el-option label="进行中" value="processing" />
             <el-option label="已完成" value="completed" />
             <el-option label="失败" value="failed" />
+            <el-option label="已取消" value="cancelled" />
           </el-select>
         </el-form-item>
         <el-form-item label="股票">
           <el-input v-model="filters.stock" placeholder="代码或名称" style="width: 160px" />
         </el-form-item>
-        <el-form-item>
+        <el-form-item class="filter-actions">
           <el-button type="primary" @click="applyFilters" :loading="loading">查询</el-button>
           <el-button @click="resetFilters">重置</el-button>
         </el-form-item>
       </el-form>
     </el-card>
 
-    <!-- 统计卡片（均基于当前页数据，与分页一致） -->
-    <el-row :gutter="16" style="margin-top: 12px">
-      <el-col :span="6">
-        <el-card shadow="never"><div class="stat"><div class="value">{{ stats.pageTotal }}</div><div class="label">当前页</div></div></el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card shadow="never"><div class="stat"><div class="value">{{ stats.completed }}</div><div class="label">已完成(页)</div></div></el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card shadow="never"><div class="stat"><div class="value">{{ stats.failed }}</div><div class="label">失败(页)</div></div></el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card shadow="never"><div class="stat"><div class="value">{{ stats.uniqueStocks }}</div><div class="label">股票数(页)</div></div></el-card>
-      </el-col>
-    </el-row>
+    <!-- 统计（均基于当前页数据，与全局总数分开标注） -->
+    <section class="stats-panel" aria-label="当前页任务统计">
+      <div class="stats-head">
+        <span class="stats-scope">当前页统计</span>
+        <span class="stats-total">全局共 {{ total }} 个任务</span>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-item">
+          <div class="value">{{ stats.pageTotal }}</div>
+          <div class="label">当前页任务</div>
+        </div>
+        <div class="stat-item">
+          <div class="value">{{ stats.completed }}</div>
+          <div class="label">当前页已完成</div>
+        </div>
+        <div class="stat-item">
+          <div class="value">{{ stats.failed }}</div>
+          <div class="label">当前页失败</div>
+        </div>
+        <div class="stat-item">
+          <div class="value">{{ stats.uniqueStocks }}</div>
+          <div class="label">当前页股票数</div>
+        </div>
+      </div>
+    </section>
 
 
     <el-card class="list-card" shadow="never">
       <div class="list-header">
         <div class="left">
-          <el-input v-model="keyword" placeholder="搜索股票代码/名称" clearable style="width: 220px" />
+          <el-input v-model="keyword" class="keyword-input" placeholder="搜索股票代码/名称" clearable />
           <el-button @click="refreshList" :loading="loading">
             <el-icon><Refresh /></el-icon>
             刷新
@@ -83,35 +107,40 @@
         </div>
       </div>
 
-      <el-table :data="filteredList" v-loading="loading" style="width: 100%" class="hidden-sm-and-down" @selection-change="onSelectionChange">
+      <el-alert v-if="loadError" :title="loadError" type="error" show-icon :closable="false" class="list-error" />
+
+      <el-table :data="filteredList" v-loading="loading" :empty-text="emptyText" style="width: 100%" class="hidden-sm-and-down" @selection-change="onSelectionChange">
         <el-table-column type="selection" width="50" />
         <el-table-column prop="task_id" label="任务ID" width="220" />
         <el-table-column prop="stock_code" label="股票代码" width="120" />
         <el-table-column prop="stock_name" label="股票名称" width="150" />
         <el-table-column label="状态" width="110">
           <template #default="{ row }">
-            <el-tag :type="getStatusType(row.status)">{{ getStatusText(row.status) }}</el-tag>
+            <el-tag :type="getStatusType(row)">{{ getStatusText(row) }}</el-tag>
           </template>
         </el-table-column>
         <el-table-column prop="progress" label="进度" width="120">
           <template #default="{ row }">
-            <el-progress :percentage="row.progress || 0" :status="row.status==='failed'?'exception':(row.status==='completed'?'success':undefined)"/>
+            <el-progress :percentage="row.progress || 0" :status="getProgressStatus(row)"/>
           </template>
         </el-table-column>
         <el-table-column prop="start_time" label="开始时间" width="180">
           <template #default="{ row }">
-            {{ formatTime(row.start_time || row.created_at) }}
+            {{ formatTime(row.start_time) }}
           </template>
         </el-table-column>
         <el-table-column label="操作" width="350" fixed="right">
           <template #default="{ row }">
-            <el-button link size="small" type="primary" @click="openTaskDetail(row)">任务详情</el-button>
-            <el-button v-if="row.status==='completed'" link size="small" @click="openResult(row)">查看结果</el-button>
-            <el-button v-if="row.status==='completed'" link size="small" @click="openReport(row)">报告详情</el-button>
-            <el-button v-if="row.status==='failed'" link size="small" @click="showErrorDetail(row)">查看错误</el-button>
-            <el-button v-if="row.status==='failed'" link size="small" @click="retryTask(row)">重试</el-button>
-            <el-button v-if="row.status==='processing' || row.status==='running' || row.status==='pending'" link size="small" @click="markAsFailed(row)">标记失败</el-button>
-            <el-button link size="small" @click="deleteTask(row)" style="color: var(--el-color-danger);">删除</el-button>
+            <div class="task-actions">
+              <el-button link size="small" type="primary" @click="openTaskDetail(row)">任务详情</el-button>
+              <el-button v-if="isTaskCompleted(row)" link size="small" @click="openResult(row)">查看结果</el-button>
+              <el-button v-if="isTaskCompleted(row)" link size="small" @click="openReport(row)">报告详情</el-button>
+              <el-button v-if="isTaskFailed(row)" link size="small" @click="showErrorDetail(row)">查看错误</el-button>
+              <el-button v-if="isTaskFailed(row)" link size="small" @click="retryTask(row)">重试</el-button>
+              <el-button v-if="canInterruptTask(row)" link size="small" :loading="isActionLoading(row.task_id, 'cancel')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'cancel')">取消任务</el-button>
+              <el-button v-if="canInterruptTask(row)" link size="small" :loading="isActionLoading(row.task_id, 'fail')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'fail')">标记失败</el-button>
+              <el-button v-if="canDeleteTask(row)" link size="small" style="color: var(--el-color-danger);" :loading="isActionLoading(row.task_id, 'delete')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'delete')">删除</el-button>
+            </div>
           </template>
         </el-table-column>
       </el-table>
@@ -119,6 +148,7 @@
       <!-- 移动端卡片列表（与上表同数据同操作） -->
       <MobileTable
         v-model:selection="mobileSelection"
+        v-loading="loading"
         class="hidden-md-and-up"
         :rows="filteredList"
         :columns="mobileColumns"
@@ -129,14 +159,19 @@
         @row-click="(row: any) => openTaskDetail(row)"
       >
         <template #headRight="{ row }">
-          <el-tag :type="getStatusType(row.status)" size="small">{{ getStatusText(row.status) }}</el-tag>
+          <el-tag :type="getStatusType(row)" size="small">{{ getStatusText(row) }}</el-tag>
         </template>
         <template #actions="{ row }">
-          <el-button link size="small" type="primary" @click="openTaskDetail(row)">详情</el-button>
-          <el-button v-if="row.status==='completed'" link size="small" @click="openResult(row)">结果</el-button>
-          <el-button v-if="row.status==='completed'" link size="small" @click="openReport(row)">报告</el-button>
-          <el-button v-if="row.status==='failed'" link size="small" @click="retryTask(row)">重试</el-button>
-          <el-button link size="small" style="color: var(--el-color-danger);" @click="deleteTask(row)">删除</el-button>
+          <div class="task-actions mobile-task-actions">
+            <el-button link size="small" type="primary" @click="openTaskDetail(row)">详情</el-button>
+            <el-button v-if="isTaskCompleted(row)" link size="small" @click="openResult(row)">结果</el-button>
+            <el-button v-if="isTaskCompleted(row)" link size="small" @click="openReport(row)">报告</el-button>
+            <el-button v-if="isTaskFailed(row)" link size="small" @click="showErrorDetail(row)">查看错误</el-button>
+            <el-button v-if="isTaskFailed(row)" link size="small" @click="retryTask(row)">重试</el-button>
+            <el-button v-if="canInterruptTask(row)" link size="small" :loading="isActionLoading(row.task_id, 'cancel')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'cancel')">取消</el-button>
+            <el-button v-if="canInterruptTask(row)" link size="small" :loading="isActionLoading(row.task_id, 'fail')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'fail')">标记失败</el-button>
+            <el-button v-if="canDeleteTask(row)" link size="small" style="color: var(--el-color-danger);" :loading="isActionLoading(row.task_id, 'delete')" :disabled="isTaskBusy(row.task_id)" @click="runTaskAction(row, 'delete')">删除</el-button>
+          </div>
         </template>
       </MobileTable>
 
@@ -168,24 +203,42 @@
 import { ref, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { List, Refresh, Download } from '@element-plus/icons-vue'
+import { List, Refresh, Download, Filter, ArrowDown } from '@element-plus/icons-vue'
+import { useWindowSize } from '@vueuse/core'
 import { analysisApi, type AnalysisTask } from '@/api/analysis'
 import TaskResultDialog from '@/components/Global/TaskResultDialog.vue'
 import MobileTable from '@/components/Global/MobileTable.vue'
 import { formatDateTime } from '@/utils/datetime'
 
+type TaskState = 'waiting' | 'running' | 'saving' | 'completed' | 'failed' | 'cancelled' | 'unknown'
+type TaskAction = 'cancel' | 'fail' | 'delete'
+type TagType = 'success' | 'info' | 'warning' | 'danger'
+type ProgressStatus = 'success' | 'exception' | 'warning' | undefined
+
+const TERMINAL_STATES: ReadonlySet<TaskState> = new Set(['completed', 'failed', 'cancelled'])
+const STATUS_META: Record<TaskState, { text: string; type: TagType }> = {
+  waiting: { text: '等待中', type: 'info' },
+  running: { text: '运行中', type: 'warning' },
+  saving: { text: '保存中', type: 'warning' },
+  completed: { text: '已完成', type: 'success' },
+  failed: { text: '失败', type: 'danger' },
+  cancelled: { text: '已取消', type: 'info' },
+  unknown: { text: '未知状态', type: 'info' }
+}
 
 const route = useRoute()
 const router = useRouter()
 
 const activeTab = ref<'all'|'running'|'completed'|'failed'>('all')
 const loading = ref(false)
+const loadError = ref('')
 const keyword = ref('')
 const currentPage = ref(1)
 const pageSize = ref(20)
 const total = ref(0)
 const list = ref<AnalysisTask[]>([])
 const selectedRows = ref<AnalysisTask[]>([])
+const pendingActions = ref<Partial<Record<string, TaskAction>>>({})
 // 移动端卡片列表的选中集（与桌面表格 selection 对应，导出用）
 const mobileSelection = ref<any[]>([])
 // 移动卡片列定义（与桌面表格列对应；task_id 进副标题行避免占宽）
@@ -200,7 +253,7 @@ const mobileColumns = [
   },
   {
     prop: 'start_time', label: '开始时间',
-    formatter: (row: any) => formatTime(String(row.start_time || row.created_at || ''))
+    formatter: (row: AnalysisTask) => formatTime(row.start_time || '')
   }
 ]
 // 筛选与统计
@@ -208,7 +261,80 @@ const filters = ref<{ dateRange: string[]; market: string; status: string; stock
   dateRange: [], market: '', status: '', stock: ''
 })
 const stats = ref({ pageTotal: 0, completed: 0, failed: 0, uniqueStocks: 0 })
+const { width: windowWidth } = useWindowSize()
+const isMobile = computed(() => windowWidth.value < 768)
+const mobileFiltersOpen = ref(false)
+const activeFilterCount = computed(() => {
+  const { dateRange, market, status, stock } = filters.value
+  let count = 0
+  if (dateRange && dateRange.length === 2) count += 1
+  if (market) count += 1
+  if (status) count += 1
+  if (stock.trim()) count += 1
+  return count
+})
 
+/** 列表空态文案：加载中与加载失败时不显示「暂无任务」 */
+const emptyText = computed(() => {
+  if (loading.value) return '加载中...'
+  if (loadError.value) return '加载失败'
+  return '暂无任务'
+})
+
+/** 合并后端状态与保存阶段，统一驱动桌面表格和手机卡片 */
+const getTaskState = (row: AnalysisTask): TaskState => {
+  const rawStatus = String(row.status ?? '').trim().toLowerCase()
+  const status = rawStatus === 'canceled' ? 'cancelled' : rawStatus
+  if (status === 'completed') return 'completed'
+  if (status === 'failed') return 'failed'
+  if (status === 'cancelled') return 'cancelled'
+  if (String(row.current_step ?? '').trim().toLowerCase() === 'saving') return 'saving'
+  if (status === 'pending' || status === 'queued') return 'waiting'
+  if (status === 'running' || status === 'processing') return 'running'
+  return 'unknown'
+}
+
+const getStatusMeta = (row: AnalysisTask) => STATUS_META[getTaskState(row)]
+const getStatusType = (row: AnalysisTask): TagType => getStatusMeta(row).type
+const getStatusText = (row: AnalysisTask): string => {
+  const state = getTaskState(row)
+  return state === 'unknown' ? (row.status || STATUS_META.unknown.text) : STATUS_META[state].text
+}
+const getProgressStatus = (row: AnalysisTask): ProgressStatus => {
+  const state = getTaskState(row)
+  if (state === 'failed') return 'exception'
+  if (state === 'completed') return 'success'
+  if (state === 'saving') return 'warning'
+  return undefined
+}
+const isTaskCompleted = (row: AnalysisTask): boolean => getTaskState(row) === 'completed'
+const isTaskFailed = (row: AnalysisTask): boolean => getTaskState(row) === 'failed'
+const canInterruptTask = (row: AnalysisTask): boolean => {
+  const state = getTaskState(row)
+  return state === 'waiting' || state === 'running'
+}
+const canDeleteTask = (row: AnalysisTask): boolean => TERMINAL_STATES.has(getTaskState(row))
+
+const isTaskBusy = (taskId?: string): boolean => Boolean(taskId && pendingActions.value[taskId])
+const isActionLoading = (taskId: string | undefined, action: TaskAction): boolean =>
+  Boolean(taskId && pendingActions.value[taskId] === action)
+const beginTaskAction = (taskId: string, action: TaskAction): boolean => {
+  if (pendingActions.value[taskId]) return false
+  pendingActions.value = { ...pendingActions.value, [taskId]: action }
+  return true
+}
+const finishTaskAction = (taskId: string): void => {
+  const next = { ...pendingActions.value }
+  delete next[taskId]
+  pendingActions.value = next
+}
+const getErrorStatus = (error: unknown): number | undefined => {
+  if (!error || typeof error !== 'object') return undefined
+  const candidate = error as { response?: { status?: number }; status?: number }
+  return candidate.response?.status ?? candidate.status
+}
+const taskLabel = (row: AnalysisTask): string =>
+  row.stock_name || row.stock_code || row.symbol || row.stock_symbol || row.task_id
 
 // 任务进度更新走 5s 轮询（setupPolling），不再为每个运行中任务建 WebSocket 连接
 let timer: ReturnType<typeof setInterval> | null = null
@@ -232,6 +358,7 @@ const statusParam = computed(() => {
 
 const loadList = async () => {
   loading.value = true
+  loadError.value = ''
   try {
     const params: Record<string, string | number | undefined> = {
       page: currentPage.value,
@@ -258,7 +385,9 @@ const loadList = async () => {
     const uniqueStocks = new Set(tasks.map((x: AnalysisTask) => x.stock_code || x.stock_symbol)).size
     stats.value = { pageTotal: tasks.length, completed, failed, uniqueStocks }
   } catch (e: unknown) {
-    ElMessage.error((e as Error)?.message || '加载失败')
+    const message = (e as Error)?.message || '加载失败'
+    loadError.value = `任务列表加载失败：${message}`
+    ElMessage.error(message)
   } finally {
     loading.value = false
   }
@@ -382,67 +511,59 @@ const showErrorDetail = async (row: AnalysisTask) => {
   }
 }
 
-// 标记任务为失败
-const markAsFailed = async (row: AnalysisTask) => {
-  try {
-    await ElMessageBox.confirm(
-      `确定要将任务 "${row.stock_name || row.stock_code}" 标记为失败吗？`,
-      '确认操作',
-      {
-        confirmButtonText: '确定',
-        cancelButtonText: '取消',
-        type: 'warning'
-      }
-    )
+/** 操作期间按任务锁定按钮。取消确认不发请求，提交或状态冲突后重新读取持久状态。 */
+const runTaskAction = async (row: AnalysisTask, action: TaskAction) => {
+  const id = row.task_id
+  if (!id) { ElMessage.warning('未找到任务 ID'); return }
+  const allowed = action === 'delete' ? canDeleteTask(row) : canInterruptTask(row)
+  if (!allowed || !beginTaskAction(id, action)) return
 
-    const taskId = row.task_id
-    if (!taskId) {
-      ElMessage.error('任务ID不存在')
+  const label = taskLabel(row)
+  const options = {
+    cancel: {
+      title: '取消任务', confirm: '确定取消', submit: analysisApi.cancelTask,
+      message: `确定取消 ${label} 的分析任务？取消只中止后续步骤，已经发出的外部请求仍可能计费。`,
+      success: '任务已取消',
+    },
+    fail: {
+      title: '标记失败', confirm: '确定标记', submit: analysisApi.markTaskAsFailed,
+      message: `确定将 ${label} 的分析任务标记为失败吗？`, success: '任务已标记为失败',
+    },
+    delete: {
+      title: '删除任务', confirm: '确定删除', submit: analysisApi.deleteTask,
+      message: `确定删除 ${label} 的分析任务吗？此操作不可恢复。`, success: '任务已删除',
+    },
+  }[action]
+  try {
+    try {
+      await ElMessageBox.confirm(options.message, options.title, {
+        confirmButtonText: options.confirm, cancelButtonText: '再想想',
+        type: action === 'delete' ? 'error' : 'warning',
+      })
+    } catch {
       return
     }
-
-    loading.value = true
-    await analysisApi.markTaskAsFailed(taskId)
-    ElMessage.success('任务已标记为失败')
-    await loadList()
-  } catch (e: unknown) {
-    if (e !== 'cancel') {
-      ElMessage.error((e as Error)?.message || '标记失败')
-    }
-  } finally {
-    loading.value = false
-  }
-}
-
-// 删除任务
-const deleteTask = async (row: AnalysisTask) => {
-  try {
-    await ElMessageBox.confirm(
-      `确定要删除任务 "${row.stock_name || row.stock_code}" 吗？此操作不可恢复！`,
-      '确认删除',
-      {
-        confirmButtonText: '确定',
-        cancelButtonText: '取消',
-        type: 'error'
-      }
-    )
-
-    const taskId = row.task_id
-    if (!taskId) {
-      ElMessage.error('任务ID不存在')
+    const result = await options.submit(id)
+    if (!result?.success) {
+      ElMessage.error(result?.message || `${options.title}未完成，请重试`)
       return
     }
-
-    loading.value = true
-    await analysisApi.deleteTask(taskId)
-    ElMessage.success('任务已删除')
     await loadList()
-  } catch (e: unknown) {
-    if (e !== 'cancel') {
-      ElMessage.error((e as Error)?.message || '删除失败')
+    const latest = list.value.find(item => item.task_id === id)
+    if (action === 'cancel' && (loadError.value || (latest && getTaskState(latest) !== 'cancelled'))) {
+      ElMessage.info('取消请求已提交，当前状态待确认')
+    } else {
+      ElMessage.success(options.success)
+    }
+  } catch (error: unknown) {
+    if (getErrorStatus(error) === 409) {
+      await loadList()
+      ElMessage.warning('任务状态已变化，请查看最新进度')
+    } else {
+      ElMessage.error((error as Error)?.message || `${options.title}失败`)
     }
   } finally {
-    loading.value = false
+    finishTaskAction(id)
   }
 }
 
@@ -493,21 +614,7 @@ onUnmounted(() => {
   }
 })
 
-const getStatusType = (status:string): 'success' | 'info' | 'warning' | 'danger' => {
-  const map: Record<string,'success'|'info'|'warning'|'danger'> = {
-    pending: 'info', processing: 'warning', completed: 'success', failed: 'danger', cancelled: 'info'
-  }
-  return map[status] || 'info'
-}
-
-const getStatusText = (status: string): string => {
-  const map: Record<string, string> = {
-    pending: '等待中', processing: '处理中', completed: '已完成', failed: '失败', cancelled: '已取消'
-  }
-  return map[status] || status
-}
 const formatTime = (t:string) => t ? formatDateTime(t) : '-'
-
 
 </script>
 
@@ -517,8 +624,87 @@ const formatTime = (t:string) => t ? formatDateTime(t) : '-'
   .page-title { display:flex; align-items:center; gap:8px; font-size:24px; font-weight:600; margin:0 0 8px 0; }
   .page-description { color: var(--el-text-color-regular); margin:0; }
   .tabs-card { margin-bottom: 16px; }
+  .filter-card { max-width: 100%; }
+  .filter-toggle-row { display: flex; align-items: center; }
+  .filter-toggle { margin-left: 0; justify-content: flex-start; }
+  .filter-count {
+    margin-left: 6px;
+    padding: 0 6px;
+    border-radius: 10px;
+    font-size: 12px;
+    line-height: 18px;
+    white-space: nowrap;
+    background: var(--el-fill-color);
+    color: var(--el-text-color-secondary);
+  }
+  .filter-count.has-value { background: var(--el-color-primary-light-9); color: var(--el-color-primary); }
+  .filter-arrow { margin-left: 4px; transition: transform 0.2s ease; }
+  .filter-arrow.is-open { transform: rotate(180deg); }
+  .filter-form { max-width: 100%; }
+  .stats-panel { margin-top: 12px; }
+  .stats-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    margin-bottom: 6px;
+    font-size: 12px;
+    color: var(--el-text-color-secondary);
+  }
+  .stats-total { color: var(--el-text-color-regular); font-weight: 500; white-space: nowrap; }
+  .stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; }
+  .stat-item {
+    min-width: 0;
+    padding: 8px 10px;
+    border: 1px solid var(--el-border-color-lighter);
+    border-radius: 6px;
+    background: var(--el-fill-color-lighter);
+  }
+  .stat-item .value { font-size: 20px; line-height: 1.2; font-weight: 600; }
+  .stat-item .label {
+    margin-top: 2px;
+    font-size: 12px;
+    line-height: 1.3;
+    color: var(--el-text-color-regular);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .list-card { max-width: 100%; }
   .list-header { display:flex; justify-content: space-between; align-items: center; margin-bottom: 12px; gap:8px; }
+  .list-header .left { display: flex; align-items: center; gap: 8px; flex: 1; min-width: 0; }
+  .list-header .right { display: flex; align-items: center; flex-shrink: 0; }
+  .keyword-input { width: 220px; }
+  .list-error { margin-bottom: 12px; }
+  .task-actions { display:flex; flex-wrap: wrap; align-items: center; gap: 2px 12px; width: 100%; }
+  .task-actions :deep(.el-button) { margin-left: 0; }
+  .mobile-task-actions { gap: 4px 10px; }
   .pagination-wrapper { display:flex; justify-content:center; margin-top: 16px; }
+}
+
+@media (max-width: 768px) {
+  .task-center {
+    .filter-card :deep(.el-card__body) { padding: 8px 10px !important; }
+    .filter-toggle { width: 100%; }
+    .filter-form :deep(.el-form-item) { margin-bottom: 10px; max-width: 100%; }
+    .filter-form :deep(.el-form-item:last-child) { margin-bottom: 0; }
+    .filter-form :deep(.el-date-editor),
+    .filter-form :deep(.el-input),
+    .filter-form :deep(.el-select) { max-width: 100%; }
+    .filter-actions :deep(.el-form-item__content) { flex-wrap: wrap; gap: 8px; min-width: 0; }
+    .filter-actions :deep(.el-button + .el-button) { margin-left: 0; }
+    .stats-panel { margin-top: 8px; }
+    .stats-head { margin-bottom: 4px; }
+    .stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px; }
+    .stat-item { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; padding: 6px 8px; }
+    .stat-item .value { font-size: 16px; }
+    .stat-item .label { margin-top: 0; }
+    .list-card :deep(.el-card__body) { padding: 12px 10px !important; }
+    .list-header { flex-wrap: wrap; align-items: stretch; gap: 8px; margin-bottom: 10px; }
+    .list-header .left { flex: 1 1 100%; min-width: 0; }
+    .list-header .right { margin-left: auto; }
+    .keyword-input { flex: 1 1 auto; width: auto; min-width: 0; }
+  }
 }
 </style>
 

@@ -73,3 +73,15 @@ lint-imports
 ```
 
 两组用例有交集，不能相加计数。回退前先暂停接单并等待执行和保存中的任务完成，成套回退 Web、Worker 和前端。既有终态及报告保留，不重排取消任务，不删除库或重写旧编号。执行中的第三方请求可能继续计费。
+
+## 浏览器与数据库联合验收
+
+| 实现 | 实际动作与观察 |
+|---|---|
+| `frontend/src/api/analysis.ts`、`views/Analysis/TaskDetail.vue` | 开发隔离账号从批量页提交两只股票。批次 f800a6dd… 在 [手机执行中](../research/screenshots/batch-launch-go-cancel-mobile-running.png) 取消，进入 [取消终态](../research/screenshots/batch-launch-go-cancel-mobile-cancelled.png)。74ddfba0… 在 [桌面模型请求已开始](../research/screenshots/batch-launch-go-cancel-inference-stage.png) 后取消，[终态页](../research/screenshots/batch-launch-go-cancel-inference-cancelled.png) 重载一致。每批分别取消等待和执行中任务，均返回 200。|
+| `frontend/src/views/Tasks/TaskCenter.vue` | 连续两批 00e07642… 和 bcb09c69…。[桌面 1440×930](../research/screenshots/batch-launch-go-center-desk-top.png) 第一行顶边 572px，[手机 375×812](../research/screenshots/batch-launch-go-center-mobile-top.png) 第一卡顶边 500px，页宽与视口相等。展开筛选、填代码、重置，计数 0→1→0。点再想想无请求，确认两次各发一次取消，活动任务不可删除，终态可删除。 |
+| `frontend/src/views/Analysis/BatchDetail.vue` | [手机批次详情](../research/screenshots/batch-launch-go-center-mobile-batch.png) 显示已取消 2、等待与执行均为 0、全部任务已取消，等待项无耗时，下载不可用。 |
+
+第二批第一项 UTC 06:40:34.922 创建，06:40:34.926 领取，间隔 4ms。对照前一版等待到预取整体超时，本轮在前批取消后约 15 秒再次提交时名额已经可用。此观察不能推断释放精确耗时。任务中心四条记录分别由两条执行中和两条等待中转为取消，数据库逐条确认无结果、模型事件、报告或结算，等待者无 started_at。另行在已发出推理请求后取消的任务 689f8e17… 保留既有模型事件，未生成报告与结算。
+
+前端目录实跑 `node --test tests/*.test.ts`（69 passed）、`npm run type-check`、`npx --no-install eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts`、`npm run build`（built in 17.70s）。四组浏览器动作均无页面异常。

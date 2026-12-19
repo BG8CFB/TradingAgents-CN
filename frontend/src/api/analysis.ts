@@ -126,6 +126,8 @@ export interface TaskOverview {
     created_at?: string
     started_at?: string
     completed_at?: string
+    error_message?: string
+    message?: string
     workflow_snapshot?: {
       workflow_slug?: string
       spec_hash?: string
@@ -143,6 +145,28 @@ export interface TaskOverview {
   } | null
 }
 
+/** 任务状态接口返回的持久记录字段（GET /tasks/{id}/status） */
+export interface TaskStatusData {
+  status: string
+  progress?: number
+  progress_percentage?: number
+  current_step?: string
+  current_step_name?: string
+  message?: string
+  stock_name?: string
+  symbol?: string
+  stock_symbol?: string
+  stock_code?: string
+  name?: string
+  elapsed_time?: number
+  error_message?: string
+  last_error?: string
+  start_time?: number | string
+  created_at?: number | string
+  end_time?: number | string
+  completed_at?: number | string
+}
+
 /** 任务列表中的单个任务项（精简，仅前端消费字段） */
 export interface AnalysisTask {
   task_id: string
@@ -158,6 +182,10 @@ export interface AnalysisTask {
   error_message?: string
   created_at?: string
   updated_at?: string
+  /** 实际领取、结束时刻及已执行秒数。尚未开始的任务没有开始时刻。 */
+  start_time?: string | null
+  end_time?: string | null
+  elapsed_time?: number
   parameters?: Record<string, unknown>
   result_data?: unknown
 }
@@ -177,15 +205,7 @@ export const analysisApi = {
   },
 
   // 获取任务状态
-  getTaskStatus(taskId: string): Promise<ApiResponse<{
-    status: string
-    progress?: number
-    progress_percentage?: number
-    current_step_name?: string
-    message?: string
-    result_data?: any
-    error_message?: string
-  }>> {
+  getTaskStatus(taskId: string): Promise<ApiResponse<TaskStatusData>> {
     return request.get(`/api/analysis/tasks/${taskId}/status`)
   },
 

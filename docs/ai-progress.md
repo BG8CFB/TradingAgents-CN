@@ -414,4 +414,5 @@ AKShare 修复提交 `5227ccae`。
 | 一 | 元数据多源隔离 | 同域不同来源唯一键冲突、健康记录串源、历史升级 | Claude Code、主控 | [兼容契约 v1.0](design/01-metadata-sources.md) | 49 passed，原库从 E11000 到连续成功，旧记录未改，双检查点独立 | 通过 | 19e19c77 |
 | 三、六 | 证据与总结 | 摘录日期、指纹、计划交集、重跑旧报告隔离 | Claude Code、主控 | [证据 v1.3](design/03-evidence-order.md) | 397 passed、1 deselected，ruff、4 条依赖检查通过 | 通过，离线导出另验 | 03981caf |
 | 二、三、四 | 分析任务生命周期 | 取消、租约回收、执行权与报告发布、验证关联 | Claude Code、主控 | [取消契约 v1.6](design/02-analysis-lifecycle.md) | 135 passed，另 19 项预取专项通过，ruff 与 4 条依赖检查通过 | 后端通过，交互单列 | 06b465ab |
-| 一、三 | 指数行情与证据归属 | 修正个股与指数撞码，统一基准映射并截断历史窗口 | Claude Code、主控 | [指数路由](design/03-index-tool-routing.md) | 130 passed、实库 5 组各 7 日、与三指数概览一致 | 通过 | 待登记 |
+| 一、三 | 指数行情与证据归属 | 修正个股与指数撞码，统一基准映射并截断历史窗口 | Claude Code、主控 | [指数路由](design/03-index-tool-routing.md) | 130 passed、实库 5 组各 7 日、与三指数概览一致 | 通过 | fe3ee9c9 |
+| 二、三 | 任务中心和详情取消 | 二次确认、等待时间、活跃任务保护、折叠筛选和首屏 | Claude Code、主控 | [浏览器与数据库](design/02-analysis-lifecycle.md) | 69 passed、类型、ESLint、构建通过，双端确认取消与数据库互证 | 通过 | 待登记 |

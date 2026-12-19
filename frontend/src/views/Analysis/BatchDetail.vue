@@ -66,7 +66,7 @@
               {{ pollError || '每 5 秒自动刷新，全部任务结束后停止' }}
             </div>
             <div v-else-if="allDone" class="polling-hint" :class="allSuccess ? 'done' : 'partial'">
-              {{ allSuccess ? '全部任务已完成' : '任务已结束，部分任务未成功' }}
+              {{ terminalSummaryText }}
             </div>
           </div>
           <div class="summary-actions">
@@ -101,23 +101,24 @@
                 <span class="symbol" :title="symbolText(task)">{{ symbolText(task) }}</span>
                 <span v-if="task.stock_name" class="stock-name" :title="task.stock_name">{{ task.stock_name }}</span>
               </div>
-              <el-tag :type="STATUS_META[task.status]?.tag ?? 'info'" size="small" effect="light">
+              <el-tag :type="taskStatusTag(task)" size="small" effect="light">
                 <el-icon v-if="task.status === 'running'" class="is-loading tag-icon"><Loading /></el-icon>
-                {{ STATUS_META[task.status]?.label ?? task.status }}
+                {{ taskStatusLabel(task) }}
               </el-tag>
             </div>
 
             <div class="card-body">
               <!-- 进度：非终态显示步骤提示，终态显示结果摘要 -->
               <div v-if="task.status === 'unknown'" class="card-line muted">状态确认中，等待下次刷新…</div>
+              <div v-else-if="isSavingTask(task)" class="card-line muted">正在保存报告，暂不可取消</div>
               <div v-else-if="!isTerminal(task.status)" class="card-line muted">
-                {{ task.current_step || (task.status === 'running' ? '正在分析中…' : '排队等待中…') }}
+                {{ taskProgressText(task) }}
               </div>
               <div v-else-if="task.status === 'completed'" class="card-line muted">
                 分析完成，可下载报告或查看详情
               </div>
               <div v-else-if="task.status === 'failed'" class="card-line error" :title="task.error_message || ''">
-                {{ truncate(task.error_message || '分析失败', 40) }}
+                {{ truncate(task.error_message || '分析失败，请查看详情', 40) }}
               </div>
               <div v-else class="card-line muted">任务已取消</div>
               <div v-if="durationText(task)" class="card-line muted">耗时 {{ durationText(task) }}</div>
@@ -125,6 +126,18 @@
 
             <div class="card-actions">
               <el-button class="card-btn" @click="goTaskDetail(task.task_id)">查看详情</el-button>
+              <el-button
+                v-if="showCancelButton(task)"
+                class="card-btn"
+                type="danger"
+                plain
+                :loading="isCancelling(task.task_id)"
+                :disabled="!canCancelTask(task) || isCancelling(task.task_id)"
+                :title="isSavingTask(task) ? '任务正在保存，无法取消' : ''"
+                @click="handleCancelTask(task)"
+              >
+                取消任务
+              </el-button>
               <el-button
                 class="card-btn"
                 type="primary"
@@ -144,9 +157,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage } from 'element-plus'
+import { ElMessage, ElMessageBox } from 'element-plus'
 import { Loading } from '@element-plus/icons-vue'
-import { analysisApi } from '@/api/analysis'
+import { analysisApi, type TaskStatusData } from '@/api/analysis'
 import { reportsApi } from '@/api/reports'
 import { request } from '@/api/request'
 
@@ -174,8 +187,11 @@ interface BatchTask {
   stock_symbol?: string
   stock_code?: string
   stock_name?: string
+  /** 已过滤为可读中文的步骤提示；内部阶段标识另存 step_key */
   current_step?: string
+  step_key?: string
   error_message?: string
+  elapsed_time?: number
   start_time?: number | string
   created_at?: number | string
   end_time?: number | string
@@ -185,7 +201,7 @@ interface BatchTask {
 const STATUS_META: Record<string, { label: string; tag: 'success' | 'danger' | 'info' | 'warning' }> = {
   queued: { label: '排队中', tag: 'info' },
   pending: { label: '等待中', tag: 'info' },
-  running: { label: '分析中', tag: 'warning' },
+  running: { label: '执行中', tag: 'warning' },
   completed: { label: '已完成', tag: 'success' },
   failed: { label: '失败', tag: 'danger' },
   cancelled: { label: '已取消', tag: 'info' },
@@ -198,11 +214,27 @@ const RAW_STATUS_ALIAS: Record<string, string> = {
   canceled: 'cancelled',
 }
 
+const CANCELABLE_STATUSES = ['pending', 'queued', 'running']
+const WAITING_STATUSES = ['pending', 'queued']
+
 function normalizeStatus(raw: unknown): string {
   const key = String(raw ?? '').trim().toLowerCase()
   if (!key) return 'unknown'
   const canonical = RAW_STATUS_ALIAS[key] ?? key
   return Object.prototype.hasOwnProperty.call(STATUS_META, canonical) ? canonical : 'unknown'
+}
+
+function normalizeStepKey(raw: unknown): string {
+  return String(raw ?? '').trim().toLowerCase()
+}
+
+/** 只展示可读中文，过滤内部阶段/状态标识（如 snake_case） */
+function readableText(raw: unknown): string {
+  return typeof raw === 'string' && /[㐀-鿿]/.test(raw) ? raw.trim() : ''
+}
+
+function errorStatus(error: unknown): number | undefined {
+  return (error as { response?: { status?: number } })?.response?.status
 }
 
 const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
@@ -220,6 +252,7 @@ const batch = ref<BatchInfo | null>(null)
 const tasks = ref<BatchTask[]>([])
 const polling = ref(false)
 const downloadingAll = ref(false)
+const cancellingIds = ref<Record<string, boolean>>({})
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
 
@@ -233,6 +266,16 @@ const completedCount = computed(() => doneCount.value)
 const allDone = computed(() => totalCount.value > 0 && terminalCount.value === totalCount.value)
 // 只有全部为 completed 才算成功；含失败/取消时环用 warning 区分
 const allSuccess = computed(() => allDone.value && tasks.value.every(t => t.status === 'completed'))
+const allCancelled = computed(() => allDone.value && tasks.value.every(t => t.status === 'cancelled'))
+const allFailed = computed(() => allDone.value && tasks.value.every(t => t.status === 'failed'))
+// 混合终态保留计数标签与各自真实状态，仅总文案提示存在未成功任务
+const terminalSummaryText = computed(() => {
+  if (!allDone.value) return ''
+  if (allSuccess.value) return '全部任务已完成'
+  if (allCancelled.value) return '全部任务已取消'
+  if (allFailed.value) return '全部任务均未成功'
+  return '任务已结束，部分任务未成功'
+})
 const ringStatus = computed<'success' | 'warning' | undefined>(() => {
   if (!allDone.value) return undefined
   return allSuccess.value ? 'success' : 'warning'
@@ -256,6 +299,51 @@ function isTerminal(status: string): boolean {
   return TERMINAL_STATUSES.includes(status)
 }
 
+function isWaitingStatus(status: string): boolean {
+  return WAITING_STATUSES.includes(status)
+}
+
+function isSavingTask(task: BatchTask): boolean {
+  return task.step_key === 'saving'
+}
+
+function isCancelling(taskId: string): boolean {
+  return !!cancellingIds.value[taskId]
+}
+
+function setCancelling(taskId: string, busy: boolean): void {
+  const next = { ...cancellingIds.value }
+  if (busy) next[taskId] = true
+  else delete next[taskId]
+  cancellingIds.value = next
+}
+
+function showCancelButton(task: BatchTask): boolean {
+  return CANCELABLE_STATUSES.includes(task.status)
+}
+
+function canCancelTask(task: BatchTask): boolean {
+  return CANCELABLE_STATUSES.includes(task.status) && !isSavingTask(task)
+}
+
+function taskStatusLabel(task: BatchTask): string {
+  if (isSavingTask(task)) return '保存中'
+  return STATUS_META[task.status]?.label ?? '状态确认中'
+}
+
+function taskStatusTag(task: BatchTask): 'success' | 'danger' | 'info' | 'warning' {
+  if (isSavingTask(task)) return 'warning'
+  return STATUS_META[task.status]?.tag ?? 'info'
+}
+
+function taskProgressText(task: BatchTask): string {
+  if (task.current_step) return task.current_step
+  if (task.status === 'pending') return '等待中…'
+  if (task.status === 'queued') return '排队等待中…'
+  if (task.status === 'running') return '执行中…'
+  return ''
+}
+
 function symbolText(task: BatchTask): string {
   return task.symbol || task.stock_symbol || task.stock_code || task.task_id.slice(0, 8)
 }
@@ -264,17 +352,33 @@ function truncate(text: string, max: number): string {
   return text.length > max ? `${text.slice(0, max)}…` : text
 }
 
-/** 耗时：终态且起止时间均可解析时计算；解析失败不显示具体值 */
-function durationText(task: BatchTask): string {
-  if (!isTerminal(task.status)) return ''
-  const start = toDate(task.created_at ?? task.start_time)
-  const end = toDate(task.completed_at ?? task.end_time)
-  if (!start || !end || end <= start) return ''
-  const sec = Math.round((end.getTime() - start.getTime()) / 1000)
+function formatDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds))
   if (sec < 60) return `${sec}s`
   const min = Math.floor(sec / 60)
   if (min < 60) return `${min}m${sec % 60}s`
   return `${Math.floor(min / 60)}h${min % 60}m`
+}
+
+/** 耗时：等待状态不计；未开跑的取消不渲染；已开跑后按服务端值，缺失时用起止时间 */
+function durationText(task: BatchTask): string {
+  if (isWaitingStatus(task.status)) return ''
+  const elapsed = typeof task.elapsed_time === 'number' &&
+    Number.isFinite(task.elapsed_time) && task.elapsed_time >= 0
+    ? task.elapsed_time
+    : null
+  if (task.status === 'cancelled') {
+    const hasStartTime = toDate(task.start_time) !== null
+    if (!hasStartTime && (elapsed === null || elapsed <= 0)) return ''
+    if (elapsed !== null) return formatDuration(elapsed)
+  } else if (elapsed !== null) {
+    return formatDuration(elapsed)
+  }
+  if (!isTerminal(task.status)) return ''
+  const start = toDate(task.start_time) ?? (task.status === 'completed' ? toDate(task.created_at) : null)
+  const end = toDate(task.completed_at ?? task.end_time)
+  if (!start || !end || end <= start) return ''
+  return formatDuration((end.getTime() - start.getTime()) / 1000)
 }
 
 function toDate(v: number | string | undefined | null): Date | null {
@@ -290,36 +394,103 @@ async function fetchBatch(): Promise<BatchInfo> {
   return (await request.get(`/api/analysis/batches/${encodeURIComponent(batchId.value)}`)) as BatchInfo
 }
 
-/** 各任务最近一次成功获取的状态：单次查询失败时用于占位兜底 */
-const lastKnownStatus = new Map<string, string>()
+/** 同一任务的终态不可回退。单卡刷新与轮询并发时保留已经确认的终态。 */
+const lastKnownTasks = new Map<string, BatchTask>()
 
-async function fetchTask(taskId: string, seq: number): Promise<BatchTask> {
+function taskFromStatus(taskId: string, data: TaskStatusData): BatchTask {
+  const previous = lastKnownTasks.get(taskId)
+  if (previous && isTerminal(previous.status)) return previous
+  return {
+    task_id: taskId,
+    status: normalizeStatus(data.status),
+    symbol: data.symbol ?? previous?.symbol,
+    stock_symbol: data.stock_symbol ?? previous?.stock_symbol,
+    stock_code: data.stock_code ?? previous?.stock_code,
+    stock_name: data.stock_name || data.name || previous?.stock_name,
+    current_step: readableText(data.current_step_name) || readableText(data.message) || readableText(data.current_step),
+    step_key: normalizeStepKey(data.current_step) || normalizeStepKey(data.current_step_name) || undefined,
+    error_message: readableText(data.error_message) || readableText(data.last_error) || undefined,
+    elapsed_time: typeof data.elapsed_time === 'number' && Number.isFinite(data.elapsed_time) && data.elapsed_time >= 0
+      ? data.elapsed_time
+      : undefined,
+    start_time: data.start_time ?? previous?.start_time,
+    created_at: data.created_at ?? previous?.created_at,
+    end_time: data.end_time ?? previous?.end_time,
+    completed_at: data.completed_at ?? previous?.completed_at,
+  }
+}
+
+async function fetchTask(taskId: string, seq: number): Promise<boolean> {
   try {
-    const res = await analysisApi.getTaskStatus(taskId)
-    if (seq !== loadSeq) return { task_id: taskId, status: 'unknown' }
-    const d = (res.data ?? {}) as Record<string, unknown>
-    const status = normalizeStatus(d.status)
-    lastKnownStatus.set(taskId, status)
-    return {
-      task_id: taskId,
-      status,
-      symbol: d.symbol as string | undefined,
-      stock_symbol: d.stock_symbol as string | undefined,
-      stock_code: d.stock_code as string | undefined,
-      stock_name: (d.stock_name as string | undefined) || (d.name as string | undefined),
-      current_step: [d.current_step_name, d.message, d.current_step].find(
-        (value): value is string => typeof value === 'string' && /[\u3400-\u9fff]/.test(value)
-      ),
-      error_message: (d.error_message as string | undefined) || (d.last_error as string | undefined),
-      start_time: d.start_time as number | string | undefined,
-      created_at: d.created_at as number | string | undefined,
-      end_time: d.end_time as number | string | undefined,
-      completed_at: d.completed_at as number | string | undefined,
-    }
+    const { data } = await analysisApi.getTaskStatus(taskId)
+    if (seq !== loadSeq || !data?.status) return false
+    lastKnownTasks.set(taskId, taskFromStatus(taskId, data))
+    return true
   } catch {
-    if (seq !== loadSeq) return { task_id: taskId, status: 'unknown' }
-    // 单个任务状态查询失败不阻断整页：保留占位卡片，沿用上次已知状态（无则 unknown，不计终态）
-    return { task_id: taskId, status: lastKnownStatus.get(taskId) ?? 'unknown' }
+    return false
+  }
+}
+
+/** 取消后按任务号重新读状态，失败保留卡片并在下一轮重试。 */
+async function refreshTaskStatus(taskId: string, seq: number): Promise<boolean> {
+  if (seq !== loadSeq) return false
+  const refreshed = await fetchTask(taskId, seq)
+  if (seq !== loadSeq) return false
+  if (!refreshed) {
+    pollError.value = '状态刷新失败，将自动重试'
+    return false
+  }
+  tasks.value = tasks.value.map(t => lastKnownTasks.get(t.task_id) ?? t)
+  if (tasks.value.every(t => isTerminal(t.status))) stopPolling()
+  else if (!polling.value) startPolling(seq)
+  return true
+}
+
+async function handleCancelTask(task: BatchTask) {
+  const id = task.task_id
+  if (isCancelling(id) || !canCancelTask(task)) return
+  const seq = loadSeq
+  setCancelling(id, true)
+  try {
+    await ElMessageBox.confirm(
+      `确定取消 ${symbolText(task)} 的分析任务？取消只中止后续步骤，已经发出的外部请求可能仍会计费。`,
+      '取消任务',
+      {
+        type: 'warning',
+        confirmButtonText: '确定取消',
+        cancelButtonText: '再想想',
+      }
+    )
+  } catch {
+    if (seq === loadSeq) setCancelling(id, false)
+    return // 用户放弃，不发送请求
+  }
+  if (seq !== loadSeq) return
+  try {
+    const res = await analysisApi.cancelTask(id)
+    if (seq !== loadSeq) return
+    if (res.success) {
+      // 不按响应直接改本地状态，以 GET 状态接口为准
+      const refreshed = await refreshTaskStatus(id, seq)
+      if (seq !== loadSeq) return
+      if (!refreshed) {
+        ElMessage.info('取消请求已提交，状态刷新失败，请稍后查看')
+      } else {
+        const latest = tasks.value.find(t => t.task_id === id)
+        if (latest?.status === 'cancelled') ElMessage.success('任务已取消')
+        else ElMessage.info('取消请求已提交，当前状态待确认')
+      }
+    } else {
+      ElMessage.error(res.message || '取消失败，请重试')
+    }
+  } catch (e: unknown) {
+    if (seq !== loadSeq) return
+    if (errorStatus(e) === 409) {
+      // 竞态冲突：刷新最新状态；其他错误提示由请求拦截器统一展示
+      await refreshTaskStatus(id, seq)
+    }
+  } finally {
+    if (seq === loadSeq) setCancelling(id, false)
   }
 }
 
@@ -336,19 +507,20 @@ async function loadOnce(seq: number): Promise<boolean> {
     const info = await fetchBatch()
     if (seq !== loadSeq) return false // 轮次已过期，丢弃结果
     const ids = Array.isArray(info.tasks) ? info.tasks : []
-    const list: BatchTask[] = []
+    let incomplete = false
     // 分批并行（每批 8 个），避免大批次一次性打满后端
     for (let i = 0; i < ids.length; i += TASK_FETCH_CHUNK) {
       if (seq !== loadSeq) return false
       const chunk = ids.slice(i, i + TASK_FETCH_CHUNK)
-      list.push(...(await Promise.all(chunk.map(taskId => fetchTask(taskId, seq)))))
+      const refreshed = await Promise.all(chunk.map(taskId => fetchTask(taskId, seq)))
+      if (refreshed.includes(false)) incomplete = true
     }
     if (seq !== loadSeq) return false
     batch.value = { ...info, tasks: ids }
-    // fetchTask 失败也返回占位（unknown/上次状态），因此 list 与 ids 一一对应
-    tasks.value = list
-    // 空批次没有可轮询的任务，视为已结束
-    return list.every(task => isTerminal(task.status))
+    tasks.value = ids.map(id => lastKnownTasks.get(id) ?? { task_id: id, status: 'unknown' })
+    const done = tasks.value.every(task => isTerminal(task.status))
+    pollError.value = incomplete && !done ? '部分任务状态刷新失败，将自动重试' : ''
+    return done
   } finally {
     if (loadInFlightSeq === seq) loadInFlightSeq = null
   }
@@ -376,7 +548,6 @@ async function pollOnce(seq: number) {
   try {
     const done = await loadOnce(seq)
     if (seq !== loadSeq) return
-    pollError.value = ''
     if (done) stopPolling()
   } catch {
     if (seq !== loadSeq) return
@@ -388,7 +559,8 @@ async function pollOnce(seq: number) {
 async function init() {
   // 递增轮次使旧轮次在途请求作废，并清理上一批次的状态缓存
   const seq = ++loadSeq
-  lastKnownStatus.clear()
+  lastKnownTasks.clear()
+  cancellingIds.value = {}
   batch.value = null
   tasks.value = []
   loading.value = true

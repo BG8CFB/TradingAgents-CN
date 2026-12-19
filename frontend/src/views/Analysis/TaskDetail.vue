@@ -13,14 +13,20 @@
         <SettlementBadge :task-id="taskId" style="margin-left: 8px;" />
       </div>
 
-      <span class="elapsed" :title="'起算时间：' + startedAtText">已耗时 {{ elapsedText }}</span>
+      <span
+        v-if="elapsedText"
+        class="elapsed"
+        :title="startedAtMs ? '起算时间：' + startedAtText : ''"
+      >已耗时 {{ elapsedText }}</span>
 
       <div class="actions">
         <el-button
-          v-if="isActive"
+          v-if="showCancelButton"
           type="danger"
           plain
           :loading="cancelling"
+          :disabled="!canCancel"
+          :title="isSaving ? '任务正在保存，无法取消' : ''"
           @click="handleCancel"
         >
           取消任务
@@ -91,7 +97,7 @@
       show-icon
       class="task-alert"
     >
-      <el-button size="small" @click="init">重试</el-button>
+      <el-button size="small" :loading="loading" :disabled="loading" @click="init">重试</el-button>
     </el-alert>
 
     <!-- 三区主体 -->
@@ -112,7 +118,7 @@
             :status="progressStatus"
             :stroke-width="10"
           />
-          <div v-if="statusMessage" class="status-message">{{ statusMessage }}</div>
+          <div v-if="displayStatusMessage" class="status-message">{{ displayStatusMessage }}</div>
         </el-card>
 
         <!-- 实时过程 / 实时报告 / 分析报告 -->
@@ -150,7 +156,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown } from '@element-plus/icons-vue'
-import { analysisApi, type TaskOverview } from '@/api/analysis'
+import { analysisApi, type TaskOverview, type TaskStatusData } from '@/api/analysis'
 import TaskDetailSidebar from '@/components/Analysis/TaskDetailSidebar.vue'
 import ProcessPanel from '@/components/Analysis/ProcessPanel.vue'
 import LiveReportPanel from '@/components/Analysis/LiveReportPanel.vue'
@@ -162,7 +168,7 @@ const processStore = useAnalysisProcessStore()
 
 const route = useRoute()
 const router = useRouter()
-const taskId = route.params.taskId as string
+const taskId = computed(() => String(route.params.taskId ?? ''))
 
 const overview = ref<TaskOverview | null>(null)
 const loading = ref(true)
@@ -171,34 +177,75 @@ const taskStatus = ref('')
 const activeTab = ref<'process' | 'live_report' | 'report'>('process')
 const errorMessage = ref('')
 
-// 进度（来自 getTaskStatus：progress_percentage / current_step_name / message）
+// 进度（来自 getTaskStatus：progress_percentage / current_step / message）
 const progressPercentage = ref(0)
 const currentStepName = ref('')
+const currentStepRaw = ref('')
 const statusMessage = ref('')
 
 // 轮询与计时
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let tickTimer: ReturnType<typeof setInterval> | null = null
 let pollSeq = 0
+let detailSeq = 0
 
 const cancelling = ref(false)
 const nowMs = ref(Date.now())
+const serverElapsedSeconds = ref<number | null>(null)
+const serverElapsedAtMs = ref(0)
 
-const ACTIVE_STATUSES = ['pending', 'processing', 'running']
-const isActive = computed(() => ACTIVE_STATUSES.includes(taskStatus.value))
+const TERMINAL_STATUSES = ['completed', 'failed', 'cancelled']
+const WAITING_STATUSES = ['pending', 'queued']
+const CANCELLABLE_STATUSES = ['pending', 'queued', 'processing', 'running']
 
 const STATUS_META: Record<string, { label: string; tag: 'success' | 'danger' | 'info' | 'warning' | 'primary' }> = {
-  pending: { label: '待处理', tag: 'warning' },
-  processing: { label: '处理中', tag: 'warning' },
-  running: { label: '运行中', tag: 'primary' },
+  pending: { label: '等待中', tag: 'warning' },
+  queued: { label: '排队中', tag: 'info' },
+  processing: { label: '执行中', tag: 'warning' },
+  running: { label: '执行中', tag: 'primary' },
   completed: { label: '已完成', tag: 'success' },
   failed: { label: '失败', tag: 'danger' },
   cancelled: { label: '已取消', tag: 'info' },
+  unknown: { label: '状态确认中', tag: 'info' },
 }
-const statusLabel = computed(() => STATUS_META[taskStatus.value]?.label ?? (taskStatus.value || '未知'))
-const statusTagType = computed(() => STATUS_META[taskStatus.value]?.tag ?? 'warning')
+const RAW_STATUS_ALIAS: Record<string, string> = {
+  canceled: 'cancelled',
+}
 
-const symbolText = computed(() => overview.value?.task.symbol || taskId)
+function normalizeStatus(raw: unknown): string {
+  const key = String(raw ?? '').trim().toLowerCase()
+  if (!key) return ''
+  const canonical = RAW_STATUS_ALIAS[key] ?? key
+  return Object.prototype.hasOwnProperty.call(STATUS_META, canonical) ? canonical : 'unknown'
+}
+
+function normalizeStepKey(raw: unknown): string {
+  return String(raw ?? '').trim().toLowerCase()
+}
+
+/** 只展示可读中文，过滤内部阶段/状态标识（如 snake_case） */
+function readableText(raw: unknown): string {
+  return typeof raw === 'string' && /[㐀-鿿]/.test(raw) ? raw.trim() : ''
+}
+
+function errorStatus(error: unknown): number | undefined {
+  return (error as { response?: { status?: number } })?.response?.status
+}
+
+const isActive = computed(() => !!taskStatus.value && !TERMINAL_STATUSES.includes(taskStatus.value))
+const isSaving = computed(
+  () => currentStepRaw.value === 'saving' || normalizeStepKey(currentStepName.value) === 'saving'
+)
+const showCancelButton = computed(() => CANCELLABLE_STATUSES.includes(taskStatus.value))
+const canCancel = computed(() => showCancelButton.value && !isSaving.value && !cancelling.value)
+const statusLabel = computed(() =>
+  isSaving.value ? '保存中' : STATUS_META[taskStatus.value]?.label ?? (taskStatus.value ? '状态确认中' : '未知')
+)
+const statusTagType = computed(() =>
+  isSaving.value ? 'warning' : STATUS_META[taskStatus.value]?.tag ?? 'warning'
+)
+
+const symbolText = computed(() => overview.value?.task.symbol || taskId.value)
 const stockName = computed(() => overview.value?.stock_info?.name || '')
 
 // WS 断连提示：仅 live 模式且"曾连上后断开"时显示（避免首连阶段闪现），进度由 5s 轮询兜底
@@ -221,31 +268,35 @@ function parseTs(v?: string | null): number | null {
 }
 const startedAtMs = computed(() => parseTs(overview.value?.task.started_at))
 const completedAtMs = computed(() => parseTs(overview.value?.task.completed_at))
-// 后端可能不带 completed_at（如 failed/cancelled），进入终态时本地补记时间戳用于耗时定格
-const finalizedAtMs = ref<number | null>(null)
-watch(taskStatus, (s) => {
-  if (s && !ACTIVE_STATUSES.includes(s) && finalizedAtMs.value === null) {
-    finalizedAtMs.value = Date.now()
-  }
-})
 const startedAtText = computed(() =>
   startedAtMs.value ? new Date(startedAtMs.value).toLocaleString() : '未开始'
 )
 
-const elapsedText = computed(() => {
-  const start = startedAtMs.value
-  if (start === null) return '—'
-  // 终态定格在完成时刻（缺 completed_at 时用本地补记的终态时间兜底）；进行中随 tick 响应更新
-  const end = isActive.value
-    ? nowMs.value
-    : (completedAtMs.value ?? finalizedAtMs.value ?? nowMs.value)
-  const sec = Math.max(0, Math.floor((end - start) / 1000))
+function formatDuration(totalSeconds: number): string {
+  const sec = Math.max(0, Math.floor(totalSeconds))
   const h = Math.floor(sec / 3600)
   const m = Math.floor((sec % 3600) / 60)
   const s = sec % 60
   const mm = String(m).padStart(2, '0')
   const ss = String(s).padStart(2, '0')
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`
+}
+
+const elapsedText = computed(() => {
+  const status = taskStatus.value
+  // 等待与未知状态不计执行耗时；终态没有可信时间/时长时也不占位
+  if (!status || WAITING_STATUSES.includes(status) || status === 'unknown') return ''
+  if (TERMINAL_STATUSES.includes(status)) {
+    if (serverElapsedSeconds.value !== null) return formatDuration(serverElapsedSeconds.value)
+    if (startedAtMs.value === null || completedAtMs.value === null) return ''
+    return formatDuration((completedAtMs.value - startedAtMs.value) / 1000)
+  }
+  if (!CANCELLABLE_STATUSES.includes(status)) return ''
+  if (startedAtMs.value !== null) return formatDuration((nowMs.value - startedAtMs.value) / 1000)
+  if (serverElapsedSeconds.value !== null) {
+    return formatDuration(serverElapsedSeconds.value + (nowMs.value - serverElapsedAtMs.value) / 1000)
+  }
+  return ''
 })
 
 const progressStatus = computed(() => {
@@ -254,23 +305,50 @@ const progressStatus = computed(() => {
   return undefined
 })
 const defaultStepName = computed(() => {
-  if (taskStatus.value === 'completed') return '分析完成'
-  if (taskStatus.value === 'failed') return '分析失败'
-  if (taskStatus.value === 'cancelled') return '任务已取消'
-  return '等待任务启动…'
+  switch (taskStatus.value) {
+    case 'completed':
+      return '分析完成'
+    case 'failed':
+      return '分析失败'
+    case 'cancelled':
+      return '任务已取消'
+    case 'processing':
+    case 'running':
+      return '执行中…'
+    case 'pending':
+    case 'queued':
+      return '等待任务启动…'
+    default:
+      return '状态确认中…'
+  }
 })
 
-// 实时进度显示：WS progress 事件（计数式，完成驱动秒级更新）优先，5s 轮询值兜底，终态定格
+// 实时进度：仅执行中参考 WS 进度；保存中与终态以持久状态接口为准
 const displayPercentage = computed(() => {
   if (taskStatus.value === 'completed') return 100
   const wsPercent = processStore.progressInfo?.percent
-  return typeof wsPercent === 'number' && wsPercent > 0 ? wsPercent : progressPercentage.value
+  if (isActive.value && !isSaving.value && typeof wsPercent === 'number' && wsPercent > 0) {
+    return wsPercent
+  }
+  return progressPercentage.value
 })
-const displayStepName = computed(() =>
-  processStore.progressInfo?.stepText || currentStepName.value || defaultStepName.value)
+const displayStepName = computed(() => {
+  if (isSaving.value) return '保存中'
+  const wsStep = isActive.value ? readableText(processStore.progressInfo?.stepText) : ''
+  if (wsStep) return wsStep
+  const stepName = readableText(currentStepName.value)
+  if (stepName) return stepName
+  const msg = readableText(statusMessage.value)
+  if (msg) return msg
+  return defaultStepName.value
+})
+const displayStatusMessage = computed(() => {
+  const msg = readableText(statusMessage.value)
+  return msg && msg !== displayStepName.value ? msg : ''
+})
 
 function stopTimers() {
-  // 递增序号使在途的 getTaskStatus 回包作废，防止取消/终止后旧响应把状态翻回 processing
+  // 递增序号使在途的 getTaskStatus 回包作废，防止取消/切换后旧响应把状态翻回 processing
   pollSeq++
   if (pollTimer) {
     clearInterval(pollTimer)
@@ -289,73 +367,132 @@ function startTick() {
   }, 1000)
 }
 
-async function loadOverview() {
+function resetState() {
+  overview.value = null
+  loadError.value = ''
+  taskStatus.value = ''
+  activeTab.value = 'process'
+  errorMessage.value = ''
+  progressPercentage.value = 0
+  currentStepName.value = ''
+  currentStepRaw.value = ''
+  statusMessage.value = ''
+  serverElapsedSeconds.value = null
+  serverElapsedAtMs.value = 0
+  cancelling.value = false
+  nowMs.value = Date.now()
+}
+
+async function loadOverview(seq: number) {
   loadError.value = ''
   loading.value = true
   try {
-    const res = await analysisApi.getTaskOverview(taskId)
+    const res = await analysisApi.getTaskOverview(taskId.value)
+    if (seq !== detailSeq) return
     overview.value = res.data
-    if (res.data.task.status) {
-      taskStatus.value = res.data.task.status
+    const status = normalizeStatus(res.data?.task.status)
+    if (status) {
+      taskStatus.value = status
       // 直接打开已完成任务（不经轮询分支）时补齐进度，避免完成态显示 0%
-      if (res.data.task.status === 'completed') progressPercentage.value = 100
+      if (status === 'completed') progressPercentage.value = 100
+      if (status === 'failed') {
+        errorMessage.value =
+          readableText(res.data.task.error_message) || readableText(res.data.task.message)
+      }
     }
   } catch (e: unknown) {
+    if (seq !== detailSeq) return
     const msg = e instanceof Error ? e.message : String(e)
     loadError.value = `任务信息加载失败：${msg}`
   } finally {
-    loading.value = false
+    if (seq === detailSeq) loading.value = false
   }
 }
 
-// 轮询状态兜底（竞态保护：序号过期响应直接丢弃）
-function startPolling() {
-  if (pollTimer) return
-  pollSeq = 0
-  pollTimer = setInterval(async () => {
-    try {
-      const seq = ++pollSeq
-      const res = await analysisApi.getTaskStatus(taskId)
-      if (seq !== pollSeq) return
-      const data = res.data
-      if (!data?.status) return
-      taskStatus.value = data.status
-      const pct = Number(data.progress_percentage ?? data.progress ?? 0)
-      progressPercentage.value = Math.min(100, Math.max(0, pct || 0))
-      // 以最新回包整体覆盖，避免上一轮残留的步骤名/状态文案在字段缺失时悬挂
-      currentStepName.value = data.current_step_name || ''
-      statusMessage.value = data.message || ''
+function settle(status: string) {
+  stopTimers()
+  processStore.stop()
+  if (status === 'completed') activeTab.value = 'report'
+}
 
-      if (data.status === 'completed') {
-        progressPercentage.value = 100
-        stopTimers()
-        processStore.stop() // 断开 WS，已收到的事件保留（切回过程 tab 仍可查看）
-        activeTab.value = 'report'
-      } else if (data.status === 'failed') {
-        errorMessage.value = data.error_message || ''
-        stopTimers()
-        processStore.stop()
-      } else if (data.status === 'cancelled') {
-        stopTimers()
-        processStore.stop() // 事件流定格
-      }
-    } catch {
-      // 单次轮询失败不打断，下一周期重试
-    }
+function applyStatus(data: TaskStatusData) {
+  const status = normalizeStatus(data.status)
+  if (!status) return
+  taskStatus.value = status
+  const pct = Number(data.progress_percentage ?? data.progress ?? 0)
+  progressPercentage.value = Math.min(100, Math.max(0, Number.isFinite(pct) ? pct : 0))
+  currentStepName.value = typeof data.current_step_name === 'string' ? data.current_step_name : ''
+  currentStepRaw.value = normalizeStepKey(data.current_step) || normalizeStepKey(data.current_step_name)
+  statusMessage.value = typeof data.message === 'string' ? data.message : ''
+  if (
+    typeof data.elapsed_time === 'number' &&
+    Number.isFinite(data.elapsed_time) &&
+    data.elapsed_time >= 0
+  ) {
+    serverElapsedSeconds.value = data.elapsed_time
+    serverElapsedAtMs.value = Date.now()
+  } else {
+    serverElapsedSeconds.value = null
+    serverElapsedAtMs.value = 0
+  }
+  if (status === 'completed') {
+    progressPercentage.value = 100
+    errorMessage.value = ''
+    settle(status)
+  } else if (status === 'failed') {
+    errorMessage.value = readableText(data.error_message) || readableText(data.message)
+    settle(status)
+  } else if (status === 'cancelled') {
+    errorMessage.value = ''
+    settle(status)
+  } else {
+    errorMessage.value = ''
+  }
+}
+
+// 单次状态拉取：请求序号与页面代次双重校验，丢弃过期响应
+async function fetchStatus(seq: number): Promise<boolean> {
+  if (seq !== detailSeq) return false
+  const reqSeq = ++pollSeq
+  try {
+    const res = await analysisApi.getTaskStatus(taskId.value)
+    if (seq !== detailSeq || reqSeq !== pollSeq) return false
+    const data = res.data
+    if (!data?.status) return false
+    applyStatus(data)
+    return true
+  } catch {
+    return false
+  }
+}
+
+function startPolling(seq: number) {
+  if (pollTimer || seq !== detailSeq) return
+  pollTimer = setInterval(() => {
+    if (seq === detailSeq) void fetchStatus(seq)
   }, 5000)
 }
 
 async function init() {
-  await loadOverview()
-  if (loadError.value) return
+  const seq = ++detailSeq
+  stopTimers()
+  processStore.stop()
+  resetState()
+  if (!taskId.value) {
+    loadError.value = '任务不存在'
+    loading.value = false
+    return
+  }
+  await loadOverview(seq)
+  if (seq !== detailSeq || loadError.value) return
   if (isActive.value) {
     startTick()
-    startPolling()
+    startPolling(seq)
     // running 主入口：连 WS + desc 首拉回填历史（不阻塞首屏，面板渲染 store 响应式更新）
-    void processStore.loadLatestAndConnect(taskId)
+    void processStore.loadLatestAndConnect(taskId.value)
   } else {
     // 终态（completed/failed/cancelled）：纯回放，事件定格展示
-    void processStore.loadReplay(taskId)
+    void processStore.loadReplay(taskId.value)
     if (taskStatus.value === 'completed') {
       activeTab.value = 'report'
     }
@@ -367,31 +504,51 @@ function goBack() {
 }
 
 async function handleCancel() {
-  try {
-    await ElMessageBox.confirm('确定取消该分析任务？取消后无法恢复。', '取消任务', {
-      type: 'warning',
-      confirmButtonText: '确定取消',
-      cancelButtonText: '再想想',
-    })
-  } catch {
-    return // 用户放弃
-  }
+  if (cancelling.value || !canCancel.value) return
+  const seq = detailSeq
+  const id = taskId.value
+  if (!id) return
   cancelling.value = true
   try {
-    const res = await analysisApi.cancelTask(taskId)
+    await ElMessageBox.confirm(
+      '确定取消该分析任务？取消只中止后续步骤，已经发出的外部请求可能仍会计费。',
+      '取消任务',
+      {
+        type: 'warning',
+        confirmButtonText: '确定取消',
+        cancelButtonText: '再想想',
+      }
+    )
+  } catch {
+    if (seq === detailSeq && id === taskId.value) cancelling.value = false
+    return // 用户放弃，不发送请求
+  }
+  if (seq !== detailSeq || id !== taskId.value) return
+  try {
+    const res = await analysisApi.cancelTask(id)
+    if (seq !== detailSeq || id !== taskId.value) return
     if (res.success) {
-      ElMessage.success('任务已取消')
-      taskStatus.value = 'cancelled'
-      stopTimers()
-      processStore.stop() // 事件流定格
-      await loadOverview()
+      // 不按成功响应直接改本地状态，以 GET 状态接口为准
+      const refreshed = await fetchStatus(seq)
+      if (seq !== detailSeq || id !== taskId.value) return
+      if (!refreshed) {
+        ElMessage.info('取消请求已提交，状态刷新失败，请稍后查看')
+      } else if (taskStatus.value === 'cancelled') {
+        ElMessage.success('任务已取消')
+      } else {
+        ElMessage.info('取消请求已提交，当前状态待确认')
+      }
     } else {
       ElMessage.error(res.message || '取消失败，请重试')
     }
   } catch (e: unknown) {
-    ElMessage.error(e instanceof Error ? e.message : '取消失败，请重试')
+    if (seq !== detailSeq || id !== taskId.value) return
+    if (errorStatus(e) === 409) {
+      // 竞态冲突：刷新最新状态；其他错误提示由请求拦截器统一展示
+      await fetchStatus(seq)
+    }
   } finally {
-    cancelling.value = false
+    if (seq === detailSeq && id === taskId.value) cancelling.value = false
   }
 }
 
@@ -414,8 +571,16 @@ function handleDownload(format: string) {
   })
 }
 
-onMounted(init)
+onMounted(() => {
+  void init()
+})
+
+watch(taskId, (val, old) => {
+  if (val && val !== old) void init()
+})
+
 onBeforeUnmount(() => {
+  detailSeq += 1
   stopTimers()
   processStore.stop()
 })
@@ -579,6 +744,45 @@ onBeforeUnmount(() => {
   .task-main {
     padding-left: 0;
     margin-top: 12px;
+  }
+}
+
+@media (max-width: 600px) {
+  .task-detail {
+    padding: 12px;
+  }
+
+  .task-header {
+    gap: 8px;
+  }
+
+  .task-title {
+    flex: 1 1 200px;
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .symbol,
+  .stock-name {
+    max-width: 100%;
+  }
+
+  .actions {
+    margin-left: 0;
+    width: 100%;
+    flex-wrap: wrap;
+  }
+
+  .actions .el-button {
+    flex: 1 1 auto;
+  }
+
+  .task-aside :deep(.task-sidebar) {
+    grid-template-columns: 1fr;
+  }
+
+  .status-message {
+    overflow-wrap: anywhere;
   }
 }
 </style>
