@@ -96,8 +96,8 @@ class TestFinancialAsOf:
              "announce_date": "", "revenue": 500.0, "data_source": "test"},
         ]
 
-    async def test_announce_date_filter_and_missing_excluded(self, inject_sim_db, data_interface):
-        await inject_sim_db[get_collection_name("financial_data", "CN")].insert_many(
+    async def test_announce_date_filter_and_missing_excluded(self, patrol_db, data_interface):
+        await patrol_db[get_collection_name("financial_data", "CN")].insert_many(
             self._docs(CN_SYM)
         )
 
@@ -109,7 +109,7 @@ class TestFinancialAsOf:
         assert periods == {"2025-03-31", "2025-06-30"}
         assert env["data_cutoff"] == "2025-08-20"
 
-    async def test_filter_applies_before_limit(self, inject_sim_db, data_interface):
+    async def test_filter_applies_before_limit(self, patrol_db, data_interface):
         """未来/缺公告日的记录不得占用 limit 名额把可选旧记录挤掉。"""
         docs = [
             {"symbol": CN_SYM, "report_period": "2025-12-31", "statement_type": "indicator",
@@ -117,7 +117,7 @@ class TestFinancialAsOf:
             {"symbol": CN_SYM, "report_period": "2025-06-30", "statement_type": "indicator",
              "announce_date": "2025-08-20", "revenue": 200.0, "data_source": "test"},
         ]
-        await inject_sim_db[get_collection_name("financial_data", "CN")].insert_many(docs)
+        await patrol_db[get_collection_name("financial_data", "CN")].insert_many(docs)
 
         env = await data_interface.read(
             "CN", "financial_data", symbol=CN_SYM,
@@ -126,8 +126,8 @@ class TestFinancialAsOf:
 
         assert [d["report_period"] for d in env["data"]] == ["2025-06-30"]
 
-    async def test_without_as_of_keeps_legacy_behavior(self, inject_sim_db, data_interface):
-        await inject_sim_db[get_collection_name("financial_data", "CN")].insert_many(
+    async def test_without_as_of_keeps_legacy_behavior(self, patrol_db, data_interface):
+        await patrol_db[get_collection_name("financial_data", "CN")].insert_many(
             self._docs(CN_SYM)
         )
 

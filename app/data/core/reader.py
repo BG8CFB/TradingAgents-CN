@@ -18,6 +18,7 @@ from app.data.core.as_of import (
     normalize_timestamp,
     timestamp_to_epoch,
 )
+from app.data.core.financial_history import financial_history_stages
 from app.data.core.index_universe import index_quote_window
 from app.data.schema.base.enums import FreshnessState
 
@@ -296,40 +297,22 @@ class Reader:
                 statement_type = filters.get("statement_type")
                 limit = filters.get("limit", 20)
                 if as_of_norm:
-                    base_query: Dict[str, Any] = {"symbol": symbol}
+                    match: Dict[str, Any] = {"symbol": symbol}
                     if statement_type:
-                        base_query["statement_type"] = statement_type
-                    query = dict(base_query)
-                    # 缺失/空公告日的记录无法证明该时点已披露 → 不返回
-                    query["announce_date"] = {
-                        "$exists": True,
-                        "$nin": [None, ""],
-                        "$lte": cutoff_day,
-                    }
+                        match["statement_type"] = statement_type
+                    pipeline = [
+                        {"$match": match},
+                        *financial_history_stages(
+                            cutoff_day,
+                            start=as_of_day(start_date),
+                            end=as_of_day(end_date),
+                        ),
+                        {"$project": {"_id": 0}},
+                    ]
+                    if limit:
+                        pipeline.append({"$limit": limit})
                     coll = self._get_coll(market, domain)
-                    cursor = coll.find(query, {"_id": 0}).sort("report_period", -1).limit(limit)
-                    data = await cursor.to_list(length=limit)
-                    try:
-                        excluded = await coll.count_documents({
-                            **base_query,
-                            "$or": [
-                                {"announce_date": {"$exists": False}},
-                                {"announce_date": {"$in": [None, ""]}},
-                                {"announce_date": {"$gt": cutoff_day}},
-                            ],
-                        })
-                        logger.debug(
-                            f"[as_of] {market}/financial_data/{symbol} as_of={cutoff_day} "
-                            f"排除未披露/缺公告日记录 {excluded} 条"
-                        )
-                    except Exception as e:  # noqa: BLE001 - 统计失败不影响读取
-                        logger.debug(f"[as_of] 统计排除记录失败: {e}")
-                    if data and (start_date or end_date):
-                        sd = normalize_day(start_date) if start_date else None
-                        ed = normalize_day(end_date) if end_date else None
-                        data = [d for d in data if _financial_in_range(d, sd, ed)]
-                    # 读侧兜底：混杂格式的公告日再以可见性判定为准
-                    data = [d for d in data if is_record_visible("financial_data", d, as_of_norm)]
+                    data = await coll.aggregate(pipeline).to_list(length=limit or None)
                 else:
                     data = await repo.get_by_symbol(
                         symbol, market, statement_type=statement_type, limit=limit
@@ -764,10 +747,19 @@ class Reader:
         排序键按域推导（trade_date/report_period/updated_at 等），
         追加 updated_at 作为次级排序键以稳定同键记录的顺序。
         as_of_date 给定时只在排序键不晚于它的记录里取最新一条（as-of 读取）：
-        走 (symbol, 排序键) 索引点查，扫描量不随该标的历史深度增长。
+        常规域走 (symbol, 排序键) 索引。财报须校验当时已披露，再做排序和投影。
         """
         sort_field = self._latest_sort_field(domain)
         query: Dict[str, Any] = {"symbol": symbol}
+        if domain == "financial_data" and as_of_date is not None:
+            pipeline = [
+                {"$match": query},
+                *financial_history_stages(as_of_day(as_of_date)),
+                {"$limit": 1},
+                {"$project": self._normalize_projection(projection)},
+            ]
+            docs = await self._get_coll(market, domain).aggregate(pipeline).to_list(length=1)
+            return _strip_nan(docs[0]) if docs else None
         if as_of_date is not None:
             window = index_quote_window(market, symbol, as_of_date) if domain == "index_quotes" else None
             if window:

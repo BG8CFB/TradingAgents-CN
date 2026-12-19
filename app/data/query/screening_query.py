@@ -27,6 +27,7 @@ from app.data.core.as_of import (
     mongo_as_of_filter,
     project_basic_info_for_as_of,
 )
+from app.data.core.financial_history import financial_history_stages
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
@@ -581,25 +582,13 @@ class ScreeningQueryService:
             "debt_ratio": {"$first": "$debt_ratio"},
             "report_period": {"$first": "$report_period"},
         }
+        pipeline = [{"$match": match_stage}]
         if as_of:
-            day = as_of_day(as_of)
-            visibility = mongo_as_of_filter("financial_data", as_of)
-            strict_announce = {
-                "announce_date": {
-                    "$exists": True, "$nin": [None, ""], "$lte": day,
-                }
-            }
-            clauses = [match_stage]
-            if visibility:
-                clauses.append(visibility)
-            clauses.append(strict_announce)
-            match_stage = {"$and": clauses}
+            pipeline.extend(financial_history_stages(as_of_day(as_of)))
             group_doc["announce_date"] = {"$first": "$announce_date"}
-        pipeline = [
-            {"$match": match_stage},
-            {"$sort": {"symbol": 1, "report_period": -1}},
-            {"$group": group_doc},
-        ]
+        else:
+            pipeline.append({"$sort": {"symbol": 1, "report_period": -1}})
+        pipeline.append({"$group": group_doc})
         result_map: Dict[str, Dict] = {}
         async for doc in coll.aggregate(pipeline):
             if as_of and not is_record_visible("financial_data", doc, as_of):

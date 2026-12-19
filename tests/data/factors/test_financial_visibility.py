@@ -141,3 +141,23 @@ def test_tushare_adapter_prefers_actual_announce_date():
     assert [x.announce_date for x in out] == [
         "2026-08-25", None, "2026-08-20", "2026-08-20", None]
     assert out[4].report_period == "2026-06-30"
+
+
+async def test_quality_uses_same_quarter_and_revision_as_history(patrol_db, data_interface):
+    """同股同季度优先合并行，同步规则不能让别的报表替补缺失的同比基数。"""
+    coll = patrol_db[get_collection_name("financial_data", "CN")]
+    await coll.insert_many([
+        _fin("000001", "2026Q2", "20260826", 17, 120),
+        _fin("000001", "2026-06-30", "2026-08-25", 14, 110),
+        _fin("000001", "2026-06-30", "2026-08-27", 44, 130, statement_type="other"),
+        _fin("000001", "2025Q2", "2025-08-25", 12, 100),
+        _fin("000002", "2026Q2", "2026-08-25", 20, 200),
+        _fin("000002", "2025Q2", "2025-08-25", 18, None),
+        _fin("000002", "2025Q2", "2025-08-24", 16, 100, statement_type="income"),
+    ])
+    cutoff = "2026-08-27"
+    latest = await data_interface.read_latest("CN", "financial_data", "000001", as_of_date=cutoff)
+    result = await FactorScoreEngine()._compute_quality("CN", as_of=cutoff)
+    assert result.loc["000001", "roe"] == latest["roe"] == 17
+    assert math.isclose(result.loc["000001", "net_profit_yoy"], 20)
+    assert math.isnan(result.loc["000002", "net_profit_yoy"])

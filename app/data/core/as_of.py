@@ -21,7 +21,7 @@ from __future__ import annotations
 import calendar
 import logging
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
@@ -66,7 +66,6 @@ _VISIBILITY_FIELD: Dict[str, str] = {
 
 # 无时点字段/字段缺失时的兜底字段（仅用于 data_cutoff 与通用可见性判定）
 _FALLBACK_FIELDS: Dict[str, List[str]] = {
-    "financial_data": ["report_period"],
     "news": ["updated_at"],
     "basic_info": ["updated_at"],
     "market_quotes": ["last_updated", "updated_at"],
@@ -165,6 +164,13 @@ def financial_day(value: Any) -> Optional[str]:
     """
     if value is None:
         return None
+    if isinstance(value, datetime):
+        # MongoDB 的无时区 BSON 时间由驱动按 UTC 解码，与历史聚合保持一致。
+        dt = value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+        try:
+            return dt.astimezone(_SHANGHAI).date().isoformat()
+        except (ValueError, OverflowError):
+            return None
     text = str(value).strip()
     if len(text) == 10 and text[4] == text[7] == "/":
         text = text.replace("/", "-")
@@ -172,6 +178,13 @@ def financial_day(value: Any) -> Optional[str]:
         return as_of_day(text)
     except (ValueError, OverflowError):
         return None
+
+
+def financial_period_day(value: Any) -> Optional[str]:
+    """归一报告期，季度编码只可用于报告期，不能当成公告日。"""
+    if isinstance(value, str) and re.fullmatch(r"\d{4}Q[1-4]", value.strip()):
+        return macro_period_day(value)
+    return financial_day(value)
 
 
 def normalize_day(value: Any) -> Optional[str]:
@@ -301,6 +314,9 @@ def mongo_as_of_filter(domain: str, as_of: Optional[str]) -> Optional[Dict[str, 
     field = _VISIBILITY_FIELD.get(domain)
     if not day or not field:
         return None
+    if domain == "financial_data":
+        # 日期混有紧凑日和 BSON 日期。精确范围比较由历史聚合或可见性判定完成。
+        return {"announce_date": {"$exists": True, "$nin": [None, ""]}}
     primary = {field: {"$exists": True, "$nin": [None, ""], "$lte": day}}
     fallbacks = _FALLBACK_FIELDS.get(domain, [])
     if not fallbacks:
@@ -333,8 +349,14 @@ def is_record_visible(domain: str, record: Dict, as_of: Optional[str]) -> bool:
     cutoff_ts = as_of_timestamp(as_of)
 
     if domain == "financial_data":
-        announce_day = normalize_day(record.get("announce_date"))
-        return announce_day is not None and announce_day <= day
+        announced = financial_day(record.get("announce_date"))
+        if not announced or announced > day:
+            return False
+        # 兼容只投影了公告日的旧调用。完整读取要求两种日期都存在。
+        if "report_period" not in record:
+            return True
+        period = financial_period_day(record.get("report_period"))
+        return period is not None and period <= day
 
     if domain == "macro":
         pub_raw = record.get("publish_date")
@@ -396,9 +418,7 @@ def _cutoff_value(domain: str, doc: Dict) -> Optional[str]:
         return None
 
     if domain == "financial_data":
-        return normalize_day(doc.get("announce_date")) or normalize_day(
-            doc.get("report_period")
-        )
+        return financial_day(doc.get("announce_date"))
 
     if domain == "macro":
         pub = normalize_day(doc.get("publish_date"))
