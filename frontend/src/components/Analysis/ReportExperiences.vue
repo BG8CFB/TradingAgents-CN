@@ -10,6 +10,12 @@
           <span v-if="item.entry_id && item.text">：</span>
           <span v-if="item.text">{{ item.text }}</span>
           <span v-else class="missing">未保留当时的摘要</span>
+          <ul v-if="item.modelStatements?.length" class="model-statements">
+            <li v-for="(statement, sIndex) in item.modelStatements" :key="sIndex">
+              <span class="statement-label">模型表述，内容未核实：</span>
+              <span>{{ statement }}</span>
+            </li>
+          </ul>
         </li>
       </ul>
     </div>
@@ -18,6 +24,7 @@
       <ul>
         <li v-for="(item, index) in items.model" :key="index">
           <code v-if="item.entry_id">{{ item.entry_id }}</code>
+          <span v-if="item.version != null" class="statement-label">（声明版本 v{{ item.version }}）</span>
           <span v-if="item.entry_id && item.text">：</span>
           <span>{{ item.text }}</span>
         </li>
@@ -51,8 +58,28 @@ li {
   line-height: 1.65;
   white-space: pre-wrap;
 }
+.missing,
+.statement-label {
+  color: var(--el-text-color-secondary);
+}
 .missing {
   margin-inline-start: 4px;
-  color: var(--el-text-color-secondary);
+}
+.model-statements {
+  margin-block: 2px;
+  padding-inline-start: 1em;
+}
+@media (max-width: 640px) {
+  .report-experiences {
+    margin-top: 8px;
+    font-size: 13px;
+  }
+  li {
+    line-height: 1.55;
+  }
+  .model-statements {
+    margin-block: 1px;
+    padding-inline-start: 0.75em;
+  }
 }
 </style>

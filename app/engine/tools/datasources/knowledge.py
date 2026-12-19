@@ -98,6 +98,7 @@ def _search_experiences(
             top_k=kb_entries.DEFAULT_TOP_K,
             max_chars=kb_entries.DEFAULT_MAX_CHARS,
             min_score=kb_entries.DEFAULT_MIN_SCORE,
+            prioritize_source=(_resolve_market(symbol), symbol),
         )
     except Exception as e:  # noqa: BLE001 - 经验注入是增强路径
         logger.warning(f"[知识库工具] 历史经验检索失败 {symbol}: {e}")
@@ -215,6 +216,7 @@ def get_knowledge_base_brief(
                     "summary": e.get("summary", ""),
                     "score": e.get("score", 0.0),
                     "source": e.get("source", {}),
+                    "match_reason": e.get("match_reason", ""),
                 }
                 for e in experiences
             ],
@@ -222,7 +224,8 @@ def get_knowledge_base_brief(
             "experience_injected_chars": experience_result.get("injected_chars", 0),
             "experience_semantic": bool(experience_result.get("semantic")),
             "experience_rule": (
-                "历史经验仅供参考，已在经验文本中自带 entry_id；"
+                "历史经验仅供参考，不强制采用；若实际采用某条经验，"
+                "应在对应结论处标注其 entry_id。经验文本已自带 entry_id，"
                 "不得为其编造 [序号]，也不得用 [序号] 引用经验条目"
             ),
         })

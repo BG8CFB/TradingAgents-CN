@@ -33,7 +33,7 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from app.data.knowledge.config import embed_texts
-from app.data.knowledge.util import end_of_day_ts, parse_publish_ts
+from app.data.knowledge.util import end_of_day_ts, normalize_symbol, parse_publish_ts
 
 logger = logging.getLogger(__name__)
 
@@ -549,12 +549,14 @@ def _preview(text: str, limit: int = 160) -> str:
     return s if len(s) <= limit else s[:limit] + "…"
 
 
-def _entry_view_from_doc(entry: Dict[str, Any], score: float) -> Dict[str, Any]:
+def _entry_view_from_doc(
+    entry: Dict[str, Any], score: float, *, match_reason: Optional[str] = None
+) -> Dict[str, Any]:
     source = entry.get("source") or {}
     scene = entry.get("scene") or {}
     attribution = entry.get("attribution") or {}
     lesson = str(entry.get("lesson") or "")
-    return {
+    view = {
         "entry_id": str(entry.get("entry_id") or ""),
         "lesson": lesson,
         "summary": _preview(lesson),
@@ -572,6 +574,41 @@ def _entry_view_from_doc(entry: Dict[str, Any], score: float) -> Dict[str, Any]:
         "confidence": float(entry.get("confidence") or 0.0),
         "version": int(entry.get("version") or 1),
     }
+    if match_reason:
+        view["match_reason"] = match_reason
+    return view
+
+
+def _normalize_prioritize_source(
+    prioritize_source: Optional[Tuple[str, str]],
+) -> Optional[Tuple[str, str]]:
+    """规范化同股优先目标；市场或证券缺失时视为未启用。"""
+    if not isinstance(prioritize_source, (tuple, list)) or len(prioritize_source) != 2:
+        return None
+    market = str(prioritize_source[0] or "").strip().upper()
+    symbol = str(prioritize_source[1] or "").strip()
+    if not market or not symbol:
+        return None
+    normalized = normalize_symbol(symbol, market)
+    if not normalized:
+        return None
+    return market, normalized
+
+
+def _matches_prioritize_source(
+    entry: Dict[str, Any], target: Optional[Tuple[str, str]]
+) -> bool:
+    """仅同市场且规范化证券一致的条目视为同股；缺失市场不参与匹配。"""
+    if target is None:
+        return False
+    source = entry.get("source")
+    if not isinstance(source, dict):
+        return False
+    market = str(source.get("market") or "").strip().upper()
+    raw_symbol = str(source.get("symbol") or "").strip()
+    if not market or market != target[0] or not raw_symbol:
+        return False
+    return normalize_symbol(raw_symbol, market) == target[1]
 
 
 def _compose_injection(
@@ -596,6 +633,7 @@ def _compose_injection(
             if remaining > 0:
                 truncated = dict(entry)
                 truncated["lesson"] = str(entry.get("lesson") or "")[:remaining]
+                truncated["summary"] = _preview(truncated["lesson"])
                 lines.append(prefix + truncated["lesson"])
                 total = len(prefix) + len(truncated["lesson"])
                 used.append(truncated)
@@ -620,6 +658,7 @@ def search_entries(
     top_k: int = DEFAULT_TOP_K,
     max_chars: int = DEFAULT_MAX_CHARS,
     min_score: float = DEFAULT_MIN_SCORE,
+    prioritize_source: Optional[Tuple[str, str]] = None,
     query_embedding: Optional[Sequence[float]] = None,
 ) -> Dict[str, Any]:
     """检索 as-of 时刻可见的已审核经验条目（历史版本回放 + 注入长度控制）。
@@ -636,6 +675,9 @@ def search_entries(
     Mongo 始终为权威：语义检索命中按 Mongo 可见 entry_id/version 核对并用快照正文；
     历史版本缺少匹配向量时对该条改用历史快照正文做关键词匹配。
     embedding 不可用/向量检索异常/语义结果为空 → 降级 Mongo 关键词/标签过滤（semantic=False）。
+    传入 prioritize_source=(market, symbol) 时，先召回同市场同规范证券的可见条目并标记
+    match_reason=same_symbol，再以普通检索补足并按 entry_id 去重；同股条目不套用文本分阈值，
+    但保留真实分值，通用检索的阈值与结果不受影响。
     """
     top_k = max(1, int(top_k or DEFAULT_TOP_K))
     max_chars = max(1, int(max_chars or DEFAULT_MAX_CHARS))
@@ -659,6 +701,7 @@ def search_entries(
         "tag": tag,
         "source_type": source_type,
     }
+    priority_target = _normalize_prioritize_source(prioritize_source)
 
     visible, historical_ids = _resolve_visible_entries_sync(cutoff, floor)
     filtered_visible: Dict[str, Dict[str, Any]] = {
@@ -668,6 +711,7 @@ def search_entries(
     }
     results: Optional[List[Dict[str, Any]]] = None
     semantic = False
+    semantic_scores: Dict[str, float] = {}
 
     # 1) 语义检索（Chroma + embedding；where 限定为 Mongo 可见且版本匹配的 id）
     try:
@@ -686,6 +730,7 @@ def search_entries(
                     or indexed.get(eid) == int(doc.get("version") or 1)
                 ]
                 best_scores: Dict[str, float] = {}
+                all_scores: Dict[str, float] = {}
                 for start in range(0, len(semantic_ids), CHROMA_WHERE_BATCH_SIZE):
                     batch = semantic_ids[start:start + CHROMA_WHERE_BATCH_SIZE]
                     res = col.query(
@@ -709,6 +754,8 @@ def search_entries(
                             # 索引里是新版本向量，旧版本不能套用新版本正文/分数
                             continue
                         score = 1.0 - float(dist)
+                        if eid not in all_scores or score > all_scores[eid]:
+                            all_scores[eid] = score
                         if score < min_score:
                             continue
                         if eid not in best_scores or score > best_scores[eid]:
@@ -730,6 +777,8 @@ def search_entries(
                     elif eid not in historical_ids:
                         continue
                     score = _keyword_score(query, tokens, _keyword_haystack(resolved))
+                    if eid not in all_scores or score > all_scores[eid]:
+                        all_scores[eid] = score
                     if query and score <= 0.0:
                         continue
                     if query and score < min_score:
@@ -740,9 +789,11 @@ def search_entries(
                     scored.sort(key=lambda x: (-x["score"], -x["confidence"], x["entry_id"]))
                     results = scored[:top_k]
                     semantic = True
+                    semantic_scores = all_scores
                 elif not filtered_visible:
                     results = []
                     semantic = True
+                    semantic_scores = all_scores
         # 未配置 embedding / 无 query 且无向量 → 落到关键词降级
     except Exception as e:  # noqa: BLE001 - 检索增强路径失败降级关键词
         logger.warning(f"[kb-entries] 语义检索失败，降级关键词过滤: {e}")
@@ -765,6 +816,30 @@ def search_entries(
         semantic = False
 
     entries = list(results or [])[:top_k]
+    if priority_target is not None:
+        tokens = _tokenize(query)
+        prioritized: List[Dict[str, Any]] = []
+        for eid, doc in filtered_visible.items():
+            if not _matches_prioritize_source(doc, priority_target):
+                continue
+            if semantic and eid in semantic_scores:
+                score = semantic_scores[eid]
+            else:
+                score = _keyword_score(query, tokens, _keyword_haystack(doc))
+            prioritized.append(
+                _entry_view_from_doc(doc, score, match_reason="same_symbol")
+            )
+        if prioritized:
+            prioritized.sort(key=lambda x: (-x["score"], -x["confidence"], x["entry_id"]))
+            merged: List[Dict[str, Any]] = []
+            seen_ids = set()
+            for view in prioritized + entries:
+                entry_id = view["entry_id"]
+                if entry_id in seen_ids:
+                    continue
+                seen_ids.add(entry_id)
+                merged.append(view)
+            entries = merged[:top_k]
     injected_text, used = _compose_injection(entries, max_chars)
     return {
         "entries": used,

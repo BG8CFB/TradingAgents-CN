@@ -285,4 +285,6 @@ export interface ReportExperienceItem {
   version: number | null
   source: 'injected' | 'model'
   missingEvidence?: boolean
+  /** 同编号但被模型改写的表述；仅在解析组装后挂在注入项下 */
+  modelStatements?: string[]
 }

@@ -21,6 +21,27 @@ test('实际注入：保留台账快照，缺版本记 null，缺摘要标 missi
   ])
 })
 
+test('同文跨版本不互相覆盖，历史缺失摘要不能用改写补齐', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [
+      { entry_id: 'first', summary: '原文', version: 2 },
+      { entry_id: 'second', summary: '', version: 3 },
+    ],
+    experience_refs: [
+      { entry_id: 'first', summary: '异文' },
+      { entry_id: 'first', summary: '异文', version: 2 },
+      { entry_id: 'first', summary: '异文', version: 1 },
+      { entry_id: 'first', summary: '异文', version: 3 },
+      { entry_id: 'second', summary: '未知表述' },
+    ],
+  })
+  assert.deepEqual(result.injected[0].modelStatements, ['异文'])
+  assert.equal(result.injected[1].modelStatements, undefined)
+  assert.deepEqual(result.model.map((r) => [r.entry_id, r.version]), [
+    ['first', 1], ['first', 3], ['second', null],
+  ])
+})
+
 test('实际注入：重复 entry_id 去重，并优先补全缺失摘要与版本', () => {
   const items = parseInjectedExperiences([
     { entry_id: 'dup', summary: '', version: null },
@@ -177,4 +198,124 @@ test('resolveReportExperiences 同时解析两组并整体兜底非法摘要', (
   assert.deepEqual(result.model, [
     { entry_id: 'm1', text: '模型补充', version: null, source: 'model' },
   ])
+})
+
+test('同编号多次改写：挂在注入项下，不再列为未核实来源', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [{ entry_id: 'e1', summary: '台账原文', version: 2 }],
+    experience_refs: [
+      { entry_id: 'e1', summary: '模型改写一' },
+      { entry_id: 'e1', summary: '模型改写二' },
+      { entry_id: 'e1', summary: '模型改写一' },
+      { entry_id: 'e1', summary: '同版改写', version: 2 },
+    ],
+  })
+  assert.deepEqual(result.model, [])
+  assert.deepEqual(result.injected, [
+    {
+      entry_id: 'e1',
+      text: '台账原文',
+      version: 2,
+      source: 'injected',
+      missingEvidence: false,
+      modelStatements: ['模型改写一', '模型改写二', '同版改写'],
+    },
+  ])
+})
+
+test('版本冲突：异版本或台账无版本可核对时保留未核实组并带声明版本', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [
+      { entry_id: 'e1', summary: '台账原文', version: 2 },
+      { entry_id: 'e2', summary: '无版本台账', version: null },
+    ],
+    experience_refs: [
+      { entry_id: 'e1', summary: '台账原文', version: 3 },
+      { entry_id: 'e1', summary: '异版改写', version: 3 },
+      { entry_id: 'e2', summary: '无版本改写', version: 1 },
+      { entry_id: 'e1', summary: '核对版本改写', version: 2 },
+    ],
+  })
+  assert.deepEqual(result.injected[0].modelStatements, ['核对版本改写'])
+  assert.equal(result.injected[1].modelStatements, undefined)
+  assert.deepEqual(result.model, [
+    { entry_id: 'e1', text: '台账原文', version: 3, source: 'model' },
+    { entry_id: 'e1', text: '异版改写', version: 3, source: 'model' },
+    { entry_id: 'e2', text: '无版本改写', version: 1, source: 'model' },
+  ])
+})
+
+test('同号同文：未声明版本或版本一致视为已核对引用并去重', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [{ entry_id: 'e1', summary: '台账原文', version: 2 }],
+    experience_refs: [
+      { entry_id: 'e1', summary: '台账原文' },
+      { entry_id: 'e1', summary: '台账原文', version: 2 },
+      '台账原文',
+    ],
+  })
+  assert.deepEqual(result.model, [])
+  assert.deepEqual(result.injected, [
+    { entry_id: 'e1', text: '台账原文', version: 2, source: 'injected', missingEvidence: false },
+  ])
+})
+
+test('未知编号与匿名引用按原规则保留在未核实组', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [{ entry_id: 'e1', summary: '台账原文', version: 1 }],
+    experience_refs: [
+      { entry_id: 'unknown', summary: '未知经验', version: 4 },
+      { entry_id: 'unknown2', summary: '台账原文' },
+      '匿名经验',
+      '匿名经验',
+      '台账原文',
+      { summary: '无编号对象' },
+    ],
+  })
+  assert.equal(result.injected[0].modelStatements, undefined)
+  assert.deepEqual(result.model, [
+    { entry_id: 'unknown', text: '未知经验', version: 4, source: 'model' },
+    { entry_id: 'unknown2', text: '台账原文', version: null, source: 'model' },
+    { entry_id: '', text: '匿名经验', version: null, source: 'model' },
+    { entry_id: '', text: '无编号对象', version: null, source: 'model' },
+  ])
+})
+
+test('只含编号：同编号空表述不重复显示，未知占位保留', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [
+      { entry_id: 'e1', summary: '台账原文', version: 1 },
+      { entry_id: 'empty', summary: '', version: 2 },
+    ],
+    experience_refs: [
+      { entry_id: 'e1' },
+      { entry_id: 'e1', summary: '   ' },
+      { entry_id: 'empty' },
+      { entry_id: 'other' },
+    ],
+  })
+  assert.equal(result.injected[0].modelStatements, undefined)
+  assert.deepEqual(result.model, [
+    { entry_id: 'other', text: '', version: null, source: 'model' },
+  ])
+})
+
+test('旧格式：字符串与对象字段引用保持兼容，版本缺省为 null', () => {
+  const result = resolveReportExperiences({
+    injected_experiences: [{ entry_id: 'e1', summary: '台账原文', version: 1 }],
+    experience_refs: [
+      '旧字符串引用',
+      { entry_id: 'm1', lesson: '课程字段' },
+      { entry_id: 'm2', title: '标题字段' },
+      { entry_id: 'm3', rule: '规则字段' },
+      { entry_id: 'e1', lesson: '旧对象改写' },
+    ],
+  })
+  assert.deepEqual(result.model, [
+    { entry_id: '', text: '旧字符串引用', version: null, source: 'model' },
+    { entry_id: 'm1', text: '课程字段', version: null, source: 'model' },
+    { entry_id: 'm2', text: '标题字段', version: null, source: 'model' },
+    { entry_id: 'm3', text: '规则字段', version: null, source: 'model' },
+  ])
+  assert.deepEqual(result.injected[0].modelStatements, ['旧对象改写'])
 })

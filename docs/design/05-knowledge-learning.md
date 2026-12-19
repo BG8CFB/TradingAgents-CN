@@ -148,3 +148,24 @@
 | 输入验证编号只预填，显式确认后才生成 | `frontend/src/views/Verification/index.vue`、`frontend/src/layouts/BasicLayout.vue`、`frontend/src/components/Knowledge/ReviewTab.vue` | 查询参数消费后清除，取消与刷新不产生写入 |
 | 详情附 `actions`，并保留兼容编号 | `app/services/review_service.py::get_review_record`、`create_improvement_action` | 依据复盘外键读取，按创建时间与主键稳定排序，新增 ID 原子去重，不混入其他复盘 |
 | 晋升回填，改进动作可更新和核验 | `frontend/src/api/review.ts::ReviewPromotion`、`ReviewTab.vue::promoteDetail`、`submitActionEvidence` | 使用服务端返回的复盘关联关系，按动作编号更新。状态变更不自动证明已验证，验证时间由操作人明确记录 |
+
+## v1.3 分析时优先召回同股复盘（2026-12-19）
+
+隔离库 600519 的已审核复盘在 12 月 19 日按全文检索只得 0.3077，低于 0.35，导致财经新闻节点未获得该经验。11 月 9 日回放则应当看不到它。通用关键词与日期稀释了股票本身的相关性。
+
+分析工具在同一次历史可见版本筛选后，先按规范化的市场和来源证券精确匹配，再以已有语义或关键词检索补足其他条目。按条目编号去重，同股优先不改变文本分数。精确匹配单独标识依据，通用搜索原阈值保持不变。统一执行前三条和 1500 字预算，未进入实际输入的条目不得登记。发布、失效、版本区间与时间截断均保持原判定。分析后的经验证据分为实际注入、正文引用、到期验证三层。注入不证明已被引用，也不等于结果改善。无需修改已有知识或审核时间。
+
+### v1.3.1 区分同一条目的模型表述和未知来源
+
+实测发现同一编号的摘要被模型改写后，原有界面把它列为另一条来源不明的知识，容易被读成两次命中。保持原始台账和模型输出不变，解析时把同号、异文的模型表述列在该条目下，并明确标注“模型表述，内容未核实”。模型声明的版本若与台账不一致，或台账没有对应版本可核对，保留在未核实组并展示声明版本。编号相同但仅有编号、不含文字的记录不重复显示。无编号或编号未命中的记录仍按原规则处理。相同台账不证明模型采用，也不能用模型表述更新历史快照。两个报告入口共用同一解析函数和展示组件，无数据迁移。
+
+### v1.3 与 v1.3.1 文档和代码对应表
+
+| 目标 | 落地位置 | 可复核结果 |
+| --- | --- | --- |
+| 同一可见版本集内按来源命中 | `app/data/knowledge/entries.py::search_entries`、`_matches_prioritize_source` | `tests/services/test_knowledge_symbol_recall.py` 覆盖市场、审批、版本、时间、相关度、去重和裁剪。截断后摘要与实际提供的字数保持一致 |
+| 分析时开启，通用搜索不变 | `app/engine/tools/datasources/knowledge.py::_search_experiences`、`get_knowledge_base_brief` | 保留分数与命中理由，经验仅作为可选参考。实际采用时提示模型标注编号 |
+| 区分可核实版本、模型改写和未核实引用 | `frontend/src/utils/reportExperiences.ts`、`types/analysis.ts`、`components/Analysis/ReportExperiences.vue` | `frontend/tests/reportExperiences.test.ts` 覆盖同号异文、不同版本同文、缺失版本、匿名引用、空摘要和旧格式。台账缺原文或有效版本时不将改写并入台账 |
+| 完整对照 | [真实后续分析的知识对照](../research/2026-12-19-verification-learning.md#真实后续分析的知识对照) | 两份独立报告、两种浏览器宽度、时间与市场负对照和七维评审。保留结果限制 |
+
+主控在独立测试库运行 `python -m pytest tests/services/test_knowledge_symbol_recall.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_historical_search.py tests/services/test_knowledge_injection_versions.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_eval_cutoff.py tests/engine/test_knowledge_injection.py tests/services/test_learning_loop_e2e.py tests/routers/test_knowledge_api.py tests/services/test_experience_refs_backfill.py -q`，76 项通过。前端运行 `node --test tests/*.test.ts`，49 项通过，类型、ESLint 与构建均通过。初版将无有效版本的旧引用并入了台账，原测试失败。保留该断言后修正版本条件并新增同文多版本测试。此改动不修改历史条目或报告。
