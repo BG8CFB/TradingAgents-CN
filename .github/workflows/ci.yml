@@ -23,8 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # 纯单元测试：无 services 容器，DB 相关测试通过 SimulatedMongoDB/
-  # SimulatedRedis 或自动 skip 降级，追求最快反馈
+  # 纯单元测试不启动数据库容器。tests/conftest.py 将请求真实库夹具的用例归入 integration。
   unit:
     name: Unit Tests
     runs-on: ubuntu-latest

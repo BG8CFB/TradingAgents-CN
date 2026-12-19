@@ -341,120 +341,24 @@ class TestLLMServiceDeleteLogCleanup:
         assert "model_name" in src
 
     @pytest.mark.asyncio
-    async def test_delete_llm_config_actually_removes_match(self, sim_db):
-        """端到端：delete_llm_config 真实删除匹配的配置。
+    @pytest.mark.parametrize(
+        ("provider", "model", "removed"),
+        [("openai", "gpt-4", True), ("OPENAI", "gpt-4", True), ("nonexistent", "no-such-model", False)],
+    )
+    async def test_delete_llm_config(self, isolated_mongo_db, provider, model, removed):
+        """厂商不区分大小写，保留同厂商其他模型和其他厂商，未命中时不能创建新版本。"""
+        from app.services.config.llm_service import LLMService
 
-        用 SimulatedMongoDB 注入到 LLMService 的 _get_db / _get_system_config 路径，
-        验证删除后配置列表真的变短。
-        """
-        from app.services.config import llm_service as svc_mod
-
-        original_get_system_config = svc_mod.LLMService._get_system_config
-        original_save_system_config = svc_mod.LLMService._save_system_config
-
-        # 构造一个真实的内存 config 对象
-        class _LLMConfig:
-            def __init__(self, provider, model_name):
-                self.provider = provider
-                self.model_name = model_name
-
-        class _SystemConfig:
-            def __init__(self, configs):
-                self.llm_configs = configs
-
-        configs = [
-            _LLMConfig("DeepSeek", "deepseek-chat"),
-            _LLMConfig("openai", "gpt-4"),
-            _LLMConfig("OpenAI", "gpt-3.5"),  # 不同大小写
-        ]
-        saved = {}
-
-        async def fake_get(self):
-            return _SystemConfig(list(configs))
-
-        async def fake_save(self, cfg):
-            saved["configs"] = list(cfg.llm_configs)
-            return True
-
-        svc_mod.LLMService._get_system_config = fake_get
-        svc_mod.LLMService._save_system_config = fake_save
-
-        try:
-            service = svc_mod.LLMService()
-            # 删除 openai/gpt-4（精确匹配）
-            ok = await service.delete_llm_config("openai", "gpt-4")
-            assert ok is True
-            assert len(saved["configs"]) == 2
-            remaining = [(c.provider, c.model_name) for c in saved["configs"]]
-            assert ("openai", "gpt-4") not in remaining
-            assert ("DeepSeek", "deepseek-chat") in remaining
-        finally:
-            svc_mod.LLMService._get_system_config = original_get_system_config
-            svc_mod.LLMService._save_system_config = original_save_system_config
-
-    @pytest.mark.asyncio
-    async def test_delete_llm_config_case_insensitive_provider(self):
-        """provider 大小写不敏感：删 OPENAI 也匹配 openai。"""
-        from app.services.config import llm_service as svc_mod
-
-        class _LLMConfig:
-            def __init__(self, provider, model_name):
-                self.provider = provider
-                self.model_name = model_name
-
-        class _SystemConfig:
-            def __init__(self, configs):
-                self.llm_configs = configs
-
-        configs = [_LLMConfig("openai", "gpt-4")]
-        saved = {}
-
-        async def fake_get(self):
-            return _SystemConfig(list(configs))
-
-        async def fake_save(self, cfg):
-            saved["configs"] = list(cfg.llm_configs)
-            return True
-
-        svc_mod.LLMService._get_system_config = fake_get
-        svc_mod.LLMService._save_system_config = fake_save
-
-        try:
-            service = svc_mod.LLMService()
-            ok = await service.delete_llm_config("OPENAI", "gpt-4")
-            assert ok is True
-            assert len(saved["configs"]) == 0
-        finally:
-            pass  # 下个测试会重新 patch
-
-    @pytest.mark.asyncio
-    async def test_delete_llm_config_returns_false_when_not_found(self):
-        """删除不存在的配置返回 False。"""
-        from app.services.config import llm_service as svc_mod
-
-        class _LLMConfig:
-            def __init__(self, provider, model_name):
-                self.provider = provider
-                self.model_name = model_name
-
-        class _SystemConfig:
-            def __init__(self, configs):
-                self.llm_configs = configs
-
-        configs = [_LLMConfig("openai", "gpt-4")]
-
-        async def fake_get(self):
-            return _SystemConfig(list(configs))
-
-        async def fake_save(self, cfg):
-            return True
-
-        svc_mod.LLMService._get_system_config = fake_get
-        svc_mod.LLMService._save_system_config = fake_save
-
-        try:
-            service = svc_mod.LLMService()
-            ok = await service.delete_llm_config("nonexistent", "no-such-model")
-            assert ok is False
-        finally:
-            pass
+        original = [("DeepSeek", "deepseek-chat"), ("openai", "gpt-4"), ("OpenAI", "gpt-3.5")]
+        collection = isolated_mongo_db.system_configs
+        await collection.insert_one({
+            "is_active": True,
+            "version": 1,
+            "llm_configs": [{"provider": p, "model_name": m} for p, m in original],
+        })
+        assert await LLMService().delete_llm_config(provider, model) is removed
+        active = await collection.find({"is_active": True}).to_list(length=2)
+        assert len(active) == 1
+        assert active[0]["version"] == (2 if removed else 1)
+        remaining = [(item["provider"], item["model_name"]) for item in active[0]["llm_configs"]]
+        assert remaining == ([original[0], original[2]] if removed else original)

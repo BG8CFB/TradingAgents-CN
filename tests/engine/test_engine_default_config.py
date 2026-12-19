@@ -1,4 +1,4 @@
-from test_infra import env_vars
+from tests.utils.environment import env_vars
 """
 默认配置测试
 测试 DEFAULT_CONFIG 的键完整性、路径解析和工具开关

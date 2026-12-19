@@ -11,7 +11,7 @@ import asyncio
 import os
 import sys
 import warnings
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from typing import Generator
 
 import pytest
@@ -135,7 +135,7 @@ def settings():
 
 
 # ============================================================
-# DB/Redis 可用性检测与模拟数据 Fixtures
+# DB/Redis 可用性检测与隔离数据库
 # ============================================================
 
 
@@ -212,32 +212,43 @@ def redis_available():
 
 
 @pytest_asyncio.fixture
-async def isolated_mongo_db():
-    """每例绑定真实临时库到应用和数据层。只清理自己创建的库，并恢复原连接。"""
+async def temporary_mongo_db():
+    """创建仅属于本例的真实临时库，关闭客户端时恢复原有应用连接。"""
     from uuid import uuid4
 
     from app.core import database
-    from app.data.storage.mongo import client as storage
 
     name = f"tradingagents_test_case_{uuid4().hex}"
-    previous = database.mongo_client, database.mongo_db, storage._motor_db
+    previous = database.mongo_client, database.mongo_db
     manager = database.DatabaseManager()
     try:
         await manager.init_mongodb()
         client = manager.mongo_client
-        db = client[name]
-        database.mongo_client, database.mongo_db = client, db
-        storage.reset_client()
-        assert storage.get_motor_db() is db
         try:
-            yield db
+            yield client[name]
         finally:
             await client.drop_database(name)
     finally:
         try:
             await manager.close_connections()
         finally:
-            database.mongo_client, database.mongo_db, storage._motor_db = previous
+            database.mongo_client, database.mongo_db = previous
+
+
+@pytest_asyncio.fixture
+async def isolated_mongo_db(temporary_mongo_db):
+    """将同一真实临时库绑定到应用和数据层，不串用其他事件循环的连接。"""
+    from app.core import database
+    from app.data.storage.mongo import client as storage
+
+    previous = database.mongo_client, database.mongo_db, storage._motor_db
+    try:
+        database.mongo_client, database.mongo_db = temporary_mongo_db.client, temporary_mongo_db
+        storage.reset_client()
+        assert storage.get_motor_db() is temporary_mongo_db
+        yield temporary_mongo_db
+    finally:
+        database.mongo_client, database.mongo_db, storage._motor_db = previous
 
 
 @pytest_asyncio.fixture
@@ -259,40 +270,6 @@ async def real_app_redis(redis_available):
             assert get_optional_redis() is None
         finally:
             database.redis_client, database.redis_pool = previous
-
-
-# ============================================================
-# 模拟数据 Fixtures（真实数据结构，非 MagicMock）
-# ============================================================
-
-import os as _os
-
-_sys_path_test = _os.path.dirname(_os.path.abspath(__file__))
-if _sys_path_test not in sys.path:
-    sys.path.insert(0, _sys_path_test)
-from test_infra import SimulatedMongoDB
-from app.utils.time_utils import now_utc
-
-
-@pytest.fixture
-def sim_db():
-    """创建内存模拟的 MongoDB 数据库"""
-    return SimulatedMongoDB()
-
-
-@pytest.fixture
-def inject_sim_db(sim_db):
-    """将 SimulatedMongoDB 注入到 app.data.storage.mongo.client._motor_db。
-
-    直接替换全局 _motor_db 变量，使所有通过 get_motor_db() 获取数据库的代码
-    走内存模拟，而不是连接真实 MongoDB。
-    """
-    from app.data.storage.mongo import client as mongo_client
-
-    original = mongo_client._motor_db
-    mongo_client._motor_db = sim_db
-    yield sim_db
-    mongo_client._motor_db = original
 
 
 # ============================================================
@@ -373,14 +350,6 @@ async def client():
     """
     from app.main import app
     from app.middleware.csrf import generate_csrf_token, CSRF_COOKIE_NAME, CSRF_HEADER_NAME
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def mock_lifespan(app):
-        yield
-
-    original_lifespan = app.router.lifespan_context
-    app.router.lifespan_context = mock_lifespan
 
     csrf_token = generate_csrf_token("test-session-fixed")
 
@@ -390,119 +359,57 @@ async def client():
         ac.headers.update({CSRF_HEADER_NAME: csrf_token})
         yield ac
 
-    app.router.lifespan_context = original_lifespan
 
+@asynccontextmanager
+async def _client_for_user(client, db, user):
+    """在测试库准备当前用户，通过应用实际的用户查询路径签发本例请求。"""
+    from uuid import uuid4
 
-@pytest_asyncio.fixture
-async def authed_client(client, admin_token, admin_user_data):
-    """带认证的测试客户端"""
-    from app.routers.auth_db import get_current_user
-
-    async def override_get_current_user():
-        return admin_user_data
-
-    from app.main import app
-
-    app.dependency_overrides[get_current_user] = override_get_current_user
-    client.headers.update({"Authorization": f"Bearer {admin_token}"})
-    yield client
-    app.dependency_overrides.pop(get_current_user, None)
-
-
-@pytest_asyncio.fixture
-async def user_client(client, inject_sim_db, normal_user_data):
-    """带普通（非管理员）用户认证的测试客户端。
-
-    实现细节：
-    1. 通过 inject_sim_db 把 SimulatedMongoDB 注入到 app.data.storage.mongo.client._motor_db
-    2. 把 user_service 的 db 切换到 sim_db，并预置一份真实用户文档（含真实密码哈希）
-    3. 生成真实 access_token（sub=username），让请求走完整的 get_current_user 流程
-
-    这样 require_admin 等基于 is_admin 的鉴权分支可被真实触发，不再需要
-    dependency_overrides 模拟「假拒绝」。
-    """
-    from app.services.user_service import user_service
     from app.services.auth_service import AuthService
+    from app.services.user_service import user_service
     from app.utils.passwords import hash_password
+    from app.utils.time_utils import now_utc
 
-    original_db = user_service.db
-    user_service.set_database(inject_sim_db)
-
-    password = "Test@1234"
-    user_doc = {
-        "_id": normal_user_data["id"],
-        "username": normal_user_data["username"],
-        "email": normal_user_data["email"],
-        "hashed_password": hash_password(password),
-        "is_admin": False,
+    await db.users.insert_one({
+        "_id": user["id"],
+        "username": user["username"],
+        "email": user["email"],
+        "hashed_password": hash_password(uuid4().hex),
+        "is_admin": user["is_admin"],
         "is_active": True,
         "created_at": now_utc(),
-        "preferences": normal_user_data.get("preferences", {}),
-    }
-    await inject_sim_db.users.insert_one(user_doc)
-
-    token = AuthService.create_access_token(sub=normal_user_data["username"])
-    client.headers.update({"Authorization": f"Bearer {token}"})
+        "preferences": user.get("preferences", {}),
+    })
+    previous = user_service.db
     try:
+        user_service.set_database(db)
+        token = AuthService.create_access_token(sub=user["username"])
+        client.headers.update({"Authorization": f"Bearer {token}"})
         yield client
     finally:
-        user_service.set_database(original_db)
-        try:
-            await inject_sim_db.users.delete_many({"username": normal_user_data["username"]})
-        except Exception as exc:
-            # 收紧异常类型：仅吞 PyMongo/Motor 错误，其他异常向上抛避免掩盖测试问题
-            import motor.errors
-
-            if not isinstance(exc, motor.errors.PyMongoError):
-                raise
-            import logging
-
-            logging.getLogger(__name__).debug("user_client cleanup 删除用户失败: %s", exc)
+        user_service.set_database(previous)
+        client.headers.pop("Authorization", None)
 
 
 @pytest_asyncio.fixture
-async def admin_client(client, inject_sim_db, admin_user_data):
-    """带管理员用户认证的测试客户端（真实 DB 鉴权路径）。
+async def authed_client(client, temporary_mongo_db, admin_user_data):
+    """保留调用者单独装配的工作流和业务数据，仅隔离用户服务。"""
+    async with _client_for_user(client, temporary_mongo_db, admin_user_data) as ac:
+        yield ac
 
-    与 user_client 对称：预置 is_admin=True 的用户文档，让 require_admin 真实放行。
-    用于测试管理员专属端点（如 sync/{domain}、quality/check 等）的真实鉴权链路。
-    """
-    from app.services.user_service import user_service
-    from app.services.auth_service import AuthService
-    from app.utils.passwords import hash_password
 
-    original_db = user_service.db
-    user_service.set_database(inject_sim_db)
+@pytest_asyncio.fixture
+async def user_client(client, isolated_mongo_db, normal_user_data):
+    """使用独立真实库的普通用户客户端。"""
+    async with _client_for_user(client, isolated_mongo_db, normal_user_data) as ac:
+        yield ac
 
-    password = "Admin@1234"
-    user_doc = {
-        "_id": admin_user_data["id"],
-        "username": admin_user_data["username"],
-        "email": admin_user_data["email"],
-        "hashed_password": hash_password(password),
-        "is_admin": True,
-        "is_active": True,
-        "created_at": now_utc(),
-        "preferences": admin_user_data.get("preferences", {}),
-    }
-    await inject_sim_db.users.insert_one(user_doc)
 
-    token = AuthService.create_access_token(sub=admin_user_data["username"])
-    client.headers.update({"Authorization": f"Bearer {token}"})
-    try:
-        yield client
-    finally:
-        user_service.set_database(original_db)
-        try:
-            await inject_sim_db.users.delete_many({"username": admin_user_data["username"]})
-        except Exception as exc:
-            import motor.errors
-
-            if not isinstance(exc, motor.errors.PyMongoError):
-                raise
-            import logging
-
-            logging.getLogger(__name__).debug("admin_client cleanup 删除用户失败: %s", exc)
+@pytest_asyncio.fixture
+async def admin_client(client, isolated_mongo_db, admin_user_data):
+    """使用独立真实库的管理员客户端。"""
+    async with _client_for_user(client, isolated_mongo_db, admin_user_data) as ac:
+        yield ac
 
 
 @pytest_asyncio.fixture
@@ -614,7 +521,7 @@ def pytest_configure(config):
 
 
 # 依赖真实基础设施的 fixture：用到它们的测试自动归入 integration 层
-_INTEGRATION_FIXTURES = frozenset({"mongodb_available", "redis_available", "isolated_mongo_db"})
+_INTEGRATION_FIXTURES = frozenset({"mongodb_available", "redis_available", "temporary_mongo_db", "isolated_mongo_db"})
 
 
 def pytest_collection_modifyitems(config, items):

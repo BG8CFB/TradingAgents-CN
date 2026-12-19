@@ -91,135 +91,59 @@ class TestSecretServiceRaceRecovery:
     """P0-3：并发首启下 DuplicateKeyError 后仍读到权威值。"""
 
     @pytest.mark.asyncio
-    async def test_duplicate_key_recovers_from_db(self, sim_db):
-        """update_one 抛错后，应能从 DB 读出权威值。
-
-        场景：另一 worker 已写入 jwt_secret/csrf_secret。
-        本 worker 的 find_one 拿不到（模拟时间差），但 update_one 因唯一索引冲突失败。
-        修复后：catch 异常后从 DB 读出真实值。
-        """
+    async def test_duplicate_key_recovers_from_db(self, isolated_mongo_db, isolated_service_files):
+        """两个真正的写冲突后，读取另一连接落库的值，进程环境与库保持一致。"""
         import os
-        import tempfile
-        from pathlib import Path
 
-        from app.services import secret_service as ss
-        from app.core import database as db_mod
+        from motor.motor_asyncio import AsyncIOMotorClient
+        from pymongo.monitoring import CommandListener
 
-        original_db = db_mod.mongo_db
-        original_file = ss._FALLBACK_FILE
-        db_mod.mongo_db = sim_db
-        ss._FALLBACK_FILE = Path(tempfile.mkdtemp()) / ".secrets.json"
+        from app.core import database
+        from app.core.config import settings
+        from app.services import secret_service as service
 
-        # 清空 system_secrets + 环境变量
-        for name in ("jwt_secret", "csrf_secret"):
-            await sim_db["system_secrets"].delete_one({"name": name})
-        for k in ("JWT_SECRET", "CSRF_SECRET"):
-            os.environ.pop(k, None)
-        # 清空文件兜底
-        if ss._FALLBACK_FILE.exists():
-            ss._FALLBACK_FILE.unlink()
+        name = isolated_mongo_db.name
+        assert name.startswith("tradingagents_test_case_")
+        table = isolated_mongo_db.system_secrets
+        await table.create_index("name", unique=True)
+        # 占用唯一索引的缺失值，实际 upsert 由服务端返回 E11000。另一写入者有独立序号。
+        await table.create_index("writer", unique=True)
+        await table.insert_one({"name": "reserved"})
+        other = database.get_mongo_db_sync().client[name].system_secrets
+        winners = {}
 
+        class Writer(CommandListener):
+            """仅订阅本例客户端，在写入失败和服务重读之间提交另一连接的真实记录。"""
+
+            def started(self, event):
+                if event.command_name == "update":
+                    self.pending = event.command["updates"][0]["q"]["name"]
+
+            def succeeded(self, event):
+                if event.command_name != "update":
+                    return
+                errors = event.reply.get("writeErrors", [])
+                if errors and errors[0]["code"] == 11000:
+                    value = uuid4().hex
+                    other.insert_one({"name": self.pending, "value": value, "writer": self.pending})
+                    winners[self.pending] = value
+
+            def failed(self, event):
+                # 命令级失败不等于唯一键冲突，不安排另一写入。
+                return
+
+        client = AsyncIOMotorClient(settings.MONGO_URI, event_listeners=[Writer()])
+        previous = database.mongo_db
         try:
-            # 预置"另一 worker 已写入"的真实值
-            authoritative = {
-                "jwt_secret": "AUTHORITATIVE_JWT_VALUE_FROM_OTHER_WORKER",
-                "csrf_secret": "AUTHORITATIVE_CSRF_VALUE_FROM_OTHER_WORKER",
-            }
-            await sim_db["system_secrets"].insert_one(
-                {"name": "jwt_secret", "value": authoritative["jwt_secret"]}
-            )
-            await sim_db["system_secrets"].insert_one(
-                {"name": "csrf_secret", "value": authoritative["csrf_secret"]}
-            )
-
-            # 包装 collection：update_one 总是抛 DuplicateKeyError（模拟并发首启冲突）
-            original_collection = sim_db["system_secrets"]
-            update_calls = {"count": 0}
-
-            # find_one 调用顺序契约（与 SecretService 主流程严格对应）：
-            # 调用 1：jwt_secret 主流程 → 返回 None，强制走 update_one
-            # 调用 2：jwt_secret update_one 抛错后异常恢复 → 返回 jwt 权威值
-            # 调用 3：csrf_secret 主流程 → 返回 None
-            # 调用 4：csrf_secret 异常恢复 → 返回 csrf 权威值
-            # 用 (name, phase) 显式映射，避免奇偶次假设带来的脆弱性
-            _CALL_MAP = {
-                ("jwt_secret", "primary"): None,
-                ("jwt_secret", "recovery"): {
-                    "name": "jwt_secret",
-                    "value": authoritative["jwt_secret"],
-                },
-                ("csrf_secret", "primary"): None,
-                ("csrf_secret", "recovery"): {
-                    "name": "csrf_secret",
-                    "value": authoritative["csrf_secret"],
-                },
-            }
-            call_state = {
-                "jwt_secret": {"primary": False, "recovery": False},
-                "csrf_secret": {"primary": False, "recovery": False},
-            }
-
-            def _next_phase(name: str) -> str:
-                """根据已发生过的调用决定本次 find_one 应走的阶段。
-
-                SecretService 调用契约：每个 name 必须先 primary 再 recovery，
-                两个 name 之间按 jwt → csrf 顺序。本函数把这个契约显式化，
-                替代原先基于全局递增计数器的奇偶判断。
-                """
-                state = call_state[name]
-                if not state["primary"]:
-                    state["primary"] = True
-                    return "primary"
-                if not state["recovery"]:
-                    state["recovery"] = True
-                    return "recovery"
-                raise AssertionError(
-                    f"find_one({name}) 调用次数超出契约（每 name 仅允许 2 次：primary + recovery）"
-                )
-
-            class _RacingCollection:
-                """包装 system_secrets 集合，模拟并发首启的 DuplicateKeyError 场景。
-
-                用显式 phase 映射替代奇偶计数，让"第 N 次返回 X"的契约可读、可调试。
-                """
-
-                def __init__(self, inner):
-                    self._inner = inner
-
-                async def find_one(self, filter_dict=None, projection=None):
-                    name = (filter_dict or {}).get("name")
-                    phase = _next_phase(name)
-                    return _CALL_MAP[(name, phase)]
-
-                async def update_one(self, *args, **kwargs):
-                    update_calls["count"] += 1
-                    # 生产代码捕获的是 pymongo.errors.DuplicateKeyError，测试必须用
-                    # 同一具体异常类才能真实反映 catch 子句路径，避免用 Exception/RuntimeError
-                    # 假阳通过（未来若改 catch 子句限定到 DuplicateKeyError，测试会立即失败）
-                    from pymongo.errors import DuplicateKeyError
-                    raise DuplicateKeyError("E11000 duplicate key error")
-
-                async def insert_one(self, doc):
-                    return await self._inner.insert_one(doc)
-
-                def __getattr__(self, name):
-                    return getattr(self._inner, name)
-
-            sim_db._collections["system_secrets"] = _RacingCollection(original_collection)
-
-            result = await ss.SecretService.ensure_secrets()
-
-            # 验证：两次 update_one 都触发了冲突，但最终使用了 DB 权威值
-            assert update_calls["count"] == 2  # jwt + csrf 各一次
-            assert result["jwt_secret"] == authoritative["jwt_secret"]
-            assert result["csrf_secret"] == authoritative["csrf_secret"]
-
-            # os.environ 也应被同步为权威值
-            assert os.environ["JWT_SECRET"] == authoritative["jwt_secret"]
-            assert os.environ["CSRF_SECRET"] == authoritative["csrf_secret"]
+            database.mongo_db = client[name]
+            result = await service.SecretService.ensure_secrets()
         finally:
-            db_mod.mongo_db = original_db
-            ss._FALLBACK_FILE = original_file
+            database.mongo_db = previous
+            client.close()
+
+        assert set(winners) == set(service._MANAGED_SECRETS)
+        assert all(result[key] == value for key, value in winners.items())
+        assert all(os.environ[service._ENV_MAP[key]] == value for key, value in winners.items())
 
 
 # ---------------------------------------------------------------------------

@@ -98,43 +98,36 @@ class TestLoginLogMasking:
         return caplog.records
 
     @pytest.mark.asyncio
-    async def test_login_failed_log_does_not_leak_username(self, caplog, sim_db):
+    async def test_login_failed_log_does_not_leak_username(self, caplog, isolated_mongo_db):
         """登录失败时日志中不应出现完整用户名。"""
-        from app.core import database as db_mod
         from app.routers.auth_db import LoginRequest, login
         from starlette.requests import Request
 
-        # 注入 sim_db 让 log_operation 内部不抛错
-        original_db = db_mod.mongo_db
-        db_mod.mongo_db = sim_db
-        try:
-            # 用一个独特名字确保不会被部分匹配漏过
-            unique_user = "leakcheck_user12345"
-            req = LoginRequest(username=unique_user, password="wrong")
+        # 用一个独特名字确保不会被部分匹配漏过
+        unique_user = "leakcheck_user12345"
+        req = LoginRequest(username=unique_user, password="wrong")
 
-            scope = {
-                "type": "http",
-                "method": "POST",
-                "path": "/api/auth/login",
-                "headers": [],
-                "query_string": b"",
-                "client": ("127.0.0.1", 8000),
-                "app": None,
-            }
-            request = Request(scope)
+        scope = {
+            "type": "http",
+            "method": "POST",
+            "path": "/api/auth/login",
+            "headers": [],
+            "query_string": b"",
+            "client": ("127.0.0.1", 8000),
+            "app": None,
+        }
+        request = Request(scope)
 
-            records = self._capture_logs(caplog, "auth_db")
-            with pytest.raises(Exception):
-                # login 内部会抛 HTTPException 401
-                await login(req, request)
+        records = self._capture_logs(caplog, "auth_db")
+        with pytest.raises(Exception):
+            # login 内部会抛 HTTPException 401
+            await login(req, request)
 
-            # 关键断言：日志中的所有 record 消息都不能直接出现完整用户名
-            for record in records:
-                assert unique_user not in record.getMessage(), (
-                    f"日志泄漏用户名: {record.getMessage()}"
-                )
-        finally:
-            db_mod.mongo_db = original_db
+        # 关键断言：日志中的所有 record 消息都不能直接出现完整用户名
+        for record in records:
+            assert unique_user not in record.getMessage(), (
+                f"日志泄漏用户名: {record.getMessage()}"
+            )
 
     @pytest.mark.asyncio
     async def test_get_current_user_log_uses_fingerprint(self, caplog):
@@ -187,10 +180,10 @@ class TestRefreshTokenRotation:
         assert await _is_token_blacklisted(uuid4().hex) is False
 
     @pytest.mark.asyncio
-    async def test_refresh_token_rotates_on_success(self, track_test_revocation, inject_sim_db):
+    async def test_refresh_token_rotates_on_success(self, track_test_revocation, isolated_mongo_db):
         """refresh 成功后旧 refresh_token 必须立即被加入黑名单。
 
-        真实 DB 路径：在 sim_db.users 写入真实 User 文档，让 user_service.get_user_by_username
+        真实 DB 路径：在 isolated_mongo_db.users 写入真实 User 文档，让 user_service.get_user_by_username
         走完整查询链路，避免 monkey 替换 service 方法（违反 CLAUDE.md "不允许 mock" 规则）。
         """
         from app.services.auth_service import AuthService
@@ -198,11 +191,11 @@ class TestRefreshTokenRotation:
         from app.utils.passwords import hash_password
         from app.data.storage.mongo import client as mongo_client
 
-        # user_service 持有自己的 db 引用，需要切到 sim_db 才能命中真实查询
+        # user_service 持有自己的 db 引用，需要切到 isolated_mongo_db 才能命中真实查询
         original_db = user_service.db
-        user_service.set_database(inject_sim_db)
+        user_service.set_database(isolated_mongo_db)
 
-        # 在 sim_db 中插入一个真实用户文档（与 user_service.get_user_by_username 真实路径对齐）
+        # 在 isolated_mongo_db 中插入一个真实用户文档（与 user_service.get_user_by_username 真实路径对齐）
         from bson import ObjectId
 
         db = mongo_client._motor_db
@@ -253,7 +246,7 @@ class TestRefreshTokenRotation:
             user_service.set_database(original_db)
 
     @pytest.mark.asyncio
-    async def test_old_refresh_token_rejected_after_rotation(self, track_test_revocation, inject_sim_db):
+    async def test_old_refresh_token_rejected_after_rotation(self, track_test_revocation, isolated_mongo_db):
         """轮换后再用旧 refresh_token 必须 401（真实 DB 路径）。"""
         from app.services.auth_service import AuthService
         from app.services.user_service import user_service
@@ -265,9 +258,9 @@ class TestRefreshTokenRotation:
             refresh_token as refresh_endpoint,
         )
 
-        # 同样需要把 user_service.db 切到 sim_db
+        # 同样需要把 user_service.db 切到 isolated_mongo_db
         original_db = user_service.db
-        user_service.set_database(inject_sim_db)
+        user_service.set_database(isolated_mongo_db)
 
         from bson import ObjectId
 

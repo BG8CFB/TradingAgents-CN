@@ -9,24 +9,8 @@ PR2 核心安全测试
 """
 
 import os
-import tempfile
-from pathlib import Path
 
 import pytest
-
-
-# ---------------------------------------------------------------------------
-# 工具：把 SimulatedMongoDB 同时注入到 database.mongo_db（与 mongo.client._motor_db）
-# ---------------------------------------------------------------------------
-
-
-async def _inject_mongo_db(sim_db):
-    """同时 patch 两处 mongo_db，让 get_mongo_db() 可用。"""
-    from app.core import database as db_mod
-
-    original = db_mod.mongo_db
-    db_mod.mongo_db = sim_db
-    return original, db_mod
 
 
 # ---------------------------------------------------------------------------
@@ -34,146 +18,82 @@ async def _inject_mongo_db(sim_db):
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.usefixtures("isolated_service_files")
 class TestSecretServicePersistence:
     """S2：密钥三重持久化（DB + 文件兜底 + os.environ）。"""
 
     @pytest.mark.asyncio
-    async def test_secrets_written_to_env_and_fallback(self, sim_db):
+    async def test_secrets_written_to_env_and_fallback(self, isolated_mongo_db):
         """ensure_secrets 后 os.environ 应被设置；文件兜底应存在。"""
         from app.services import secret_service as ss
-        from app.core import database as db_mod
 
-        original_db = db_mod.mongo_db
-        original_file = ss._FALLBACK_FILE
-        try:
-            db_mod.mongo_db = sim_db
-            ss._FALLBACK_FILE = Path(tempfile.mkdtemp()) / ".secrets.json"
+        result = await ss.SecretService.ensure_secrets()
 
-            for k in ("JWT_SECRET", "CSRF_SECRET"):
-                os.environ.pop(k, None)
+        assert os.environ.get("JWT_SECRET") == result["jwt_secret"]
+        assert os.environ.get("CSRF_SECRET") == result["csrf_secret"]
 
-            result = await ss.SecretService.ensure_secrets()
-
-            assert os.environ.get("JWT_SECRET") == result["jwt_secret"]
-            assert os.environ.get("CSRF_SECRET") == result["csrf_secret"]
-
-            assert ss._FALLBACK_FILE.exists()
-            import json
-            data = json.loads(ss._FALLBACK_FILE.read_text(encoding="utf-8"))
-            assert data["jwt_secret"] == result["jwt_secret"]
-            assert data["csrf_secret"] == result["csrf_secret"]
-        finally:
-            db_mod.mongo_db = original_db
-            ss._FALLBACK_FILE = original_file
+        assert ss._FALLBACK_FILE.exists()
+        import json
+        data = json.loads(ss._FALLBACK_FILE.read_text(encoding="utf-8"))
+        assert data["jwt_secret"] == result["jwt_secret"]
+        assert data["csrf_secret"] == result["csrf_secret"]
 
     @pytest.mark.asyncio
-    async def test_secrets_reused_from_db(self, sim_db):
+    async def test_secrets_reused_from_db(self, isolated_mongo_db):
         """重复调用 ensure_secrets 应复用 DB 中已存在的密钥。"""
         from app.services.secret_service import SecretService
-        from app.core import database as db_mod
-        from app.services import secret_service as ss
 
-        original_db = db_mod.mongo_db
-        original_file = ss._FALLBACK_FILE
-        try:
-            db_mod.mongo_db = sim_db
-            ss._FALLBACK_FILE = Path(tempfile.mkdtemp()) / ".secrets.json"
-            # 清空 system_secrets
-            for name in ("jwt_secret", "csrf_secret"):
-                await sim_db["system_secrets"].delete_one({"name": name})
+        first = await SecretService.ensure_secrets()
+        # 第二次不再生成新值
+        second = await SecretService.ensure_secrets()
 
-            first = await SecretService.ensure_secrets()
-            # 第二次不再生成新值
-            second = await SecretService.ensure_secrets()
-
-            assert first["jwt_secret"] == second["jwt_secret"]
-            assert first["csrf_secret"] == second["csrf_secret"]
-        finally:
-            db_mod.mongo_db = original_db
-            ss._FALLBACK_FILE = original_file
+        assert first["jwt_secret"] == second["jwt_secret"]
+        assert first["csrf_secret"] == second["csrf_secret"]
 
     @pytest.mark.asyncio
-    async def test_secrets_recovered_from_fallback_when_db_empty(self, sim_db):
+    async def test_secrets_recovered_from_fallback_when_db_empty(self, isolated_mongo_db):
         """DB 中无密钥但文件兜底存在时，应从文件兜底恢复。"""
         from app.services import secret_service as ss
-        from app.core import database as db_mod
 
-        original_db = db_mod.mongo_db
-        original_file = ss._FALLBACK_FILE
-        try:
-            db_mod.mongo_db = sim_db
-            ss._FALLBACK_FILE = Path(tempfile.mkdtemp()) / ".secrets.json"
-            # 清空 system_secrets
-            for name in ("jwt_secret", "csrf_secret"):
-                await sim_db["system_secrets"].delete_one({"name": name})
-            ss._save_fallback_file({
-                "jwt_secret": "from_file_jwt",
-                "csrf_secret": "from_file_csrf",
-            })
+        ss._save_fallback_file({
+            "jwt_secret": "from_file_jwt",
+            "csrf_secret": "from_file_csrf",
+        })
 
-            result = await ss.SecretService.ensure_secrets()
+        result = await ss.SecretService.ensure_secrets()
 
-            assert result["jwt_secret"] == "from_file_jwt"
-            assert result["csrf_secret"] == "from_file_csrf"
-        finally:
-            db_mod.mongo_db = original_db
-            ss._FALLBACK_FILE = original_file
+        assert result["jwt_secret"] == "from_file_jwt"
+        assert result["csrf_secret"] == "from_file_csrf"
 
-    def test_persist_to_env_loads_from_fallback(self, tmp_path):
+    def test_persist_to_env_loads_from_fallback(self):
         """persist_to_env 应从兜底文件加载到 os.environ。"""
         from app.services import secret_service as ss
 
-        original_file = ss._FALLBACK_FILE
-        original_jwt = os.environ.get("JWT_SECRET")
-        original_csrf = os.environ.get("CSRF_SECRET")
-        try:
-            ss._FALLBACK_FILE = tmp_path / ".secrets.json"
-            ss._save_fallback_file({
-                "jwt_secret": "fallback_persist_jwt",
-                "csrf_secret": "fallback_persist_csrf",
-            })
-            os.environ.pop("JWT_SECRET", None)
-            os.environ.pop("CSRF_SECRET", None)
+        ss._save_fallback_file({
+            "jwt_secret": "fallback_persist_jwt",
+            "csrf_secret": "fallback_persist_csrf",
+        })
 
-            ss.SecretService.persist_to_env()
+        ss.SecretService.persist_to_env()
 
-            assert os.environ["JWT_SECRET"] == "fallback_persist_jwt"
-            assert os.environ["CSRF_SECRET"] == "fallback_persist_csrf"
-        finally:
-            ss._FALLBACK_FILE = original_file
-            for k, v in (("JWT_SECRET", original_jwt), ("CSRF_SECRET", original_csrf)):
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
+        assert os.environ["JWT_SECRET"] == "fallback_persist_jwt"
+        assert os.environ["CSRF_SECRET"] == "fallback_persist_csrf"
 
     @pytest.mark.asyncio
-    async def test_rotate_secret_updates_all_three_layers(self, sim_db):
+    async def test_rotate_secret_updates_all_three_layers(self, isolated_mongo_db):
         """rotate_secret 应同时更新 DB / 文件兜底 / os.environ。"""
         from app.services import secret_service as ss
-        from app.core import database as db_mod
 
-        original_db = db_mod.mongo_db
-        original_file = ss._FALLBACK_FILE
-        try:
-            db_mod.mongo_db = sim_db
-            ss._FALLBACK_FILE = Path(tempfile.mkdtemp()) / ".secrets.json"
-            for name in ("jwt_secret", "csrf_secret"):
-                await sim_db["system_secrets"].delete_one({"name": name})
+        original = await ss.SecretService.ensure_secrets()
+        new_value = await ss.SecretService.rotate_secret("jwt_secret")
 
-            original = await ss.SecretService.ensure_secrets()
-            new_value = await ss.SecretService.rotate_secret("jwt_secret")
+        assert new_value != original["jwt_secret"]
+        assert os.environ["JWT_SECRET"] == new_value
 
-            assert new_value != original["jwt_secret"]
-            assert os.environ["JWT_SECRET"] == new_value
-
-            import json
-            data = json.loads(ss._FALLBACK_FILE.read_text(encoding="utf-8"))
-            assert data["jwt_secret"] == new_value
-            assert "csrf_secret" in data
-        finally:
-            db_mod.mongo_db = original_db
-            ss._FALLBACK_FILE = original_file
+        import json
+        data = json.loads(ss._FALLBACK_FILE.read_text(encoding="utf-8"))
+        assert data["jwt_secret"] == new_value
+        assert "csrf_secret" in data
 
 
 # ---------------------------------------------------------------------------
@@ -212,7 +132,7 @@ class TestDefaultSecretRejection:
             cfg.settings.DEBUG = original_debug
 
     @pytest.mark.asyncio
-    async def test_production_rejects_default_jwt_secret(self, inject_sim_db):
+    async def test_production_rejects_default_jwt_secret(self, isolated_mongo_db):
         validator = self._run_check(
             debug=False,
             env_values={
@@ -223,7 +143,7 @@ class TestDefaultSecretRejection:
         assert validator.result.invalid_configs
 
     @pytest.mark.asyncio
-    async def test_production_rejects_default_csrf_secret(self, inject_sim_db):
+    async def test_production_rejects_default_csrf_secret(self, isolated_mongo_db):
         validator = self._run_check(
             debug=False,
             env_values={
@@ -234,7 +154,7 @@ class TestDefaultSecretRejection:
         assert validator.result.invalid_configs
 
     @pytest.mark.asyncio
-    async def test_production_rejects_change_me_prefix(self, inject_sim_db):
+    async def test_production_rejects_change_me_prefix(self, isolated_mongo_db):
         validator = self._run_check(
             debug=False,
             env_values={
@@ -245,7 +165,7 @@ class TestDefaultSecretRejection:
         assert validator.result.invalid_configs
 
     @pytest.mark.asyncio
-    async def test_dev_mode_allows_default_secret(self, inject_sim_db):
+    async def test_dev_mode_allows_default_secret(self, isolated_mongo_db):
         validator = self._run_check(
             debug=True,
             env_values={
@@ -258,7 +178,7 @@ class TestDefaultSecretRejection:
         assert "JWT_SECRET" in joined and "默认值" in joined
 
     @pytest.mark.asyncio
-    async def test_production_allows_strong_secret(self, inject_sim_db):
+    async def test_production_allows_strong_secret(self, isolated_mongo_db):
         validator = self._run_check(
             debug=False,
             env_values={

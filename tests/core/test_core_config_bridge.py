@@ -2,7 +2,7 @@
 
 import os
 
-from test_infra import env_vars
+from tests.utils.environment import env_vars
 from app.core.config_bridge import (
     get_bridged_model,
     clear_bridged_config,

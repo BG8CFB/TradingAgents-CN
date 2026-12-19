@@ -22,7 +22,8 @@
 | 真实测试 | 用 `tests/conftest.py::real_app_redis` 和每用例独立的 Docker MongoDB 取代 `tests/test_infra.py` 内存替身。使用本次创建的独有前缀，只清理本次测试创建的键和临时库。区分原生内存降级路径和 Redis 路径，后者核对实际 Redis 计数。保留既有行为断言和测试类型。 |
 | 进度与统计 | 用绑定任务的事件及生命周期进度替代根据全局日志关键字猜任务。用量页按所选筛选条件一次请求取汇总与分组，禁止用无过滤重复查询覆盖图表。保留原有后端查询协议。 |
 | 用量口径 | `/api/usage-statistics` 的明细、统计、每日费用统一为普通用户本人，管理员全量。保留 days 滚动时间窗，statistics 允许可选 ISO end_date 对齐明细，按上海日历日归组。时间无效返回 4xx，读取失败交路由报告。币种独立展示，历史总额仅兼容读取。合并重复分组代码，不改现存账目。 |
-| 统计入口 | `/reports/token` 和管理员 `/settings/usage` 共用一份视图。保留后者 7 天默认值、明细任务号精确查询与只在管理员设置可见的 90 天清理确认，前者默认 30 天。任务归组最多列最近 200，超限不得当作精确总量；缓存读占比须有明确分母。清理仅验取消，验收不删除数据。 |
+| 协议用量 | `Usage.input_tokens` 统一代表包含缓存的输入。Anthropic Messages 按未缓存输入、读缓存、写缓存求和（[消息用量定义](https://platform.claude.com/docs/en/build-with-claude/prompt-caching)），OpenAI 按已含缓存的 prompt_tokens 读取（[缓存说明](https://developers.openai.com/api/docs/guides/prompt-caching/)）。同步生成与流式回调共用各协议的转换。保留原账，逐笔检测不可能的缓存占比，汇总中明确无法计算。费用取本地定价估算，未配置定价时的历史零值不能证明免费。 |
+| 统计入口 | `/reports/token` 和管理员 `/settings/usage` 共用一份视图。保留后者 7 天默认值、明细任务号精确查询与只在管理员设置可见的 90 天清理确认，前者默认 30 天。任务归组最多列最近 200，超限不得当作精确总量；缓存读占比须有明确分母。界面只验取消，不删除用户或验收库数据。清理的时间条件只用自建独立测试库核对，兼容 ISO 与 BSON 日期，保留无法判断的记录，失败显式报告。 |
 | 任务结果 | `GET /api/analysis/tasks/{id}/result` 保留响应结构和已归属的历史正文，优先已归档报告，其次同归属任务结果。禁止从仅同标的同日的目录猜测报告。旧状态报告还原方式收敛至 `ReportsMixin._extract_reports_from_state`，去掉固定假日期、无效二次解析和原始决策日志。 |
 | 工作台 | 今日任务与任务列表均按本人、创建时间的上海自然日查询，可按市场筛选。完成率分母为已完成和失败，暂无结果留空，不按历史分析日或报告创建日替代。旧任务保留可读。 |
 
@@ -71,3 +72,10 @@
 
 - 移除 `DynamicAnalystFactory.build_node_mapping` 和 `_get_non_analyst_mappings`。旧映射 27 个键核对通过，运行时由 `app/engine/orchestrator/workflow/executor.py` 使用 `registry.py::progress_text`。固定身份与动态种子分开验收，分配到本例的同步库与异步库同名。去掉 `toolkit_helpers.py::_get_us_daily_quotes_sync`，现有读取入口仍在 `toolkit_market.py`。五文件净减 84 行。
 - `python -m pytest tests/engine/test_engine_dynamic_analyst.py tests/engine/test_registry.py tests/engine/test_engine_toolkit.py tests/engine/workflow/test_golden_equivalence.py tests/engine/workflow/test_stage_selection.py -m "not ai" -q --show-capture=no`，主控最终重跑 82 项通过，旧函数引用为零。黄金事件序列采用既有固定输入回放，只证明编排结构。实际模型相关验收见工作台与报告完成契约。
+
+### 旧 MongoDB 替身彻底退役
+
+- 删除 `tests/test_infra.py` 及 `tests/conftest.py` 对测试目录的特殊导入。原有三处环境变量调用改从 `tests/utils/environment.py` 导入，仅恢复作用域内指定的键。应用、脚本、测试和 CI 中的旧类型及夹具引用已清零。CI 仍以 `integration` 标记区分容器依赖。
+- `tests/conftest.py` 的 `temporary_mongo_db` 每例分配独立 UUID 库，`isolated_mongo_db` 同时绑定数据层及应用。真实用户查询后恢复连接。路由测试复用实际应用、请求和权限；港美同步用例持有原生进程内锁，验证不采集、无检查点，未访问外部市场。筛选回读实际快照，不清空其他集合。
+- `tests/security/test_review_fixes.py` 用独立临时库的唯一索引触发两次实际重复键错误，利用[仅绑定该客户端的写命令事件](https://pymongo.readthedocs.io/en/stable/api/pymongo/monitoring.html)安排第二条真实连接在重读前写入。不覆写数据库返回值。测试配置写入临时文件，退出时还原。模型删除的三个用例从新库真实写入、读取版本及剩余配置。
+- 主控用 `python -m pytest` 加 `tests/security/test_router_auth.py tests/security/test_pr3_auth_details.py tests/security/test_review_fixes_v3.py tests/routers/test_sync_market_routes.py tests/routers/test_screening_strategies_api.py tests/core/test_core_config.py tests/core/test_core_config_bridge.py tests/engine/test_engine_default_config.py tests/security/test_pr2_core_security.py tests/security/test_review_fixes.py tests/services/chat/test_chat_service.py tests/data/test_metadata_source_rename.py` 和 `-m "not ai" -q --show-capture=no`，两次各 228 项通过，后一次在删除替身后执行（86.50 秒）。路由和数据源扩展组另跑 108 项通过。此前组合中 3 项因工作区另一组路由改动漏导入脱敏函数而失败，恢复后已复验。Ruff、导入契约、CI 配置解析通过。20 文件合计净减 959 行，无运行库或生产配置变更。

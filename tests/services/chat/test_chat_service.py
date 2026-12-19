@@ -1,7 +1,6 @@
 """ChatService 单元层测试 — 设置读取 / 配额 / 会话 CRUD / 首条定题（真实 MongoDB）。
 
-用 real_mongo_db 而非 SimulatedMongoDB：touch_session 依赖 $set+$inc 组合更新、
-count_today_done 依赖 $regex、list_messages 依赖真实排序，模拟库均不支持。
+使用真实 MongoDB，覆盖 touch_session 的组合更新、count_today_done 的正则查询和消息排序。
 """
 import pytest
 

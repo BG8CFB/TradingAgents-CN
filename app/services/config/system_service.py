@@ -84,7 +84,7 @@ class SystemService:
         """获取数据库连接。
 
         不缓存 self.db：进程内 motor client 会被重置（测试 fixture 的
-        real_mongo_db/sim_db 切换、事件循环更替），缓存旧引用会拿到
+        隔离库切换、事件循环更替），缓存旧引用会拿到
         "Event loop is closed" 的死连接并让 get_system_config 永远回落
         默认值。每次现取 get_mongo_db()（其内部本身有单例）。
         """

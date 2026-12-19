@@ -30,7 +30,7 @@ COLLECTIONS = ("sync_checkpoints", "sync_events", "source_health")
 async def rename_source_field(db, dry_run: bool = False) -> dict:
     """把三集合中仅有 source 键的文档补写 data_source=source。
 
-    db 可传入任意 Motor/SimulatedMongoDB 风格对象（测试注入用）。
+    db 为当前目标库的 Motor 数据库实例，调用方负责生命周期。
     返回 {集合名: 补写条数}；幂等：已迁移文档二次运行为 0。
     """
     stats: dict = {}
