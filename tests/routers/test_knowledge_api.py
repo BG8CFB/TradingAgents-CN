@@ -6,8 +6,6 @@
 """
 
 import uuid
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -17,6 +15,7 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app.data.knowledge import entries as kb_entries
+from app.models.verification import today_shanghai
 from app.routers.knowledge import router as knowledge_router
 from app.services.knowledge_entry_service import KnowledgeEntryService
 from app.utils.passwords import hash_password
@@ -27,7 +26,6 @@ USER_ADMIN = "kb_api_admin"
 UID_NORMAL = "507f1f77bcf86cd7994302a1"
 UID_ADMIN = "507f1f77bcf86cd7994302a2"
 EVAL_SYMBOL = "888804"
-TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 CLEANUP_COLLECTIONS = (
     "knowledge_entries",
     "knowledge_entry_revisions",
@@ -371,10 +369,11 @@ class TestKnowledgeApiEntries:
             r = await client.post(f"/api/knowledge/entries/{eid}/review", json={"action": "approve"}, headers=admin)
             assert r.status_code == 200
 
-            # 检索入口
+            # 审批可能在测试收集的次日完成，以下检索共享审批后的上海自然日。
+            search_day = today_shanghai().isoformat()
             r = await client.post(
                 "/api/knowledge/entries/search",
-                json={"query": "数据缺失 复盘 经验", "as_of": TODAY, "top_k": 3, "max_chars": 1500},
+                json={"query": "数据缺失 复盘 经验", "as_of": search_day, "top_k": 3, "max_chars": 1500},
                 headers=normal,
             )
             assert r.status_code == 200, r.text
@@ -395,14 +394,14 @@ class TestKnowledgeApiEntries:
             # 过滤不匹配 → 空
             r = await client.post(
                 "/api/knowledge/entries/search",
-                json={"query": "数据缺失 复盘 经验", "as_of": TODAY, "symbol": "600000"},
+                json={"query": "数据缺失 复盘 经验", "as_of": search_day, "symbol": "600000"},
                 headers=normal,
             )
             assert r.json()["data"]["entries"] == []
             # max_chars 控制
             r = await client.post(
                 "/api/knowledge/entries/search",
-                json={"query": "数据缺失 复盘 经验", "as_of": TODAY, "max_chars": 80},
+                json={"query": "数据缺失 复盘 经验", "as_of": search_day, "max_chars": 80},
                 headers=normal,
             )
             assert r.json()["data"]["injected_chars"] <= 80
@@ -420,7 +419,7 @@ class TestKnowledgeApiEntries:
             # GET /entries?search=...
             r = await client.get(
                 "/api/knowledge/entries",
-                params={"search": "数据缺失 复盘 经验", "as_of": TODAY, "top_k": 5},
+                params={"search": "数据缺失 复盘 经验", "as_of": search_day, "top_k": 5},
                 headers=normal,
             )
             assert r.status_code == 200, r.text
@@ -442,11 +441,13 @@ class TestKnowledgeApiEntries:
             # 注入记录 + 验证结果 → eval 统计
             task_id = f"at-know-eval-{uuid.uuid4().hex[:8]}"
             svc = KnowledgeEntryService()
+            injection_day = today_shanghai().isoformat()
             log = await svc.record_injection(
                 task_id=task_id, entry_ids=[eid], scores=[0.9], injected_chars=40,
-                symbol="000001", as_of=TODAY,
+                symbol="000001", as_of=injection_day,
             )
             assert log is not None
+            assert log["as_of"] == injection_day
             await db["verification_tasks"].insert_one({
                 "task_id": f"vt-know-eval-{uuid.uuid4().hex[:8]}",
                 "user_id": "u1",

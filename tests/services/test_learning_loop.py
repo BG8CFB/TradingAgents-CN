@@ -10,7 +10,6 @@ import asyncio
 import json
 import uuid
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -20,6 +19,7 @@ from app.engine.tools.datasources.knowledge import (
     validate_citations,
 )
 from app.models.review import PromoteRequest, ReviewRecordCreate
+from app.models.verification import today_shanghai
 from app.services.knowledge_entry_service import KnowledgeEntryService
 from app.services.review_service import (
     ReviewService,
@@ -28,7 +28,6 @@ from app.services.review_service import (
 )
 
 pytestmark = pytest.mark.requires_db
-TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 SYMBOL = "888801"
 TOOL_SYMBOL = "888802"
@@ -269,13 +268,13 @@ class TestLearningLoop:
         assert rec_promoted["knowledge_entry_ids"] == [eid]
 
         # 待审条目不参与检索
-        pending_search = await entry_svc.search_entries("数据缺失 规则缺陷 方向误判", as_of=TODAY)
+        pending_search = await entry_svc.search_entries("数据缺失 规则缺陷 方向误判", as_of=today_shanghai().isoformat())
         assert pending_search["entries"] == []
 
         # 6) 审核通过 → search_entries 命中
         approved_entry = await entry_svc.approve_entry(eid, actor="admin")
         assert approved_entry["review_status"] == "approved"
-        as_of_today = TODAY
+        as_of_today = today_shanghai().isoformat()
         hit_result = await entry_svc.search_entries(
             "数据缺失 规则缺陷 方向误判", as_of=as_of_today
         )
@@ -424,8 +423,9 @@ class TestAgentToolExperienceInjection:
             actor="admin",
         )
 
+        tool_day = today_shanghai().isoformat()
         raw = await asyncio.to_thread(
-            get_knowledge_base_brief, TOOL_SYMBOL, TODAY, None, f"task-tool-{TOOL_SYMBOL}::market"
+            get_knowledge_base_brief, TOOL_SYMBOL, tool_day, None, f"task-tool-{TOOL_SYMBOL}::market"
         )
         outer = json.loads(raw)
         assert outer["status"] == "success", outer
@@ -450,7 +450,7 @@ class TestAgentToolExperienceInjection:
         assert len(logs) == 1
         assert logs[0]["agent_key"] == "market"
         assert logs[0]["symbol"] == TOOL_SYMBOL
-        assert logs[0]["as_of"] == TODAY
+        assert logs[0]["as_of"] == tool_day
         assert approved["entry_id"] in logs[0]["entry_ids"]
         assert logs[0]["injected_chars"] == payload["experience_injected_chars"]
         # 注入后 citation_count 递增

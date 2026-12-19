@@ -23,7 +23,7 @@ from app.data.knowledge import entries as kb_entries
 from app.data.knowledge.util import parse_publish_ts
 from app.data.storage.mongo.collections import get_collection_name
 from app.engine.tools.datasources.knowledge import get_knowledge_base_brief
-from app.models.verification import CreateVerificationRequest
+from app.models.verification import CreateVerificationRequest, today_shanghai
 from app.services.knowledge_entry_service import KnowledgeEntryService
 from app.services.review_service import ReviewService, ReviewStateError
 from app.services.settlement_service import get_settlement_service
@@ -31,18 +31,12 @@ from app.services.verification_service import VerificationService
 
 pytestmark = pytest.mark.requires_db
 
-TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
-
 SYMBOL_WRONG = "999731"   # 首次验证：方向错误（Buy 但下跌）→ 复盘 → 沉淀
 SYMBOL_RIGHT = "999732"   # 后续验证：同场景使用经验后命中
 SYMBOL_ONLINE = "999733"  # 在线结算路径（channel=online）效果评估
 SYMBOLS = [SYMBOL_WRONG, SYMBOL_RIGHT, SYMBOL_ONLINE]
 INDEX_HS300 = "000300.SH"
 LOOP_TAG = "loop-e2e"
-
-
-def _shanghai_today() -> date:
-    return datetime.now(ZoneInfo("Asia/Shanghai")).date()
 
 
 async def _seed_quote(db, symbol: str, trade_date: str, open_, high, low, close, pre_close):
@@ -242,7 +236,7 @@ async def trade_days(real_mongo_db):
     from app.data.storage.mongo.repositories.trade_calendar_repo import TradeCalendarRepo
 
     db = real_mongo_db
-    end = date.today()
+    end = today_shanghai()
     start = end - timedelta(days=60)
     cal_coll = db[get_collection_name("trade_calendar", "CN")]
     existing = {
@@ -543,7 +537,7 @@ class TestLearningLoopE2E:
 
         # 待审条目不参与检索
         pending_hit = await entry_svc.search_entries(
-            "数据缺失 规则缺陷 方向误判", as_of=TODAY, tag=LOOP_TAG
+            "数据缺失 规则缺陷 方向误判", as_of=today_shanghai().isoformat(), tag=LOOP_TAG
         )
         assert pending_hit["entries"] == []
 
@@ -555,7 +549,8 @@ class TestLearningLoopE2E:
         # ── 6. 后续同场景检索命中（关键词降级 + 真实 Chroma 语义路径）──
         query = "数据缺失 规则缺陷 方向误判"
         filters = {"market": "CN", "horizon": "short", "attribution_category": "data_missing", "tag": LOOP_TAG}
-        hit = await entry_svc.search_entries(query, as_of=TODAY, **filters)
+        search_day = today_shanghai().isoformat()
+        hit = await entry_svc.search_entries(query, as_of=search_day, **filters)
         assert hit["semantic"] is False
         assert [e["entry_id"] for e in hit["entries"]] == [eid]
         assert eid in hit["injected_text"]
@@ -580,7 +575,7 @@ class TestLearningLoopE2E:
         assert hist_valid_from_gate["entries"] == []
         hist_on_effective = await entry_svc.search_entries(query, as_of=valid_from, **filters)
         assert [e["entry_id"] for e in hist_on_effective["entries"]] == [eid]
-        hist_still_today = await entry_svc.search_entries(query, as_of=TODAY, **filters)
+        hist_still_today = await entry_svc.search_entries(query, as_of=search_day, **filters)
         assert [e["entry_id"] for e in hist_still_today["entries"]] == [eid]
 
         # 真实 Chroma 语义路径（手工确定性向量写入 kb_entries，非 mock）
@@ -588,7 +583,7 @@ class TestLearningLoopE2E:
         assert kb_entries.index_entries([doc_for_index], embeddings=[[1.0, 0.0]]) == 1
         assert kb_entries.index_count() == 1
         sem_today = kb_entries.search_entries(
-            "语义查询", as_of=TODAY, query_embedding=[1.0, 0.0], min_score=0.35
+            "语义查询", as_of=search_day, query_embedding=[1.0, 0.0], min_score=0.35
         )
         assert sem_today["semantic"] is True
         assert [e["entry_id"] for e in sem_today["entries"]] == [eid]
@@ -640,10 +635,11 @@ class TestLearningLoopE2E:
         assert out2["prelim_score"]["range_hit"] is True
         assert out2["prelim_score"]["confidence_calibrated"] is True
 
+        tool_day = today_shanghai().isoformat()
         raw_tool = await asyncio.to_thread(
             get_knowledge_base_brief,
             SYMBOL_RIGHT,
-            TODAY,
+            tool_day,
             None,
             f"{at2}::market-analyst",
         )
@@ -661,7 +657,7 @@ class TestLearningLoopE2E:
         logs = await entry_svc.list_injection_logs(task_id=at2)
         assert len(logs) == 1
         assert logs[0]["symbol"] == SYMBOL_RIGHT
-        assert logs[0]["as_of"] == TODAY
+        assert logs[0]["as_of"] == tool_day
         assert logs[0]["agent_key"] == "market-analyst"
         assert eid in logs[0]["entry_ids"]
         assert logs[0]["injected_chars"] == payload["experience_injected_chars"]
@@ -701,7 +697,7 @@ class TestLearningLoopE2E:
         assert online_doc["direction_hit"] is True
 
         # ── 10. 效果评估：注入前（在线结算在未注入组）→ 注入在线任务后对比 ──
-        ev_before = await entry_svc.get_eval(as_of=TODAY)
+        ev_before = await entry_svc.get_eval(as_of=today_shanghai().isoformat())
         assert ev_before["has_data"] is True
         assert ev_before["log_count"] == 1  # 仅 at2 工具注入
         assert ev_before["injected"]["n"] == 1  # vt2（via analysis_task_id 别名）
@@ -713,19 +709,22 @@ class TestLearningLoopE2E:
         assert ev_before["not_injected"]["hit_rate"] == pytest.approx(0.5)
         assert ev_before["not_injected"]["avg_return_pct"] == pytest.approx(0.5)
 
+        injection_day = today_shanghai().isoformat()
         online_log = await entry_svc.record_injection(
             task_id=online_task_id,
             entry_ids=[eid],
             scores=[0.9],
             injected_chars=payload["experience_injected_chars"],
             symbol=SYMBOL_ONLINE,
-            as_of=TODAY,
+            as_of=injection_day,
             agent_key="market-analyst",
         )
         assert online_log is not None
+        assert online_log["as_of"] == injection_day
         assert (await entry_svc.get_entry(eid))["citation_count"] == 2
 
-        ev = await entry_svc.get_eval(as_of=TODAY)
+        # 日志写入可能跨零点，效果窗口须在写入完成后取值。
+        ev = await entry_svc.get_eval(as_of=today_shanghai().isoformat())
         assert ev["has_data"] is True
         assert ev["log_count"] == 2
         assert ev["injected"]["n"] == 2  # vt2 + 在线结算
@@ -753,4 +752,4 @@ class TestLearningLoopE2E:
         assert (await db["review_records"].find_one({"record_id": rid}))["improvement_action_ids"] == [aid]
         assert (await db["knowledge_entries"].find_one({"entry_id": eid}))["source"]["review_record_id"] == rid
         # 今日日期上界校验仍有效
-        assert date.fromisoformat(as_of) <= _shanghai_today()
+        assert date.fromisoformat(as_of) <= today_shanghai()

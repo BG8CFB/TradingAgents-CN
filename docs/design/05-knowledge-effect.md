@@ -28,3 +28,16 @@ API 原路径与现有字段兼容，`as_of` 可选 YYYY-MM-DD（上海自然日
 | 效果对照页，选择日期、恢复当前、重新查询 | `frontend/src/views/Knowledge/index.vue`、`src/components/Knowledge/EffectTab.vue` | 当前[桌面](../research/screenshots/kb-effect-desktop-current.png)与[手机](../research/screenshots/kb-effect-mobile-current.png)，历史[桌面](../research/screenshots/kb-effect-desktop-past.png)与[手机](../research/screenshots/kb-effect-mobile-past.png) |
 
 在隔离库运行 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_knowledge_entries.py tests/services/test_learning_loop_e2e.py tests/services/test_learning_loop.py tests/routers/test_knowledge_api.py -q`，全仓 Ruff 及四项导入约束通过。网页对照真实响应与同库独立读取，当前注入日志、去重编号、尚未匹配的编号均为 1。无注入记录组有 5 个收益样本，标的平均涨跌幅 −0.164%，方向可判定 0。两组没有可比命中率，差值显示空。切到 2026-11-09，两组各 0 条，未显示之后的注入与结算；恢复当前后数据一致。1440 和 375 像素下均无页面溢出或浏览器异常。这只能确认观测链路工作，不能断言注入带来准确性改善。
+
+## 审批时点回归 v1.1
+
+全量测试在上海时间 12 月 19 日 23:59:19 启动。收集模块时写死当天，实际执行知识审批已过零点。检索请求仍以 19 日为截止，日期门控正确排除了 20 日刚审批的记录。分类依据为 7 条返回空结果的用例均依赖模块常量 TODAY，同库规则单独在 20 日启动可通过。
+
+测试在真实审批完成后按上海交易日历的自然日取检索截止日，工具请求和对应落库断言共享同一天。多次审批、日志与评分的取值点各自对应实际动作。明确指定的历史日期仍固定，保留审批前不可见、审批后可见、日志时间与效果窗口断言。范围仅为知识 API、条目服务、同标的召回和学习闭环这五个测试模块，生产时点过滤不能放宽。
+
+| 时间规则 | 验收代码 | 验证证据 |
+|---|---|---|
+| 审批完成后再取检索日 | `tests/routers/test_knowledge_api.py` 的 `test_search_and_eval_endpoints`、`tests/services/test_knowledge_entries.py` 的 `TestSearchEntries`、`tests/services/test_knowledge_symbol_recall.py` | 使用 `app.models.verification.today_shanghai`，已无模块级 TODAY |
+| 工具调用与日志使用同一天，评估在结果落库后重新确定截止日 | `tests/services/test_learning_loop.py`、`tests/services/test_learning_loop_e2e.py` | 保留历史不可见、确认时间、命中和可控验证结果的断言 |
+
+主控执行 `python -m pytest tests/routers/test_knowledge_api.py tests/services/test_knowledge_entries.py tests/services/test_knowledge_symbol_recall.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_eval_cutoff.py -m "not ai" -q`，53 通过，Ruff 与改动范围空白检查通过。修复后本轮执行在同一个自然日内，未修改系统时钟，也未把查询日预设到未来。原全量另有技能市场连接失败，原样重跑 `python -m pytest tests/integration/test_skill_marketplace_integration.py::TestMarketplaceReadOnly::test_ambiguous_bare_slug_raises_or_disambiguates -q`，1 通过，不改网络或失败判定。

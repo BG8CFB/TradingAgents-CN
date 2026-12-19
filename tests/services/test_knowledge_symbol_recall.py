@@ -8,18 +8,16 @@
 import asyncio
 import json
 import uuid
-from datetime import datetime
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.data.knowledge import entries as kb_entries
 from app.engine.tools.datasources.knowledge import get_knowledge_base_brief
+from app.models.verification import today_shanghai
 from app.services.knowledge_entry_service import KnowledgeEntryService
 
 pytestmark = pytest.mark.requires_db
 
-TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 LOW_QUERY = "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
 TOOL_SYMBOL = "996519"
 
@@ -132,7 +130,7 @@ class TestKnowledgeSymbolRecall:
 
         result = kb_entries.search_entries(
             LOW_QUERY,
-            as_of=TODAY,
+            as_of=today_shanghai().isoformat(),
             prioritize_source=("CN", "sh600519"),
             min_score=0.35,
             top_k=3,
@@ -155,7 +153,7 @@ class TestKnowledgeSymbolRecall:
 
         result = kb_entries.search_entries(
             LOW_QUERY,
-            as_of=TODAY,
+            as_of=today_shanghai().isoformat(),
             prioritize_source=("cn", "sz000001"),
             top_k=3,
         )
@@ -201,7 +199,7 @@ class TestKnowledgeSymbolRecall:
 
         result = kb_entries.search_entries(
             query,
-            as_of=TODAY,
+            as_of=today_shanghai().isoformat(),
             prioritize_source=("CN", "600519"),
             top_k=2,
         )
@@ -225,8 +223,9 @@ class TestKnowledgeSymbolRecall:
         task_id = recall_env["new_task"]("test-recall-tool")
         key = f"{task_id}::market"
 
+        tool_day = today_shanghai().isoformat()
         raw = await asyncio.to_thread(
-            get_knowledge_base_brief, TOOL_SYMBOL, TODAY, None, key
+            get_knowledge_base_brief, TOOL_SYMBOL, tool_day, None, key
         )
         outer = json.loads(raw)
         assert outer["status"] == "success", outer
@@ -246,11 +245,12 @@ class TestKnowledgeSymbolRecall:
         ).to_list(length=None)
         assert len(logs) == 1
         assert logs[0]["entry_ids"] == [first["entry_id"]]
+        assert logs[0]["as_of"] == tool_day
 
     async def test_truncated_lesson_summary_respects_the_same_budget(self, recall_env):
         entry = await recall_env["new_entry"]("600519", "CN", "甲" * 100 + "预算外")
         result = kb_entries.search_entries(
-            LOW_QUERY, as_of=TODAY, prioritize_source=("CN", "600519"), max_chars=65
+            LOW_QUERY, as_of=today_shanghai().isoformat(), prioritize_source=("CN", "600519"), max_chars=65
         )
         hit, = result["entries"]
         assert hit["entry_id"] == entry["entry_id"]
@@ -264,12 +264,13 @@ class TestKnowledgeSymbolRecall:
             "600519", "CN", "alpha bravo charlie delta echo foxtrot golf hotel india juliet"
         )
 
+        search_day = today_shanghai().isoformat()
         base = kb_entries.search_entries(
-            LOW_QUERY, as_of=TODAY, min_score=0.35, top_k=3
+            LOW_QUERY, as_of=search_day, min_score=0.35, top_k=3
         )
         explicit_none = kb_entries.search_entries(
             LOW_QUERY,
-            as_of=TODAY,
+            as_of=search_day,
             min_score=0.35,
             top_k=3,
             prioritize_source=None,

@@ -8,12 +8,12 @@
 
 import math
 from datetime import datetime, timezone
-from zoneinfo import ZoneInfo
 
 import pytest
 
 from app.data.knowledge import entries as kb_entries
 from app.data.knowledge.util import parse_publish_ts
+from app.models.verification import today_shanghai
 from app.services.knowledge_entry_service import (
     KnowledgeEntryService,
     KnowledgeStateError,
@@ -21,7 +21,6 @@ from app.services.knowledge_entry_service import (
 )
 
 pytestmark = pytest.mark.requires_db
-TODAY = datetime.now(ZoneInfo("Asia/Shanghai")).date().isoformat()
 
 COLLECTIONS = (
     "knowledge_entries",
@@ -337,7 +336,8 @@ class TestSearchEntries:
     async def test_keyword_fallback_and_semantic_false(self, kb_env):
         svc = kb_env["svc"]
         await _create_approved(svc, lesson="复盘教训：数据缺失导致估值判断偏差，需先校验数据完整性")
-        result = await svc.search_entries("数据缺失 估值 复盘", as_of=TODAY)
+        search_day = today_shanghai().isoformat()
+        result = await svc.search_entries("数据缺失 估值 复盘", as_of=search_day)
         assert result["semantic"] is False
         assert result["count"] == 1
         hit = result["entries"][0]
@@ -353,7 +353,7 @@ class TestSearchEntries:
         assert re.search(r"\[\d+\]", result["injected_text"]) is None
 
         # 无匹配关键词 → 空结果
-        empty = await svc.search_entries("完全无关的词汇 xyz", as_of=TODAY)
+        empty = await svc.search_entries("完全无关的词汇 xyz", as_of=search_day)
         assert empty["semantic"] is False
         assert empty["entries"] == []
         assert empty["injected_chars"] == 0
@@ -370,7 +370,7 @@ class TestSearchEntries:
         expired = await _create_approved(svc, lesson="数据缺失 复盘经验 过期条目")
         await svc.expire_entry(expired["entry_id"], actor="admin")
 
-        result = await svc.search_entries("数据缺失 复盘经验", as_of=TODAY)
+        result = await svc.search_entries("数据缺失 复盘经验", as_of=today_shanghai().isoformat())
         ids = [e["entry_id"] for e in result["entries"]]
         assert ids == [approved["entry_id"]]
         assert draft["entry_id"] not in ids
@@ -434,25 +434,26 @@ class TestSearchEntries:
         )
 
         # top_k 控制
-        r_top = await svc.search_entries("数据缺失 复盘 经验", as_of=TODAY, top_k=2)
+        search_day = today_shanghai().isoformat()
+        r_top = await svc.search_entries("数据缺失 复盘 经验", as_of=search_day, top_k=2)
         assert len(r_top["entries"]) == 2
         # 过滤字段
-        r_sym = await svc.search_entries("数据缺失 复盘 经验", as_of=TODAY, symbol="000001")
+        r_sym = await svc.search_entries("数据缺失 复盘 经验", as_of=search_day, symbol="000001")
         assert {e["entry_id"] for e in r_sym["entries"]} == {e1["entry_id"]}
         r_cat = await svc.search_entries(
-            "数据缺失 复盘 经验", as_of=TODAY, attribution_category="rule_defect"
+            "数据缺失 复盘 经验", as_of=search_day, attribution_category="rule_defect"
         )
         assert {e["entry_id"] for e in r_cat["entries"]} == {e2["entry_id"], e3["entry_id"]}
-        r_tag = await svc.search_entries("数据缺失 复盘 经验", as_of=TODAY, tag="复盘")
+        r_tag = await svc.search_entries("数据缺失 复盘 经验", as_of=search_day, tag="复盘")
         assert len(r_tag["entries"]) == 3
-        r_mkt = await svc.search_entries("数据缺失 复盘 经验", as_of=TODAY, market="US")
+        r_mkt = await svc.search_entries("数据缺失 复盘 经验", as_of=search_day, market="US")
         assert r_mkt["entries"] == []
-        r_ind = await svc.search_entries("数据缺失 复盘 经验", as_of=TODAY, industry="券商")
+        r_ind = await svc.search_entries("数据缺失 复盘 经验", as_of=search_day, industry="券商")
         assert len(r_ind["entries"]) == 2
 
         # max_chars 注入长度控制：超长首条被截断且总长不超过 max_chars
         r_chars = await svc.search_entries(
-            "数据缺失 复盘 经验", as_of=TODAY, top_k=3, max_chars=100, min_score=0.1
+            "数据缺失 复盘 经验", as_of=search_day, top_k=3, max_chars=100, min_score=0.1
         )
         assert r_chars["injected_chars"] <= 100
         assert len(r_chars["injected_text"]) == r_chars["injected_chars"]
@@ -461,7 +462,7 @@ class TestSearchEntries:
 
         # min_score 提高 → 低匹配条目被过滤
         r_score = await svc.search_entries(
-            "数据缺失 复盘 经验 估值 政策 宏观 流动性", as_of=TODAY, min_score=0.9
+            "数据缺失 复盘 经验 估值 政策 宏观 流动性", as_of=search_day, min_score=0.9
         )
         assert r_score["entries"] == []
 
@@ -586,13 +587,14 @@ class TestInjectionLogsAndEval:
         svc = kb_env["svc"]
         e1 = await _create_approved(svc, lesson="注入日志条目一")
         e2 = await _create_approved(svc, lesson="注入日志条目二")
+        injection_day = today_shanghai().isoformat()
         log = await svc.record_injection(
             task_id="task-log-1",
             entry_ids=[e1["entry_id"], e2["entry_id"]],
             scores=[0.9, 0.6],
             injected_chars=120,
             symbol="000001",
-            as_of=TODAY,
+            as_of=injection_day,
             agent_key="market-analyst",
         )
         assert log is not None
@@ -601,7 +603,7 @@ class TestInjectionLogsAndEval:
         assert log["scores"] == [0.9, 0.6]
         assert log["injected_chars"] == 120
         assert log["symbol"] == "000001"
-        assert log["as_of"] == TODAY
+        assert log["as_of"] == injection_day
         assert log["agent_key"] == "market-analyst"
         assert log["created_at"]
 
