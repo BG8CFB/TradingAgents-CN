@@ -29,3 +29,14 @@
 | 信号计分与经验可见时间 | [验证设计](../design/04-prediction-validation.md)、[知识设计](../design/05-knowledge-learning.md) | 已批准的经验按发布时间可见，不把本次批准时间提前到 11 月 |
 
 在项目根目录用独立测试库执行 `python -m pytest tests/services/test_review_promotion_idempotency.py tests/routers/test_review_api.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py -q`，14 项通过。前端目录执行 `node --test tests/*.test.ts`、`npm run type-check`、只读 ESLint 和 `npm run build`，19 项测试、类型检查、静态检查与构建均通过。浏览器复现需使用同等条件的隔离数据和可用模型，先执行历史分析，再按以上顺序评分、审核、建复盘和晋升。
+
+## 第二个验证样本与基准补采
+
+在 1440 像素页面创建 300750 的 2026-11-09 历史验证，短线 7 交易日，选择快速分析并核对计划和请求。隔离库验证任务 `82030351-7bae-4ae2-8fa6-e957b43eaafc`，关联分析 `ab9856db-d92d-4e86-93f5-de5012cb5889`。当时结论为持有或观望，置信度 35，目标 258.79，止损 225.45。11-10 开盘 253.11，11-18 收盘 241.01，持有期最高 253.11、最低 233.70，回报 −4.78%，最大回撤 −6.09%。观望不计入有方向的命中率。事件栏 0 条只能说明本库没有匹配记录。
+
+| 环节 | 代码 | 观测结果 |
+|---|---|---|
+| [补采前](screenshots/verify-cat-score.png) | `app/data/core/index_universe.py::resolve_benchmark` 与验证页真实结果对照 | 缺少创业板指，基准、超额均以空值呈现 |
+| [补采后重新评分](screenshots/verify-cat-rescore.png) | [按需刷新设计与验收](../design/01-daily-gaps.md)和 `frontend/src/views/Verification/index.vue` | 399006.SZ 同窗开盘 2518.439、收盘 2311.621，基准 −8.21%，超额 +3.43 个百分点，个股结果不变 |
+
+两个画面来自同一任务，评分和重新评分均经页面操作，未编辑预测或回填审核，浏览器未捕获错误。单个样本的超额不能证明模型有效。

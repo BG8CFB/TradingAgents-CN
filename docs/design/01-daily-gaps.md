@@ -35,3 +35,19 @@ POST /api/cn/data/daily-gaps/{symbol} 管理员，JSON {start_date,end_date,repa
 |---|---|---|
 | 登录后检查与补采 | `frontend/src/components/Data/DailyGaps.vue`、`app/routers/cn/sync.py` | 1440 像素下的[补采前](../research/screenshots/49-daily-before-1440.png)和[补采后](../research/screenshots/50-daily-after-1440.png) |
 | 重新登录，检查相同区间 | `DataInterface` 的日线缺口检查、`DailyQuotesRepo.insert_missing` | [375 像素手机核验](../research/screenshots/51-daily-after-375.png)，9 个交易日均已覆盖，两种视口均无横向溢出或页面错误 |
+
+### 指数日线按需刷新（2026-12-19）
+
+复现创业板样本时，调度可写指数，但对单一指数调用 `DataInterface.refresh("CN", "399006.SZ", domains=["index_quotes"], history_days=235, as_of="2026-12-17")` 返回“按需刷新暂不支持该域”。指数代码和股票代码可能重号。仅显式单域刷新接受指数，缺省股票刷新不加入该域，混合请求中其他域保持原行为、指数项返回明确错误。沿用按交易日增量、同一数据源路由、读写标准库与历史上界，对同一区间重复调用不得新增重复记录。
+
+#### 文档—代码对应表与实测
+
+| 需求 | 实现 | 复现证据 |
+|---|---|---|
+| 默认刷新排除指数，单域按标准码和交易所隔离 | `app/data/core/refresh_service.py::_resolve_refresh_domains`、`DataRefreshService.refresh`、`_index_bars_in_range` | `tests/data/test_index_refresh.py` 验证混合请求、同号股票、日期缺失、区间以外及非法日历值 |
+| 历史深度不足时补采，已有时免写 | 同文件 `_get_incremental_date_range`、`_history_backfill_required`、`_refresh_domain` | 首拉 159 行，再查为 fresh，写入 0 行。内容完全相同的 upsert 计 0 条修改，单日更正计 1 条 |
+| 复评用真实同期指数 | [宁德时代验证记录](../research/2026-12-19-verification-learning.md) | 开始和结束时点一致，页面回读超额 +3.43 个百分点 |
+
+首次重复实测仍向 AKShare 拉取 159 条，原因是起点 2026-04-26 为周日，首根指数日线为 04-27。现仅对 A 股指数字段在周末起点且首个工作日已被覆盖时跳过无意义的补采。此优化不假定长假日历，亦不承诺首尾之间无缺口。现有股票默认刷新不扩域，无数据迁移。回退本次代码即可停用手动指数刷新，已入库的标准指数仍可供调度和验证读取。
+
+在独立测试库执行 `python -m pytest tests/data/test_index_refresh.py tests/data/test_refresh_service.py tests/data/test_index_quotes_repo.py tests/engine/test_tool_layer_states.py -m "not ai" -q`，64 项通过。另执行 `ruff check app tests scripts` 与 `lint-imports` 均通过。

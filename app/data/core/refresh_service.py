@@ -55,9 +55,14 @@ _SUPPORTED_ON_DEMAND_DOMAINS = {
     "earnings_forecast",
 }
 
+# 仅允许显式单域刷新的域：不进入 domains=None 的默认股票刷新集合；
+# 与其他域混合请求时该项直接失败，其余域保持原行为。
+_INDEX_ONLY_DOMAINS = frozenset({"index_quotes"})
+
 # 按日期增量刷新的域：{domain: (date_field, default_lookback_days)}
 _INCREMENTAL_DOMAINS = {
     "daily_quotes": ("trade_date", 60),
+    "index_quotes": ("trade_date", 60),
     "daily_indicators": ("trade_date", 60),
     "financial_data": ("report_period", 365),
     "intraday_quotes": ("datetime", 5),
@@ -95,6 +100,52 @@ _HISTORY_DAYS_DOMAIN_CAPS = {
 
 # 无时点字段的静态域（as_of 历史模式下不写入当前快照）
 _STATIC_AS_OF_SKIP_DOMAINS = {"basic_info"}
+
+
+def _resolve_refresh_domains(domains: Optional[List[str]]) -> Tuple[List[str], bool]:
+    """展开待刷新域列表，并判断是否是指数域显式单域请求。
+
+    domains=None 取股票默认集合（不含指数域）；显式列表只有恰好一个指数域
+    时才返回允许标记 True，供混合请求里明确拒绝指数项。
+    """
+    if domains is None:
+        resolved = [
+            d.value for d in DataDomain if d.value in _SUPPORTED_ON_DEMAND_DOMAINS
+        ]
+    else:
+        resolved = list(domains)
+    allow_index = len(resolved) == 1 and resolved[0] in _INDEX_ONLY_DOMAINS
+    return resolved, allow_index
+
+
+def _index_bars_in_range(
+    records: list, symbol: str, start_date: str, end_date: str
+) -> list[dict]:
+    """只写本次请求的指数与日期，拒绝空白、无效日期和同号的其他市场记录。"""
+    bars = []
+    for record in records:
+        if not isinstance(record, dict) or str(record.get("symbol") or "").upper() != symbol:
+            continue
+        day = record.get("trade_date")
+        if not isinstance(day, str) or len(day) != 10 or not start_date <= day <= end_date:
+            continue
+        try:
+            parsed = datetime.strptime(day, "%Y-%m-%d")
+        except ValueError:
+            continue
+        if parsed.date().isoformat() == day:
+            bars.append({**record, "symbol": symbol})
+    return bars
+
+
+def _history_backfill_required(start_date: str, latest_db_date: Optional[str]) -> bool:
+    """增量起点是否因 history_days 被拉到常规重叠窗口（最新 − 7 天）之前。"""
+    if not latest_db_date:
+        return False
+    incremental_start = (
+        datetime.strptime(latest_db_date, "%Y-%m-%d") - timedelta(days=7)
+    ).strftime("%Y-%m-%d")
+    return start_date < incremental_start
 
 
 def filter_records_for_as_of(
@@ -161,18 +212,21 @@ class DataRefreshService:
             as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时拉取区间上界
                 截到 as_of，返回记录按可见性日期/公告日/发布时间过滤后才写入
                 标准库，不写入晚于 as_of 的数据。
+            domains 约定：指数日线（index_quotes）只接受显式单域刷新，
+                domains=None 的默认股票刷新不包含它；混合请求中该项返回
+                明确失败，其余域照常刷新。
 
         Returns:
             RefreshResult 刷新结果
         """
+        as_of_norm = normalize_as_of(as_of)
+        domains, allow_index = _resolve_refresh_domains(domains)
+        if allow_index:
+            from app.data.core.symbols import normalize_symbol
+
+            symbol = normalize_symbol(symbol, market, domains[0])
         result = RefreshResult(symbol=symbol, market=market)
         start_time = time.time()
-        as_of_norm = normalize_as_of(as_of)
-
-        if domains is None:
-            domains = [d.value for d in DataDomain if d.value in _SUPPORTED_ON_DEMAND_DOMAINS]
-        else:
-            domains = list(domains)
 
         # 并行刷新各域
         tasks = []
@@ -180,7 +234,7 @@ class DataRefreshService:
             tasks.append(
                 self._refresh_domain(
                     market, symbol, domain, force, timeout, history_days,
-                    as_of=as_of_norm,
+                    as_of=as_of_norm, allow_index=allow_index,
                 )
             )
 
@@ -411,10 +465,15 @@ class DataRefreshService:
                     if latest_db_date and earliest_db_date else 0
                 )
                 if span_days < days:
-                    floor = (
-                        anchor_dt - timedelta(days=days)
-                    ).strftime("%Y-%m-%d")
-                    if floor < start:
+                    floor_dt = anchor_dt - timedelta(days=days)
+                    # A 股指数周末没有日线。若首个工作日已有记录，重复请求
+                    # 不应仅因自然日下界落在周末就重拉全窗。
+                    if domain == "index_quotes" and market == "CN" and floor_dt.weekday() >= 5:
+                        first_weekday = floor_dt + timedelta(days=7 - floor_dt.weekday())
+                        if earliest_db_date and earliest_db_date <= first_weekday.date().isoformat():
+                            floor_dt = first_weekday
+                    floor = floor_dt.date().isoformat()
+                    if floor < start and (not earliest_db_date or earliest_db_date > floor):
                         start = floor
             except (TypeError, ValueError):
                 pass
@@ -442,14 +501,26 @@ class DataRefreshService:
         self, market: str, symbol: str, domain: str, force: bool, timeout: int,
         history_days: Optional[int] = None,
         as_of: Optional[str] = None,
+        allow_index: bool = False,
     ) -> DomainRefreshResult:
-        """刷新单个域。as_of 给定时只写入 <= as_of 可见的记录。"""
+        """刷新单个域。as_of 给定时只写入 <= as_of 可见的记录。
+
+        allow_index 仅由 refresh() 在显式单域请求指数域时置 True；
+        指数域与其他域混合或走默认域集合时返回明确失败。
+        """
         start = time.time()
         dr = DomainRefreshResult(domain=domain, status="pending")
 
-        if domain not in _SUPPORTED_ON_DEMAND_DOMAINS:
+        if domain not in _SUPPORTED_ON_DEMAND_DOMAINS and not (
+            allow_index and domain in _INDEX_ONLY_DOMAINS
+        ):
             dr.status = "failed"
-            dr.error = f"按需刷新暂不支持该域: {domain}"
+            if domain in _INDEX_ONLY_DOMAINS:
+                dr.error = (
+                    f"指数数据域 {domain} 仅支持显式单域刷新，不能与其他域混合"
+                )
+            else:
+                dr.error = f"按需刷新暂不支持该域: {domain}"
             dr.latency_ms = int((time.time() - start) * 1000)
             return dr
 
@@ -487,14 +558,25 @@ class DataRefreshService:
             fetch_kwargs = {}
             end_date: Optional[str] = None
             latest_db_date: Optional[str] = None
+            history_backfill = False
             if domain in _INCREMENTAL_DOMAINS:
                 start_date, end_date, latest_db_date = await self._get_incremental_date_range(
                     market, symbol, domain, history_days, as_of=as_of,
                 )
+                history_backfill = bool(history_days) and _history_backfill_required(
+                    start_date, latest_db_date
+                )
                 fetch_kwargs["start_date"] = start_date
                 fetch_kwargs["end_date"] = end_date
-                # 历史时点下库内已覆盖到 as_of 上界：无需再拉源（避免写入/覆盖）
-                if as_of_day_str and latest_db_date and end_date and latest_db_date >= end_date:
+                # 历史时点下库内已覆盖到 as_of 上界：无需再拉源（避免写入/覆盖）。
+                # history_days 要求补齐更早历史时不能走此捷径。
+                if (
+                    as_of_day_str
+                    and latest_db_date
+                    and end_date
+                    and latest_db_date >= end_date
+                    and not history_backfill
+                ):
                     dr.status = "fresh"
                     dr.latency_ms = int((time.time() - start) * 1000)
                     return dr
@@ -508,7 +590,12 @@ class DataRefreshService:
             # 若库中已有最新日期 >= 请求 end_date（最近交易日），说明数据已是最新，
             # 即使源返回空也属正常（无新增交易日），标 fresh 而非 failed。
             if not fetch_result.success:
-                if latest_db_date and end_date and latest_db_date >= end_date:
+                if (
+                    latest_db_date
+                    and end_date
+                    and latest_db_date >= end_date
+                    and not history_backfill
+                ):
                     dr.status = "fresh"
                     dr.source = fetch_result.source
                     dr.latency_ms = int((time.time() - start) * 1000)
@@ -534,6 +621,14 @@ class DataRefreshService:
                 return dr
 
             records = fetch_result.records
+            if domain in _INDEX_ONLY_DOMAINS:
+                records = _index_bars_in_range(records, symbol, start_date, end_date)
+                if not records:
+                    dr.status = "no_data"
+                    dr.source = fetch_result.source
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
+
             if as_of:
                 records, dropped = filter_records_for_as_of(domain, records, as_of)
                 if dropped:

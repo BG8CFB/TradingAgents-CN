@@ -86,13 +86,11 @@ async def test_read_with_refresh_returns_none_when_no_data(tool_db):
 async def test_read_with_refresh_raises_when_refresh_failed(tool_db):
     """库空且补数失败（按需刷新不支持的域）→ 上抛带原因的异常。
 
-    index_quotes 已注册读取但不支持按需刷新（refresh_service 固定回
-    failed + 「按需刷新暂不支持该域」，不发出网络请求），是 failed 状态
-    的确定性触发器。修复前该场景被折叠成 None → 工具层报「无记录，正常
-    状态」，模型把故障当事实写进报告。
+    factor_scores 由批处理生成，可以读取但不支持按股按需采集。空库读它能
+    确定性触发 failed，防止把上游故障写成正常无记录。
     """
     with pytest.raises(RuntimeError, match="按需刷新暂不支持该域") as excinfo:
-        await asyncio.to_thread(_sync_read, "CN", "index_quotes", symbol="999999")
+        await asyncio.to_thread(_sync_read, "CN", "factor_scores", symbol="999999")
     assert "取数失败" in str(excinfo.value)
 
 
