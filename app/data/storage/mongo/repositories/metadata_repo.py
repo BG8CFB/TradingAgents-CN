@@ -12,6 +12,8 @@
   窗口期结束后移除投影、别名与 legacy 匹配（连同迁移脚本 scripts/rename_metadata_source_field.py）。
 """
 
+import math
+import re
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
@@ -21,6 +23,127 @@ from app.data.storage.mongo.client import get_motor_db
 
 # 标准键/别名缺失、为 null 或为空字符串都视为“未写”。
 _EMPTY_SOURCE = {"$in": [None, ""]}
+
+_EVENT_FAILURE_FALLBACK = "同步失败，请查看服务端日志"
+_EVENT_REASON_PATTERNS = (
+    (re.compile(r"超时|timeout|timed[\s_-]*out|time[\s_-]*out|deadline", re.IGNORECASE), "同步超时"),
+    (re.compile(r"限流|频繁|rate[\s_-]*limit|too many requests|\b429\b", re.IGNORECASE), "请求被限流"),
+    (
+        re.compile(
+            r"权限|认证|unauthorized|forbidden|permission|access denied"
+            r"|\b401\b|\b403\b|api[\s_-]*key",
+            re.IGNORECASE,
+        ),
+        "权限不足",
+    ),
+    (re.compile(r"非交易日|non[\s_-]*trading|holiday|休市", re.IGNORECASE), "非交易日跳过"),
+    (re.compile(r"占用|(?<![a-z])lock|锁|deadlock|mutex", re.IGNORECASE), "任务锁占用"),
+    (
+        re.compile(
+            r"连接|网络|connection|connect|network|\bdns\b|unreachable|reset by peer|refused",
+            re.IGNORECASE,
+        ),
+        "连接失败",
+    ),
+    (
+        re.compile(r"格式|\bformat\b|\bjson\b|decode|parse|invalid|malformed", re.IGNORECASE),
+        "数据格式错误",
+    ),
+)
+
+
+def _as_utc_datetime(value) -> Optional[datetime]:
+    """把 BSON 日期或 ISO 文本归一为 UTC 时间；无法识别返回 None。"""
+    if value is None or value == "":
+        return None
+    if isinstance(value, datetime):
+        dt = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            dt = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _categorize_event_text(raw) -> Optional[str]:
+    """把原始原因/错误文本收敛为固定中文类别，不透传原文。"""
+    if raw is None or raw == "":
+        return None
+    text = str(raw)
+    for pattern, label in _EVENT_REASON_PATTERNS:
+        if pattern.search(text):
+            return label
+    return _EVENT_FAILURE_FALLBACK
+
+
+def _event_identifier(value) -> Optional[str]:
+    """列表只接受有界业务标识，拒绝 URL、异常和嵌套对象。"""
+    if isinstance(value, str) and re.fullmatch(r"[\w.:-]{1,128}", value):
+        return value
+    return None
+
+
+def _event_number(value):
+    """拒绝非数值、布尔值和非有限值，同时保留有效的零计数。"""
+    return value if type(value) in (int, float) and math.isfinite(value) else None
+
+
+def _project_sync_event(doc: Dict) -> Dict:
+    """将历史字段补齐为列表契约，仅对外提供可展示的标识、统计及分类文案。"""
+    created = _as_utc_datetime(doc.get("created_at"))
+    updated = _as_utc_datetime(doc.get("updated_at"))
+    source = _event_identifier(doc.get("data_source")) or _event_identifier(doc.get("source"))
+    duration = _event_number(doc.get("duration_ms"))
+    latency = _event_number(doc.get("latency_ms"))
+    event_type = _event_identifier(doc.get("event_type"))
+    category = None
+    for key in ("reason", "error", "error_message"):
+        label = _categorize_event_text(doc.get(key))
+        if label:
+            category = label
+            if label != _EVENT_FAILURE_FALLBACK:
+                break
+    if not category and event_type in ("SYNC_FAILED", "CIRCUIT_OPEN"):
+        category = _EVENT_FAILURE_FALLBACK
+
+    identifiers = ("market", "domain", "task_id", "source_from", "source_to", "fallback_from")
+    metrics = ("record_count", "trade_count", "failed_count", "attempt", "next_attempt", "backoff_seconds")
+    return {
+        **{key: _event_identifier(doc.get(key)) for key in identifiers},
+        **{key: _event_number(doc.get(key)) for key in metrics},
+        "event_id": _event_identifier(str(doc["_id"])),
+        "event_type": event_type,
+        "data_source": source,
+        "source": source,
+        "created_at": (created or updated).isoformat() if created or updated else None,
+        "updated_at": (updated or created).isoformat() if updated or created else None,
+        "duration_ms": latency if duration is None else duration,
+        "latency_ms": duration if latency is None else latency,
+        "reason": category,
+        "error_message": category,
+    }
+
+
+def _convert_event_date(field: str) -> Dict:
+    """Mongo 侧把事件时间字段转 BSON 日期；缺失或非法记为 null。"""
+    return {
+        "$convert": {
+            "input": f"${field}",
+            "to": "date",
+            "onError": None,
+            "onNull": None,
+        }
+    }
 
 
 def _standard_source_filter(base: Dict, source: str) -> Dict:
@@ -173,6 +296,57 @@ class MetadataRepo:
             query["domain"] = domain
         cursor = coll.find(query, {"_id": 0}).sort("created_at", -1).limit(limit)
         return [_project_source_compat(d) for d in await cursor.to_list(length=None)]
+
+    async def get_events_page(
+        self,
+        market: str,
+        domain: Optional[str] = None,
+        event_type: Optional[str] = None,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict:
+        """按市场/域/事件类型精确过滤后在 MongoDB 内计数、排序、分页。
+
+        时间优先 created_at，缺失或非法时回退 updated_at；已知时间按 UTC
+        倒序，同一时间以 _id 倒序，未知时间置后。仅返回当前页白名单投影。
+        """
+        if page < 1:
+            raise ValueError("page 必须大于等于 1")
+        if not 1 <= page_size <= 100:
+            raise ValueError("page_size 必须在 1 到 100 之间")
+        db = get_motor_db()
+        coll = db["sync_events"]
+        query: Dict = {"market": market}
+        if domain:
+            query["domain"] = domain
+        if event_type:
+            query["event_type"] = event_type
+
+        total = await coll.count_documents(query)
+        pipeline = [
+            {"$match": query},
+            {
+                "$addFields": {
+                    "_sort_time": {
+                        "$ifNull": [
+                            _convert_event_date("created_at"),
+                            _convert_event_date("updated_at"),
+                        ]
+                    }
+                }
+            },
+            {"$sort": {"_sort_time": -1, "_id": -1}},
+            {"$skip": (page - 1) * page_size},
+            {"$limit": page_size},
+        ]
+        docs = await coll.aggregate(pipeline).to_list(length=page_size)
+        return {
+            "items": [_project_sync_event(doc) for doc in docs],
+            "total": total,
+            "page": page,
+            "page_size": page_size,
+        }
 
     # ── source_health ──
 

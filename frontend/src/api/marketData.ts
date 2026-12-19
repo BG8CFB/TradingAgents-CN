@@ -117,18 +117,32 @@ export interface SyncCheckpoint {
   trigger?: string | null
 }
 
+/** 同步事件（服务端白名单投影；时间为 UTC ISO 文本） */
 export interface SyncEvent {
-  event_type: string
+  event_id: string
+  market: string
   domain: string
-  data_source: string
-  symbol: string | null
-  record_count: number
+  event_type: string
+  data_source: string | null
+  source: string | null
+  created_at: string | null
+  updated_at: string | null
+  duration_ms: number | null
+  latency_ms: number | null
+  record_count: number | null
   /** 本批接收的逐笔笔数；仅取得并处理了明细的批次提供（CN 大宗交易），旧记录缺失 */
-  trade_count?: number | null
-  duration_ms: number
-  error_message: string | null
+  trade_count: number | null
+  failed_count: number | null
+  attempt: number | null
+  next_attempt: string | number | null
+  backoff_seconds: number | null
+  task_id: string | null
+  source_from: string | null
+  source_to: string | null
   fallback_from: string | null
-  updated_at: string
+  /** 固定中文类别，不透传服务端原始错误 */
+  reason: string | null
+  error_message: string | null
 }
 
 export interface PaginatedResult<T> {

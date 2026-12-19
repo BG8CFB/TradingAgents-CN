@@ -208,20 +208,17 @@ async def get_cn_sync_events(
     event_type: Optional[str] = None,
     user: dict = Depends(get_current_user),
 ):
-    """获取同步事件流"""
+    """获取同步事件流（服务端过滤、排序与分页）"""
     try:
         di = DataInterface.get_instance()
-        events = await di.get_sync_events(_MARKET, limit=page_size, domain=domain)
-
-        total = len(events) if events else 0
-        start = (page - 1) * page_size
-        paginated = events[start:start + page_size] if events else []
-
-        return ok(data={
-            "items": paginated,
-            "total": total,
-            "page": page,
-            "page_size": page_size,
-        })
-    except Exception as e:
-        return fail(message=f"查询失败: {e}", code=500)
+        result = await di.get_sync_events_page(
+            _MARKET,
+            domain=domain,
+            event_type=event_type,
+            page=page,
+            page_size=page_size,
+        )
+        return ok(data=result)
+    except Exception:
+        logger.error(f"查询 {_MARKET} 同步事件失败", exc_info=True)
+        return fail(message="同步失败，请查看服务端日志", code=500)

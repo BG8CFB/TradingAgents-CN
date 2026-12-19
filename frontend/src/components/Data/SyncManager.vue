@@ -74,20 +74,39 @@
             <div class="title-icon status"><el-icon :size="18"><Clock /></el-icon></div>
             同步记录
           </div>
-          <el-button size="small" :loading="loadingStatus" @click="loadStatus" link type="primary">
+          <el-button
+            size="small"
+            :loading="loadingStatus"
+            @click="loadStatus()"
+            link
+            type="primary"
+            aria-label="刷新同步记录"
+            title="刷新同步记录"
+          >
             <el-icon><Refresh /></el-icon>
           </el-button>
         </div>
         <div class="panel-body">
-          <div v-if="checkpoints.length > 0" class="checkpoint-list">
-            <div v-for="cp in checkpoints" :key="`${cp.domain}-${cp.data_source}`" class="checkpoint-item">
+          <div v-if="statusError && checkpoints.length > 0" class="error-banner" role="alert">
+            <span>{{ statusError }}</span>
+            <el-button size="small" link type="primary" @click="loadStatus()">重试</el-button>
+          </div>
+          <div v-if="loadingStatus && checkpoints.length === 0" class="state-compact" role="status">
+            正在加载同步记录…
+          </div>
+          <div v-else-if="statusError && checkpoints.length === 0" class="state-compact state-error" role="alert">
+            <p>{{ statusError }}</p>
+            <el-button size="small" type="primary" plain @click="loadStatus()">重试</el-button>
+          </div>
+          <div v-else-if="checkpoints.length > 0" class="checkpoint-list">
+            <div v-for="cp in checkpoints" :key="`${cp.domain}-${cp.data_source}-${cp.scope || 'all'}-${cp.symbol || ''}`" class="checkpoint-item">
               <div class="cp-left">
                 <div class="cp-dot" :class="cp.status === 'success' ? 'success' : 'error'"></div>
                 <div class="cp-info">
                   <div class="cp-domain">{{ domainLabel(cp.domain) }}</div>
                   <div class="cp-source">
                     <template v-if="cp.scope === 'single'">单股 · {{ cp.symbol || '--' }} · </template>
-                    {{ cp.data_source?.toUpperCase() || '--' }}
+                    {{ cp.data_source?.toLowerCase() === 'scheduled' ? '定时同步' : cp.data_source?.toUpperCase() || '--' }}
                   </div>
                 </div>
               </div>
@@ -113,14 +132,14 @@
             <p>暂无同步记录</p>
           </div>
 
-          <div class="pagination-wrap" v-if="totalCheckpoints > 20">
+          <div class="pagination-wrap" v-if="totalCheckpoints > STATUS_PAGE_SIZE">
             <el-pagination
               v-model:current-page="page"
-              :page-size="20"
+              :page-size="STATUS_PAGE_SIZE"
               :total="totalCheckpoints"
               layout="total, prev, pager, next"
               small
-              @current-change="loadStatus"
+              @current-change="handleStatusPageChange"
             />
           </div>
         </div>
@@ -132,14 +151,52 @@
           <div class="panel-title">
             <div class="title-icon event"><el-icon :size="18"><Document /></el-icon></div>
             事件日志
+            <span v-if="!loadingEvents && !eventsError" class="event-count">共 {{ totalEvents }} 条</span>
           </div>
-          <el-button size="small" :loading="loadingEvents" @click="loadEvents" link type="primary">
+          <el-button
+            size="small"
+            :loading="loadingEvents"
+            @click="loadEvents()"
+            link
+            type="primary"
+            aria-label="刷新同步事件"
+            title="刷新同步事件"
+          >
             <el-icon><Refresh /></el-icon>
           </el-button>
         </div>
         <div class="panel-body">
-          <div v-if="events.length > 0" class="event-list">
-            <div v-for="ev in events" :key="ev.updated_at + ev.domain" class="event-item">
+          <div class="event-filters">
+            <el-select
+              v-model="eventType"
+              class="event-filter-select"
+              placeholder="全部事件类型"
+              aria-label="按事件类型筛选"
+              @change="handleEventFilterChange"
+            >
+              <el-option label="全部事件类型" value="" />
+              <el-option
+                v-for="opt in eventTypeOptions"
+                :key="opt.value"
+                :label="opt.label"
+                :value="opt.value"
+              />
+            </el-select>
+          </div>
+
+          <div v-if="eventsError && events.length > 0" class="error-banner" role="alert">
+            <span>{{ eventsError }}</span>
+            <el-button size="small" link type="primary" @click="loadEvents()">重试</el-button>
+          </div>
+          <div v-if="loadingEvents && events.length === 0" class="state-compact" role="status">
+            正在加载同步事件…
+          </div>
+          <div v-else-if="eventsError && events.length === 0" class="state-compact state-error" role="alert">
+            <p>{{ eventsError }}</p>
+            <el-button size="small" type="primary" plain @click="loadEvents()">重试</el-button>
+          </div>
+          <div v-else-if="events.length > 0" class="event-list">
+            <div v-for="(ev, idx) in events" :key="ev.event_id || `event-${idx}`" class="event-item">
               <div class="event-left">
                 <div class="event-dot" :class="eventTypeClass(ev.event_type)"></div>
                 <div class="event-info">
@@ -148,22 +205,43 @@
                     <span class="event-domain">{{ domainLabel(ev.domain) }}</span>
                   </div>
                   <div class="event-detail">
-                    <span v-if="ev.data_source">{{ ev.data_source.toUpperCase() }}</span>
+                    <span v-if="eventSourceText(ev)">{{ eventSourceText(ev) }}</span>
+                    <span v-if="ev.source_from || ev.source_to" class="fallback">
+                      {{ ev.source_from || '--' }} → {{ ev.source_to || '--' }}
+                    </span>
+                    <span v-else-if="ev.fallback_from" class="fallback">从 {{ ev.fallback_from }} 降级</span>
                     <span v-if="ev.trade_count != null" class="record-summary">
                       <span class="record-unit">{{ ev.trade_count.toLocaleString() }} 笔</span>
                       <span class="record-unit">· 写入 {{ (ev.record_count ?? 0).toLocaleString() }} 组</span>
                     </span>
-                    <span v-else-if="ev.record_count">{{ ev.record_count }} 条</span>
-                    <span v-if="ev.fallback_from" class="fallback">从 {{ ev.fallback_from }} 降级</span>
+                    <span v-else-if="ev.record_count != null">{{ ev.record_count.toLocaleString() }} 条</span>
+                    <span v-if="ev.failed_count != null">失败 {{ ev.failed_count.toLocaleString() }} 条</span>
+                    <span v-if="ev.duration_ms != null">{{ formatDuration(ev.duration_ms) }}</span>
                   </div>
-                  <div v-if="ev.error_message" class="event-error">{{ ev.error_message }}</div>
+                  <div v-if="hasRetryInfo(ev)" class="event-retry">
+                    <span v-if="ev.attempt != null">第 {{ ev.attempt }} 次尝试</span>
+                    <span v-if="ev.backoff_seconds != null">退避 {{ ev.backoff_seconds }} 秒</span>
+                    <span v-if="ev.next_attempt != null">下次重试 {{ formatNextAttempt(ev.next_attempt) }}</span>
+                  </div>
+                  <div v-if="eventReasonText(ev)" class="event-error">{{ eventReasonText(ev) }}</div>
                 </div>
               </div>
-              <div class="event-time">{{ formatTime(ev.updated_at) }}</div>
+              <div class="event-time">{{ formatTime(ev.created_at || ev.updated_at) }}</div>
             </div>
           </div>
           <div v-else class="empty-compact">
             <p>暂无同步事件</p>
+          </div>
+
+          <div class="pagination-wrap" v-if="totalEvents > EVENT_PAGE_SIZE">
+            <el-pagination
+              v-model:current-page="eventPage"
+              :page-size="EVENT_PAGE_SIZE"
+              :total="totalEvents"
+              layout="prev, pager, next"
+              small
+              @current-change="handleEventPageChange"
+            />
           </div>
         </div>
       </div>
@@ -205,30 +283,80 @@ const validDomains = computed(() =>
 )
 
 function domainLabel(domain: string) { return DOMAIN_LABELS[domain] || domain }
-function formatTime(iso: string) {
-  if (!iso) return ''
+function formatTime(iso?: string | null) {
+  if (!iso) return '--'
   const d = new Date(iso)
-  return d.toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' })
+  if (Number.isNaN(d.getTime())) return '--'
+  return d.toLocaleString('zh-CN', {
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+    hour12: false,
+  })
 }
 
+function formatDuration(ms: number) {
+  return ms >= 1000 ? `${(ms / 1000).toFixed(1)} 秒` : `${ms} 毫秒`
+}
+
+function formatNextAttempt(value: string | number) {
+  if (typeof value === 'number') return String(value)
+  return formatTime(value)
+}
+
+const EVENT_TYPE_LABELS: Record<string, string> = {
+  SYNC_START: '开始同步',
+  SYNC_SUCCESS: '同步成功',
+  SYNC_FAILED: '同步失败',
+  SYNC_SKIPPED: '同步跳过',
+  SYNC_PARTIAL: '部分成功',
+  SYNC_RETRY: '同步重试',
+  SOURCE_FALLBACK: '数据源降级',
+  CIRCUIT_OPEN: '熔断打开',
+  CIRCUIT_CLOSE: '熔断恢复',
+}
+
+const eventTypeOptions = Object.entries(EVENT_TYPE_LABELS).map(([value, label]) => ({ value, label }))
+
 function eventTypeClass(type: string) {
-  if (type === 'SYNC_SUCCESS') return 'success'
-  if (type === 'SYNC_FAILED') return 'error'
-  if (type === 'SOURCE_FALLBACK') return 'warning'
-  if (type === 'CIRCUIT_OPEN') return 'error'
-  if (type === 'CIRCUIT_CLOSE') return 'success'
+  if (type === 'SYNC_SUCCESS' || type === 'CIRCUIT_CLOSE') return 'success'
+  if (type === 'SYNC_FAILED' || type === 'CIRCUIT_OPEN') return 'error'
+  if (type === 'SOURCE_FALLBACK' || type === 'SYNC_PARTIAL' || type === 'SYNC_RETRY') return 'warning'
   return 'info'
 }
 
 function eventTypeLabel(type: string) {
-  const map: Record<string, string> = {
-    SOURCE_FALLBACK: '数据源降级',
-    CIRCUIT_OPEN: '熔断打开',
-    CIRCUIT_CLOSE: '熔断恢复',
-    SYNC_FAILED: '同步失败',
-    SYNC_SUCCESS: '同步成功',
-  }
-  return map[type] || type
+  return EVENT_TYPE_LABELS[type] || '其他事件'
+}
+
+const KNOWN_REASONS = new Set([
+  '同步超时',
+  '请求被限流',
+  '权限不足',
+  '非交易日跳过',
+  '任务锁占用',
+  '连接失败',
+  '数据格式错误',
+  '同步失败，请查看服务端日志',
+])
+const FALLBACK_FAILURE_REASON = '同步失败，请查看服务端日志'
+
+function eventReasonText(ev: SyncEvent) {
+  const raw = ev.reason || ev.error_message
+  if (!raw) return ''
+  return KNOWN_REASONS.has(raw) ? raw : FALLBACK_FAILURE_REASON
+}
+
+function eventSourceText(ev: SyncEvent) {
+  const src = ev.data_source || ev.source
+  return src ? String(src).toUpperCase() : ''
+}
+
+function hasRetryInfo(ev: SyncEvent) {
+  return ev.attempt != null || ev.backoff_seconds != null || ev.next_attempt != null
 }
 
 const syncDomain = ref<string>('__all__')
@@ -238,13 +366,23 @@ const syncingAll = ref(false)
 
 const syncProgress = ref({ show: false, text: '', done: 0, total: 0 })
 
+const STATUS_PAGE_SIZE = 20
+const EVENT_PAGE_SIZE = 10
+
 const loadingStatus = ref(false)
 const checkpoints = ref<SyncCheckpoint[]>([])
 const page = ref(1)
 const totalCheckpoints = ref(0)
+const statusError = ref('')
+let statusRequestSeq = 0
 
 const loadingEvents = ref(false)
 const events = ref<SyncEvent[]>([])
+const eventPage = ref(1)
+const totalEvents = ref(0)
+const eventType = ref('')
+const eventsError = ref('')
+let eventsRequestSeq = 0
 
 async function handleSync() {
   syncing.value = true
@@ -317,12 +455,14 @@ function startPolling(taskIds: string[]) {
 }
 
 async function pollOnce() {
+  const market = props.market
   try {
-    const res = await getSyncStatus(props.market, { page: page.value, page_size: 20 })
-    if (res.success) {
-      checkpoints.value = res.data?.items || []
-      totalCheckpoints.value = res.data?.total || 0
-      const runningIds = new Set((res.data?.running || []).map(r => r.task_id))
+    const res = await getSyncStatus(market, { page: page.value, page_size: STATUS_PAGE_SIZE })
+    if (props.market !== market || !polling.value) return
+    if (res.success && res.data) {
+      checkpoints.value = res.data.items || []
+      totalCheckpoints.value = res.data.total || 0
+      const runningIds = new Set((res.data.running || []).map(r => r.task_id))
       const allDone = [...watchedTaskIds].every(id => !runningIds.has(id))
       if (allDone) {
         stopPolling()
@@ -347,34 +487,87 @@ function stopPolling() {
 }
 
 async function loadStatus() {
+  const seq = ++statusRequestSeq
+  const market = props.market
   loadingStatus.value = true
+  statusError.value = ''
   try {
-    const res = await getSyncStatus(props.market, { page: page.value, page_size: 20 })
-    if (res.success) {
-      checkpoints.value = res.data?.items || []
-      totalCheckpoints.value = res.data?.total || 0
+    const res = await getSyncStatus(market, { page: page.value, page_size: STATUS_PAGE_SIZE })
+    if (seq !== statusRequestSeq || props.market !== market) return
+    if (res.success && res.data) {
+      checkpoints.value = Array.isArray(res.data.items) ? res.data.items : []
+      totalCheckpoints.value = res.data.total ?? 0
+    } else {
+      statusError.value = '同步记录加载失败，请稍后重试'
     }
-  } catch { /* 静默 */ } finally {
-    loadingStatus.value = false
+  } catch {
+    if (seq !== statusRequestSeq || props.market !== market) return
+    statusError.value = '同步记录加载失败，请检查网络后重试'
+  } finally {
+    if (seq === statusRequestSeq) loadingStatus.value = false
   }
 }
 
+function handleStatusPageChange(target: number) {
+  page.value = target
+  loadStatus()
+}
+
 async function loadEvents() {
+  const seq = ++eventsRequestSeq
+  const market = props.market
+  const requestPage = eventPage.value
+  const requestType = eventType.value || undefined
   loadingEvents.value = true
+  eventsError.value = ''
   try {
-    const res = await getSyncEvents(props.market, { page: 1, page_size: 20 })
-    if (res.success) {
-      events.value = res.data?.items || []
+    const res = await getSyncEvents(market, {
+      page: requestPage,
+      page_size: EVENT_PAGE_SIZE,
+      event_type: requestType,
+    })
+    if (seq !== eventsRequestSeq || props.market !== market) return
+    if (res.success && res.data) {
+      events.value = Array.isArray(res.data.items) ? res.data.items : []
+      totalEvents.value = res.data.total ?? 0
+    } else {
+      eventsError.value = '同步事件加载失败，请稍后重试'
     }
-  } catch { /* 静默 */ } finally {
-    loadingEvents.value = false
+  } catch {
+    if (seq !== eventsRequestSeq || props.market !== market) return
+    eventsError.value = '同步事件加载失败，请检查网络后重试'
+  } finally {
+    if (seq === eventsRequestSeq) loadingEvents.value = false
   }
+}
+
+function handleEventFilterChange() {
+  eventPage.value = 1
+  events.value = []
+  totalEvents.value = 0
+  loadEvents()
+}
+
+function handleEventPageChange(target: number) {
+  eventPage.value = target
+  loadEvents()
 }
 
 watch(() => props.market, () => {
   stopPolling()
+  statusRequestSeq++
+  eventsRequestSeq++
+  page.value = 1
+  totalCheckpoints.value = 0
   checkpoints.value = []
+  statusError.value = ''
+  loadingStatus.value = false
+  eventPage.value = 1
+  totalEvents.value = 0
+  eventType.value = ''
   events.value = []
+  eventsError.value = ''
+  loadingEvents.value = false
   loadDomains()
   loadStatus()
   loadEvents()
@@ -399,6 +592,7 @@ onUnmounted(stopPolling)
 }
 
 .panel {
+  scroll-margin-top: 76px;
   background: var(--el-bg-color);
   border-radius: 16px;
   border: 1px solid var(--el-border-color-lighter);
@@ -554,8 +748,11 @@ onUnmounted(stopPolling)
 /* ── 双列布局 ── */
 .sync-columns {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 20px;
+  min-width: 0;
+
+  > .panel { min-width: 0; }
 }
 
 .record-summary {
@@ -696,9 +893,14 @@ onUnmounted(stopPolling)
     }
 
     .event-info {
+      flex: 1;
+      min-width: 0;
+      overflow-wrap: anywhere;
+
       .event-type-row {
         display: flex;
         align-items: center;
+        flex-wrap: wrap;
         gap: 6px;
 
         .event-type { font-weight: 600; font-size: 13px; color: var(--el-text-color-primary); }
@@ -707,12 +909,22 @@ onUnmounted(stopPolling)
 
       .event-detail {
         display: flex;
-        gap: 6px;
+        flex-wrap: wrap;
+        gap: 4px 6px;
         font-size: 12px;
         color: var(--el-text-color-secondary);
         margin-top: 3px;
 
         .fallback { color: var(--el-color-warning); font-weight: 500; }
+      }
+
+      .event-retry {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 8px;
+        font-size: 12px;
+        color: var(--el-text-color-secondary);
+        margin-top: 3px;
       }
 
       .event-error {
@@ -732,14 +944,63 @@ onUnmounted(stopPolling)
   }
 }
 
+/* ── 事件筛选 ── */
+.event-count {
+  color: var(--el-text-color-secondary);
+  font-size: 12px;
+  font-weight: 400;
+}
+
+.event-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-bottom: 12px;
+
+  .event-filter-select {
+    width: 200px;
+    max-width: 100%;
+  }
+}
+
 /* ── 分页 ── */
 .pagination-wrap {
   display: flex;
   justify-content: center;
   margin-top: 16px;
+  max-width: 100%;
+  overflow-x: auto;
 }
 
-/* ── 空状态 ── */
+/* ── 加载 / 错误 / 空状态 ── */
+.state-compact {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  text-align: center;
+  padding: 28px 16px;
+  color: var(--el-text-color-secondary);
+  font-size: 13px;
+
+  p { margin: 0; }
+  &.state-error { color: var(--el-color-danger); }
+}
+
+.error-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 12px;
+  margin-bottom: 8px;
+  border-radius: 8px;
+  background: var(--el-color-danger-light-9);
+  color: var(--el-color-danger);
+  font-size: 12px;
+}
+
 .empty-compact {
   text-align: center;
   padding: 32px 20px;
@@ -751,8 +1012,18 @@ onUnmounted(stopPolling)
 
 /* ── 响应式 ── */
 @media (max-width: 900px) {
-  .sync-columns { grid-template-columns: 1fr; }
+  .sync-columns { grid-template-columns: minmax(0, 1fr); }
   .ops-row { flex-direction: column; align-items: stretch; gap: 16px; }
   .ops-field { &.action { margin-left: 0; } .ops-select { width: 100%; } }
+}
+
+@media (max-width: 480px) {
+  .panel-header { padding: 14px 12px 10px; }
+  .panel-body { padding: 14px 12px; }
+  .event-filters .event-filter-select { width: 100%; }
+  .event-item { flex-direction: column; gap: 6px; padding: 10px 12px; }
+  .event-item .event-time { white-space: normal; font-size: 11px; }
+  .pagination-wrap { justify-content: flex-start; }
+  .pagination-wrap :deep(.el-pagination) { flex-wrap: wrap; row-gap: 4px; }
 }
 </style>

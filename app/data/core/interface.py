@@ -639,6 +639,25 @@ class DataInterface:
         """查询同步事件。"""
         return await self._metadata_repo.get_events(market, domain, limit)
 
+    async def get_sync_events_page(
+        self,
+        market: str,
+        domain: Optional[str] = None,
+        event_type: Optional[str] = None,
+        *,
+        page: int = 1,
+        page_size: int = 20,
+    ) -> Dict:
+        """分页查询同步事件，返回白名单投影后的 items/total/page/page_size。"""
+        market = _normalize_market(market)
+        return await self._metadata_repo.get_events_page(
+            market,
+            domain=domain,
+            event_type=event_type,
+            page=page,
+            page_size=page_size,
+        )
+
     # ── 数据源管理 ──
 
     async def get_source_health(self, market: str) -> List[Dict]:
