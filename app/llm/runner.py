@@ -2,11 +2,13 @@
 agent 循环（对齐 claude-code query.ts 的核心模式）
 
 核心约定：
-- 唯一退出信号：响应中没有 ToolUseBlock → 自然停止（StopReason.END_TURN）
+- 退出信号：响应中没有 ToolUseBlock → 自然停止（StopReason.END_TURN）；
+  标记 stop_on_success 的工具成功执行 → 本轮结果落消息后立即结束（terminal_tool）
 - max_turns 安全兜底；max_output_tokens 截断恢复（升级重发 + 恢复消息，上限 3 次）
 - 每轮发送前分层压缩检查：预测式 / 阈值 / 阻塞兜底（compact/auto_compactor.py）
 - API 调用经 with_retry（10 次指数退避，限流 3 次触发 fallback）
-- 工具结果之后、下次调用之前：drain 用户消息队列（system-reminder 包装注入）
+- 工具结果之后、下次调用之前：drain 用户消息队列（system-reminder 包装注入）；
+  成功终止工具的轮次不 drain
 - 同轮多工具按"并发安全分区"执行（orchestration/concurrency.py）
 - 可选事件流（events.py）：每轮 LLM 调用 / 工具调用 / 压缩 / 用户消息注入发事件；
   thinking 增量（thinking_delta）实时转发，聚合 thinking 事件先于 llm_response 发射
@@ -26,7 +28,7 @@ from .compact.auto_compactor import AutoCompactor, CompactConfig
 from .compact.token_counter import TokenCounter
 from .core.base import BaseLLMClient
 from .core.errors import ContextWindowExceededError
-from .core.types import ChatResponse, Message, Role, ToolResultBlock, ToolUseBlock
+from .core.types import ChatResponse, Message, Role, ToolDef, ToolResultBlock, ToolUseBlock
 from .limits import resolve_output_limits
 from .orchestration.concurrency import partition_tool_calls, run_batches
 from .events import (
@@ -81,6 +83,26 @@ def has_tool_markup(text: str) -> bool:
         if match.end() == len(normalized) and any(name.startswith(word) for name in _DSML_CONTROLS):
             return True
     return False
+
+
+def _terminal_tool_succeeded(
+    tool_defs: List[ToolDef],
+    tool_uses: List[ToolUseBlock],
+    result_blocks: List[ToolResultBlock],
+) -> bool:
+    """本轮是否有成功执行的终止工具（ToolDef.stop_on_success=True）。
+
+    工具定义以本轮实际调度的 defs 为准；结果块按调用 ID 与 ToolUseBlock 配对，
+    只有对应结果非错误时才判定成功。不按工具名称硬编码。
+    """
+    terminal_names = {t.name for t in tool_defs if getattr(t, "stop_on_success", False)}
+    if not terminal_names:
+        return False
+    # 分区执行按调用顺序返回。仅靠 ID 建字典会让重号的普通工具覆盖失败结果。
+    return any(
+        use.name in terminal_names and use.id == block.tool_use_id and not block.is_error
+        for use, block in zip(tool_uses, result_blocks)
+    )
 
 
 def _extract_thinking_text(resp: ChatResponse) -> str:
@@ -185,6 +207,8 @@ async def run_conversation(
 
     # ad-hoc 工具（tools 传入但未注册进 registry）：执行时直接调 handler
     extra_defs = {t.name: t for t in tool_defs if reg.get(t.name) is None}
+    # 与 _execute_partitioned 使用相同的定义，不能被未参与调度的同名声明提前终止。
+    dispatched_defs = [extra_defs.get(t.name) or reg.get(t.name) or t for t in tool_defs]
 
     async def emit(event_type: str, **payload: Any) -> None:
         if event_sink is not None:
@@ -450,6 +474,12 @@ async def run_conversation(
             for tu, out in zip(tool_uses, outputs)
         ]
         messages.append(Message(role=Role.USER, content=result_blocks))
+
+        # 终止工具成功：本轮完整结果与计数已记录，立即结束循环；
+        # 不再调用模型收尾、不排空消息队列，也不触发 max_turns 抢救
+        if _terminal_tool_succeeded(dispatched_defs, tool_uses, result_blocks):
+            result.stop_reason = "terminal_tool"
+            break
 
         # ── 用户消息注入（对齐 queued_command attachment：工具结果后、下次调用前）──
         if inbox is not None:

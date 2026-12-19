@@ -92,6 +92,9 @@ class ToolDef:
     # 并发安全声明（参考 claude-code 的 isConcurrencySafe）：
     # True = 只读/无副作用，可与同批其他安全工具并发执行；False = 串行
     is_concurrency_safe: bool = False
+    # 终止工具声明（仅供本地调度）：True = 该工具成功执行后立即结束会话循环；
+    # 不进入对外模型参数或工具 JSON Schema
+    stop_on_success: bool = False
 
 
 @dataclass

@@ -1092,8 +1092,6 @@
     "tool_call",
     "report_ready",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ],
@@ -1104,8 +1102,6 @@
     "tool_call",
     "report_ready",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ],
@@ -1115,8 +1111,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready",
@@ -1125,8 +1119,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready"
@@ -1137,8 +1129,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready",
@@ -1147,8 +1137,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready"
@@ -1159,8 +1147,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready",
@@ -1169,8 +1155,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready"
@@ -1181,8 +1165,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready",
@@ -1191,8 +1173,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready"
@@ -1203,8 +1183,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready",
@@ -1213,8 +1191,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress",
     "report_ready"
@@ -1226,8 +1202,6 @@
     "tool_call",
     "report_ready",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ],
@@ -1238,8 +1212,6 @@
     "tool_call",
     "report_ready",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ],
@@ -1249,8 +1221,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ],
@@ -1260,8 +1230,6 @@
     "llm_response",
     "tool_call",
     "tool_result",
-    "llm_request",
-    "llm_response",
     "agent_end",
     "progress"
    ]

@@ -9,7 +9,8 @@ API 级强制。
   （bounded，计入 max_turns）
 - SubmissionBox 捕获模式：工具 handler 闭包写 box → 节点装配层把工具传入
   run_conversation → 会话结束后 finalize_submission 取提交（模型未调用 →
-  final_text 降级，标记 fallback_text）
+  final_text 降级，标记 fallback_text）；提交工具标记 stop_on_success=True，
+  成功提交后 Runner 立即结束会话（stop_reason=terminal_tool），不等待收尾回复
 - 写入路径：commit_submission 统一「写黑板 reports + 发 report_ready（携带
   submission 来源标记）」——structured 在工具调用即时触发（报告 tab 精确
   锚点，不再依赖会话结束推断），fallback_text 在会话结束降级后触发；
@@ -123,7 +124,7 @@ class SubmissionBox:
 
     def set(self, submission: Submission) -> None:
         if self.value is not None:
-            raise SubmissionError("报告已提交，请勿重复提交；请简短收尾并结束回复。")
+            raise SubmissionError("报告已提交，请勿重复提交。")
         self.value = submission
 
 
@@ -421,7 +422,7 @@ def build_tool_description(node_type: str) -> str:
     return (
         "提交你的最终产出（唯一提交入口；提交即定稿，不要再用其他方式输出结论）。"
         f"content 为完整报告 markdown 正文{extra_hint}。"
-        "提交成功后简短收尾并结束回复，不要重复报告内容。"
+        "提交成功后会话即结束，不要重复提交报告内容。"
     )
 
 
@@ -668,7 +669,7 @@ def make_submit_report_tool(
             phase=phase,
             display_name=display_name,
         )
-        return "✅ 已收到报告提交。请简短收尾并结束本轮回复，不要重复报告内容。"
+        return "✅ 已收到报告提交。"
 
     return ToolDef(
         name=TOOL_NAME,
@@ -676,6 +677,7 @@ def make_submit_report_tool(
         params_schema=build_params_schema(node_type),
         handler=handler,
         is_concurrency_safe=False,
+        stop_on_success=True,
     )
 
 
