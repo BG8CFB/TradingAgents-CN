@@ -38,7 +38,6 @@ _SUPPORTED_SYNC_DOMAINS = {
     "tushare_universe",
     "connect_status",
     "southbound_holding",
-    "pre_post_market",
     "sector_quotes",
     # 手动/按需投研扩展域（全市场口径 fetch，不排定时）
     "dividend",

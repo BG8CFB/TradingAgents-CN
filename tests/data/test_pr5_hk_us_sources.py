@@ -12,6 +12,8 @@ import inspect
 
 import pytest
 
+from tests.utils.environment import env_vars
+
 
 # ---------------------------------------------------------------------------
 # C1 HK/US 异常映射 — 源码静态校验
@@ -56,7 +58,6 @@ class TestHKUSSourceErrorMappingStatic:
         "app.data.sources.us.finnhub.api.basic_info",
         "app.data.sources.us.finnhub.api.market_quotes",
         "app.data.sources.us.finnhub.api.news",
-        "app.data.sources.us.finnhub.api.pre_post_market",
         "app.data.sources.us.tushare_us.api.us_adjfactor",
         "app.data.sources.us.tushare_us.api.us_basic",
         "app.data.sources.us.tushare_us.api.us_daily",
@@ -88,17 +89,7 @@ class TestHKUSSourceErrorMappingStatic:
 
     @pytest.mark.parametrize("module_path", HK_MODULES + US_MODULES)
     def test_module_imports_exceptions(self, module_path):
-        """每个模块应引用 DataSourceError 子类（在源码中可找到）。
-
-        豁免：纯占位接口（如 Finnhub pre_post_market 免费层不支持，
-        返回 None 是业务正确语义）。
-        """
-        PLACEHOLDER_MODULES = {
-            "app.data.sources.us.finnhub.api.pre_post_market",  # 免费层不支持，永远 return None
-        }
-        if module_path in PLACEHOLDER_MODULES:
-            pytest.skip(f"{module_path} 是占位实现，无需抛 DataSourceError")
-
+        """每个对外发布的数据模块须保留可辨识的错误分类。"""
         mod = importlib.import_module(module_path)
         src = inspect.getsource(mod)
         # 至少应引用了某个异常子类（含契约 2 引入的空结果类与 NOT_SUPPORTED
@@ -208,24 +199,21 @@ class TestHKUSSourceExceptionBehavior:
     """C1：通过 ImportError / 缺 API key 触发实际异常路径。"""
 
     @pytest.mark.asyncio
-    async def test_alpha_vantage_returns_none_when_no_api_key(self, monkeypatch):
-        """Alpha Vantage 未配置 API key 时应返回 None（参数前置校验）。"""
+    async def test_alpha_vantage_returns_none_when_no_api_key(self, threaded_mongo_db):
+        """空配置库与纯空白环境值应在组装请求前退出。"""
         from app.data.sources.us.alpha_vantage.api import daily_quotes
-        from app.utils import ds_key_utils
 
-        # 强制 get_datasource_api_key 返回空
-        monkeypatch.setattr(ds_key_utils, "get_datasource_api_key", lambda name: "")
-        result = await daily_quotes.fetch_daily_quotes("AAPL", "2024-01-01", "2024-12-31")
-        assert result is None
+        with env_vars({"ALPHA_VANTAGE_API_KEY": " "}):
+            assert daily_quotes.get_datasource_api_key("alpha_vantage") is None
+            assert await daily_quotes.fetch_daily_quotes("AAPL", "2024-01-01", "2024-12-31") is None
 
     @pytest.mark.asyncio
-    async def test_finnhub_returns_none_when_no_api_key(self, monkeypatch):
+    async def test_finnhub_returns_none_when_no_api_key(self, threaded_mongo_db):
         from app.data.sources.us.finnhub.api import market_quotes
-        from app.utils import ds_key_utils
 
-        monkeypatch.setattr(ds_key_utils, "get_datasource_api_key", lambda name: "")
-        result = await market_quotes.fetch_quote("AAPL")
-        assert result is None
+        with env_vars({"FINNHUB_API_KEY": " "}):
+            assert market_quotes.get_datasource_api_key("finnhub") is None
+            assert await market_quotes.fetch_quote("AAPL") is None
 
     @pytest.mark.asyncio
     async def test_tushare_hk_returns_none_when_api_is_none(self):

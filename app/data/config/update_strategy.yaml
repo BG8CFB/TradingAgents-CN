@@ -186,4 +186,3 @@ markets:
       daily_indicators: {trading_day_only: true, revision_audit: true}
       adj_factors: {trading_day_only: true, revision_audit: true}
       market_quotes: {trading_day_only: true}
-      pre_post_market: {trading_day_only: true}

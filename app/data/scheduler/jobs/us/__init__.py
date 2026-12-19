@@ -84,15 +84,6 @@ class USMarketQuotesJob(BaseSyncJob):
         return "America/New_York"
 
 
-class USPrePostMarketJob(BaseSyncJob):
-    def __init__(self):
-        super().__init__("US", "pre_post_market")
-    def get_cron(self) -> str:
-        return "*/5 4-20 * * 1-5"
-    def get_timezone(self) -> str:
-        return "America/New_York"
-
-
 class USNewsJob(BaseSyncJob):
     def __init__(self):
         super().__init__("US", "news")
@@ -112,7 +103,6 @@ _US_JOBS = [
     USAdjFactorsJob,
     USFinancialDataJob,
     USMarketQuotesJob,
-    USPrePostMarketJob,
     USNewsJob,
 ]
 

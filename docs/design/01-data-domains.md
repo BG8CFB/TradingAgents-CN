@@ -32,7 +32,7 @@
 | 计算因子快照 | `factor_scores` | `symbol+trade_date` | 技术/估值/基本面因子 + score_short_term/score_balanced/score_value | 本任务读库计算 | 交易日 20:15 全市场 | 只读库计算，不访问上游 |
 | 互联互通（HK） | `connect_status` | `symbol+trade_date` | 互联互通持股 | HK 源 | 骨架 | — |
 | 南向持股（HK） | `southbound_holding` | `symbol+trade_date` | 南向持股量与占比 | HK 源 | 骨架 | — |
-| 盘前盘后（US） | `pre_post_market` | `symbol+trade_date+session_type` | 盘前/盘后价量 | US 源 | 骨架 | — |
+| 盘前盘后（US） | `pre_post_market` | `symbol+trade_date+session_type` | 盘前/盘后价量 | 无同步来源 | 仅历史读取 | 截止日与交易时段隔离 |
 | 分钟线 | `intraday_quotes` | `symbol+datetime+freq` | OHLCV/pct_chg | AKShare 等 | 按需 | freq ∈ 1/5/15/30/60 |
 | 指数成分 | `tushare_universe` | `symbol+trade_date` | 指数成分快照 | Tushare | 按需 | — |
 
@@ -77,7 +77,7 @@
 | 文档条目 | 代码位置 | 状态 |
 |---|---|---|
 | 公共字段与中立命名 | `app/data/schema/base/common_fields.py:34` `CommonFields` | 已落地 |
-| 已落地 25 个数据域 schema | `app/data/schema/domains/*.py`（25 文件，含 sector_quotes 与 2026-12-17 新增 8 域；另有 4 个骨架域 `connect_status`/`southbound_holding`/`pre_post_market`/`tushare_universe` 仅有集合与同步骨架） | 已落地 |
+| 已落地 25 个数据域 schema | `app/data/schema/domains/*.py`（25 文件，含 sector_quotes 与 2026-12-17 新增 8 域；另有 4 个骨架域 `connect_status`/`southbound_holding`/`pre_post_market`/`tushare_universe` 保留集合与读取接口，盘前盘后无手动或定时任务） | 已落地 |
 | 唯一键与索引 | `app/data/storage/mongo/index_definitions.py::INDEX_DEFINITIONS`、`::get_unique_key` | 已落地 |
 | 新鲜度规则 | `app/data/config/freshness_rules.yaml`、`app/data/core/reader.py:_load_freshness_rules` | 已落地 |
 | 调度时间表 | `app/data/scheduler/jobs/{cn,hk,us}/schedule.yaml`、`app/data/scheduler/engine.py` | 已落地 |

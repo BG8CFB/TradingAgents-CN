@@ -156,5 +156,3 @@ US:
     finnhub: full
     yfinance: partial
     alpha_vantage: partial
-  pre_post_market:
-    finnhub: full

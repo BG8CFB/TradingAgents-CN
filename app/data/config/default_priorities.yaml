@@ -49,4 +49,3 @@ US:
   corporate_actions: [yfinance, alpha_vantage, finnhub]
   market_quotes: [yfinance, finnhub]
   news: [finnhub, yfinance, alpha_vantage]
-  pre_post_market: [finnhub]

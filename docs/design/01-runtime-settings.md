@@ -71,3 +71,9 @@
 `app/data/core/registry/priority.py` 由页面和回退路由共用。嵌套来源优先，保存空列表恢复 YAML，不能复活旧顶层值。保存时清该域缓存。管理页强制读库并回填 30 秒进程缓存。数据库异常对页面返回失败，执行端仅本次使用默认顺序，不缓存失败。不同进程的旧缓存最迟在自然到期后更新。已移除测试内存集合专用的计数分支，统计仍按 MongoDB 元数据估算。
 
 `tests/routers/test_sync_market_routes.py` 的实库回归先失败 5 项，另复现毫秒内两条 ISO 时间排序错误。测试专用索引的访问计数显示，在本次能力表下 CN 24、HK 11、US 10 个域各用一次查询，紧接着逐域取优先级没有增加查询。数量仅为本次样本，停用来源后可变。主控运行 `python -m pytest tests/data/test_disabled_market_jobs.py tests/data/test_database_reads_only.py tests/data/test_data_interface.py tests/data/test_scheduler_engine.py tests/data/test_freshness_patrol.py tests/data/test_market_overview_readonly.py tests/routers/test_sync_market_routes.py tests/security/test_router_auth.py tests/lint/test_router_conventions.py tests/data/test_sync_event_pagination.py tests/data/test_quality_check.py tests/routers/test_cn_corporate_actions.py tests/routers/test_cn_sync_history_days.py tests/routers/test_cn_daily_gaps.py tests/data/test_consumer_read_boundaries.py tests/data/test_scheduler_distributed_lock.py tests/data/test_scheduler_compute_job.py tests/data/test_sync_job_integrity.py -m "not ai"`，243 项通过，包括 000001 强制刷新入口的返回契约。该断言只验证刷新请求与返回类型，不保证外部数据完整。Ruff 和四项导入契约通过。回退还原配置读路径即可，风险是旧版页面和执行顺序再次不一致。
+
+### 美股盘前盘后仅保留历史读取
+
+旧模块无条件返回空值，未连接到实际获取逻辑。移除 Finnhub 空实现、导出符号、美股手动任务、来源能力与默认优先级，保留 `DataInterface.read`、`PrePostMarketRepo`、集合、索引和时点过滤。数据域由本地能力决定，不推断供应商产品范围。缺配置测试使用独立 MongoDB 和进程内临时空白配置，执行真正的参数检查。没有调用港美上游。
+
+`tests/data/test_manual_sync_domains.py` 在两天的记录上验证截止日与同步禁用。修前读数正确但手动列表仍列出未实现域。修后主控运行 `python -m pytest tests/data/test_manual_sync_domains.py tests/data/test_pr5_hk_us_sources.py tests/data/test_capability_registry.py tests/data/test_disabled_market_jobs.py tests/data/test_core_utils.py tests/data/test_repo_base.py tests/routers/test_sync_market_routes.py tests/data/test_scheduler_engine.py -m "not ai"` 共 391 项通过，没有原占位跳过。Ruff 和导入契约通过。回退若恢复按钮会再次出现无效任务，恢复采集须另有可验证的适配器。

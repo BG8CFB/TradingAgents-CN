@@ -66,11 +66,6 @@ market_quotes:
   description: "每交易日 16:01 ET 全量收盘快照"
   source: "yfinance"
 
-# pre_post_market 已于 2026-11-01 摘除：finnhub 免费层无盘前盘后数据，
-# 且 fallback_router method_map 无该域映射，每 5 分钟恒失败（source_health
-# 0 成功、熔断 open、集合 0 条）。未来上游（finnhub 付费层或其他源）支持
-# 盘前盘后行情并接入 method_map 后恢复（Job 类 USPrePostMarketJob 仍保留）。
-
 news:
   cron: "0 */1 * * *"
   timezone: "America/New_York"
