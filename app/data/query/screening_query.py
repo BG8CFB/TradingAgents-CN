@@ -1064,6 +1064,57 @@ class ScreeningQueryService:
 
     # ── 统计 & 枚举 ──────────────────────────────────────
 
+    async def list_industries(self, market: str = "CN") -> Dict[str, Any]:
+        """列出启用数据源中首个具有效行业数据的行业分布。
+
+        按 PriorityConfig 的 basic_info 优先级逐个读取标准库，不触发上游查询。
+        行业值须为有效字符串，去除首尾空白后合并同名；同一 symbol 只计一次。
+        返回 {industries: [{value, label, count}], total, source}；
+        所有来源均无有效行业时 source 为 "none"。
+        """
+        from app.data.core.registry.priority import PriorityConfig
+
+        db = get_motor_db()
+        collection = db[get_collection_name("basic_info", market)]
+        pc = PriorityConfig()
+        enabled_sources = await pc.get_priority(market, "basic_info")
+        logger.debug("行业选项 market=%s sources=%s", market, enabled_sources)
+
+        for raw_src in enabled_sources or []:
+            if not isinstance(raw_src, str):
+                continue
+            src = raw_src.strip()
+            if not src:
+                continue
+            counts: Dict[str, int] = {}
+            # 标准基础表按 symbol 唯一。先在库内聚合，避免为一次下拉列表传输整张证券表。
+            cursor = collection.aggregate([
+                {"$match": {"data_source": src, "industry": {"$type": "string"}}},
+                {"$group": {"_id": "$industry", "count": {"$sum": 1}}},
+            ])
+            async for doc in cursor:
+                raw_name = doc["_id"]
+                name = raw_name.strip() if isinstance(raw_name, str) else ""
+                if name:
+                    counts[name] = counts.get(name, 0) + doc["count"]
+            if counts:
+                industries = [
+                    {"value": name, "label": name, "count": count}
+                    for name, count in sorted(
+                        counts.items(), key=lambda item: (-item[1], item[0])
+                    )
+                ]
+                logger.debug("行业选项 source=%s count=%d", src, len(industries))
+                return {
+                    "industries": industries,
+                    "total": len(industries),
+                    "source": src,
+                }
+            logger.debug("数据源 %s 暂无行业数据，尝试下一来源", src)
+
+        logger.warning(f"[list_industries] 市场={market} 所有数据源均无有效行业数据")
+        return {"industries": [], "total": 0, "source": "none"}
+
     async def get_field_statistics(self, field: str) -> Dict[str, Any]:
         """获取字段统计信息。"""
         try:

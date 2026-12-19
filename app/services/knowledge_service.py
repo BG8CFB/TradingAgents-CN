@@ -1,9 +1,7 @@
-# data-access-exempt: 知识库运维面直连（NewsRepo/knowledge 内部件）；阶段 3 收敛到公开契约
 """知识库服务层 — 路由与引擎消费知识库能力的统一入口。
 
 向量索引/检索实现在数据层 app/data/knowledge（公开包）；
-本层补齐路由需要的语料概览（news 集合计数属监控面直查）与
-同步实现的线程池包装。
+本层补齐路由需要的语料概览与同步实现的线程池包装。
 """
 
 import asyncio
@@ -13,27 +11,29 @@ from typing import Dict, List, Optional
 from app.data.knowledge import retrieval as kb_retrieval
 from app.data.knowledge import vector_store
 from app.data.knowledge.config import get_embedding_status
-from app.data.knowledge.indexer import MARKETS, load_all_states, rebuild_market, run_incremental
+from app.data.knowledge.indexer import (
+    MARKETS,
+    load_all_states,
+    load_news_stats,
+    rebuild_market,
+    run_incremental,
+)
 
 logger = logging.getLogger(__name__)
 
 
 async def get_overview() -> Dict:
     """三市场语料 + 索引状态 + 向量模型配置概览。"""
-    from app.data.storage.mongo.repositories.news_repo import NewsRepo
-
-    repo = NewsRepo()
     states = await load_all_states()
     markets: List[Dict] = []
     for m in MARKETS:
-        corpus_count = await repo.count_by_market(m)
-        latest_publish = await repo.latest_publish_time(m)
+        news_stats = await load_news_stats(m)
         state = states.get(m) or {}
         markets.append({
             "market": m,
-            "corpus_count": corpus_count,
+            "corpus_count": news_stats["corpus_count"],
             "indexed_count": vector_store.collection_count(m),
-            "latest_publish_time": latest_publish,
+            "latest_publish_time": news_stats["latest_publish_time"],
             "index_state": {
                 "status": state.get("status") or "pending",
                 "embedding_model": state.get("embedding_model"),

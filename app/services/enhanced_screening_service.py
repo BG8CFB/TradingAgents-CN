@@ -2,13 +2,12 @@
 增强的股票筛选服务
 结合数据库优化和传统筛选方式，提供高效的股票筛选功能
 """
-# data-access-exempt: get_industries 的 industry $group 聚合保留数据层直查（待 Reader 提供 get_field_values 后收敛）
-
 import asyncio
 import logging
 import time
 from typing import Any, Dict, List, Optional
 
+from app.data.query.screening_query import ScreeningQueryService
 from app.models.screening import ScreeningCondition, BASIC_FIELDS_INFO, FieldType
 from app.models import screening_dsl as dsl
 from app.services.database_screening_service import get_database_screening_service
@@ -232,86 +231,10 @@ class EnhancedScreeningService:
         return _convert_to_traditional_util(conditions)
 
     async def get_industries(self) -> Dict[str, Any]:
-        """
-        获取数据库中所有可用的行业列表
-
-        按数据源优先级逐一尝试：从优先级最高的源聚合行业数据，
-        若该源无有效行业（全空或结果为空），自动回退到下一个源。
-        过滤掉 None / 空字符串 / NaN 等无效行业值。
-        """
-        try:
-            from app.data.core.registry.priority import PriorityConfig
-            from app.data.storage.mongo.client import get_motor_db
-            from app.data.storage.mongo.collections import get_collection_name
-
-            db = get_motor_db()
-            collection = db[get_collection_name("basic_info", "CN")]
-
-            pc = PriorityConfig()
-            enabled_sources = await pc.get_priority("CN", "basic_info")
-            logger.info(f"[get_industries] 数据源优先级: {enabled_sources}")
-
-            # 通用聚合管道：按源查询，过滤无效行业值
-            def _build_pipeline(source: str) -> list:
-                return [
-                    {"$match": {
-                        "data_source": source,
-                        "industry": {"$nin": [None, "", float("nan")]},
-                    }},
-                    {"$group": {"_id": "$industry", "count": {"$sum": 1}}},
-                    {"$sort": {"count": -1}},
-                    {"$project": {"industry": "$_id", "count": 1, "_id": 0}},
-                ]
-
-            def _safe_str(raw) -> str:
-                if raw is None:
-                    return ""
-                if isinstance(raw, float):
-                    if raw != raw or raw in (float("inf"), float("-inf")):
-                        return ""
-                return str(raw).strip()
-
-            def _safe_int(raw) -> int:
-                try:
-                    if isinstance(raw, float):
-                        if raw != raw or raw in (float("inf"), float("-inf")):
-                            return 0
-                    return int(raw)
-                except Exception as e:
-                    logger.debug(f"转换筛选值失败: {e}")
-                    return 0
-
-            # 按优先级逐一尝试各数据源
-            used_source = None
-            for src in enabled_sources:
-                pipeline = _build_pipeline(src)
-                industries = []
-                async for doc in collection.aggregate(pipeline):
-                    name = _safe_str(doc.get("industry"))
-                    if not name:
-                        continue
-                    industries.append({
-                        "value": name,
-                        "label": name,
-                        "count": _safe_int(doc.get("count", 0)),
-                    })
-                if industries:
-                    used_source = src
-                    logger.info(f"[get_industries] 从数据源 {src} 返回 {len(industries)} 个行业")
-                    return {
-                        "industries": industries,
-                        "total": len(industries),
-                        "source": used_source,
-                    }
-                logger.info(f"[get_industries] 数据源 {src} 无有效行业数据，尝试下一个")
-
-            # 所有数据源均无行业数据
-            logger.warning("[get_industries] 所有数据源均无有效行业数据")
-            return {"industries": [], "total": 0, "source": "none"}
-
-        except Exception as e:
-            logger.error(f"[get_industries] 获取行业列表失败: {e}", exc_info=True)
-            raise
+        """获取可用行业列表（委托数据层按数据源优先级读取标准库）。"""
+        result = await ScreeningQueryService().list_industries(market="CN")
+        logger.info("获取行业列表 total=%s source=%s", result["total"], result["source"])
+        return result
 
 
 # 全局服务实例

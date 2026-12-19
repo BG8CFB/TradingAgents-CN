@@ -47,6 +47,17 @@ async def load_state(market: str) -> Dict:
     return state
 
 
+async def load_news_stats(market: str) -> Dict:
+    """读取市场新闻存量与最新发布时间（语料概览用，公开只读入口）。"""
+    from app.data.storage.mongo.repositories.news_repo import NewsRepo
+
+    repo = NewsRepo()
+    return {
+        "corpus_count": await repo.count_by_market(market),
+        "latest_publish_time": await repo.latest_publish_time(market),
+    }
+
+
 async def _save_state(market: str, updates: Dict) -> None:
     db = get_motor_db()
     coll = db[get_collection_name("kb_index_state", market)]

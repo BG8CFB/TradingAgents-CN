@@ -1,4 +1,3 @@
-# data-access-exempt: FactorScoresRepo（应用层集合仓储暂居 data.storage）；仓储归位后移除
 """AI 问答助手的 5 个选股数据工具（func_to_tooldef 包装）。
 
 约定：
@@ -15,7 +14,6 @@ from typing import Annotated, Any
 from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
 from app.data.schema.domains.factor_scores import FACTOR_FIELDS, SCORE_FIELDS
-from app.data.storage.mongo.repositories.factor_scores_repo import FactorScoresRepo
 from app.llm.tools.wrappers import func_to_tooldef
 from app.services.screening.strategy_service import StrategyNotFoundError, StrategyService
 from app.utils.timezone import now_tz
@@ -56,7 +54,7 @@ async def query_stock_factors(
 ) -> str:
     """当用户询问某只个股的量化因子表现（动量/趋势/量能/资金/估值/质量 19 因子）
     或短线/均衡/价值风格评分时调用本工具；数据为每日批算的最新交易日快照。"""
-    trade_date = await FactorScoresRepo().get_latest_trade_date("CN")
+    trade_date = await StrategyService.resolve_factor_date(None)
     if not trade_date:
         return "factor_scores 无数据（因子尚未批算），数据未同步，请建议用户先在数据中心完成同步"
     result = await DataInterface.get_instance().screen(
