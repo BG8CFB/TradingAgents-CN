@@ -1,31 +1,89 @@
 """元数据仓储 — sync_checkpoints / sync_events / source_health / system_configs。
 
 命名迁移（source → data_source）兼容窗口约定：
-- 写侧统一写 `data_source` 标准键（legacy `source` 键在已存在的文档上保留不删）；
-- 读侧经 `_project_source_compat` 补齐双键：缺 `data_source` 用 `source` 补，
-  缺 `source` 用 `data_source` 补，保证新旧消费方都能工作；
-- upsert 匹配先按 `data_source` 再按 legacy `source` 双过滤尝试（不用 $or：
-  模拟测试库与真实 Mongo 对 $or+upsert 派生插入文档的语义不一致）。
+- 对外标准键为 `data_source`；唯一键仍含 source 的 sync_checkpoints 与
+  source_health 同步写同值 `source` 别名，使唯一索引按来源区分；sync_events
+  等无此唯一键的集合保持原契约；
+- 读/写匹配优先 `data_source`，仅当 `data_source` 缺失或为空时用 legacy
+  `source` 兜底；双键同时存在但不一致的矛盾文档不参与匹配，避免串源；
+- 并发首次写同源遇 DuplicateKeyError 时，按同一身份条件重试一次并确认命中，
+  未命中则抛出；
 - 方法名与参数名（如 `source`）是调用方 API，不改；只有文档键是字段方言。
-  窗口期结束后移除投影与 legacy 匹配（连同迁移脚本 scripts/rename_metadata_source_field.py）。
+  窗口期结束后移除投影、别名与 legacy 匹配（连同迁移脚本 scripts/rename_metadata_source_field.py）。
 """
 
 from datetime import datetime, timezone
 from typing import Dict, List, Optional
 
+from pymongo.errors import DuplicateKeyError
+
 from app.data.storage.mongo.client import get_motor_db
 
+# 标准键/别名缺失、为 null 或为空字符串都视为“未写”。
+_EMPTY_SOURCE = {"$in": [None, ""]}
+
+
+def _standard_source_filter(base: Dict, source: str) -> Dict:
+    """仅兼容同值、空或缺失的旧别名，不能把矛盾的双键记录转给另一来源。"""
+    return {**base, "data_source": source, "source": {"$in": [None, "", source]}}
+
+
+def _legacy_source_filter(base: Dict, source: str) -> Dict:
+    """仅在标准键缺失或为空时按旧键兜底。"""
+    return {**base, "source": source, "data_source": _EMPTY_SOURCE}
 
 def _project_source_compat(doc: Optional[Dict]) -> Optional[Dict]:
     """兼容期读投影：data_source / source 双键互补，原键保留不删。"""
     if doc is None:
         return None
     ds, legacy = doc.get("data_source"), doc.get("source")
-    if ds is None and legacy is not None:
+    ds_missing = ds is None or ds == ""
+    legacy_missing = legacy is None or legacy == ""
+    if ds_missing and not legacy_missing:
         doc["data_source"] = legacy
-    elif legacy is None and ds is not None:
+    elif legacy_missing and not ds_missing:
         doc["source"] = ds
     return doc
+
+
+async def _find_one_compat(coll, base: Dict, source: str) -> Optional[Dict]:
+    """先按标准键查，再按 legacy 兜底；返回含双键的投影文档。"""
+    for query in (
+        _standard_source_filter(base, source),
+        _legacy_source_filter(base, source),
+    ):
+        doc = await coll.find_one(query, {"_id": 0})
+        if doc is not None:
+            return _project_source_compat(doc)
+    return None
+
+
+async def _update_or_upsert_compat(
+    coll, base: Dict, source: str, set_fields: Dict
+) -> None:
+    """标准键优先、legacy 兜底更新同身份记录，不存在则 upsert 双键文档。
+
+    upsert 因同源并发触发 DuplicateKeyError 时，按同一身份条件重试更新一次；
+    重试未命中说明是其他冲突（如矛盾双键占用唯一键），原样抛出。
+    """
+    primary = _standard_source_filter(base, source)
+    legacy = _legacy_source_filter(base, source)
+    for query in (primary, legacy):
+        result = await coll.update_one(query, {"$set": set_fields})
+        if result.matched_count:
+            return
+    # 旧唯一索引不约束 data_source。若标准键已有矛盾别名，不能再插一条同源记录。
+    existing = await coll.find_one({**base, "data_source": source}, {"source": 1})
+    if existing and existing.get("source") not in (None, "", source):
+        raise ValueError("元数据来源字段冲突，请核对来源别名")
+    try:
+        await coll.update_one(
+            {**base, "source": source, "data_source": source}, {"$set": set_fields}, upsert=True
+        )
+    except DuplicateKeyError:
+        retried = await coll.update_one({"$or": [primary, legacy]}, {"$set": set_fields})
+        if not retried.matched_count:
+            raise
 
 
 class MetadataRepo:
@@ -35,16 +93,9 @@ class MetadataRepo:
 
     async def get_checkpoint(self, market: str, domain: str, source: str) -> Optional[Dict]:
         db = get_motor_db()
-        coll = db["sync_checkpoints"]
-        doc = await coll.find_one(
-            {
-                "market": market,
-                "domain": domain,
-                "$or": [{"data_source": source}, {"source": source}],
-            },
-            {"_id": 0},
+        return await _find_one_compat(
+            db["sync_checkpoints"], {"market": market, "domain": domain}, source
         )
-        return _project_source_compat(doc)
 
     async def update_checkpoint(
         self, market: str, domain: str, source: str,
@@ -60,6 +111,7 @@ class MetadataRepo:
             "market": market,
             "domain": domain,
             "data_source": source,
+            "source": source,
             "last_sync_date": last_sync_date,
             "last_sync_time": datetime.now(timezone.utc).isoformat(),
             "status": status,
@@ -73,15 +125,9 @@ class MetadataRepo:
             set_fields["trigger"] = trigger
         if symbol is not None:
             set_fields["symbol"] = symbol
-        base = {"market": market, "domain": domain}
-        result = await coll.update_one({**base, "data_source": source}, {"$set": set_fields})
-        if result.matched_count == 0:
-            # legacy 文档（只有 source 键）就地升级为双键，不另插新文档
-            result = await coll.update_one({**base, "source": source}, {"$set": set_fields})
-        if result.matched_count == 0:
-            await coll.update_one(
-                {**base, "data_source": source}, {"$set": set_fields}, upsert=True
-            )
+        await _update_or_upsert_compat(
+            coll, {"market": market, "domain": domain}, source, set_fields
+        )
 
     async def get_all_checkpoints(
         self, market: str, domain: Optional[str] = None,
@@ -129,27 +175,25 @@ class MetadataRepo:
 
     async def get_health(self, market: str, source: str, domain: str) -> Optional[Dict]:
         db = get_motor_db()
-        coll = db["source_health"]
-        doc = await coll.find_one(
-            {
-                "market": market,
-                "domain": domain,
-                "$or": [{"data_source": source}, {"source": source}],
-            },
-            {"_id": 0},
+        return await _find_one_compat(
+            db["source_health"], {"market": market, "domain": domain}, source
         )
-        return _project_source_compat(doc)
 
     async def upsert_health(self, market: str, source: str, domain: str, data: Dict) -> None:
         db = get_motor_db()
         coll = db["source_health"]
-        data = {**data, "data_source": source, "updated_at": datetime.now(timezone.utc).isoformat()}
-        base = {"market": market, "domain": domain}
-        result = await coll.update_one({**base, "data_source": source}, {"$set": data})
-        if result.matched_count == 0:
-            result = await coll.update_one({**base, "source": source}, {"$set": data})
-        if result.matched_count == 0:
-            await coll.update_one({**base, "data_source": source}, {"$set": data}, upsert=True)
+        # 身份字段以方法参数为准，载荷不得覆盖来源、市场、域。
+        set_fields = {
+            **data,
+            "market": market,
+            "domain": domain,
+            "data_source": source,
+            "source": source,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        await _update_or_upsert_compat(
+            coll, {"market": market, "domain": domain}, source, set_fields
+        )
 
     async def get_all_health(self, market: str) -> List[Dict]:
         db = get_motor_db()
