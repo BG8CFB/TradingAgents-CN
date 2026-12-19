@@ -327,3 +327,168 @@ test('指数快照拒绝重复项、未知指数、非对应工具与部分行�
   )
   assert.equal(parseIndexEvidenceRows({ ...indexItem(), excerpt: `${indexItem().excerpt}\n` }).length, 1)
 })
+
+const indexWindow = (overrides: Record<string, unknown> = {}) => ({
+  days: 5,
+  start_date: '2024-12-25',
+  end_date: '2024-12-31',
+  price_change: { base_date: '2024-12-24', base_close: 100, end_close: 110, pct: 10 },
+  ...overrides,
+})
+const parseIndexStats = (index_stats: unknown, overrides: Record<string, unknown> = {}) =>
+  parseReportDataEvidence([
+    entry({ tool_id: 'market_quotes', label: '基准指数日线', index_stats, ...overrides }),
+  ])[0]
+
+test('指数窗口只保留有效复算字段，按周期排序并忽略重复窗口', () => {
+  const change = { base_date: '2024-12-26', base_close: 3, end_close: 4, pct: 33.3333 }
+  const three = { days: 3, start_date: '2024-12-27', end_date: '2024-12-31', price_change: change }
+  const five = indexWindow()
+  const item = parseIndexStats([
+    { ...indexWindow({ days: 60 }), extra: 'x' },
+    { ...indexWindow({ days: 20, start_date: '2024-12-31', price_change: { base_date: '2024-12-30', base_close: 100, end_close: 100, pct: 0 } }) },
+    { ...three, price_change: { ...change, extra: 'y' } },
+    five,
+    five,
+    { ...indexWindow({ days: 10 }), price_change: { base_date: '2024-12-24', base_close: 100, end_close: 110, pct: 10.00004 } },
+  ])
+  assert.deepEqual(item.index_stats, [
+    three,
+    five,
+    indexWindow({ days: 10, price_change: { base_date: '2024-12-24', base_close: 100, end_close: 110, pct: 10.00004 } }),
+    indexWindow({ days: 20, start_date: '2024-12-31', price_change: { base_date: '2024-12-30', base_close: 100, end_close: 100, pct: 0 } }),
+    indexWindow({ days: 60 }),
+  ])
+})
+
+test('指数窗口拒绝畸形日期、点位、涨幅关系与非 market_quotes 工具', () => {
+  const change = indexWindow().price_change
+  const bad = [
+    indexWindow({ days: 1 }),
+    indexWindow({ days: '5' }),
+    indexWindow({ start_date: '2024-02-30' }),
+    indexWindow({ start_date: '2024-12-24' }),
+    indexWindow({ start_date: '2024-12-31', end_date: '2024-12-30' }),
+    indexWindow({ end_date: '2025-01-01' }),
+    indexWindow({ price_change: null }),
+    indexWindow({ price_change: { ...change, base_date: '2024-12-25' } }),
+    indexWindow({ price_change: { ...change, base_close: 0 } }),
+    indexWindow({ price_change: { ...change, end_close: -1 } }),
+    indexWindow({ price_change: { ...change, pct: Number.NaN } }),
+    indexWindow({ price_change: { ...change, pct: 10.00006 } }),
+  ]
+  assert.equal(parseIndexStats(bad).index_stats, undefined)
+  assert.equal(parseIndexStats('bad').index_stats, undefined)
+  assert.equal(parseIndexStats([indexWindow()], { as_of: '2024-13-01' }).index_stats, undefined)
+  assert.equal(parseReportDataEvidence([entry({ index_stats: [indexWindow()] })])[0].index_stats, undefined)
+  assert.equal(
+    parseReportDataEvidence([entry({ tool_id: 'china_market', index_stats: [indexWindow()] })])[0].index_stats,
+    undefined,
+  )
+  const daily = { days: 5, start_date: '2024-12-25', end_date: '2024-12-31', mean_close: 10, mean_volume: 0, latest_volume: 0, latest_volume_ratio: null }
+  const kept = parseReportDataEvidence([entry({ daily_stats: [daily], index_stats: [indexWindow()] })])[0]
+  assert.deepEqual(kept.daily_stats, [daily])
+  assert.equal(kept.index_stats, undefined)
+})
+
+test('同一快照下工具、标的或截止日冲突的记录整条忽略，兼容的缺省字段仍可补全', () => {
+  const first = entry({ label: '', excerpt: '', report_key: 'market_report', cited: false })
+  const compatibleExcerpt = '| close |\n| --- |\n| 10.8 |'
+  const compatible = entry({
+    label: '日线行情',
+    excerpt: compatibleExcerpt,
+    symbol: '000001.SZ',
+    as_of: '2024-12-31',
+    report_key: 'market_report',
+    cited: true,
+  })
+  const stat = {
+    days: 5, start_date: '2024-12-25', end_date: '2024-12-31', mean_close: 10,
+    mean_volume: 100, latest_volume: 100, latest_volume_ratio: 1,
+  }
+  const conflictBase = {
+    tool_id: 'daily_quotes',
+    label: '冲突描述',
+    symbol: '000001.SZ',
+    as_of: '2024-12-31',
+    excerpt: '| close |\n| --- |\n| 99.9 |',
+    report_key: 'capital_report',
+    cited: true,
+  }
+  const items = parseReportDataEvidence([
+    first,
+    compatible,
+    entry({ ...conflictBase, symbol: '600000.SH', daily_stats: [stat] }),
+    entry({
+      ...conflictBase, tool_id: 'market_quotes', excerpt: '冲突工具摘录',
+      index_stats: [indexWindow()],
+    }),
+    entry({ ...conflictBase, as_of: '2025-01-05', excerpt: '冲突截止日摘录' }),
+  ])
+  assert.equal(items.length, 1)
+  assert.equal(items[0].label, '日线行情')
+  assert.equal(items[0].symbol, '000001.SZ')
+  assert.equal(items[0].as_of, '2024-12-31')
+  assert.equal(items[0].tool_id, 'daily_quotes')
+  assert.equal(items[0].excerpt, compatibleExcerpt)
+  assert.deepEqual(items[0].uses, [{ report_key: 'market_report', cited: true }])
+  assert.equal(items[0].daily_stats, undefined)
+  assert.equal(items[0].index_stats, undefined)
+})
+
+test('窗口只用该条记录自身的截止日校验，不借用同快照其他记录', () => {
+  const stat = {
+    days: 5, start_date: '2024-12-25', end_date: '2024-12-31', mean_close: 10,
+    mean_volume: 100, latest_volume: 100, latest_volume_ratio: 1,
+  }
+  const base = entry()
+  const borrowed = parseReportDataEvidence([
+    base,
+    entry({ ...base, as_of: '', excerpt: '', daily_stats: [stat] }),
+    entry({ ...base, symbol: '', excerpt: '', daily_stats: [stat] }),
+  ])
+  assert.equal(borrowed.length, 1)
+  assert.equal(borrowed[0].as_of, '2024-12-31')
+  assert.equal(borrowed[0].daily_stats, undefined)
+
+  const ownCutoff = parseReportDataEvidence([
+    entry({ ...base, as_of: '' }),
+    entry({ ...base, as_of: '2024-12-31', daily_stats: [stat] }),
+  ])
+  assert.equal(ownCutoff[0].as_of, '2024-12-31')
+  assert.deepEqual(ownCutoff[0].daily_stats, [stat])
+})
+
+test('前后端百分数容差统一为 0.000051 个百分点', () => {
+  const daily = (days: number, startDate: string, baseDate: string, pct: number) => ({
+    days,
+    start_date: startDate,
+    end_date: '2024-12-31',
+    mean_close: 10,
+    mean_volume: 100,
+    latest_volume: 100,
+    latest_volume_ratio: 1,
+    price_change: { base_date: baseDate, base_close: 100, end_close: 110, pct },
+  })
+  const dailyAccepted = daily(3, '2024-12-27', '2024-12-26', 10.0000505)
+  const dailyRejected = daily(10, '2024-12-18', '2024-12-17', 10.0000511)
+  assert.deepEqual(
+    parseReportDataEvidence([entry({ daily_stats: [dailyAccepted, dailyRejected] })])[0].daily_stats,
+    // 涨幅与均值分别校验，超容差的涨幅不牵连可用的均量、均价。
+    [dailyAccepted, {
+      days: 10, start_date: '2024-12-18', end_date: '2024-12-31', mean_close: 10,
+      mean_volume: 100, latest_volume: 100, latest_volume_ratio: 1,
+    }],
+  )
+
+  const indexAccepted = indexWindow({
+    days: 5,
+    price_change: { base_date: '2024-12-24', base_close: 100, end_close: 110, pct: 10.0000505 },
+  })
+  const indexRejected = indexWindow({
+    days: 20,
+    start_date: '2024-12-12',
+    price_change: { base_date: '2024-12-11', base_close: 100, end_close: 110, pct: 10.0000511 },
+  })
+  assert.deepEqual(parseIndexStats([indexRejected, indexAccepted]).index_stats, [indexAccepted])
+})

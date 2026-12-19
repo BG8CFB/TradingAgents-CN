@@ -158,23 +158,31 @@ def _get_real_fn(fn):
 
 
 def _format_daily_review_table(entries: List[dict]) -> str:
-    """将带 daily_stats 的证据汇总为紧凑中文复核表（编号行，供分析师直接引用）。"""
+    """将带 daily_stats / index_stats 的证据汇总为紧凑中文复核表（编号行，供分析师直接引用）。"""
     lines = [
         "【日线量价复核表】仅对通过校验的标准日线按原始 close/volume 复算；"
         "「相对N日均量」= 末日成交量 ÷ 含当日在内的 N 日均量（均量为 0 时为空），"
         "非分时量比。N期涨跌幅使用窗口前一根的收盘价作基价，共需N+1根日线。"
-        "引用时写出基期和末日，不得把均价窗口首日当成涨幅基期。"
-        "原价涨跌幅不含分红。引用时核对区间与单位，原样使用表中数值，禁止凭空归因。",
+        "注明基期与末日，当日涨跌使用前收，原价涨跌幅不含分红。指数行仅列点位与涨跌。"
+        "仅在个股与指数的基期和末日一致时按百分点比较。"
+        "日线不能证明尾盘走势、盘中路径或交易动机，禁止凭空归因。",
         "",
-        "| 编号 | 证据 | 窗口 | 均值区间 | 均价 | 日均量 | 末日成交量 | 相对N日均量 | 基期与基价 | 末价 | N期涨跌幅 |",
-        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+        "| 编号 | 证据 | 窗口 | 均值区间 | 均价 | 日均量 | 末日成交量 | 相对N日均量 | 基期与基价 | 末价 | N期涨跌幅 | 标的 |",
+        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
     ]
     index = 0
     for entry in entries:
-        for stat in entry.get("daily_stats") or []:
+        symbol_text = entry.get("symbol", "")
+        for stat in entry.get("daily_stats") or entry.get("index_stats") or []:
             index += 1
-            ratio = stat.get("latest_volume_ratio")
-            ratio_text = "空" if ratio is None else f"{ratio:.4f}"
+            metrics = "空 | 空 | 空 | 空"
+            if "mean_close" in stat:
+                ratio = stat.get("latest_volume_ratio")
+                ratio_text = "空" if ratio is None else f"{ratio:.4f}"
+                metrics = (
+                    f"{stat['mean_close']:.4f} | {stat['mean_volume']:.4f} | "
+                    f"{stat['latest_volume']:.4f} | {ratio_text}"
+                )
             change = stat.get("price_change")
             change_text = (
                 f"{change['base_date']} @ {change['base_close']:.4f} | "
@@ -183,8 +191,7 @@ def _format_daily_review_table(entries: List[dict]) -> str:
             )
             lines.append(
                 f"| {index} | [{entry['ref']}] | {stat['days']}日 | {stat['start_date']}~{stat['end_date']} | "
-                f"{stat['mean_close']:.4f} | {stat['mean_volume']:.4f} | {stat['latest_volume']:.4f} | "
-                f"{ratio_text} | {change_text} |"
+                f"{metrics} | {change_text} | {symbol_text} |"
             )
     return "\n" + "\n".join(lines) + "\n"
 
@@ -237,7 +244,7 @@ async def build_tool_data(
                 if entry:
                     title = f"### {entry['label']} [{entry['ref']}]（截止 {entry['as_of']}）"
                     evidence.append(entry)
-                    if entry.get("daily_stats"):
+                    if entry.get("daily_stats") or entry.get("index_stats"):
                         review_entries.append(entry)
             data_sections.append(f"{title}\n{result_str}")
             injected_count += 1

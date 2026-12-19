@@ -248,7 +248,7 @@ Unified multi-market platform with automatic fallback, circuit breaking, and sch
 from app.data.core.interface import DataInterface
 
 di = DataInterface.get_instance()
-result = await di.read("CN", "000001", "daily_quotes",
+result = await di.read("CN", "daily_quotes", symbol="000001",
                        start_date="2024-01-01", end_date="2024-12-31")
 ```
 

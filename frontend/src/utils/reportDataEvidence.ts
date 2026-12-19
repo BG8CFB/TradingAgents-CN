@@ -7,7 +7,8 @@
  * - 只有 ref 形如 D + 8 位小写十六进制且 sha256 为 64 位小写十六进制的条目才保留；
  * - 同一 ref 与同一完整 sha256 合并为一条，使用情况按 report_key 保留（同报告多次出现
  *   时 cited 取或）；ref 相同但 sha256 不同视为不同快照，不合并；
- * - 非数组、非对象与畸形项安全忽略，excerpt 超过 1000 字截断。
+ * - 非数组、非对象与畸形项安全忽略，excerpt 超过 1000 字截断；
+ * - `market_quotes` 的 index_stats 只保留通过日期、正有限点位与涨跌幅关系校验的窗口。
  *
  * 本文件不依赖任何运行时模块或路径别名，可由 node --test 直接加载 TypeScript。
  */
@@ -34,6 +35,13 @@ export interface DailyWindowStats {
   price_change?: { base_date: string; base_close: number; end_close: number; pct: number }
 }
 
+export interface IndexWindowStats {
+  days: number
+  start_date: string
+  end_date: string
+  price_change: { base_date: string; base_close: number; end_close: number; pct: number }
+}
+
 export interface ReportDataEvidenceItem {
   ref: string
   tool_id: string
@@ -43,6 +51,7 @@ export interface ReportDataEvidenceItem {
   sha256: string
   excerpt: string
   daily_stats?: DailyWindowStats[]
+  index_stats?: IndexWindowStats[]
   uses: ReportDataEvidenceUse[]
 }
 
@@ -89,6 +98,8 @@ function nonnegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0
 }
 
+const PCT_TOLERANCE = 0.000051
+
 function parseDailyStats(raw: unknown, asOf: string): DailyWindowStats[] {
   if (!Array.isArray(raw) || !validDay(asOf)) return []
   const windows = new Map<number, DailyWindowStats>()
@@ -113,12 +124,43 @@ function parseDailyStats(raw: unknown, asOf: string): DailyWindowStats[] {
         validDay(base) && base < start &&
         nonnegative(base_close) && base_close > 0 && nonnegative(end_close) && end_close > 0 &&
         typeof pct === 'number' && Number.isFinite(pct) &&
-        Math.abs((end_close / base_close - 1) * 100 - pct) <= 0.0000501
+        Math.abs((end_close / base_close - 1) * 100 - pct) <= PCT_TOLERANCE
       ) {
         stats.price_change = { base_date: base, base_close, end_close, pct }
       }
     }
     windows.set(days, stats)
+  }
+  return [...windows.values()].sort((a, b) => a.days - b.days)
+}
+
+function parseIndexStats(raw: unknown, asOf: string): IndexWindowStats[] {
+  if (!Array.isArray(raw) || !validDay(asOf)) return []
+  const windows = new Map<number, IndexWindowStats>()
+  for (const row of raw) {
+    const obj = asRecord(row)
+    if (!obj) continue
+    const { days } = obj
+    const start = toText(obj.start_date)
+    const end = toText(obj.end_date)
+    if (typeof days !== 'number' || ![3, 5, 10, 20, 60].includes(days) || windows.has(days)) continue
+    if (!validDay(start) || !validDay(end) || start > end || end > asOf) continue
+    const change = asRecord(obj.price_change)
+    if (!change) continue
+    const base = toText(change.base_date)
+    const { base_close, end_close, pct } = change
+    if (
+      !validDay(base) || base >= start ||
+      !nonnegative(base_close) || base_close <= 0 || !nonnegative(end_close) || end_close <= 0 ||
+      typeof pct !== 'number' || !Number.isFinite(pct) ||
+      Math.abs((end_close / base_close - 1) * 100 - pct) > PCT_TOLERANCE
+    ) continue
+    windows.set(days, {
+      days,
+      start_date: start,
+      end_date: end,
+      price_change: { base_date: base, base_close, end_close, pct },
+    })
   }
   return [...windows.values()].sort((a, b) => a.days - b.days)
 }
@@ -161,7 +203,12 @@ export function parseReportDataEvidence(raw: unknown): ReportDataEvidenceItem[] 
       bySnapshot.set(snapshotKey, item)
       items.push(item)
     } else {
-      // 合并时只补全先出现条目缺失的描述字段，不覆盖已有值与指纹。
+      // 同一指纹下的冲突记录不能把其他标的的摘要、窗口或引用归到当前快照。
+      if (
+        (toolId && item.tool_id && toolId !== item.tool_id) ||
+        (symbol && item.symbol && symbol !== item.symbol) ||
+        (asOf && item.as_of && asOf !== item.as_of)
+      ) continue
       if (!item.tool_id) item.tool_id = toolId
       if (!item.label) item.label = label
       if (!item.symbol) item.symbol = symbol
@@ -169,9 +216,13 @@ export function parseReportDataEvidence(raw: unknown): ReportDataEvidenceItem[] 
       if (!item.excerpt) item.excerpt = excerpt
     }
 
-    if (item.tool_id === 'daily_quotes' && toolId === item.tool_id && !item.daily_stats?.length) {
-      const stats = parseDailyStats(obj.daily_stats, item.as_of)
+    if (symbol && toolId === 'daily_quotes' && !item.daily_stats?.length) {
+      const stats = parseDailyStats(obj.daily_stats, asOf)
       if (stats.length) item.daily_stats = stats
+    }
+    if (symbol && toolId === 'market_quotes' && !item.index_stats?.length) {
+      const stats = parseIndexStats(obj.index_stats, asOf)
+      if (stats.length) item.index_stats = stats
     }
     if (reportKey) {
       const existing = item.uses.find((use) => use.report_key === reportKey)

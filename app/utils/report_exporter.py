@@ -12,10 +12,12 @@ pip 依赖（均在 pyproject 核心依赖中）:
 
 import html
 import logging
+import math
 import os
 import re
 import tempfile
-from typing import Any, Dict, List
+from datetime import date
+from typing import Any, Dict, List, Optional
 
 from app.utils.report_evidence import MAX_EXCERPT_CHARS, is_unsafe_evidence_text
 from app.utils.report_prefetch import normalize_prefetch_status
@@ -74,6 +76,9 @@ PDFKIT_AVAILABLE = PDFKIT_INSTALLED and WKHTMLTOPDF_AVAILABLE
 _EVIDENCE_META_LIMIT = 200
 _EVIDENCE_REF_RE = re.compile(r"^D[0-9a-f]{8}$")
 _EVIDENCE_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_EVIDENCE_WINDOW_DAYS = frozenset((3, 5, 10, 20, 60))
+_EVIDENCE_PCT_TOLERANCE = 0.000051
+_EVIDENCE_DAY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 
 _PREFETCH_DOMAIN_LABELS = {
     "basic_info": "基础信息",
@@ -130,6 +135,73 @@ def _md_text(value: Any, limit: int = _EVIDENCE_META_LIMIT) -> str:
     return text
 
 
+def _evidence_day(value: Any) -> str:
+    """只接受真实存在的 YYYY-MM-DD 日期。"""
+    text = value.strip() if isinstance(value, str) else ""
+    if not _EVIDENCE_DAY_RE.fullmatch(text):
+        return ""
+    try:
+        date.fromisoformat(text)
+    except ValueError:
+        return ""
+    return text
+
+
+def _evidence_number(value: Any, *, positive: bool = False) -> Optional[float]:
+    """有限数值转 float；排除 bool、非有限值与超大整数。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and not (positive and number <= 0) else None
+
+
+def _parse_evidence_windows(raw: Any, as_of: Any, *, index: bool) -> List[tuple]:
+    """校验日期顺序、正有限点位与持久化涨跌幅关系后返回可用窗口。"""
+    cutoff = _evidence_day(as_of)
+    if not isinstance(raw, list) or not cutoff:
+        return []
+    windows: Dict[int, tuple] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        days = row.get("days")
+        if isinstance(days, bool) or not isinstance(days, int) or days not in _EVIDENCE_WINDOW_DAYS or days in windows:
+            continue
+        start, end = _evidence_day(row.get("start_date")), _evidence_day(row.get("end_date"))
+        if not start or not end or end > cutoff or (start >= end if not index else start > end):
+            continue
+        change = row.get("price_change")
+        if not isinstance(change, dict):
+            continue
+        base = _evidence_day(change.get("base_date"))
+        base_close = _evidence_number(change.get("base_close"), positive=True)
+        end_close = _evidence_number(change.get("end_close"), positive=True)
+        pct = _evidence_number(change.get("pct"))
+        if not base or base >= start or base_close is None or end_close is None or pct is None:
+            continue
+        try:
+            expected = (end_close / base_close - 1) * 100
+        except (OverflowError, ZeroDivisionError, ValueError):
+            continue
+        if not math.isfinite(expected) or abs(expected - pct) > _EVIDENCE_PCT_TOLERANCE:
+            continue
+        windows[days] = (days, base, end, base_close, end_close, pct)
+    return [windows[days] for days in sorted(windows)]
+
+
+def _format_evidence_windows(item: Dict[str, Any]) -> List[str]:
+    """输出适合 PDF 的短行复算窗口，不暴露原始对象或无关字段。"""
+    return [
+        f"- {days}期：基期 {base}（{base_close}）；末期 {end}（{end_close}）；涨跌幅 {pct:.4f}%"
+        for days, base, end, base_close, end_close, pct in (
+            *(item.get("daily_stats") or ()), *(item.get("index_stats") or ())
+        )
+    ]
+
+
 def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
     """按编号与完整指纹聚合快照，保留独立摘录与各报告是否实际引用的记录。"""
     if not isinstance(raw, list):
@@ -146,10 +218,22 @@ def _parse_evidence_items(raw: Any) -> List[Dict[str, Any]]:
         item = snapshots.setdefault(
             (ref, digest), {"ref": ref, "sha256": digest, "excerpts": [], "uses": {}}
         )
-        for key in ("tool_id", "label", "symbol", "as_of"):
-            value = _scalar_text(entry.get(key))
+        metadata = {key: _scalar_text(entry.get(key)) for key in ("tool_id", "label", "symbol", "as_of")}
+        if any(item.get(k) and metadata[k] and item[k] != metadata[k] for k in ("tool_id", "symbol", "as_of")):
+            continue
+        for key, value in metadata.items():
             if not item.get(key):
                 item[key] = value if not is_unsafe_evidence_text(value) else ""
+
+        # 同一指纹下只补充当前记录自己能证明的统计，不借用其他记录的标的或截止日。
+        tool = metadata["tool_id"]
+        if item["symbol"] and metadata["symbol"] and tool in ("daily_quotes", "market_quotes"):
+            index = tool == "market_quotes"
+            field = "index_stats" if index else "daily_stats"
+            if not item.get(field):
+                stats = _parse_evidence_windows(entry.get(field), entry.get("as_of"), index=index)
+                if stats:
+                    item[field] = stats
 
         # 旧报告可能早于生成端过滤规则，不能靠 Markdown 围栏隐藏原始异常。
         excerpt = entry.get("excerpt")
@@ -275,6 +359,9 @@ def _build_evidence_appendix(report_doc: Dict[str, Any]) -> List[str]:
         lines.append(f"- **截止日**：{_md_text(item['as_of']) or '未记录'}")
         lines.append(f"- **完整指纹 (SHA-256)**：{item['sha256']}")
         lines.append(f"- **归属**：{_format_evidence_usage(item['uses'])}")
+        window_lines = _format_evidence_windows(item)
+        if window_lines:
+            lines.extend(["", "**复算窗口（仅展示已通过校验的字段）**：", *window_lines])
         lines.append("")
 
         excerpts = item["excerpts"]

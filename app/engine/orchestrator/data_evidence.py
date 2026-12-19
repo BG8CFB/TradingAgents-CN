@@ -365,6 +365,37 @@ INDEX_SNAPSHOT_TOOL_ID = "china_market"
 INDEX_SNAPSHOT_LABEL = "市场概览·指数行情"
 
 
+def _index_stats(series: list[dict]) -> list[dict]:
+    """在 _index_series 校验过的点位上按原顺序复算，乱序时保留原始证据但不生成统计。"""
+    ordered = series if series[0]["trade_date"] <= series[-1]["trade_date"] else series[::-1]
+    if any(a["trade_date"] >= b["trade_date"] for a, b in zip(ordered, ordered[1:])):
+        return []
+
+    stats = []
+    end = ordered[-1]
+    for days in DAILY_STATS_WINDOWS:
+        # N 期涨跌需窗口之前的一个收盘点位。
+        if len(ordered) <= days:
+            continue
+        base = ordered[-days - 1]
+        pct = (end["close"] / base["close"] - 1.0) * 100.0
+        if math.isfinite(pct):
+            stats.append(
+                {
+                    "days": days,
+                    "start_date": ordered[-days]["trade_date"],
+                    "end_date": end["trade_date"],
+                    "price_change": {
+                        "base_date": base["trade_date"],
+                        "base_close": base["close"],
+                        "end_close": end["close"],
+                        "pct": round(pct, 4),
+                    },
+                }
+            )
+    return stats
+
+
 def _standardize_index_rows(rows: Any, as_of: str) -> Optional[tuple[list[str], list[str]]]:
     """只按实际指数快照构造可引用表格，排除板块文本与不稳定的耗时字段。"""
     cutoff = _parse_trade_date(as_of)
@@ -482,6 +513,10 @@ def build_data_evidence(
     daily_stats = compute_daily_stats(envelope.get("data"), tool_id=tool_id, as_of=day)
     if daily_stats:
         entry["daily_stats"] = daily_stats
+    if tool_id == INDEX_SERIES_TOOL_ID:
+        index_stats = _index_stats(series)
+        if index_stats:
+            entry["index_stats"] = index_stats
     return entry
 
 

@@ -64,6 +64,22 @@
                 </template>
               </dl>
             </div>
+            <div v-if="row.item.index_stats?.length" class="stats">
+              <strong>指数窗口涨跌复核</strong>
+              <p class="hint">
+                基期取窗口前一条指数收盘点位，涨跌幅按原始收盘点位复算；不含均量、均价或成交量。
+              </p>
+              <dl v-for="stat in row.item.index_stats" :key="stat.days" class="stat-window">
+                <div class="stat-days">
+                  <dt>{{ stat.days }} 期涨跌幅窗口</dt>
+                  <dd>{{ stat.start_date }} 至 {{ stat.end_date }}</dd>
+                </div>
+                <div><dt>基期日期</dt><dd>{{ stat.price_change.base_date }}</dd></div>
+                <div><dt>基期收盘点位</dt><dd>{{ numberText(stat.price_change.base_close) }}</dd></div>
+                <div><dt>末期收盘点位</dt><dd>{{ numberText(stat.price_change.end_close) }}</dd></div>
+                <div><dt>指数涨跌幅</dt><dd>{{ stat.price_change.pct.toFixed(4) }}%</dd></div>
+              </dl>
+            </div>
             <div v-if="row.indexRows.length" class="index-evidence stats">
               <strong>指数收盘快照</strong>
               <p class="hint">
