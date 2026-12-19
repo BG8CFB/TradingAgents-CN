@@ -8,9 +8,11 @@ propagate_sync 调用）。
 
 import asyncio
 import logging
+from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
+from app.data.core.interface import database_reads_only
 from app.engine.runtime import AnalysisRuntime
 from app.llm.mcp import service as mcp_service
 from app.models.analysis import AnalysisStatus, SingleAnalysisRequest
@@ -48,7 +50,7 @@ def _resolve_prefetch_as_of(request: Any) -> Optional[str]:
     if isinstance(ad, datetime):
         return ad.strftime("%Y-%m-%d")
     if isinstance(ad, str) and ad.strip():
-        return ad.strip()[:10]
+        return datetime.strptime(ad.strip(), "%Y-%m-%d").date().isoformat()
     return None
 
 
@@ -115,26 +117,18 @@ class ExecutorMixin:
             from app.utils.stock_validator import prepare_stock_data_async
 
             market_type = request.parameters.market_type if request.parameters else "A股"
-            analysis_date = request.parameters.analysis_date if request.parameters else None
-
-            if analysis_date and isinstance(analysis_date, datetime):
-                analysis_date = analysis_date.strftime("%Y-%m-%d")
-            elif analysis_date and isinstance(analysis_date, str):
-                try:
-                    parsed_date = datetime.strptime(analysis_date, "%Y-%m-%d")
-                    analysis_date = parsed_date.strftime("%Y-%m-%d")
-                except ValueError:
-                    analysis_date = format_date_short(now_config_tz())
+            analysis_date = _resolve_prefetch_as_of(request)
 
             validation_result = await prepare_stock_data_async(
                 stock_code=stock_code,
                 market_type=market_type,
                 period_days=30,
                 analysis_date=analysis_date,
+                auto_refresh=getattr(request.parameters, "prefetch_data", True),
             )
 
             if not validation_result.is_valid:
-                error_msg = f"❌ 股票代码无效: {validation_result.error_message}"
+                error_msg = f"股票数据准备失败：{validation_result.error_message}"
                 await self.memory_manager.update_task_status(
                     task_id=task_id,
                     status=AnalysisStatus.FAILED,
@@ -565,56 +559,43 @@ class ExecutorMixin:
 
             update_progress_sync(8, "🚀 初始化AI分析引擎", "engine_initialization")
 
-            # 预计算内置工具可用性（基于数据域状态）
-            try:
-                from app.engine.tools.datasources.domain_checker import AvailabilityCache
-                from app.engine.tools.datasources.registry import DATASOURCE_REGISTRY
+            from app.services.analysis.prefetch import summarize_prefetch_result
 
-                _market_map = {"A股": "CN", "港股": "HK", "美股": "US"}
-                _market = _market_map.get(market_type, "CN")
-                _cache = AvailabilityCache.get_instance()
-                from app.core.async_utils import run_async
-
-                run_async(_cache.compute(_market, DATASOURCE_REGISTRY))
-                logger.info(f"📊 [工具可用性] 市场={_market}, 结果={_cache.all_results}")
-            except Exception as _e:
-                logger.warning(f"⚠️ [工具可用性] 预计算失败（不影响分析）: {_e}")
-
-            # ── 预拉取阶段：拉取该股票在该市场的全部数据域到 MongoDB ──
-            # 用户可通过 parameters.prefetch_data=False 关闭（直接使用库内已有数据）
-            _prefetch_enabled = True
-            if request.parameters is not None:
-                _prefetch_enabled = bool(getattr(request.parameters, "prefetch_data", True))
-            prefetch_status: Dict[str, Any]
+            _market = {"A股": "CN", "港股": "HK", "美股": "US"}.get(market_type, "CN")
+            _prefetch_enabled = getattr(request.parameters, "prefetch_data", True)
             if _prefetch_enabled:
-                update_progress_sync(10, "📊 预拉取股票数据...", "data_prefetch")
+                update_progress_sync(10, "预拉取股票数据...", "data_prefetch")
                 try:
-                    _prefetch_symbol = self._normalize_symbol_for_data(request.get_symbol(), _market)
-                    prefetch_result, _refresh_result = self._prefetch_stock_data(
+                    _, refresh = self._prefetch_stock_data(
                         _market,
-                        _prefetch_symbol,
+                        self._normalize_symbol_for_data(request.get_symbol(), _market),
                         include_details=True,
                         as_of=_resolve_prefetch_as_of(request),
                     )
-                    logger.info(f"📊 [数据预拉取] 结果: {prefetch_result}")
-                    from app.services.analysis.prefetch import summarize_prefetch_result
-
-                    prefetch_status = summarize_prefetch_result(_refresh_result, enabled=True)
-                    # 预拉取后重新计算工具可用性
-                    run_async(_cache.compute(_market, DATASOURCE_REGISTRY))
-                    logger.info(f"📊 [工具可用性] 预拉取后重新计算: {_cache.all_results}")
-                except Exception as _prefetch_err:
-                    logger.warning(f"⚠️ [数据预拉取] 失败（不影响分析，使用现有数据）: {_prefetch_err}")
-                    from app.services.analysis.prefetch import summarize_prefetch_result
-
-                    prefetch_status = summarize_prefetch_result(None, enabled=True, error=str(_prefetch_err))
-                update_progress_sync(12, "📊 数据预拉取完成", "data_prefetch_done")
+                    prefetch_status = summarize_prefetch_result(refresh)
+                except Exception as exc:
+                    logger.warning("分析预取失败，沿用库内数据", exc_info=True)
+                    failure = "分析前刷新等待超时" if isinstance(exc, TimeoutError) else "分析前数据刷新失败"
+                    prefetch_status = summarize_prefetch_result(None, error=failure)
+                if prefetch_status["status"] == "failed":
+                    update_progress_sync(12, "数据刷新失败，使用库内可用数据", "data_prefetch_failed")
+                elif prefetch_status["degraded_domains"]:
+                    update_progress_sync(12, "部分数据域未刷新或无数据，详见报告", "data_prefetch_degraded")
+                else:
+                    update_progress_sync(12, "数据预拉取完成", "data_prefetch_done")
             else:
-                from app.services.analysis.prefetch import summarize_prefetch_result
-
                 prefetch_status = summarize_prefetch_result(None, enabled=False)
-                logger.info("📊 [数据预拉取] 用户已关闭，直接使用库内数据")
-                update_progress_sync(12, "📊 跳过数据预拉取（使用库内数据）", "data_prefetch_skipped")
+                update_progress_sync(12, "跳过数据预拉取（使用库内数据）", "data_prefetch_skipped")
+
+            # 使用最终库状态计算一次可用性。工具目录异常不应覆盖已取得的分域结果。
+            try:
+                from app.core.async_utils import run_async
+                from app.engine.tools.datasources.domain_checker import AvailabilityCache
+                from app.engine.tools.datasources.registry import DATASOURCE_REGISTRY
+
+                run_async(AvailabilityCache.get_instance().compute(_market, DATASOURCE_REGISTRY))
+            except Exception:
+                logger.warning("工具可用性计算失败", exc_info=True)
 
             # 🔥 添加时间戳日志，精确定位耗时
             import time
@@ -633,13 +614,7 @@ class ExecutorMixin:
                 logger.warning("⚠️ [性能瓶颈] AnalysisRuntime 初始化耗时超过 1 分钟！这是主要性能瓶颈！")
 
             start_time = now_config_tz()
-            analysis_date = format_date_short(now_config_tz())
-            if request.parameters and request.parameters.analysis_date:
-                ad = request.parameters.analysis_date
-                if isinstance(ad, datetime):
-                    analysis_date = ad.strftime("%Y-%m-%d")
-                elif isinstance(ad, str):
-                    analysis_date = ad
+            analysis_date = _resolve_prefetch_as_of(request) or format_date_short(start_time)
 
             # 🔧 智能日期范围处理：获取最近10天的数据，自动处理周末/节假日
             data_start_date, data_end_date = get_trading_date_range(analysis_date, lookback_days=10)
@@ -673,14 +648,16 @@ class ExecutorMixin:
 
             event_sink = create_event_sink(task_id, server_loop=server_loop, on_progress=graph_progress_callback)
             try:
-                state, decision = trading_graph.propagate_sync(
-                    request.get_symbol(),
-                    analysis_date,
-                    task_id=task_id,
-                    event_sink=event_sink,
-                    user_id=user_id,
-                    progress_range=(15, 92),
-                )
+                # run_in_executor 不继承调用者的上下文，在实际工作线程中限制按需补数。
+                with nullcontext() if _prefetch_enabled else database_reads_only():
+                    state, decision = trading_graph.propagate_sync(
+                        request.get_symbol(),
+                        analysis_date,
+                        task_id=task_id,
+                        event_sink=event_sink,
+                        user_id=user_id,
+                        progress_range=(15, 92),
+                    )
             finally:
                 release_event_sink(task_id, server_loop=server_loop)
 

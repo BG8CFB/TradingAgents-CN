@@ -39,9 +39,12 @@ def get_main_loop() -> Optional[asyncio.AbstractEventLoop]:
     return _main_loop
 
 
-def run_async(coro: Awaitable[T]) -> T:
+def run_async(coro: Awaitable[T], *, cancel_on_timeout: bool = False) -> T:
     """
     在正确的异步上下文中执行协程。
+
+    cancel_on_timeout 仅针对跨线程等待。可取消的取数任务超时应请求取消，
+    已提交的持久化等操作默认仍允许在主循环中完成。
 
     策略：
     1. 如果当前已在主事件循环的线程中 → 编程错误，应直接 await 而非调用 run_async
@@ -65,7 +68,12 @@ def run_async(coro: Awaitable[T]) -> T:
 
         # worker thread: 通过 run_coroutine_threadsafe 调度到主循环
         future = asyncio.run_coroutine_threadsafe(coro, main_loop)
-        return future.result(timeout=60)
+        try:
+            return future.result(timeout=60)
+        except TimeoutError:
+            if cancel_on_timeout:
+                future.cancel()
+            raise
 
     # 没有主事件循环（纯脚本、测试）
     return asyncio.run(coro)

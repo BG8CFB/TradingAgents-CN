@@ -37,6 +37,16 @@ def test_tomorrow_rejected():
         AnalysisParameters(analysis_date=datetime.combine(tomorrow, time(0, 0)))
 
 
+def test_zoned_analysis_date_matches_the_shanghai_day_stored_with_the_task():
+    """UTC 前一晚和本地当日是同一分析日，存入 Mongo 时也不能再跨一天。"""
+    from app.services.analysis.executor import _resolve_prefetch_as_of
+
+    params = AnalysisParameters(analysis_date="2024-12-30T16:30:00+00:00")
+    request = SingleAnalysisRequest(symbol="000001", parameters=params)
+    assert params.model_dump()["analysis_date"] == datetime(2024, 12, 31)
+    assert _resolve_prefetch_as_of(request) == "2024-12-31"
+
+
 def test_string_future_date_rejected():
     tomorrow = (_today() + timedelta(days=1)).isoformat()
     with pytest.raises(ValidationError, match="analysis_date 不得晚于当前日期"):

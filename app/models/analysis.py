@@ -101,6 +101,10 @@ class AnalysisParameters(BaseModel):
             raise ValueError(
                 f"analysis_date 不得晚于当前日期（Asia/Shanghai {today.isoformat()}），收到 {v}"
             )
+        # analysis_date 表示自然日。带偏移值若原样入库，MongoDB 转成 UTC 时
+        # 可能落在前一天，导致预取、模型和回看分别命中不同交易日。
+        if v.tzinfo is not None:
+            return datetime(local_date.year, local_date.month, local_date.day)
         return v
 
     # MCP工具

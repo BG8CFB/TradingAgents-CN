@@ -19,7 +19,7 @@ def summarize_prefetch_result(
     """把 DataInterface.refresh 结果整理为可落库/展示的分析前数据刷新状态快照。
 
     状态：skipped（用户关闭）/ failed（刷新整体异常）/ completed；
-    domains 记录每域 status/record_count/error，degraded_domains 列出 failed/timeout/no_data，
+    domains 记录每域 status/record_count/error，degraded_domains 列出失败、超时、跳过和无数据项，
     供报告与任务详情展示「哪些域没有取到新鲜数据」。
     """
     domains: Dict[str, Dict[str, Any]] = {}
@@ -33,12 +33,16 @@ def summarize_prefetch_result(
                 "error": getattr(dr, "error", None),
             }
             domains[domain] = item
-            if status in ("failed", "timeout", "no_data"):
+            if status in ("failed", "timeout", "no_data", "skipped"):
                 degraded.append(domain)
     if not enabled:
         status = "skipped"
-    elif error:
+    elif error is not None or not domains:
         status = "failed"
+        error = error or "未取得刷新结果，请检查数据同步状态"
+    elif all(d["status"] in ("timeout", "failed") for d in domains.values()):
+        status = "failed"
+        error = "请求的数据域均刷新失败或超时"
     else:
         status = "completed"
     return {
@@ -99,7 +103,9 @@ class PrefetchMixin:
                 force=False,  # 有缓存就跳过
                 timeout=60,
                 as_of=as_of,
-            )
+                overall_timeout=55,  # 线程桥最多等 60 秒，预留取消、解锁与汇总时间
+            ),
+            cancel_on_timeout=True,
         )
         # 记录结果摘要
         domain_statuses = {}

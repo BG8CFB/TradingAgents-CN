@@ -455,12 +455,15 @@ class DataInterface:
         timeout: int = 30,
         history_days: Optional[int] = None,
         as_of: Optional[str] = None,
+        overall_timeout: float | None = None,
     ) -> RefreshResult:
         """按需刷新指定股票数据（symbol 容忍多种写法，自动归一）。
 
         history_days: 显式要求的历史深度（天）；None=纯增量（旧行为）。
         as_of: 历史时点。给定时刷新范围上界截到 as_of，返回记录按业务日期/
         公告日/发布时间过滤后才写入标准库（不写入晚于 as_of 的数据）。
+        overall_timeout: 多域刷新总预算（秒）；None 维持原行为，给定时到点
+        （秒）保留已完成域，未完成域记 timeout 并取消收尾。
         单域刷新且该域为指数域时，symbol 按指数规范码归一（保留交易所
         后缀）；多域刷新不区分（股票码语义）。
         """
@@ -470,6 +473,7 @@ class DataInterface:
         return await self.refresh_service.refresh(
             market, symbol, domains, force, timeout, history_days,
             as_of=normalize_as_of(as_of),
+            overall_timeout=overall_timeout,
         )
 
     async def daily_gaps(

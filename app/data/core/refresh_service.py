@@ -168,6 +168,30 @@ def filter_records_for_as_of(
     return kept, dropped
 
 
+async def _cancel_and_wait(tasks: list[asyncio.Task]) -> None:
+    """取消未完成任务并等待其收尾（含 finally 释放锁），不遗留后台任务。
+
+    收尾等待期间若再次收到外层取消，继续等所有任务结束后再向上抛出取消。
+    """
+    for task in tasks:
+        if not task.done():
+            task.cancel()
+    cancelled = False
+    while True:
+        unfinished = [task for task in tasks if not task.done()]
+        if not unfinished:
+            break
+        try:
+            await asyncio.gather(*unfinished, return_exceptions=True)
+        except asyncio.CancelledError:
+            cancelled = True
+            for task in unfinished:
+                if not task.done():
+                    task.cancel()
+    if cancelled:
+        raise asyncio.CancelledError()
+
+
 class DataRefreshService:
     """数据刷新服务 — 编排按需刷新流程。"""
 
@@ -195,6 +219,7 @@ class DataRefreshService:
         timeout: int = 30,
         history_days: Optional[int] = None,
         as_of: Optional[str] = None,
+        overall_timeout: float | None = None,
     ) -> RefreshResult:
         """刷新指定股票的数据。
 
@@ -212,6 +237,9 @@ class DataRefreshService:
             as_of: 历史时点（YYYY-MM-DD 或 ISO 时间）。给定时拉取区间上界
                 截到 as_of，返回记录按可见性日期/公告日/发布时间过滤后才写入
                 标准库，不写入晚于 as_of 的数据。
+            overall_timeout: 多域刷新总预算（秒）。None 维持原有按域独立
+                等待；给定时到点收集已完成域，未完成域记 timeout、取消并
+                等待收尾（分域锁照常释放），外层取消继续向上传播。
             domains 约定：指数日线（index_quotes）只接受显式单域刷新，
                 domains=None 的默认股票刷新不包含它；混合请求中该项返回
                 明确失败，其余域照常刷新。
@@ -229,16 +257,50 @@ class DataRefreshService:
         start_time = time.time()
 
         # 并行刷新各域
-        tasks = []
-        for domain in domains:
-            tasks.append(
+        tasks = [
+            asyncio.create_task(
                 self._refresh_domain(
                     market, symbol, domain, force, timeout, history_days,
                     as_of=as_of_norm, allow_index=allow_index,
                 )
             )
+            for domain in domains
+        ]
 
-        domain_results = await asyncio.gather(*tasks, return_exceptions=True)
+        pending: set = set()
+        if overall_timeout is None:
+            domain_results = await asyncio.gather(*tasks, return_exceptions=True)
+        else:
+            try:
+                if tasks:
+                    pending = (
+                        await asyncio.wait(tasks, timeout=overall_timeout)
+                    )[1]
+            except asyncio.CancelledError:
+                await _cancel_and_wait(tasks)
+                raise
+            if pending:
+                await _cancel_and_wait(list(pending))
+            timeout_error = f"整体超时 ({overall_timeout}s)"
+            elapsed_ms = int((time.time() - start_time) * 1000)
+            domain_results = []
+            for domain, task in zip(domains, tasks):
+                if task in pending:
+                    domain_results.append(
+                        DomainRefreshResult(
+                            domain=domain, status="timeout",
+                            error=timeout_error, latency_ms=elapsed_ms,
+                        )
+                    )
+                    continue
+                try:
+                    domain_results.append(task.result())
+                except Exception as exc:
+                    domain_results.append(
+                        DomainRefreshResult(
+                            domain=domain, status="failed", error=str(exc)
+                        )
+                    )
 
         for i, dr in enumerate(domain_results):
             if isinstance(dr, Exception):
@@ -534,8 +596,12 @@ class DataRefreshService:
                 dr.latency_ms = int((time.time() - start) * 1000)
                 return dr
 
-        # 冷却期检查
-        cooldown_key = f"cooldown:{market}:{symbol}:{domain}"
+        # 冷却期检查（键区分历史截止与历史回看请求）
+        cooldown_key = (
+            f"cooldown:{market}:{symbol}:{domain}"
+            f":as_of={as_of or ''}"
+            f":history_days={history_days if history_days is not None else ''}"
+        )
         if not force and _cooldown_cache.get(cooldown_key):
             dr.status = "fresh"
             return dr

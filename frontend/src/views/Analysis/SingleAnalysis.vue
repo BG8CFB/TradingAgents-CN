@@ -176,8 +176,8 @@
                 <!-- 数据预拉取开关 -->
                 <div style="display: flex; justify-content: space-between; align-items: center; padding: 10px 14px; margin-bottom: 12px; border: 1px solid var(--el-border-color-lighter); border-radius: 10px;">
                   <div style="display: flex; align-items: center; gap: 6px;">
-                    <span style="font-size: 14px; font-weight: 600;"><el-icon style="vertical-align: -2px; margin-right: 4px;"><TrendCharts /></el-icon>分析前获取最新数据</span>
-                    <el-tooltip content="开启后，分析开始前会先从数据源拉取该股票的最新数据（日线、财务、新闻等）到标准库；关闭则直接使用库内已有数据，速度更快" placement="top">
+                    <span style="font-size: 14px; font-weight: 600;"><el-icon style="vertical-align: -2px; margin-right: 4px;"><TrendCharts /></el-icon>分析前刷新数据</span>
+                    <el-tooltip content="按分析日期补充当时已公开的行情、财务和新闻等数据。关闭后只使用库内已有数据，缺少历史日线时无法启动。" placement="top">
                       <el-icon style="color: var(--el-text-color-secondary); cursor: help;"><QuestionFilled /></el-icon>
                     </el-tooltip>
                   </div>
@@ -199,17 +199,17 @@
               <!-- 确认启动 -->
               <div v-show="currentStep === 1" class="form-section">
                 <h4 class="section-title"><el-icon><CircleCheck /></el-icon> 确认分析配置</h4>
-                <el-descriptions :column="2" border size="small" class="wizard-summary">
+                <el-descriptions :column="summaryColumns" border size="small" class="wizard-summary">
                   <el-descriptions-item label="股票代码">{{ analysisForm.stockCode || '未填写' }}</el-descriptions-item>
                   <el-descriptions-item label="市场">{{ analysisForm.market }}</el-descriptions-item>
                   <el-descriptions-item label="分析日期">{{ formatLocalDate(analysisForm.analysisDate) }}</el-descriptions-item>
                   <el-descriptions-item label="投资期限">{{ horizonLabel }}</el-descriptions-item>
                   <el-descriptions-item label="工作流">{{ workflowSlug || '默认工作流' }}</el-descriptions-item>
-                  <el-descriptions-item label="分析师数量">{{ analysisForm.selectedAnalysts.length }} 个</el-descriptions-item>
-                  <el-descriptions-item label="分析前获取最新数据">{{ analysisForm.prefetchData ? '开启' : '关闭（使用库内现有数据）' }}</el-descriptions-item>
-                  <el-descriptions-item label="已启用阶段">{{ enabledStageLabels || '无' }}</el-descriptions-item>
-                  <el-descriptions-item label="已跳过阶段">{{ skippedStageLabels || '无' }}</el-descriptions-item>
-                  <el-descriptions-item label="预计耗时" :span="2">{{ estimatedTotalTime }} 分钟</el-descriptions-item>
+                  <el-descriptions-item label="分析师">{{ analysisForm.selectedAnalysts.length }} 个</el-descriptions-item>
+                  <el-descriptions-item label="数据刷新">{{ analysisForm.prefetchData ? '按分析日期补充数据' : '关闭（仅用库内数据）' }}</el-descriptions-item>
+                  <el-descriptions-item label="启用阶段">{{ enabledStageLabels || '无' }}</el-descriptions-item>
+                  <el-descriptions-item label="跳过阶段">{{ skippedStageLabels || '无' }}</el-descriptions-item>
+                  <el-descriptions-item label="预计耗时" :span="summaryColumns">{{ estimatedTotalTime }} 分钟</el-descriptions-item>
                 </el-descriptions>
                 <el-alert
                   v-if="warningSummary"
@@ -400,7 +400,7 @@ import {
   Cpu,
 } from '@element-plus/icons-vue'
 import { analysisApi, type SingleAnalysisRequest } from '@/api/analysis'
-import { stocksApi } from '@/api/stocks'
+import { useWindowSize } from '@vueuse/core'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
 import { configApi } from '@/api/config'
@@ -435,6 +435,8 @@ interface AnalysisForm {
 
 // 使用store
 const route = useRoute()
+const { width: viewportWidth } = useWindowSize()
+const summaryColumns = computed(() => viewportWidth.value < 768 ? 1 : 2)
 const router = useRouter()
 
 const submitting = ref(false)
@@ -495,7 +497,7 @@ const analysisForm = reactive<AnalysisForm>({
   horizon: 'short',     // 投资期限（short=7/mid=20/long=60 交易日）
   mcpTools: [],
   language: 'zh-CN',
-  prefetchData: true // 分析前先从数据源拉取最新数据到标准库
+  prefetchData: true // 按分析日期刷新标准库
 })
 
 const routeWorkflowSlug = computed(() =>
@@ -558,21 +560,6 @@ const onMarketChange = () => {
   }
 }
 
-// 获取股票信息
-const fetchStockInfo = async () => {
-  const code = analysisForm.stockCode.trim()
-  if (!code) return
-
-  try {
-    const res = await stocksApi.getQuote(code)
-    if (!res.success || !res.data) {
-      if (import.meta.env.DEV) console.warn('股票信息获取失败:', res.message)
-    }
-  } catch (error) {
-    console.error('获取股票信息失败:', (error as any)?.message || error)
-  }
-}
-
 // 验证股票代码输入
 const validateStockCodeInput = () => {
   const code = analysisForm.stockCode.trim()
@@ -605,8 +592,6 @@ const validateStockCodeInput = () => {
     }
   }
 
-  // 获取股票信息
-  fetchStockInfo()
 }
 
 /** 应用路由 query（筛选页/仪表盘跳转入口）；路由参数优先级最高。
@@ -1229,6 +1214,14 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
 
 .wizard-summary {
   margin-bottom: 12px;
+
+  :deep(.el-descriptions__label) {
+    white-space: nowrap;
+  }
+
+  :deep(.el-descriptions__content) {
+    overflow-wrap: anywhere;
+  }
 }
 
 .wizard-nav {

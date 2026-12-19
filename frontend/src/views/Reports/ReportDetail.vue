@@ -259,6 +259,44 @@
         </div>
       </el-card>
 
+      <!-- 分析前数据刷新状态（仅呈现固定文案、状态与记录数） -->
+      <el-card
+        v-if="prefetchView"
+        class="prefetch-card"
+        shadow="never"
+      >
+        <template #header>
+          <div class="card-header">
+            <el-icon><InfoFilled /></el-icon>
+            <span>分析前数据刷新</span>
+            <span v-if="report.prefetch_status?.checked_at" class="prefetch-time">
+              {{ formatTime(report.prefetch_status.checked_at) }}
+            </span>
+          </div>
+        </template>
+        <div class="prefetch-content">
+          <el-alert
+            :type="prefetchView.type"
+            :title="prefetchView.title"
+            :closable="false"
+            show-icon
+          >
+            <div class="prefetch-message">{{ prefetchView.message }}</div>
+          </el-alert>
+          <details v-if="prefetchView.domains.length" class="prefetch-details">
+            <summary>查看 {{ prefetchView.domains.length }} 个数据域的刷新结果</summary>
+            <ul class="prefetch-domains">
+              <li v-for="domain in prefetchView.domains" :key="domain.domain">
+                <span class="prefetch-domain-name">{{ domain.label }}</span>
+                <span class="prefetch-domain-status" :data-status="domain.status">{{ domain.statusText }}</span>
+                <span v-if="domain.recordCountText" class="prefetch-domain-count">{{ domain.recordCountText }}</span>
+                <span v-if="domain.note" class="prefetch-domain-note">{{ domain.note }}</span>
+              </li>
+            </ul>
+          </details>
+        </div>
+      </el-card>
+
       <!-- 数据来源与不确定性（新契约字段 + analysis_reference 对象/字符串兼容） -->
       <el-card
         v-if="hasStructuredMeta"
@@ -297,23 +335,6 @@
               </li>
             </ul>
           </div>
-          <el-alert
-            v-if="report.prefetch_status && (report.prefetch_status.status !== 'completed' || (report.prefetch_status.degraded_domains || []).length)"
-            :type="report.prefetch_status.status === 'failed' ? 'error' : 'warning'"
-            :closable="false"
-            show-icon
-            style="margin-top: 12px;"
-            :title="prefetchAlertTitle"
-          >
-            <template #default>
-              <div>
-                <span v-if="report.prefetch_status.error">错误：{{ report.prefetch_status.error }}</span>
-                <span v-if="(report.prefetch_status.degraded_domains || []).length">
-                  降级数据域：{{ (report.prefetch_status.degraded_domains || []).join('、') }}（分析使用库内已有数据或缺失）
-                </span>
-              </div>
-            </template>
-          </el-alert>
           <div v-if="reportReferences.length" style="margin-top: 12px;">
             <strong>参考来源：</strong>
             <ul>
@@ -394,6 +415,7 @@ import { ElMessage } from 'element-plus'
 
 import { configApi, type LLMConfig } from '@/api/config'
 import { normalizeAnalystId } from '@/constants/analysts'
+import { DOMAIN_LABELS } from '@/api/marketData'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
 import {
   Document,
@@ -446,9 +468,15 @@ interface ReportData {
   prefetch_status?: {
     enabled?: boolean
     status?: string
+    reason?: string
     error?: string | null
     checked_at?: string
-    domains?: Record<string, { status?: string; record_count?: number; error?: string | null }>
+    domains?: Record<string, {
+      status?: string
+      reason?: string
+      record_count?: number
+      error?: string | null
+    }>
     degraded_domains?: string[]
   } | null
   reports?: Record<string, any>
@@ -557,13 +585,121 @@ const reportFreshnessEntries = computed(() => {
     value: formatFreshnessValue(value),
   }))
 })
-const prefetchAlertTitle = computed(() => {
+interface PrefetchDomainView {
+  domain: string
+  label: string
+  status: string
+  statusText: string
+  recordCountText: string
+  note: string
+}
+
+interface PrefetchView {
+  type: 'success' | 'warning' | 'error'
+  title: string
+  message: string
+  domains: PrefetchDomainView[]
+}
+
+const PREFETCH_DOMAIN_STATUS_TEXT: Record<string, string> = {
+  refreshed: '已刷新',
+  fresh: '已是最新',
+  failed: '上游刷新失败',
+  timeout: '刷新超时',
+  no_data: '未取得数据',
+  skipped: '未执行刷新',
+  unknown: '未能确认',
+}
+
+const prefetchDomainStatusText = (status: string, reason: string): string => {
+  if (reason === 'historical_skip') return '历史模式跳过'
+  if (reason === 'in_progress') return '已有刷新任务'
+  return PREFETCH_DOMAIN_STATUS_TEXT[status] || '未能确认'
+}
+
+const prefetchDomainNote = (status: string, reason: string): string => {
+  if (reason === 'historical_skip') return '历史分析不刷新无时点字段的当前快照'
+  if (reason === 'in_progress') return '另一刷新正在进行，本轮未等待'
+  if (status === 'unknown') return '缺少结果记录，无法确认是否刷新'
+  return ''
+}
+
+const prefetchView = computed<PrefetchView | null>(() => {
   const st = report.value?.prefetch_status
-  if (!st) return ''
-  if (st.status === 'failed') return '分析前数据刷新失败'
-  if (st.status === 'skipped') return '分析前未执行数据刷新（使用库内现有数据）'
-  const n = (st.degraded_domains || []).length
-  return n ? `分析前数据刷新有 ${n} 个数据域降级` : '分析前数据刷新状态提示'
+  if (!st || typeof st !== 'object') return null
+  const rawDomains = st.domains && typeof st.domains === 'object' ? st.domains : {}
+  const domains: PrefetchDomainView[] = Object.entries(rawDomains)
+    .filter(([name, item]) => Boolean(name) && !name.startsWith('_') && Boolean(item) && typeof item === 'object')
+    .map(([name, rawItem]) => {
+      const item = rawItem as { status?: string; reason?: string; record_count?: number }
+      const status = typeof item.status === 'string' ? item.status : 'unknown'
+      const reason = typeof item.reason === 'string' ? item.reason : ''
+      const count = typeof item.record_count === 'number' && Number.isFinite(item.record_count)
+        ? Math.max(0, Math.floor(item.record_count))
+        : null
+      return {
+        domain: name,
+        label: DOMAIN_LABELS[name] || name,
+        status,
+        statusText: prefetchDomainStatusText(status, reason),
+        recordCountText: status === 'refreshed' && count !== null ? `写入 ${count} 条` : '',
+        note: prefetchDomainNote(status, reason),
+      }
+    })
+  const degradedCount = domains.filter(d => d.status !== 'refreshed' && d.status !== 'fresh').length
+  const enabled = st.enabled !== false
+  const status = typeof st.status === 'string' ? st.status : 'unknown'
+  const reason = typeof st.reason === 'string' ? st.reason : ''
+
+  if (!enabled || status === 'skipped') {
+    return {
+      type: 'warning',
+      title: '分析前未执行数据刷新（使用库内已有数据）',
+      message: '分析时只读取标准库中的已有记录。',
+      domains,
+    }
+  }
+  if (status === 'failed') {
+    if (!domains.length) {
+      return {
+        type: 'error',
+        title: '未能确认分析前数据刷新结果',
+        message: '该记录未包含各数据域刷新结果，无法确认刷新是否完成。请结合下方数据来源核对。',
+        domains,
+      }
+    }
+    const title = reason === 'all_timeout'
+      ? '分析前数据刷新超时'
+      : '分析前数据刷新失败'
+    return {
+      type: 'error',
+      title,
+      message: '本次刷新未取得可用结果。已有报告可能缺少数据，请核对引用日期。',
+      domains,
+    }
+  }
+  if (status === 'completed' && domains.length) {
+    if (degradedCount > 0) {
+      return {
+        type: 'warning',
+        title: `${degradedCount} 个数据域未取得新数据`,
+        message: '跳过、未取得数据或刷新失败的项目可能沿用库内记录，也可能缺失。请核对报告引用的日期和来源。',
+        domains,
+      }
+    }
+    return {
+      type: 'success',
+      title: '分析前数据刷新已完成',
+      message: '各数据域均有刷新结果记录。',
+      domains,
+    }
+  }
+  return {
+    type: 'warning',
+    title: '未能确认分析前数据刷新状态',
+    message: '缺少可识别的刷新状态记录，无法确认分析前是否完成刷新。',
+    domains,
+  }
 })
 
 const reportDataSources = computed<DataSourceItem[]>(() => {
@@ -1028,7 +1164,8 @@ onMounted(() => {
 
     .summary-card,
     .metrics-card,
-    .modules-card {
+    .modules-card,
+    .prefetch-card {
       margin-bottom: 24px;
 
       .card-header {
@@ -1036,6 +1173,75 @@ onMounted(() => {
         align-items: center;
         gap: 8px;
         font-weight: 600;
+      }
+    }
+
+    .prefetch-card {
+      .prefetch-time {
+        color: var(--el-text-color-secondary);
+        font-size: 12px;
+      }
+
+      .card-header {
+        flex-wrap: wrap;
+      }
+
+      .prefetch-details summary {
+        cursor: pointer;
+        font-weight: 600;
+        padding: 12px 0;
+        color: var(--el-color-primary);
+      }
+
+      .prefetch-message {
+        line-height: 1.6;
+        overflow-wrap: anywhere;
+      }
+
+      .prefetch-domains {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+        gap: 0 24px;
+        margin: 0;
+        padding: 0;
+
+        li {
+          display: flex;
+          flex-wrap: wrap;
+          align-items: baseline;
+          gap: 4px 8px;
+          min-width: 0;
+          padding: 9px 0;
+          border-top: 1px solid var(--el-border-color-lighter);
+          font-size: 14px;
+          line-height: 1.5;
+          overflow-wrap: anywhere;
+        }
+      }
+
+      .prefetch-domain-name {
+        font-weight: 600;
+        margin-right: auto;
+      }
+
+      .prefetch-domain-status {
+        color: var(--el-text-color-regular);
+
+        &[data-status='failed'],
+        &[data-status='timeout'] {
+          color: var(--el-color-danger);
+          font-weight: 600;
+        }
+      }
+
+      .prefetch-domain-note {
+        flex-basis: 100%;
+      }
+
+      .prefetch-domain-count,
+      .prefetch-domain-note {
+        color: var(--el-text-color-regular);
+        font-size: 13px;
       }
     }
 

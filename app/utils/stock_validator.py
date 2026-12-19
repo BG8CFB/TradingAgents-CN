@@ -8,13 +8,13 @@ import re
 import asyncio
 from typing import Dict
 from datetime import timedelta
-from app.utils.time_utils import now_utc, get_current_date, parse_date_aware
+from app.utils.time_utils import get_current_date, parse_date_aware
 
 # 导入日志模块
 import logging
 
 
-logger = logging.getLogger('stock_validator')
+logger = logging.getLogger(__name__)
 
 # A 股代码的 2 位前缀白名单：覆盖全部 A 股板块（含北交所 920 段），A 股分析暂不
 # 支持 ETF / 基金（5 开头）。与前端 frontend/src/utils/stockValidator.ts 的
@@ -23,32 +23,6 @@ A_SHARE_PREFIXES = ("60", "68", "00", "30", "43", "83", "87", "92")
 
 
 # ── 新架构同步辅助函数 ──────────────────────────────────────────────
-
-def _get_stock_info_sync(market: str, symbol: str):
-    """同步获取股票基础信息（基于 DataInterface）。"""
-    try:
-        from app.data.core.interface import DataInterface
-        from app.core.async_utils import run_async
-
-        async def _read():
-            di = DataInterface.get_instance()
-            result = await di.read(market, "basic_info", symbol=symbol)
-            data = result.get("data")
-            if data:
-                doc = data[0] if isinstance(data, list) and data else data
-                lines = [f"股票代码: {doc.get('symbol', symbol)}"]
-                for key, label in [("name", "股票名称"), ("industry", "行业"), ("exchange", "交易所")]:
-                    if doc.get(key):
-                        lines.append(f"{label}: {doc[key]}")
-                return "\n".join(lines)
-            return None
-
-        return run_async(_read())
-    except Exception as e:
-        logger.debug(f"获取股票数据失败: {e}")
-        pass
-    return None
-
 
 def _get_stock_data_sync(market: str, symbol: str, start_date=None, end_date=None):
     """同步获取股票日线数据（基于 DataInterface）。"""
@@ -149,8 +123,19 @@ class StockDataPreparer:
             market_type = self._detect_market_type(stock_code)
             logger.debug(f"📊 [数据准备] 自动检测市场类型: {market_type}")
 
-        # 3. 预获取数据并验证
-        return self._prepare_data_by_market(stock_code, market_type, period_days, analysis_date)
+        # 3. 预获取数据并验证（同步入口桥接到统一异步核心）
+        from app.core.async_utils import run_async
+
+        return run_async(
+            self._prepare_data_by_market_async(
+                stock_code,
+                market_type,
+                period_days,
+                analysis_date,
+                auto_refresh=True,
+                require_name=True,
+            )
+        )
     
     def _validate_format(self, stock_code: str, market_type: str) -> StockDataPreparationResult:
         """验证股票代码格式"""
@@ -326,44 +311,31 @@ class StockDataPreparer:
 
         return "未知"
 
-    def _prepare_data_by_market(self, stock_code: str, market_type: str,
-                               period_days: int, analysis_date: str) -> StockDataPreparationResult:
-        """根据市场类型预获取数据"""
-        logger.debug(f"📊 [数据准备] 开始为{market_type}股票{stock_code}准备数据")
+    async def _prepare_data_by_market_async(
+        self,
+        stock_code: str,
+        market_type: str,
+        period_days: int,
+        analysis_date: str,
+        *,
+        auto_refresh: bool = True,
+        require_name: bool = False,
+    ) -> StockDataPreparationResult:
+        """按市场类型准备数据（统一异步入口；同步入口经 run_async 调用）。
 
-        try:
-            if market_type == "A股":
-                return self._prepare_china_stock_data(stock_code, period_days, analysis_date)
-            elif market_type == "港股":
-                return self._prepare_hk_stock_data(stock_code, period_days, analysis_date)
-            elif market_type == "美股":
-                return self._prepare_us_stock_data(stock_code, period_days, analysis_date)
-            else:
-                return StockDataPreparationResult(
-                    is_valid=False,
-                    stock_code=stock_code,
-                    market_type=market_type,
-                    error_message=f"不支持的市场类型: {market_type}",
-                    suggestion="请选择支持的市场类型：A股、港股、美股"
-                )
-        except Exception as e:
-            logger.error(f"❌ [数据准备] 数据准备异常: {e}", exc_info=True)
-            return StockDataPreparationResult(
-                is_valid=False,
-                stock_code=stock_code,
-                market_type=market_type,
-                error_message=f"数据准备过程中发生错误: {str(e)}",
-                suggestion="请检查网络连接或稍后重试"
-            )
-
-    async def _prepare_data_by_market_async(self, stock_code: str, market_type: str,
-                                           period_days: int, analysis_date: str) -> StockDataPreparationResult:
-        """根据市场类型预获取数据（异步版本）"""
+        A 股走按分析日期的标准库读取；港美股沿用各自既有接入方式。
+        """
         logger.debug(f"📊 [数据准备-异步] 开始为{market_type}股票{stock_code}准备数据")
 
         try:
             if market_type == "A股":
-                return await self._prepare_china_stock_data_async(stock_code, period_days, analysis_date)
+                return await self._prepare_china_stock_data_async(
+                    stock_code,
+                    period_days,
+                    analysis_date,
+                    auto_refresh=auto_refresh,
+                    require_name=require_name,
+                )
             elif market_type == "港股":
                 return await asyncio.to_thread(self._prepare_hk_stock_data, stock_code, period_days, analysis_date)
             elif market_type == "美股":
@@ -382,260 +354,157 @@ class StockDataPreparer:
                 is_valid=False,
                 stock_code=stock_code,
                 market_type=market_type,
-                error_message=f"数据准备过程中发生错误: {str(e)}",
+                error_message="数据准备过程中发生错误，请稍后重试",
                 suggestion="请检查网络连接或稍后重试"
             )
 
-    def _prepare_china_stock_data(self, stock_code: str, period_days: int,
-                                 analysis_date: str) -> StockDataPreparationResult:
-        """预获取A股数据，包含数据库检查和自动同步"""
-        logger.info(f"📊 [A股数据] 开始准备{stock_code}的数据 (时长: {period_days}天)")
+    async def _prepare_china_stock_data_async(
+        self,
+        stock_code: str,
+        period_days: int,
+        analysis_date: str,
+        *,
+        auto_refresh: bool = True,
+        require_name: bool = False,
+    ) -> StockDataPreparationResult:
+        """按分析日期从标准库校验 A 股并准备数据。
 
-        # 计算日期范围（使用扩展后的日期范围，与get_china_stock_data_unified保持一致）
-        end_date = parse_date_aware(analysis_date, to_config_tz=False)
-
-        # 获取配置的回溯天数（与get_china_stock_data_unified保持一致）
-        from app.core.config import settings
-        lookback_days = getattr(settings, 'MARKET_ANALYST_LOOKBACK_DAYS', 365)
-
-        # 使用扩展后的日期范围进行数据检查和同步
-        extended_start_date = end_date - timedelta(days=lookback_days)  # ✅ aware - timedelta = aware
-        extended_start_date_str = extended_start_date.strftime('%Y-%m-%d')
-        end_date_str = end_date.strftime('%Y-%m-%d')
-
-        logger.info(f"📅 [A股数据] 实际数据范围: {extended_start_date_str} 到 {end_date_str} ({lookback_days}天)")
-
-        has_historical_data = False
-        has_basic_info = False
-        stock_name = "未知"
-        cache_status = ""
-
-        try:
-            # 1. 检查数据库中的数据是否存在和最新
-            logger.debug(f"📊 [A股数据] 检查数据库中{stock_code}的数据...")
-            db_check_result = self._check_database_data(stock_code, extended_start_date_str, end_date_str)
-
-            # 2. 如果数据不存在或不是最新，自动触发同步
-            if not db_check_result["has_data"] or not db_check_result["is_latest"]:
-                logger.warning(f"⚠️ [A股数据] 数据库数据不完整: {db_check_result['message']}")
-                logger.info(f"🔄 [A股数据] 自动触发数据同步: {stock_code}")
-
-                # 使用扩展后的日期范围进行同步
-                sync_result = self._trigger_data_sync_sync(stock_code, extended_start_date_str, end_date_str)
-                if sync_result["success"]:
-                    logger.info(f"✅ [A股数据] 数据同步成功: {sync_result['message']}")
-                    cache_status += "数据已同步; "
-                else:
-                    logger.warning(f"⚠️ [A股数据] 数据同步失败: {sync_result['message']}")
-                    # 继续尝试从API获取数据
-            else:
-                logger.info(f"✅ [A股数据] 数据库数据检查通过: {db_check_result['message']}")
-                cache_status += "数据库数据最新; "
-
-            # 3. 获取基本信息
-            logger.debug(f"📊 [A股数据] 获取{stock_code}基本信息...")
-            stock_info = _get_stock_info_sync("CN", stock_code)
-
-            if stock_info and "❌" not in stock_info and "未能获取" not in stock_info:
-                # 解析股票名称
-                if "股票名称:" in stock_info:
-                    lines = stock_info.split('\n')
-                    for line in lines:
-                        if "股票名称:" in line:
-                            stock_name = line.split(':')[1].strip()
-                            break
-
-                # 检查是否为有效的股票名称
-                if stock_name != "未知" and not stock_name.startswith(f"股票{stock_code}"):
-                    has_basic_info = True
-                    logger.info(f"✅ [A股数据] 基本信息获取成功: {stock_code} - {stock_name}")
-                    cache_status += "基本信息已缓存; "
-                else:
-                    logger.warning(f"⚠️ [A股数据] 基本信息无效: {stock_code}")
-                    return StockDataPreparationResult(
-                        is_valid=False,
-                        stock_code=stock_code,
-                        market_type="A股",
-                        error_message=f"股票代码 {stock_code} 不存在或信息无效",
-                        suggestion="请检查股票代码是否正确，或确认该股票是否已上市"
-                    )
-            else:
-                logger.warning(f"⚠️ [A股数据] 无法获取基本信息: {stock_code}")
-                return StockDataPreparationResult(
-                    is_valid=False,
-                    stock_code=stock_code,
-                    market_type="A股",
-                    error_message=f"无法获取股票 {stock_code} 的基本信息",
-                    suggestion="请检查股票代码是否正确，或确认该股票是否已上市"
-                )
-
-            # 4. 获取历史数据（使用扩展后的日期范围）
-            logger.debug(f"📊 [A股数据] 获取{stock_code}历史数据 ({extended_start_date_str} 到 {end_date_str})...")
-            historical_data = _get_stock_data_sync("CN", stock_code, extended_start_date_str, end_date_str)
-
-            if historical_data and "❌" not in historical_data and "获取失败" not in historical_data:
-                # 更宽松的数据有效性检查
-                data_indicators = [
-                    "开盘价", "收盘价", "最高价", "最低价", "成交量",
-                    "open", "close", "high", "low", "volume",
-                    "日期", "date", "时间", "time"
-                ]
-
-                has_valid_data = (
-                    len(historical_data) > 50 and  # 降低长度要求
-                    any(indicator in historical_data for indicator in data_indicators)
-                )
-
-                if has_valid_data:
-                    has_historical_data = True
-                    logger.info(f"✅ [A股数据] 历史数据获取成功: {stock_code} ({lookback_days}天)")
-                    cache_status += f"历史数据已缓存({lookback_days}天); "
-                else:
-                    logger.warning(f"⚠️ [A股数据] 历史数据无效: {stock_code}")
-                    logger.debug(f"🔍 [A股数据] 数据内容预览: {historical_data[:200]}...")
-                    return StockDataPreparationResult(
-                        is_valid=False,
-                        stock_code=stock_code,
-                        market_type="A股",
-                        stock_name=stock_name,
-                        has_basic_info=has_basic_info,
-                        error_message=f"股票 {stock_code} 的历史数据无效或不足",
-                        suggestion="该股票可能为新上市股票或数据源暂时不可用，请稍后重试"
-                    )
-            else:
-                logger.warning(f"⚠️ [A股数据] 无法获取历史数据: {stock_code}")
-                return StockDataPreparationResult(
-                    is_valid=False,
-                    stock_code=stock_code,
-                    market_type="A股",
-                    stock_name=stock_name,
-                    has_basic_info=has_basic_info,
-                    error_message=f"无法获取股票 {stock_code} 的历史数据",
-                    suggestion="请检查网络连接或数据源配置，或稍后重试"
-                )
-
-            # 5. 数据准备成功
-            logger.info(f"🎉 [A股数据] 数据准备完成: {stock_code} - {stock_name}")
-            return StockDataPreparationResult(
-                is_valid=True,
-                stock_code=stock_code,
-                market_type="A股",
-                stock_name=stock_name,
-                has_historical_data=has_historical_data,
-                has_basic_info=has_basic_info,
-                data_period_days=lookback_days,  # 使用实际的数据天数
-                cache_status=cache_status.rstrip('; ')
-            )
-
-        except Exception as e:
-            logger.error(f"❌ [A股数据] 数据准备失败: {e}", exc_info=True)
-            import traceback
-            logger.debug(f"详细错误: {traceback.format_exc()}")
-            return StockDataPreparationResult(
-                is_valid=False,
-                stock_code=stock_code,
-                market_type="A股",
-                stock_name=stock_name,
-                has_basic_info=has_basic_info,
-                has_historical_data=has_historical_data,
-                error_message=f"数据准备失败: {str(e)}",
-                suggestion="请检查网络连接或数据源配置"
-            )
-
-    async def _prepare_china_stock_data_async(self, stock_code: str, period_days: int,
-                                             analysis_date: str) -> StockDataPreparationResult:
-        """预获取A股数据（异步版本），包含数据库检查和自动同步"""
+        日线读取带分析日期上下界与 as_of，历史日期不会读到之后才产生的行情；
+        auto_refresh=True 时由 DataInterface.read 在库空时做一次按需补数。
+        require_name=True 且非历史分析时仍要求基本信息里有股票名称（沿用同步入口约束）。
+        """
         logger.info(f"📊 [A股数据-异步] 开始准备{stock_code}的数据 (时长: {period_days}天)")
 
-        # 计算日期范围
-        end_date = parse_date_aware(analysis_date, to_config_tz=False)
+        try:
+            end_date = parse_date_aware(analysis_date, to_config_tz=False)
+        except (TypeError, ValueError):
+            logger.warning(f"⚠️ [A股数据] 分析日期格式非法: {analysis_date!r}")
+            return StockDataPreparationResult(
+                is_valid=False,
+                stock_code=stock_code,
+                market_type="A股",
+                error_message="分析日期格式错误，应为 YYYY-MM-DD",
+                suggestion="请检查分析日期格式",
+            )
+
+        end_date_str = end_date.strftime('%Y-%m-%d')
         from app.core.config import settings
         lookback_days = getattr(settings, 'MARKET_ANALYST_LOOKBACK_DAYS', 365)
-        extended_start_date = end_date - timedelta(days=lookback_days)  # ✅ aware - timedelta = aware
-        extended_start_date_str = extended_start_date.strftime('%Y-%m-%d')
-        end_date_str = end_date.strftime('%Y-%m-%d')
+        start_date_str = (end_date - timedelta(days=lookback_days)).strftime('%Y-%m-%d')
+        historical = end_date_str < get_current_date()
 
-        logger.info(f"📅 [A股数据-异步] 实际数据范围: {extended_start_date_str} 到 {end_date_str} ({lookback_days}天)")
+        logger.debug(
+            f"📅 [A股数据] 标准库读取范围: {start_date_str} 到 {end_date_str} "
+            f"(as_of={end_date_str}, 历史={historical}, 补数={auto_refresh})"
+        )
 
         has_historical_data = False
         has_basic_info = False
-        stock_name = "未知"
+        stock_name = stock_code
         cache_status = ""
 
+        from app.data.core.errors import DataUnavailableError
+        from app.data.core.interface import DataInterface
+
+        di = DataInterface.get_instance()
+
+        # 1. 基本信息：历史读取按 as_of 冻结，缺名称不否决历史有效性
         try:
-            # 1. 检查数据库中的数据是否存在和最新
-            logger.debug(f"📊 [A股数据-异步] 检查数据库中{stock_code}的数据...")
-            db_check_result = await self._check_database_data_async(stock_code, extended_start_date_str, end_date_str)
-
-            # 2. 如果数据不存在或不是最新，自动触发同步（使用异步方法）
-            if not db_check_result["has_data"] or not db_check_result["is_latest"]:
-                logger.warning(f"⚠️ [A股数据-异步] 数据库数据不完整: {db_check_result['message']}")
-                logger.info(f"🔄 [A股数据-异步] 自动触发数据同步: {stock_code}")
-
-                # 🔥 使用异步方法同步数据
-                sync_result = await self._trigger_data_sync_async(stock_code, extended_start_date_str, end_date_str)
-                if sync_result["success"]:
-                    logger.info(f"✅ [A股数据-异步] 数据同步成功: {sync_result['message']}")
-                    cache_status += "数据已同步; "
-                else:
-                    logger.warning(f"⚠️ [A股数据-异步] 数据同步失败: {sync_result['message']}")
-            else:
-                logger.info(f"✅ [A股数据-异步] 数据库数据检查通过: {db_check_result['message']}")
-                cache_status += "数据库数据最新; "
-
-            # 3. 获取基本信息
-            logger.debug(f"📊 [A股数据-异步] 获取{stock_code}基本信息...")
-            from app.data.core.interface import DataInterface
-            di = DataInterface.get_instance()
-            info_result = await di.read("CN", "basic_info", symbol=stock_code)
+            info_result = await di.read(
+                "CN", "basic_info", symbol=stock_code,
+                as_of=end_date_str if historical else None,
+            )
             info_doc = info_result.get("data")
+            if isinstance(info_doc, list):
+                info_doc = info_doc[0] if info_doc else None
+        except DataUnavailableError:
+            logger.warning(f"⚠️ [A股数据] 读取基本信息失败: {stock_code}", exc_info=True)
+            info_doc = None
+        except Exception:
+            logger.warning(f"⚠️ [A股数据] 读取基本信息异常: {stock_code}", exc_info=True)
+            info_doc = None
 
-            if info_doc:
-                name = info_doc.get("name", "") if isinstance(info_doc, dict) else ""
-                if name and name != "未知" and not name.startswith(f"股票{stock_code}"):
-                    stock_name = name
-                    has_basic_info = True
-                    logger.info(f"✅ [A股数据-异步] 基本信息获取成功: {stock_code} - {stock_name}")
-                    cache_status += "基本信息已缓存; "
+        raw_name = info_doc.get("name", "") if isinstance(info_doc, dict) else ""
+        if (
+            isinstance(raw_name, str)
+            and raw_name
+            and raw_name != "未知"
+            and not raw_name.startswith(f"股票{stock_code}")
+            and raw_name != stock_code
+        ):
+            stock_name = raw_name
+            has_basic_info = True
+            cache_status += "基本信息已缓存; "
 
-            # 4. 获取历史数据
-            logger.debug(f"📊 [A股数据-异步] 获取{stock_code}历史数据...")
-            quotes_result = await di.read("CN", "daily_quotes", symbol=stock_code,
-                                          start_date=extended_start_date_str, end_date=end_date_str)
-            quotes_data = quotes_result.get("data")
+        # 2. 日线：统一读取入口，带日期上下界与 as_of；仅空库时按需补数一次
+        try:
+            quotes_result = await di.read(
+                "CN", "daily_quotes", symbol=stock_code,
+                start_date=start_date_str, end_date=end_date_str,
+                as_of=end_date_str,
+                auto_refresh=auto_refresh,
+                refresh_timeout=self.timeout_seconds,
+            )
+        except DataUnavailableError:
+            logger.error(f"❌ [A股数据] 读取历史数据失败: {stock_code}", exc_info=True)
+            return StockDataPreparationResult(
+                is_valid=False,
+                stock_code=stock_code,
+                market_type="A股",
+                stock_name=stock_name,
+                has_basic_info=has_basic_info,
+                error_message=f"数据源暂时不可用，无法获取股票 {stock_code} 的历史数据",
+                suggestion="请稍后重试或检查数据源配置",
+            )
+        except Exception:
+            logger.error(f"❌ [A股数据] 读取历史数据异常: {stock_code}", exc_info=True)
+            return StockDataPreparationResult(
+                is_valid=False,
+                stock_code=stock_code,
+                market_type="A股",
+                stock_name=stock_name,
+                has_basic_info=has_basic_info,
+                error_message="数据读取失败，请稍后重试",
+                suggestion="请检查数据源配置或稍后重试",
+            )
 
-            if quotes_data and isinstance(quotes_data, list) and len(quotes_data) > 0:
-                has_historical_data = True
-                logger.info(f"✅ [A股数据-异步] 历史数据获取成功: {stock_code} ({len(quotes_data)}条)")
-                cache_status += f"历史数据已缓存({lookback_days}天); "
-            else:
+        quotes_data = quotes_result.get("data")
+        if not (isinstance(quotes_data, list) and quotes_data):
+            refresh_info = quotes_result.get("refresh") or {}
+            refresh_status = refresh_info.get("status") if isinstance(refresh_info, dict) else None
+            refresh_error = refresh_info.get("error") if isinstance(refresh_info, dict) else None
+            if refresh_error or refresh_status in ("failed", "timeout", "skipped"):
+                logger.warning(
+                    f"⚠️ [A股数据] 数据源补数失败: {stock_code} status={refresh_status} error={refresh_error}"
+                )
                 return StockDataPreparationResult(
                     is_valid=False,
                     stock_code=stock_code,
                     market_type="A股",
                     stock_name=stock_name,
                     has_basic_info=has_basic_info,
-                    error_message=f"无法获取股票 {stock_code} 的历史数据",
-                    suggestion="请检查网络连接或数据源配置，或稍后重试"
+                    error_message=f"数据源暂时不可用，未能获取股票 {stock_code} 的历史数据",
+                    suggestion="请稍后重试或检查数据源配置",
                 )
-
-            # 5. 数据准备成功
-            logger.info(f"🎉 [A股数据-异步] 数据准备完成: {stock_code} - {stock_name}")
+            logger.warning(f"⚠️ [A股数据] 区间内无可用日线: {stock_code} ({start_date_str}~{end_date_str})")
             return StockDataPreparationResult(
-                is_valid=True,
+                is_valid=False,
                 stock_code=stock_code,
                 market_type="A股",
                 stock_name=stock_name,
-                has_historical_data=has_historical_data,
                 has_basic_info=has_basic_info,
-                data_period_days=lookback_days,
-                cache_status=cache_status.rstrip('; ')
+                error_message=f"股票 {stock_code} 在 {start_date_str} 至 {end_date_str} 区间内没有可用的日线数据",
+                suggestion="请确认股票代码与分析日期，或开启数据刷新后重试",
             )
 
-        except Exception as e:
-            logger.error(f"❌ [A股数据-异步] 数据准备失败: {e}", exc_info=True)
-            import traceback
-            logger.debug(f"详细错误: {traceback.format_exc()}")
+        has_historical_data = True
+        if quotes_result.get("auto_refreshed"):
+            cache_status += "数据已补取; "
+        cache_status += f"历史数据已缓存({len(quotes_data)}条); "
+
+        # 3. 同步入口的非历史调用沿用原约束：必须有股票名称
+        if require_name and not historical and not has_basic_info:
+            logger.warning(f"⚠️ [A股数据] 非历史校验缺少股票名称: {stock_code}")
             return StockDataPreparationResult(
                 is_valid=False,
                 stock_code=stock_code,
@@ -643,218 +512,21 @@ class StockDataPreparer:
                 stock_name=stock_name,
                 has_basic_info=has_basic_info,
                 has_historical_data=has_historical_data,
-                error_message=f"数据准备失败: {str(e)}",
-                suggestion="请检查网络连接或数据源配置"
+                error_message=f"无法获取股票 {stock_code} 的基本信息",
+                suggestion="请检查股票代码是否正确，或确认该股票是否已上市",
             )
 
-    async def _check_database_data_async(self, stock_code: str, start_date: str, end_date: str) -> Dict:
-        """异步版本：检查数据库中的数据是否存在和最新"""
-        try:
-            from app.data.core.interface import DataInterface
-            di = DataInterface.get_instance()
-            result = await di.read("CN", "daily_quotes", symbol=stock_code,
-                                   start_date=start_date, end_date=end_date)
-            records = result.get("data")
-
-            if not records or not isinstance(records, list) or len(records) == 0:
-                return {
-                    "has_data": False,
-                    "is_latest": False,
-                    "record_count": 0,
-                    "latest_date": None,
-                    "message": "数据库中没有数据"
-                }
-
-            record_count = len(records)
-
-            # 获取最新数据日期
-            latest_date = None
-            for rec in reversed(records):
-                td = rec.get("trade_date")
-                if td:
-                    latest_date = str(td)[:10]
-                    break
-
-            # 检查是否包含最近的交易日
-            from datetime import timedelta
-            today = now_utc()
-
-            recent_trade_date = today
-            for i in range(5):
-                check_date = today - timedelta(days=i)
-                if check_date.weekday() < 5:
-                    recent_trade_date = check_date
-                    break
-
-            recent_trade_date_str = recent_trade_date.strftime('%Y-%m-%d')
-
-            is_latest = False
-            if latest_date:
-                latest_dt = parse_date_aware(latest_date, to_config_tz=False)
-                days_diff = (recent_trade_date - latest_dt).days
-                is_latest = days_diff <= 1
-
-            message = f"找到{record_count}条记录，最新日期: {latest_date}"
-            if not is_latest:
-                message += f"（需要更新到{recent_trade_date_str}）"
-
-            return {
-                "has_data": True,
-                "is_latest": is_latest,
-                "record_count": record_count,
-                "latest_date": latest_date,
-                "message": message
-            }
-
-        except Exception as e:
-            logger.error(f"❌ [数据检查] 检查数据库数据失败: {e}", exc_info=True)
-            return {
-                "has_data": False,
-                "is_latest": False,
-                "record_count": 0,
-                "latest_date": None,
-                "message": f"检查失败: {str(e)}"
-            }
-
-    def _check_database_data(self, stock_code: str, start_date: str, end_date: str) -> Dict:
-        """同步版本：通过 run_async 桥接到异步版本"""
-        from app.core.async_utils import run_async
-        return run_async(self._check_database_data_async(stock_code, start_date, end_date))
-
-    def _trigger_data_sync_sync(self, stock_code: str, start_date: str, end_date: str) -> Dict:
-        """触发数据同步（同步包装器），通过 run_async 桥接到异步版本"""
-        try:
-            from app.core.async_utils import run_async
-            return run_async(self._trigger_data_sync_async(stock_code, start_date, end_date))
-        except Exception as e:
-            logger.error(f"❌ [数据同步] 同步包装器失败: {e}", exc_info=True)
-            return {
-                "success": False,
-                "message": f"同步失败: {str(e)}",
-                "synced_records": 0,
-                "data_source": None
-            }
-
-    async def _trigger_data_sync_async(self, stock_code: str, start_date: str, end_date: str) -> Dict:
-        """
-        触发数据同步（异步版本，根据数据库配置的数据源优先级）
-        同步内容包括：历史数据、财务数据、实时行情
-
-        Returns:
-            Dict: {
-                "success": bool,
-                "message": str,
-                "synced_records": int,
-                "data_source": str,  # 使用的数据源
-                "historical_records": int,  # 历史数据记录数
-                "financial_synced": bool,  # 财务数据是否同步成功
-                "realtime_synced": bool  # 实时行情是否同步成功
-            }
-        """
-        try:
-            logger.info(f"🔄 [数据同步] 开始同步{stock_code}的数据（历史+财务+实时）...")
-
-            # 1. 从数据库获取数据源优先级
-            priority_order = await self._get_data_source_priority_async(stock_code)
-            logger.info(f"📊 [数据同步] 数据源优先级: {priority_order}")
-
-            # 2. 通过 DataInterface 同步
-            try:
-                from app.data.core.interface import DataInterface
-                di = DataInterface.get_instance()
-
-                domains = ["daily_quotes", "daily_indicators", "financial"]
-                result = await di.refresh("CN", stock_code, domains=domains, force=True, timeout=60)
-
-                historical_records = 0
-                financial_synced = False
-                realtime_synced = False
-
-                for domain, dr in result.domains.items():
-                    if dr.status in ("refreshed", "fresh"):
-                        historical_records += dr.record_count
-                    if "financial" in domain and dr.status in ("refreshed", "fresh"):
-                        financial_synced = True
-
-                # 实时行情
-                try:
-                    rt_result = await di.refresh("CN", stock_code, domains=["market_quotes"], force=True)
-                    rt_domain = rt_result.domains.get("market_quotes")
-                    realtime_synced = rt_domain is not None and rt_domain.status in ("refreshed", "fresh")
-                except Exception as e:
-                    logger.warning(f"⚠️ [数据同步] 实时行情同步异常: {e}")
-
-                if historical_records > 0:
-                    message = f"同步成功: {historical_records}条记录"
-                    if financial_synced:
-                        message += ", 财务数据✓"
-                    if realtime_synced:
-                        message += ", 实时行情✓"
-
-                    logger.info(f"✅ [数据同步] {message}")
-                    return {
-                        "success": True,
-                        "message": message,
-                        "synced_records": historical_records,
-                        "data_source": "orchestrator",
-                        "historical_records": historical_records,
-                        "financial_synced": financial_synced,
-                        "realtime_synced": realtime_synced
-                    }
-                else:
-                    last_error = "编排器同步失败: 无记录"
-                    logger.warning(f"⚠️ [数据同步] {last_error}")
-
-            except Exception as e:
-                last_error = f"编排器异常: {str(e)}"
-                logger.warning(f"⚠️ [数据同步] {last_error}")
-
-            # 同步失败
-            message = f"数据同步失败: {last_error}"
-            logger.warning(f"❌ [数据同步] {message}")
-            return {
-                "success": False,
-                "message": message,
-                "synced_records": 0,
-                "data_source": None,
-                "historical_records": 0,
-                "financial_synced": False,
-                "realtime_synced": False
-            }
-
-        except Exception as e:
-            logger.error(f"❌ [数据同步] 同步数据失败: {e}", exc_info=True)
-            import traceback
-            logger.debug(f"详细错误: {traceback.format_exc()}")
-            return {
-                "success": False,
-                "message": f"同步失败: {str(e)}",
-                "synced_records": 0,
-                "data_source": None,
-                "historical_records": 0,
-                "financial_synced": False,
-                "realtime_synced": False
-            }
-
-    async def _get_data_source_priority_async(self, stock_code: str) -> list:
-        """异步版本：获取数据源优先级"""
-        try:
-            from app.data.core.interface import DataInterface
-            di = DataInterface.get_instance()
-            config = await di.get_config("CN", "daily_quotes")
-            if config and "sources" in config:
-                logger.info(f"✅ [数据源优先级] 从数据库获取: {config['sources']}")
-                return config["sources"]
-            else:
-                logger.warning("⚠️ [数据源优先级] 未找到配置，使用默认顺序")
-        except Exception as e:
-            logger.error(f"❌ [数据源优先级] 获取失败: {e}", exc_info=True)
-        return ['tushare', 'akshare', 'baostock']
-
-    def _get_data_source_priority_for_sync(self, stock_code: str) -> list:
-        """同步版本：通过 run_async 桥接到异步版本"""
-        from app.core.async_utils import run_async
-        return run_async(self._get_data_source_priority_async(stock_code))
+        logger.info(f"🎉 [A股数据-异步] 数据准备完成: {stock_code} - {stock_name}")
+        return StockDataPreparationResult(
+            is_valid=True,
+            stock_code=stock_code,
+            market_type="A股",
+            stock_name=stock_name,
+            has_historical_data=has_historical_data,
+            has_basic_info=has_basic_info,
+            data_period_days=lookback_days,
+            cache_status=cache_status.rstrip('; '),
+        )
 
     def _prepare_hk_stock_data(self, stock_code: str, period_days: int,
                               analysis_date: str) -> StockDataPreparationResult:
@@ -1156,8 +828,14 @@ def get_stock_preparation_message(stock_code: str, market_type: str = "auto",
         return f"❌ 数据准备失败: {result.error_message}\n💡 建议: {result.suggestion}"
 
 
-async def prepare_stock_data_async(stock_code: str, market_type: str = "auto",
-                                   period_days: int = None, analysis_date: str = None) -> StockDataPreparationResult:
+async def prepare_stock_data_async(
+    stock_code: str,
+    market_type: str = "auto",
+    period_days: int = None,
+    analysis_date: str = None,
+    *,
+    auto_refresh: bool = True,
+) -> StockDataPreparationResult:
     """
     异步版本：预获取和验证股票数据
 
@@ -1168,6 +846,7 @@ async def prepare_stock_data_async(stock_code: str, market_type: str = "auto",
         market_type: 市场类型 ("A股", "港股", "美股", "auto")
         period_days: 历史数据时长（天），默认30天
         analysis_date: 分析日期，默认为今天
+        auto_refresh: 仅限关键字；A 股日线库空时是否允许按日期上界做一次按需补数
 
     Returns:
         StockDataPreparationResult: 数据准备结果
@@ -1194,7 +873,14 @@ async def prepare_stock_data_async(stock_code: str, market_type: str = "auto",
         logger.debug(f"📊 [数据准备-异步] 自动检测市场类型: {market_type}")
 
     # 3. 预获取数据并验证（使用异步版本）
-    return await preparer._prepare_data_by_market_async(stock_code, market_type, period_days, analysis_date)
+    return await preparer._prepare_data_by_market_async(
+        stock_code,
+        market_type,
+        period_days,
+        analysis_date,
+        auto_refresh=auto_refresh,
+        require_name=False,
+    )
 
 
 # 保持向后兼容的别名
