@@ -45,22 +45,27 @@ markets:
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
+        checkpoint_field: trade_date
       daily_indicators:
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
+        checkpoint_field: trade_date
       adj_factors:
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
         revision_audit: true
+        checkpoint_field: trade_date
       index_quotes:
         revision_audit: true
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
+        checkpoint_field: trade_date
       money_flow:
         revision_audit: true
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
+        checkpoint_field: trade_date
       margin_trading:
         revision_audit: true
         trading_day_only: true
@@ -82,6 +87,7 @@ markets:
         revision_audit: true
         trading_day_only: true
         modes: [scheduled, manual, on_demand_before_analysis]
+        checkpoint_field: trade_date
         timeout_seconds: 120
         retry: {max_attempts: 2, backoff_seconds: [15]}
       dividend:

@@ -4,6 +4,8 @@
 替代 unittest.mock.patch 方案，使用真实的代码路径 + 内存数据库。
 """
 
+from uuid import uuid4
+
 import pytest
 
 from test_infra import SimulatedMongoDB
@@ -54,6 +56,27 @@ async def real_mongo_db():
     # 不重置会导致后续测试复用已关闭循环上的客户端（"Event loop is closed"）
     from app.data.storage.mongo.client import reset_client
     reset_client()
+
+
+# ============================================================
+# 调度巡检需要验证全市场最大日期，不能与其他用例共享集合。
+# ============================================================
+
+
+@pytest.fixture
+async def patrol_db(real_mongo_db):
+    """用独立的真实 MongoDB 库验证整域检查点，只清理本用例创建的库。"""
+    from app.data.storage.mongo import client as mongo_client
+
+    name = f"tradingagents_test_patrol_{uuid4().hex}"
+    db = real_mongo_db.client[name]
+    previous = mongo_client.get_motor_db()
+    mongo_client._motor_db = db
+    try:
+        yield db
+    finally:
+        mongo_client._motor_db = previous
+        await real_mongo_db.client.drop_database(name)
 
 
 # ============================================================

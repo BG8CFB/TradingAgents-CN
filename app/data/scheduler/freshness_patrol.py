@@ -19,9 +19,10 @@
 import asyncio
 import logging
 from datetime import date, datetime, timedelta
-from typing import Dict, Optional
+from typing import Dict, Optional, Tuple
 
 from app.core.config import settings
+from app.data.scheduler.checkpoint import checkpoint_field, latest_stored_day
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +31,8 @@ logger = logging.getLogger(__name__)
 _PATROL_MARKET_DOMAINS: Dict[str, list] = {
     "CN": [
         "daily_quotes",
+        "index_quotes",
+        "sector_quotes",
         "daily_indicators",
         "adj_factors",
         "money_flow",
@@ -64,9 +67,11 @@ _PATROL_MARKET_DOMAINS: Dict[str, list] = {
 # 各域收盘后数据可用的等待窗（市场本地时间）：
 # 收盘后源端整理需要时间，巡检判定「应有数据」的时点 = 收盘 + 该窗口。
 # 缺省 90 分钟，行情类源通常 30~60 分钟内可用，留裕量避免巡检与 cron 抢跑。
+# index_quotes / sector_quotes 不早于调度计划的 16:25 / 16:35（收盘 15:00 后 85 / 95 分钟）。
 _DOMAIN_READY_AFTER_CLOSE: Dict[str, int] = {
     "CN": {"default": 90, "daily_indicators": 120, "adj_factors": 150,
-           "money_flow": 90, "financial_data": 360},
+           "money_flow": 90, "financial_data": 360,
+           "index_quotes": 85, "sector_quotes": 95},
     "HK": {"default": 90},
     "US": {"default": 90, "daily_indicators": 120, "adj_factors": 120},
 }
@@ -153,12 +158,24 @@ async def _checkpoint_date(market: str, domain: str) -> Optional[date]:
         return None
 
 
+def _judge_actual_trade_date(actual: Optional[date],
+                             expected: date) -> Tuple[bool, str]:
+    """对照应有交易日给出实际行情是否落后及简短明确原因。"""
+    if actual is None:
+        return True, "actual_trade_date_missing"
+    if actual < expected:
+        return True, "actual_trade_date_behind"
+    return False, "actual_trade_date_ok"
+
+
 async def evaluate_domain(market: str, domain: str) -> Dict:
     """评估单域新鲜度，返回 {behind: bool, expected, checkpoint, reason}。
 
     判定规则：
     - 交易日域：检查点日期 < 应有交易日 → 落后（停机/失败漏跑）；
       检查点 ≥ 应有 → 正常（周末/节假日自然持平时不算落后）。
+    - 已配置 checkpoint_field 的域：检查点不落后时再核对实库最新业务日期，
+      缺行或过旧同样判落后，并返回具体原因及 actual_trade_date。
     - 自然日域：检查点距今天超过容忍天数 → 落后。
     - 无检查点：落后（从未同步，交给首次全量补齐）。
     """
@@ -187,12 +204,31 @@ async def evaluate_domain(market: str, domain: str) -> Dict:
         return {"behind": True, "expected": expected.isoformat(),
                 "checkpoint": None, "reason": "no_checkpoint"}
 
-    behind = checkpoint < expected
+    if checkpoint < expected:
+        return {
+            "behind": True,
+            "expected": expected.isoformat(),
+            "checkpoint": checkpoint.isoformat(),
+            "reason": "checkpoint_behind_expected",
+        }
+
+    field = checkpoint_field(market, domain)
+    if not field:
+        return {
+            "behind": False,
+            "expected": expected.isoformat(),
+            "checkpoint": checkpoint.isoformat(),
+            "reason": "up_to_date",
+        }
+
+    actual = await latest_stored_day(market, domain, field)
+    actual_behind, detail = _judge_actual_trade_date(actual, expected)
     return {
-        "behind": behind,
+        "behind": actual_behind,
         "expected": expected.isoformat(),
         "checkpoint": checkpoint.isoformat(),
-        "reason": ("checkpoint_behind_expected" if behind else "up_to_date"),
+        "reason": detail if actual_behind else "up_to_date",
+        "actual_trade_date": actual.isoformat() if actual else None,
     }
 
 

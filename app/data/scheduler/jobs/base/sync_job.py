@@ -5,11 +5,16 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from datetime import datetime, timezone
+from functools import cached_property
+from typing import Optional
 
 from app.core.config import settings
 from app.data.config.update_strategy import is_trading_day_only
+from app.data.core.as_of import normalize_day
 from app.data.core.domain import DataDomain, MARKET_DATA_DOMAINS
-from app.data.scheduler.checkpoint import CheckpointManager
+from app.data.core.market import get_market_timezone
+from app.data.scheduler.checkpoint import CheckpointManager, checkpoint_field, latest_stored_day
+from app.data.storage.mongo.repositories.key_spec import build_filter
 from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
 
 logger = logging.getLogger(__name__)
@@ -71,6 +76,7 @@ class BaseSyncJob(ABC):
         self.force_sync = False
         self._checkpoint = CheckpointManager()
         self._metadata = MetadataRepo()
+        self._candidate: Optional[tuple[str, dict]] = None
 
     async def execute(self) -> dict:
         """执行同步任务（跨进程分布式互斥，避免 Web/Worker 多实例重复同步）。"""
@@ -82,6 +88,7 @@ class BaseSyncJob(ABC):
         )
         if not await lock.acquire():
             logger.info(f"⏭️ 跳过 {self.market}/{self.domain}：同类同步任务正在其他实例执行")
+            await self._insert_skipped_event("locked")
             return {"status": "skipped", "reason": "locked"}
         try:
             return await self._execute_unlocked()
@@ -138,6 +145,7 @@ class BaseSyncJob(ABC):
         }
         await self._metadata.insert_event(event)
 
+        self._candidate = None
         try:
             if self.domain not in _SUPPORTED_SYNC_DOMAINS:
                 raise NotImplementedError(
@@ -148,16 +156,14 @@ class BaseSyncJob(ABC):
             if not self.force_sync and self._domain_trading_day_only():
                 if not await self._is_trading_day():
                     logger.info(f"非交易日，跳过 {self.market}/{self.domain}")
+                    await self._insert_skipped_event("non_trading_day")
                     return {"status": "skipped", "reason": "non_trading_day"}
 
             # 读取检查点
-            if self.sync_mode == "full":
-                start_date = "1970-01-01"
-            else:
-                checkpoint = await self._checkpoint.get_checkpoint(
-                    self.market, self.domain, "scheduled"
-                )
-                start_date = checkpoint or "1970-01-01"
+            checkpoint = await self._checkpoint.get_checkpoint(
+                self.market, self.domain, "scheduled"
+            )
+            start_date = await self._start_date(checkpoint)
 
             # 获取符号列表（basic_info/trade_calendar 不需要逐符号）
             symbols = (
@@ -184,22 +190,16 @@ class BaseSyncJob(ABC):
             # - 单 symbol fetch 内部的 RateLimiter / CircuitBreaker 已是 asyncio.Lock 保护的并发安全状态
             # - Semaphore 不释放到 RateLimiter sleep 期间，保证 RateLimiter 窗口不被并发破坏
             # - return_exceptions=True 保证单个 symbol 失败不影响整体
+            outcomes: list[tuple[str, object]] = []
             if len(symbols) <= 1:
                 # 单 symbol 或 __all__：保持原串行路径，避免额外调度开销
                 for symbol in symbols:
                     try:
-                        result = await self._fetch_and_write(router, symbol, start_date)
+                        outcomes.append(
+                            (symbol, await self._fetch_and_write(router, symbol, start_date))
+                        )
                     except Exception as e:  # noqa: BLE001 - 单 symbol 异常计入失败，不中断整体
-                        _record_failure(symbol, e)
-                        continue
-                    if self._is_symbol_failure(result):
-                        _record_failure(symbol, result.get("error"))
-                        continue
-                    succeeded_count += 1
-                    total_count += result.get("count", 0)
-                    src = result.get("data_source")
-                    if src:
-                        last_source = src
+                        outcomes.append((symbol, e))
             else:
                 concurrency = _resolve_sync_concurrency(self.market)
                 semaphore = asyncio.Semaphore(concurrency)
@@ -215,18 +215,21 @@ class BaseSyncJob(ABC):
                     *[_limited_fetch(sym) for sym in symbols],
                     return_exceptions=True,
                 )
-                for sym, res in zip(symbols, results):
-                    if isinstance(res, Exception):
-                        _record_failure(sym, res)
-                        continue
-                    if self._is_symbol_failure(res):
-                        _record_failure(sym, res.get("error"))
-                        continue
-                    succeeded_count += 1
-                    total_count += res.get("count", 0)
-                    src = res.get("data_source")
-                    if src:
-                        last_source = src
+                outcomes = list(zip(symbols, results))
+
+            for symbol, outcome in outcomes:
+                if isinstance(outcome, Exception):
+                    _record_failure(symbol, outcome)
+                    continue
+                if self._is_symbol_failure(outcome):
+                    error = outcome.get("error") if isinstance(outcome, dict) else outcome
+                    _record_failure(symbol, error)
+                    continue
+                succeeded_count += 1
+                total_count += outcome.get("count", 0)
+                src = outcome.get("data_source")
+                if src:
+                    last_source = src
 
             failed_count = len(failed_items)
             # 全部标的失败（有失败且无一成功）：不推进检查点，交由重试/巡检补采
@@ -258,13 +261,9 @@ class BaseSyncJob(ABC):
                     "failed_count": failed_count,
                 }
 
-            # 更新检查点：用市场本地日期，避免跨时区边界日期错位
-            from app.data.core.market import get_market_timezone
-
-            market_tz = get_market_timezone(self.market)
-            today = datetime.now(market_tz).strftime("%Y-%m-%d")
+            checkpoint_date = await self._resolve_checkpoint_date(checkpoint)
             await self._checkpoint.update_checkpoint(
-                self.market, self.domain, "scheduled", today, total_count
+                self.market, self.domain, "scheduled", checkpoint_date, total_count
             )
 
             elapsed = int((time.time() - start) * 1000)
@@ -324,6 +323,75 @@ class BaseSyncJob(ABC):
             return True
         return bool(result.get("error")) and not result.get("count")
 
+    async def _insert_skipped_event(self, reason: str) -> None:
+        """写 SYNC_SKIPPED 事件；写入失败只告警，不改变跳过路径的返回契约。"""
+        try:
+            await self._metadata.insert_event(
+                {
+                    "event_type": "SYNC_SKIPPED",
+                    "market": self.market,
+                    "domain": self.domain,
+                    "reason": reason,
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                }
+            )
+        except Exception:  # noqa: BLE001 - 事件写入失败不阻断跳过返回
+            logger.warning(
+                f"写 SYNC_SKIPPED({reason}) 事件失败 {self.market}/{self.domain}",
+                exc_info=True,
+            )
+
+    @cached_property
+    def _date_field(self) -> Optional[str]:
+        """一次作业使用同一检查点策略，避免对每个标的重复解析配置。"""
+        return checkpoint_field(self.market, self.domain)
+
+    async def _start_date(self, checkpoint: Optional[str]) -> str:
+        """虚高的旧检查点不能截断待补窗口，空库或全量同步走首次同步路径。"""
+        initial = "1970-01-01"
+        if self.sync_mode == "full" or not checkpoint:
+            return initial
+        if not self._date_field:
+            return checkpoint
+        actual = await latest_stored_day(self.market, self.domain, self._date_field)
+        return min(normalize_day(checkpoint) or initial, actual.isoformat() if actual else initial)
+
+    def _track_checkpoint_candidate(self, records: list) -> None:
+        """只保存本次各成功批次中业务键完整的最新日期和一个回读键。"""
+        field = self._date_field
+        if not field:
+            return
+        today = datetime.now(get_market_timezone(self.market)).date().isoformat()
+        for row in records:
+            if not isinstance(row, dict):
+                continue
+            raw = row.get(field)
+            if not isinstance(raw, str) or raw > today or (self._candidate and raw <= self._candidate[0]):
+                continue
+            if normalize_day(raw) != raw:
+                continue
+            try:
+                key = build_filter(self.domain, row)
+            except KeyError:
+                continue
+            if all(isinstance(v, str) and v.strip() for v in key.values()):
+                self._candidate = (raw, key)
+
+    async def _resolve_checkpoint_date(self, checkpoint: Optional[str]) -> str:
+        """仅以标准库实际存在的批次主键推进；无法证明写入时交给失败重试。"""
+        if not self._date_field:
+            return datetime.now(get_market_timezone(self.market)).date().isoformat()
+        if not self._candidate:
+            raise ValueError(f"{self.market}/{self.domain} 批次没有有效的 {self._date_field} 记录")
+        from app.data.storage.mongo.client import get_motor_db
+        from app.data.storage.mongo.collections import get_collection_name
+
+        day, key = self._candidate
+        coll = get_motor_db()[get_collection_name(self.domain, self.market)]
+        if not await coll.find_one(key, {"_id": 1}):
+            raise ValueError(f"{self.market}/{self.domain} 回读未找到 {day} 的批次主键")
+        return max(day, normalize_day(checkpoint) or "")
+
     @staticmethod
     def _summarize_failures(
         failed_items: list[tuple[str, str]], sample_limit: int = 5, max_length: int = 500
@@ -368,14 +436,19 @@ class BaseSyncJob(ABC):
         return {"count": 0, "data_source": result.source, "error": result.error}
 
     async def _write_records(self, records: list) -> int:
-        """写入仓储。"""
+        """写入仓储；配置检查点域的记录同时收集水位候选。"""
         from app.data.core.reader import Reader
 
         reader = Reader()
         repo = reader._get_repo(self.domain)
-        if repo:
-            return await repo.upsert_many(records, self.market)
-        return 0
+        if not repo:
+            return 0
+        if self.domain == DataDomain.ADJ_FACTORS.value:
+            count, records = await repo.upsert_accepted(records, self.market)
+        else:
+            count = await repo.upsert_many(records, self.market)
+        self._track_checkpoint_candidate(records)
+        return count
 
     async def _is_trading_day(self) -> bool:
         """查询交易日历。"""

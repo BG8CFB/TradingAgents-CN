@@ -32,8 +32,13 @@ class AdjFactorsRepo(MongoBaseRepo):
         所以库里已有某个来源的行的标的，别的来源的行一律跳过不写；要换来源走
         replace_symbol（整只替换，按需刷新走的就是它）。
         """
+        count, _ = await self.upsert_accepted(records, market)
+        return count
+
+    async def upsert_accepted(self, records: List[Dict], market: str) -> tuple[int, List[Dict]]:
+        """返回实际变更数与来源检查通过的记录，供调度识别幂等重放和拒收。"""
         if not records:
-            return 0
+            return 0, []
         source_by_symbol: Dict[str, str] = {}
         kept: List[Dict] = []
         for rec in records:
@@ -47,7 +52,7 @@ class AdjFactorsRepo(MongoBaseRepo):
             logger.warning("复权因子：%d 行缺少 symbol 或 data_source，不写入", dropped)
         records = kept
         if not records:
-            return 0
+            return 0, []
         foreign = await self._symbols_with_other_source(set(source_by_symbol), market, source_by_symbol)
         if foreign:
             kept = [rec for rec in records if rec.get("symbol") not in foreign]
@@ -58,7 +63,7 @@ class AdjFactorsRepo(MongoBaseRepo):
                 len(foreign), skipped,
             )
             records = kept
-        return await super().upsert_many(records, market)
+        return await super().upsert_many(records, market), records
 
     async def replace_symbol(self, symbol: str, records: List[Dict], market: str) -> int:
         """用 records 整只替换某标的的复权因子；返回写入行数。

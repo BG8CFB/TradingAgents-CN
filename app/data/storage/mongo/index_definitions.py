@@ -53,6 +53,7 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     ],
     "adj_factors": [
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("trade_date", -1)], False),
         ([("updated_at", -1)], False),
     ],
     "corporate_actions": [
@@ -103,6 +104,7 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     "money_flow": [
         # 资金流向：按 symbol + 日期唯一
         ([("symbol", 1), ("trade_date", -1)], True),
+        ([("trade_date", -1)], False),
         ([("updated_at", -1)], False),
     ],
     "margin_trading": [

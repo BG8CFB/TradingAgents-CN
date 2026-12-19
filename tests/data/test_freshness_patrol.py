@@ -1,7 +1,6 @@
 """数据新鲜度巡检与自动补数测试 — freshness_patrol 模块。
 
-设计原则：不使用 unittest.mock，走真实代码路径。
-- evaluate_domain：SimulatedMongoDB 注入，种 trade_calendar + sync_checkpoints
+- evaluate_domain：独立的真实 MongoDB 库，写入日历、检查点和行情
 - _expected_trading_date：真实日历数据驱动（周末/收盘前/节假日三态）
 - run_patrol：真实 SchedulerEngine（未启动调度器，仅注册表），
   验证落后域被发现并经 run_job_now 触发补偿
@@ -10,25 +9,13 @@
 import pytest
 from datetime import date, timedelta
 
-from test_infra import SimulatedMongoDB
+from app.data.storage.mongo.collections import get_collection_name
 
-
-@pytest.fixture
-async def patrol_db():
-    """注入 SimulatedMongoDB 并种入交易日历与检查点基础数据。"""
-    from app.data.storage.mongo import client as mongo_client
-
-    original = mongo_client._motor_db
-    db = SimulatedMongoDB()
-    mongo_client._motor_db = db
-    yield db
-    mongo_client._motor_db = original
+pytestmark = pytest.mark.requires_db
 
 
 async def _seed_calendar(db, market: str, exchange: str, days_back: int = 15):
     """种交易日历：工作日开市、周末休市（真实日历形状的简化）。"""
-    from app.data.storage.mongo.collections import get_collection_name
-
     coll = db[get_collection_name("trade_calendar", market)]
     today = date.today()
     docs = []
@@ -102,6 +89,15 @@ class TestEvaluateDomain:
         expected = await _expected_trading_date("CN", "daily_quotes")
         assert expected is not None
         await _seed_checkpoint(patrol_db, "CN", "daily_quotes", expected.isoformat())
+        coll = patrol_db[get_collection_name("daily_quotes", "CN")]
+        empty = await evaluate_domain("CN", "daily_quotes")
+        assert empty["behind"] and empty["reason"] == "actual_trade_date_missing"
+        old = (expected - timedelta(days=6)).isoformat()
+        await coll.insert_one({"symbol": "609901", "period": "daily", "trade_date": old})
+        stale = await evaluate_domain("CN", "daily_quotes")
+        assert stale["behind"] and stale["reason"] == "actual_trade_date_behind"
+        assert stale["actual_trade_date"] == old
+        await coll.insert_one({"symbol": "609901", "period": "daily", "trade_date": expected.isoformat()})
         verdict = await evaluate_domain("CN", "daily_quotes")
         assert verdict["behind"] is False
 
