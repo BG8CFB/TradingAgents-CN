@@ -26,7 +26,7 @@ import math
 import re
 import statistics
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from pydantic import ValidationError
@@ -93,6 +93,7 @@ _PRICE_FIELD_ALIASES: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
 )
 _EVENT_LIMIT = 50
 _SUMMARY_MAX_CHARS = 600
+_AUTO_SCORE_ORDER = [("auto_score_queue_at", 1), ("created_at", 1), ("task_id", 1)]
 
 _EXPORT_MEDIA_TYPES = {
     "md": "text/markdown; charset=utf-8",
@@ -438,6 +439,7 @@ class VerificationService:
             await coll.create_index([("task_id", 1)], unique=True, name="idx_vtask_task_id")
             await coll.create_index([("user_id", 1), ("created_at", -1)], name="idx_vtask_user_created")
             await coll.create_index([("status", 1), ("as_of_date", 1)], name="idx_vtask_status_asof")
+            await coll.create_index([("status", 1), *_AUTO_SCORE_ORDER], name="idx_vtask_auto_score_queue")
             await coll.create_index([("symbol", 1), ("as_of_date", -1)], name="idx_vtask_symbol_asof")
         except Exception as e:
             logger.warning(f"verification_tasks 索引创建失败(忽略): {e}")
@@ -768,13 +770,15 @@ class VerificationService:
 
         decision = extract_decision(result)
         data_cutoff = result.get("data_cutoff") or doc["as_of_date"]
+        queued_at = now_tz()
         update = {
             "status": "analyzed",
+            "auto_score_queue_at": queued_at,
             "report_id": report_id,
             "decision": decision,
             "data_cutoff": data_cutoff,
             "error": None,
-            "updated_at": now_tz(),
+            "updated_at": queued_at,
         }
         written = await coll.update_one(
             {"task_id": task_id, "status": "running", "analysis_run_id": run_id}, {"$set": update}
@@ -1241,42 +1245,62 @@ class VerificationService:
     async def score_due_tasks(self, limit: int = 200) -> Dict[str, int]:
         """批量对到期 analyzed 任务执行对照评分（每日调度入口）。
 
-        只查询 status=="analyzed" 的任务并逐条复用 score_task：
-        - 未到期（scored=False / reason=not_due）计入 skipped，状态保持 analyzed；
-        - 评分成功计入 scored（状态转 scored）；
-        - 单条异常计 failed 并继续，不中断其余任务。
-        已 scored/reviewed 不在查询范围内，重复调用幂等。
-
-        Returns:
-            {"checked": 扫描数, "scored": 评分成功数, "skipped": 未到期数, "failed": 异常数}
+        固定队首至多 limit 条，逐条复用 score_task。尚未到期和异常条目留在
+        analyzed 并移到队尾，不改变业务时间或复核版本。旧记录无排队时间，
+        按原创建时间和唯一编号排在已有排队时间的记录前，首次尝试后自然轮转。
+        返回 checked、scored、skipped 和 failed 计数。单条异常不阻断其他任务。
         """
         stats = {"checked": 0, "scored": 0, "skipped": 0, "failed": 0}
         await self._ensure_indexes()
         batch = max(1, int(limit or 200))
-        cursor = (
-            self._coll()
-            .find({"status": "analyzed"}, {"_id": 0, "task_id": 1})
-            .sort("created_at", 1)
+        coll = self._coll()
+        docs = await (
+            coll.find({"status": "analyzed"}, {"task_id": 1, "auto_score_queue_at": 1})
+            .sort(_AUTO_SCORE_ORDER)
             .limit(batch)
+            .to_list(length=batch)
         )
-        docs = await cursor.to_list(length=batch)
+        if not docs:
+            return stats
+
+        # BSON 日期只保留毫秒。检查时间若与队尾同毫秒或遇到时钟回拨，
+        # 按队尾后一毫秒入队，否则较早的 created_at 会让本条一直占据队首。
+        last = await coll.find_one(
+            {"status": "analyzed", "auto_score_queue_at": {"$type": "date"}},
+            {"auto_score_queue_at": 1},
+            sort=[("auto_score_queue_at", -1)],
+        )
+        tail = last["auto_score_queue_at"] if last else None
         for doc in docs:
             stats["checked"] += 1
             task_id = doc.get("task_id")
+            outcome = "failed"
             if not task_id:
-                stats["failed"] += 1
-                logger.warning(f"验证自动评分跳过：任务缺少 task_id doc={doc}")
-                continue
-            try:
-                res = await self.score_task(str(task_id))
-            except Exception as e:  # noqa: BLE001 - 单条失败不影响批次其余任务
-                stats["failed"] += 1
-                logger.warning(f"验证自动评分单条失败(继续) task_id={task_id}: {e}")
-                continue
-            if res.get("scored"):
-                stats["scored"] += 1
+                logger.warning("验证自动评分跳过缺少 task_id 的记录 _id=%s", doc["_id"])
             else:
-                stats["skipped"] += 1
+                try:
+                    res = await self.score_task(str(task_id))
+                    outcome = "scored" if res.get("scored") else "skipped"
+                except Exception as exc:
+                    logger.warning("验证自动评分单条失败(继续) task_id=%s: %s", task_id, exc)
+
+            if outcome != "scored":
+                checked_at = now_tz()
+                tail = max(checked_at, tail + timedelta(milliseconds=1)) if tail else checked_at
+                try:
+                    # 只轮转本次看到的排队版本，避免覆盖并行评分、复核或其他调度者的新位置。
+                    await coll.update_one(
+                        {
+                            "_id": doc["_id"],
+                            "status": "analyzed",
+                            "auto_score_queue_at": doc.get("auto_score_queue_at"),
+                        },
+                        {"$set": {"auto_score_queue_at": tail}},
+                    )
+                except Exception as exc:
+                    outcome = "failed"
+                    logger.warning("验证自动评分轮转失败(继续) _id=%s: %s", doc["_id"], exc)
+            stats[outcome] += 1
         if any(stats.values()):
             logger.info(f"验证到期自动评分完成: {stats}")
         return stats

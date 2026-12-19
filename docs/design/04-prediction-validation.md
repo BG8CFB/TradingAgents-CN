@@ -158,3 +158,17 @@
 | 只允许股票分析流程，显示参与者与真实编译计划 | `frontend/src/views/Verification/VerificationWorkflow.vue` 的 `runPreview` 请求 `POST /api/workflows/validate-run` | [桌面默认](../research/screenshots/verify-plan-overview.png)及[手机快速流程](../research/screenshots/verify-plan-mobile-quick.png)，后者两位分析师、3 组 4 个执行单元 |
 | 成员为空、校验进行中或失败时阻止提交，用序号舍弃过期响应 | 同组件的 `invalidatePreview`、`schedulePreview`、`emitChange` 和 `frontend/src/views/Verification/index.vue` 的 `createTask` | 1440 与 375 宽度下实测长短线切换、清空禁用、5 人减至 4 人、[开启阶段并增加一轮辩论](../research/screenshots/verify-plan-mobile-stages.png)，计划单元数依次为 7、6、18、20，无浏览器错误 |
 | 绑定流程、选中节点与阶段覆盖，拒绝业务流程 | `app/services/verification_service.py::create_task` 及[工作流引擎设计](06-workflow-engine.md) | 联合后端 418 项通过，前端 29 项、类型、ESLint、构建通过 |
+
+## 自动评分轮转 v1.1
+
+`score_due_tasks` 原先按创建时间仅查看最早 200 条。只要这批任务均未到期或数据暂缺，后续已到期的短期任务也可能每天都无法得到评分。不能靠调大批量上限掩盖这一问题。沿用每日 21:00 的任务、单批默认最多 200 条、人工复核和原有四项计数。只动 `app/services/verification_service.py` 的自动评分排队逻辑与相关测试，不改实际评分、模型、工作流或审核条件。
+
+- 在 verification_tasks 增加内部日期 auto_score_queue_at。进入 analyzed 时取实际入队时间。老记录无该字段，按现有创建时间与唯一任务号排在有字段记录之前。增加按 status、auto_score_queue_at、created_at、task_id 的升序索引。时间使用与现有记录一致的时区保存。每次先固定当批候选，不在同一批中重复扫描。
+- 尝试后仍为 analyzed 的未到期及失败记录按实际检查时间移至队尾，确保同一毫秒内也能让出位置。更新只匹配本次记录和原状态，不写 updated_at、scored_at、审核、结论或其他业务字段。已转为 scored 或 reviewed 的记录不重新入队。进程重启不丢位置。上限限制每次工作量，不保证过载下全部任务当天完成。
+- 新字段为内部实现细节，不加入 API 或导出，不批量迁移旧数据。回退时旧版忽略字段与索引。用真实 MongoDB、已有交易日与历史行情走完先有长周期待定、后有短周期到期、limit=1 重复执行和跨实例重启，含旧记录、异常、同时间并列，禁止用替身评分函数。
+
+| 队列与实现 | 验收 |
+| --- | --- |
+| `app/services/verification_service.py` 的 _AUTO_SCORE_ORDER、_ensure_indexes、_publish_analysis、score_due_tasks | 取队尾与实际时钟较大值，保留毫秒间隔。用文档 ID、原位置和 analyzed 状态限制轮转写入 |
+| `tests/services/test_verification_auto_score.py` 的 limit=1、旧任务、同毫秒、异常与重启 | 旧逻辑 `4 failed, 4 passed`，修正并补充确认态不动后 9 项通过。移除该文件里的替身 runner，使用归档分析字段与真实结算逻辑 |
+| 与现有评分、验证页面 API 协同 | `python -m pytest tests/services/test_verification_auto_score.py tests/services/test_verification_prices.py tests/services/test_verification_lifecycle.py tests/services/test_verification_service.py tests/services/test_verification_isolation.py tests/services/test_verification_workflow_selection.py tests/services/test_verification_default_models.py tests/routers/test_verification_api.py -q --disable-warnings -rs` 返回 `122 passed in 67.78s`。两处 Python 文件 Ruff 通过。无需新开定时器 |
