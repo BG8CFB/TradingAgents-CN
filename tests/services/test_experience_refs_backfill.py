@@ -94,6 +94,11 @@ async def exp_env(real_mongo_db):
             },
             actor="tester",
         )
+        # 这组旧调用只传入条目 ID。样本在注入当天已发布，才允许从台账补摘要。
+        await db["knowledge_entries"].update_one(
+            {"entry_id": entry["entry_id"]},
+            {"$set": {"created_at": "2026-12-17T09:30:00+08:00"}},
+        )
         entry_ids.append(entry["entry_id"])
         return entry
 

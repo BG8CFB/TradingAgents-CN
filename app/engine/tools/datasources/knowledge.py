@@ -114,15 +114,20 @@ def _search_experiences(
             task_id, agent_key = injection_key.split("::", 1)
         else:
             task_id = injection_key
+    rows = [e for e in entries if e.get("entry_id")]
     try:
         kb_entries.record_injection(
             task_id=task_id or None,
-            entry_ids=[e.get("entry_id") for e in entries if e.get("entry_id")],
-            scores=[float(e.get("score") or 0.0) for e in entries],
+            entry_ids=[str(e.get("entry_id")) for e in rows],
+            scores=[float(e.get("score") or 0.0) for e in rows],
             injected_chars=int(result.get("injected_chars") or 0),
             symbol=symbol,
             as_of=current_date,
             agent_key=agent_key or None,
+            entry_versions=[int(e.get("version") or 1) for e in rows],
+            entry_previews=[
+                str(e.get("lesson") or "").strip()[:160] for e in rows
+            ],
         )
     except Exception as e:  # noqa: BLE001 - 台账失败不影响注入
         logger.warning(f"[知识库工具] 历史经验注入台账写入失败 {symbol}: {e}")

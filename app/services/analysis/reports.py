@@ -20,6 +20,15 @@ from app.utils.timezone import format_date_short, format_iso, now_config_tz, now
 logger = logging.getLogger(__name__)
 
 
+def _without_unverified_injected_experiences(summary: Dict[str, Any]) -> Dict[str, Any]:
+    """移除模型输出自带的 injected_experiences：该字段只能由服务端注入台账写入。"""
+    if "injected_experiences" not in summary:
+        return summary
+    cleaned = dict(summary)
+    cleaned.pop("injected_experiences", None)
+    return cleaned
+
+
 class ReportsMixin:
     """报告抽取与持久化 mixin。"""
 
@@ -256,11 +265,14 @@ class ReportsMixin:
             return {}
 
     async def _backfill_experience_refs(self, task_id: str, structured_summary: Any) -> Any:
-        """把该任务注入过的历史经验补进 structured_summary.experience_refs。
+        """回填历史经验引用，并把注入台账快照写入独立字段。
 
-        服务端以 knowledge_injection_logs 为准补齐模型自填：LLM 自填条目原样保留且
-        优先，按 entry_id 去重后追加注入台账中缺失的条目（形状 {entry_id, summary}）。
-        注入台账无记录或无需补充时，原值原样返回。
+        - `experience_refs`：保持模型自填原语义与顺序，按 entry_id 去重后追加台账中
+          缺失的条目（形状 {entry_id, summary}，不带 version）。
+        - `injected_experiences`：以 knowledge_injection_logs 为准的注入事实快照，
+          形状 [{entry_id, summary, version}]，不因模型同 ID 自填而省略；摘要为空
+          表示当时注入内容无历史证据（仅保留 entry_id 与 version 占位）。
+        注入台账无记录或回填失败时原值原样返回，并剥离模型自带的同名字段以免冒充台账事实。
         """
         if not task_id or not isinstance(structured_summary, dict):
             return structured_summary
@@ -270,9 +282,9 @@ class ReportsMixin:
             injected = await asyncio.to_thread(kb_entries.build_experience_refs, task_id)
         except Exception as e:  # noqa: BLE001 - 回填是增强路径，失败不阻断保存
             logger.warning(f"⚠️ 历史经验引用回填失败 task={task_id}: {e}")
-            return structured_summary
+            return _without_unverified_injected_experiences(structured_summary)
         if not injected:
-            return structured_summary
+            return _without_unverified_injected_experiences(structured_summary)
         existing = structured_summary.get("experience_refs")
         refs = list(existing) if isinstance(existing, list) else []
         seen = {
@@ -281,17 +293,34 @@ class ReportsMixin:
             if isinstance(item, dict)
         }
         appended = False
+        injected_snapshot: list[dict[str, Any]] = []
         for item in injected:
             eid = str(item.get("entry_id") or "")
-            if not eid or eid in seen:
+            if not eid:
                 continue
-            refs.append({"entry_id": eid, "summary": str(item.get("summary") or "")})
-            seen.add(eid)
-            appended = True
-        if not appended:
-            return structured_summary
+            raw_version = item.get("version")
+            version = (
+                int(raw_version)
+                if isinstance(raw_version, int) and not isinstance(raw_version, bool) and raw_version >= 1
+                else None
+            )
+            injected_snapshot.append(
+                {
+                    "entry_id": eid,
+                    "summary": str(item.get("summary") or ""),
+                    "version": version,
+                }
+            )
+            if eid not in seen:
+                refs.append({"entry_id": eid, "summary": str(item.get("summary") or "")})
+                seen.add(eid)
+                appended = True
+        if not injected_snapshot:
+            return _without_unverified_injected_experiences(structured_summary)
         enriched = dict(structured_summary)
-        enriched["experience_refs"] = refs
+        if appended:
+            enriched["experience_refs"] = refs
+        enriched["injected_experiences"] = injected_snapshot
         return enriched
 
     async def _save_analysis_result_web_style(

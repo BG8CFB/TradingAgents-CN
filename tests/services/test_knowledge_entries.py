@@ -467,6 +467,7 @@ class TestSearchEntries:
 
     async def test_semantic_search_with_real_chroma_vectors(self, kb_env):
         """真实 Chroma：手工向量（非 mock）写入 kb_entries 并验证 where 过滤与排序。"""
+        db = kb_env["db"]
         kb_entries.reset_client()
         kb_entries.clear_index()
         # 三个向量与查询 [1,0] 的余弦相似度约 1.0 / 0.8 / 0.3
@@ -521,42 +522,58 @@ class TestSearchEntries:
             [1.0, 0.0],
             [1.0, 0.0],
         ]
-        n = kb_entries.index_entries(entries, embeddings=embeddings)
-        assert n == 5
-        assert kb_entries.index_count() == 5
+        # Mongo 为权威：同批条目写入真实集合供版本核对；直建 approved v1 无 reviewed_at，按 created_at 定下限
+        mongo_docs = [dict(e) for e in entries]
+        inserted = await db["knowledge_entries"].insert_many(mongo_docs)
+        inserted_ids = list(inserted.inserted_ids)
+        try:
+            assert await db["knowledge_entries"].count_documents(
+                {"_id": {"$in": inserted_ids}}
+            ) == 5
+            sem_doc = await db["knowledge_entries"].find_one({"entry_id": "sem-1"})
+            assert sem_doc is not None
+            assert sem_doc["version"] == 1
+            assert sem_doc.get("reviewed_at") is None
+            assert sem_doc.get("published_at") is None
 
-        result = kb_entries.search_entries(
-            "任意查询", as_of="2024-02-01",
-            query_embedding=[1.0, 0.0], top_k=3, min_score=0.35,
-        )
-        assert result["semantic"] is True
-        ids = [e["entry_id"] for e in result["entries"]]
-        # sem-future 之后生效、sem-draft 未通过、sem-3 低于阈值 → 仅 sem-1 / sem-2
-        assert ids == ["sem-1", "sem-2"]
-        scores = [e["score"] for e in result["entries"]]
-        assert scores == sorted(scores, reverse=True)
-        assert scores[0] > 0.99
-        assert 0.79 < scores[1] < 0.81
-        assert result["entries"][0]["source"]["market"] == "CN"
+            n = kb_entries.index_entries(entries, embeddings=embeddings)
+            assert n == 5
+            assert kb_entries.index_count() == 5
 
-        # where 过滤：symbol / attribution
-        r_sym = kb_entries.search_entries(
-            "任意查询", as_of="2024-02-01", query_embedding=[1.0, 0.0],
-            symbol="600000", min_score=0.35,
-        )
-        assert [e["entry_id"] for e in r_sym["entries"]] == ["sem-2"]
-        r_cat = kb_entries.search_entries(
-            "任意查询", as_of="2024-02-01", query_embedding=[1.0, 0.0],
-            attribution_category="data_missing", min_score=0.35,
-        )
-        assert [e["entry_id"] for e in r_cat["entries"]] == ["sem-2"]
+            result = kb_entries.search_entries(
+                "任意查询", as_of="2024-02-01",
+                query_embedding=[1.0, 0.0], top_k=3, min_score=0.35,
+            )
+            assert result["semantic"] is True
+            ids = [e["entry_id"] for e in result["entries"]]
+            # sem-future 之后生效、sem-draft 未通过、sem-3 低于阈值 → 仅 sem-1 / sem-2
+            assert ids == ["sem-1", "sem-2"]
+            scores = [e["score"] for e in result["entries"]]
+            assert scores == sorted(scores, reverse=True)
+            assert scores[0] > 0.99
+            assert 0.79 < scores[1] < 0.81
+            assert result["entries"][0]["source"]["market"] == "CN"
 
-        # as_of 早于 created_at → 全部排除
-        r_before = kb_entries.search_entries(
-            "任意查询", as_of="2024-01-05", query_embedding=[1.0, 0.0], min_score=0.0
-        )
-        assert r_before["entries"] == []
-        assert r_before["semantic"] is True
+            # where 过滤：symbol / attribution
+            r_sym = kb_entries.search_entries(
+                "任意查询", as_of="2024-02-01", query_embedding=[1.0, 0.0],
+                symbol="600000", min_score=0.35,
+            )
+            assert [e["entry_id"] for e in r_sym["entries"]] == ["sem-2"]
+            r_cat = kb_entries.search_entries(
+                "任意查询", as_of="2024-02-01", query_embedding=[1.0, 0.0],
+                attribution_category="data_missing", min_score=0.35,
+            )
+            assert [e["entry_id"] for e in r_cat["entries"]] == ["sem-2"]
+
+            # as_of 早于 created_at → 全部排除
+            r_before = kb_entries.search_entries(
+                "任意查询", as_of="2024-01-05", query_embedding=[1.0, 0.0], min_score=0.0
+            )
+            assert r_before["entries"] == []
+            assert r_before["semantic"] is True
+        finally:
+            await db["knowledge_entries"].delete_many({"_id": {"$in": inserted_ids}})
 
 
 # ============================================================================

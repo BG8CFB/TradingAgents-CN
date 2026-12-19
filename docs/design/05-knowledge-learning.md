@@ -111,3 +111,19 @@
 | 历史评估 | `app/services/knowledge_entry_service.py::_load_outcomes` 以 UTC 比较 BSON 日期 | 仅纳入已评分或已结算样本，缺少 settled_at 的在线记录排除 |
 
 验证任务旧记录没有 scored_at 时用 updated_at 保守估计，可能低估后续复核的旧样本。重新评分会覆盖旧结果，无法重建被覆盖的评分。无截止日期的统计不变，无需迁移。复验 `python -m pytest tests/services/test_knowledge_eval_cutoff.py tests/services/test_learning_loop_e2e.py tests/services/test_verification_service.py -q`。
+
+## 复盘晋升与历史知识的时间边界（2026-12-19）
+
+目标是让同一次复盘重试只产生一份候选知识，并能解释历史报告当时收到了哪个版本。依据为本仓库 MongoDB 真实写入、检索和重放测试。回归先复现了两类错误，缺失部分注入快照时取到 v2 而非 v1，损坏的审批日期仍让正文进入了历史搜索。以下行为在修正后均有真实库断言。
+
+| 步骤与验收标准 | 文档—代码对应 | 验证位置 |
+|---|---|---|
+| 草稿复盘也可提出待审知识。同一复盘及标准化内容重复或并发晋升只创建一次，内容不同可分别提交，重试不降级已批准条目 | `app/services/review_service.py::promote` 按稳定 ID 创建，唯一约束冲突后核对已有记录，关联使用集合追加 | `test_review_promotion_idempotency.py` |
+| 直发从创建时起可见，待审从审核时起可见。编辑已发布内容、失效、到期与合并源条目时保留旧版本的可见区间 | `app/services/knowledge_entry_service.py` 的 `create_entry`、`approve_entry`、`update_entry`、`_archive_update` 和 `merge_entry`，`publication_history` 记录版本及左闭右开的 `[from_at, until_at)` | `test_knowledge_publication_history.py` |
+| 历史日期按可见版本检索。损坏或无法证明的时间不回填为今天的版本，未来向量不得挤占可见名额 | `app/data/knowledge/entries.py::publication_start` 与历史检索逻辑按 MongoDB 的可见 ID 和版本筛选，用修订快照还原旧内容，向量不可用的历史正文保留关键词检索 | `test_knowledge_historical_search.py`、`tests/routers/test_knowledge_api.py` |
+| 注入时按条目顺序冻结版本和摘要预览。旧台账或不完整快照只在分析时点与写入时点较早者以前寻找证据，无法证明时留空 | `app/engine/tools/datasources/knowledge.py` 与 `app/data/knowledge/entries.py::record_injection`、`_injection_replay_bounds` | `test_knowledge_injection_versions.py` |
+| 报告保留模型自述顺序，单列 `injected_experiences[]` 的 `entry_id`、`version`、`summary`。实际注入记录由服务端读取，忽略模型填写的同名字段 | `app/services/analysis/reports.py::_backfill_experience_refs` | `test_report_injection_snapshots.py`、`test_experience_refs_backfill.py` |
+
+表中未带目录的用例在 `tests/services/`。旧版 v2 以上没有独立发布时间时，使用审批或创建时间与更新时间中更晚的有效时点。单条知识的状态和版本条件更新受单文档原子性保护。修订集合和复盘关联跨集合操作可能分别失败，重试时核对既有记录。缺失修订快照的历史文本无法完整重建。新增字段可增量读取，无批量迁移。
+
+主控在独立测试库运行 `python -m pytest tests/services/test_knowledge_entries.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_historical_search.py tests/services/test_knowledge_injection_versions.py tests/services/test_review_promotion_idempotency.py tests/routers/test_knowledge_api.py tests/routers/test_review_api.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py tests/engine/test_knowledge_injection.py tests/engine/workflow/test_service_workflow_nodes.py tests/services/test_knowledge_eval_cutoff.py tests/services/test_experience_refs_backfill.py tests/services/test_report_injection_snapshots.py tests/routers/test_screening_knowledge_api.py -q`，90 passed，3 warnings，90.48 秒。另执行 `ruff check app tests scripts` 与 `lint-imports`，静态检查通过，三条依赖契约均满足。

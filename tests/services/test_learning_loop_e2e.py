@@ -180,6 +180,15 @@ async def _set_created(db, entry_id: str, date_str: str) -> None:
     )
 
 
+async def _set_reviewed_at(db, entry_id: str, date_str: str) -> None:
+    """回填条目审批时刻（模拟审批发生在历史 as_of 当日）。"""
+    iso = datetime.strptime(date_str, "%Y-%m-%d").replace(tzinfo=ZoneInfo("Asia/Shanghai")).isoformat()
+    await db["knowledge_entries"].update_one(
+        {"entry_id": entry_id},
+        {"$set": {"reviewed_at": iso}},
+    )
+
+
 async def _cleanup_loop_data(db, index_dates=None) -> None:
     """只清理本测试假标的/假标的产物（按 symbol 与派生的 id 链）。"""
     vdocs = await db["verification_tasks"].find(
@@ -557,6 +566,14 @@ class TestLearningLoopE2E:
 
         # 7b) 模拟条目在 as_of 当日入库：created_at <= as_of，但 valid_from=次日 仍未生效
         await _set_created(db, eid, as_of)
+        # 创建时间已回拨，但审批时刻仍是之后：历史时点下后来审批的知识不应命中
+        hist_reviewed_later = await entry_svc.search_entries(query, as_of=valid_from, **filters)
+        assert hist_reviewed_later["entries"] == []
+        hist_reviewed_later_at_as_of = await entry_svc.search_entries(query, as_of=as_of, **filters)
+        assert hist_reviewed_later_at_as_of["entries"] == []
+
+        # 将本条测试记录的审批时刻置为模拟历史当日，再重跑原检索、注入、效果与全部原断言
+        await _set_reviewed_at(db, eid, as_of)
         hist_valid_from_gate = await entry_svc.search_entries(query, as_of=as_of, **filters)
         assert hist_valid_from_gate["entries"] == []
         hist_on_effective = await entry_svc.search_entries(query, as_of=valid_from, **filters)

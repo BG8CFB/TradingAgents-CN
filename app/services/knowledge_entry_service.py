@@ -14,6 +14,7 @@
 """
 
 import asyncio
+import hashlib
 import logging
 import time
 import uuid
@@ -22,6 +23,7 @@ from typing import Any, Dict, List, Optional
 from zoneinfo import ZoneInfo
 
 from pydantic import ValidationError
+from pymongo.errors import DuplicateKeyError
 
 from app.core.database import get_mongo_db
 from app.data.knowledge import entries as kb_entries
@@ -55,12 +57,20 @@ class KnowledgeStateError(KnowledgeError, RuntimeError):
     """条目状态不允许当前操作。"""
 
 
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
 def _now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _now_shanghai_iso() -> str:
+    """发布可见区间使用上海时间 ISO 串（读侧按同一约定解析）。"""
+    return datetime.now(_SHANGHAI_TZ).isoformat()
+
+
 def _today_str() -> str:
-    return datetime.now(timezone.utc).date().isoformat()
+    return datetime.now(_SHANGHAI_TZ).date().isoformat()
 
 
 def _now_ts() -> float:
@@ -68,8 +78,82 @@ def _now_ts() -> float:
 
 
 def _public(doc: Dict[str, Any]) -> Dict[str, Any]:
-    out = {k: v for k, v in doc.items() if k not in ("_id", "created_ts", "updated_ts")}
+    out = {
+        k: v
+        for k, v in doc.items()
+        if k not in ("_id", "created_ts", "updated_ts", "publication_history")
+    }
     return out
+
+
+
+
+def _freeze_publication_lower_bound(
+    entry_id: str, doc: Dict[str, Any], set_fields: Dict[str, Any]
+) -> tuple[Dict[str, Any], Dict[str, Any]]:
+    """元数据更新冻结已批准条目的可见下限，返回 (set_fields, filter)。
+
+    旧的 v>1 已批准条目没有 published_at 时可见下限取自 updated_at，单纯抬高
+    updated_at 会让历史回放区间漂移。写入前把原可见起点落到 published_at，读取
+    侧优先使用该字段。filter 在状态/版本条件外要求 published_at 仍为读取时的值
+    （缺失时允许仍缺失或等于刚冻结的值），避免并发版本变更/元数据更新被旧值覆盖；
+    调用方在 $set 之外的 $inc 等操作保持不变。
+    """
+    filt = _state_filter(entry_id, doc)
+    existing = doc.get("published_at")
+    fields = set_fields
+    if doc.get("review_status") == "approved" and not existing:
+        start = kb_entries.publication_start(doc)
+        if start:
+            fields = {**set_fields, "published_at": start}
+            filt["$or"] = [{"published_at": None}, {"published_at": start}]
+        else:
+            filt["published_at"] = None
+    elif existing:
+        filt["published_at"] = existing
+    else:
+        filt["published_at"] = None
+    return fields, filt
+
+
+def _publication_entry(doc: Dict[str, Any], now: str) -> Optional[Dict[str, Any]]:
+    """生成归档引用；非 approved 条目不可归档。"""
+    if doc.get("review_status") != "approved":
+        return None
+    start = kb_entries.publication_start(doc)
+    if not start:
+        return None
+    return {
+        "version": int(doc.get("version") or 1),
+        "from_at": start,
+        "until_at": now,
+    }
+
+
+def _archive_update(
+    set_fields: Dict[str, Any], doc: Dict[str, Any], now: str
+) -> Dict[str, Any]:
+    """状态/版本变更的 Mongo 更新体：$set 字段 + 必要时同一次 $push 归档引用。"""
+    update: Dict[str, Any] = {"$set": set_fields}
+    item = _publication_entry(doc, now)
+    if item is not None:
+        update["$push"] = {"publication_history": item}
+    return update
+
+
+def _state_filter(entry_id: str, doc: Dict[str, Any]) -> Dict[str, Any]:
+    """按读取时的状态与版本做条件更新，防止并发覆盖。"""
+    filt: Dict[str, Any] = {"entry_id": entry_id}
+    if "review_status" in doc:
+        filt["review_status"] = doc.get("review_status")
+    if "version" in doc:
+        filt["version"] = doc.get("version")
+    return filt
+
+
+def _ensure_matched(result: Any, entry_id: str) -> None:
+    if getattr(result, "matched_count", 0) != 1:
+        raise KnowledgeStateError(f"知识条目 {entry_id} 并发修改冲突，请重试")
 
 
 def _eval_cutoff(as_of: Optional[str]) -> Optional[float]:
@@ -179,8 +263,14 @@ class KnowledgeEntryService:
         *,
         review_status: Optional[str] = None,
         origin: Optional[str] = None,
+        idempotency_key: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """创建知识条目（默认 draft / human；promote 传 pending_review / auto_draft）。"""
+        """创建知识条目（默认 draft / human；promote 传 pending_review / auto_draft）。
+
+        idempotency_key 仅供内部调用方（如复盘晋升）使用：由调用方摘要生成确定性
+        entry_id，已有同标识条目直接返回，不改其版本/审核状态；并发插入撞唯一索引时
+        按同标识回读，其他写入错误原样抛出。
+        """
         await self._ensure_indexes()
         if isinstance(payload, KnowledgeEntryCreate):
             req = payload
@@ -201,7 +291,17 @@ class KnowledgeEntryService:
         status = review_status or req.review_status
         if status not in ("draft", "pending_review", "approved", "rejected", "expired", "merged"):
             raise KnowledgeValidationError(f"review_status 非法: {status}")
-        entry_id = f"kb-{uuid.uuid4().hex[:16]}"
+        deterministic = idempotency_key is not None
+        if deterministic:
+            key = str(idempotency_key).strip()
+            if not key:
+                raise KnowledgeValidationError("idempotency_key 不能为空")
+            entry_id = f"kb-idem-{hashlib.sha256(key.encode('utf-8')).hexdigest()[:24]}"
+            existing = await self._coll().find_one({"entry_id": entry_id})
+            if existing is not None:
+                return _public(existing)
+        else:
+            entry_id = f"kb-{uuid.uuid4().hex[:16]}"
         now = _now_iso()
         doc: Dict[str, Any] = {
             "entry_id": entry_id,
@@ -226,8 +326,17 @@ class KnowledgeEntryService:
             "updated_ts": _now_ts(),
             "reviewed_by": None,
             "reviewed_at": None,
+            "publication_history": [],
         }
-        await self._coll().insert_one(doc)
+        try:
+            await self._coll().insert_one(doc)
+        except DuplicateKeyError:
+            if not deterministic:
+                raise
+            existing = await self._coll().find_one({"entry_id": entry_id})
+            if existing is None:
+                raise
+            return _public(existing)
         await self._write_revision(doc, actor)
         if status == "approved":
             await self._sync_index(doc)
@@ -344,9 +453,15 @@ class KnowledgeEntryService:
             return _public(doc)
 
         new_version = int(doc.get("version") or 1) + 1
-        now = _now_iso()
+        approved = doc.get("review_status") == "approved"
+        now = _now_shanghai_iso() if approved else _now_iso()
         set_fields = {**updates, "version": new_version, "updated_at": now, "updated_ts": _now_ts()}
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        if approved:
+            set_fields["published_at"] = now
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), _archive_update(set_fields, doc, now)
+        )
+        _ensure_matched(result, entry_id)
         updated = {**doc, **set_fields}
         await self._write_revision(updated, actor)
         if updated.get("review_status") == "approved":
@@ -376,18 +491,24 @@ class KnowledgeEntryService:
             "updated_at": now,
             "updated_ts": _now_ts(),
         }
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), {"$set": set_fields}
+        )
+        _ensure_matched(result, entry_id)
         return _public({**doc, **set_fields})
 
     async def approve_entry(self, entry_id: str, actor: Optional[str] = None) -> Dict[str, Any]:
-        """审核通过：pending_review → approved，并写入/更新向量索引。"""
+        """审核通过：pending_review → approved，并写入/更新向量索引。
+
+        人工通过的可见起点即 reviewed_at，不冗余写 published_at。
+        """
         await self._ensure_indexes()
         doc = await self._load(entry_id)
         if doc.get("review_status") != "pending_review":
             raise KnowledgeStateError(
                 f"知识条目 {entry_id} 当前状态 {doc.get('review_status')}，仅 pending_review 可通过审核"
             )
-        now = _now_iso()
+        now = _now_shanghai_iso()
         set_fields = {
             "review_status": "approved",
             "reviewed_by": actor,
@@ -395,10 +516,45 @@ class KnowledgeEntryService:
             "updated_at": now,
             "updated_ts": _now_ts(),
         }
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), {"$set": set_fields}
+        )
+        _ensure_matched(result, entry_id)
         updated = {**doc, **set_fields}
+        await self._sync_revision_approval(
+            entry_id, int(doc.get("version") or 1), updated
+        )
         await self._sync_index(updated)
         return _public(updated)
+
+    async def _sync_revision_approval(
+        self, entry_id: str, version: int, approved: Dict[str, Any]
+    ) -> None:
+        """让当前版本修订快照带上批准信息（不新增版本、不改动 actor/created_at）。
+
+        条目文档与修订快照分属两个集合，无跨集合事务：若快照更新失败或旧数据缺失
+        同版本修订记录，只记告警，审批状态仍以条目文档为准，快照保留原状。
+        """
+        try:
+            result = await self._rev_coll().update_one(
+                {"entry_id": entry_id, "version": version},
+                {
+                    "$set": {
+                        "snapshot.review_status": "approved",
+                        "snapshot.reviewed_by": approved.get("reviewed_by"),
+                        "snapshot.reviewed_at": approved.get("reviewed_at"),
+                        "snapshot.updated_at": approved.get("updated_at"),
+                    }
+                },
+            )
+            if getattr(result, "matched_count", 0) != 1:
+                logger.warning(
+                    f"知识条目 {entry_id} v{version} 修订快照缺失，未写入批准信息"
+                )
+        except Exception as e:  # noqa: BLE001 - 审批已落库，快照同步失败不回滚
+            logger.warning(
+                f"知识条目 {entry_id} v{version} 修订快照写入批准信息失败: {e}"
+            )
 
     async def reject_entry(
         self, entry_id: str, actor: Optional[str] = None, comment: Optional[str] = None
@@ -418,7 +574,10 @@ class KnowledgeEntryService:
             "updated_at": now,
             "updated_ts": _now_ts(),
         }
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), {"$set": set_fields}
+        )
+        _ensure_matched(result, entry_id)
         await self._remove_index(entry_id)
         return _public({**doc, **set_fields})
 
@@ -438,7 +597,10 @@ class KnowledgeEntryService:
             "updated_at": now,
             "updated_ts": _now_ts(),
         }
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), {"$set": set_fields}
+        )
+        _ensure_matched(result, entry_id)
         return _public({**doc, **set_fields})
 
     async def review_entry(
@@ -469,7 +631,7 @@ class KnowledgeEntryService:
             raise KnowledgeStateError(f"知识条目 {entry_id} 已合并（merged），不可失效")
         if doc.get("review_status") == "expired":
             return _public(doc)
-        now = _now_iso()
+        now = _now_shanghai_iso()
         set_fields = {
             "review_status": "expired",
             "updated_at": now,
@@ -477,7 +639,10 @@ class KnowledgeEntryService:
             "expire_reason": reason,
             "expired_by": actor,
         }
-        await self._coll().update_one({"entry_id": entry_id}, {"$set": set_fields})
+        result = await self._coll().update_one(
+            _state_filter(entry_id, doc), _archive_update(set_fields, doc, now)
+        )
+        _ensure_matched(result, entry_id)
         await self._remove_index(entry_id)
         return _public({**doc, **set_fields})
 
@@ -490,26 +655,44 @@ class KnowledgeEntryService:
                 "review_status": "approved",
                 "valid_until": {"$ne": None, "$lt": day},
             },
-            {"entry_id": 1},
-        )
-        ids = [d["entry_id"] async for d in cursor if d.get("entry_id")]
-        if not ids:
-            return 0
-        now = _now_iso()
-        await self._coll().update_many(
-            {"entry_id": {"$in": ids}},
             {
-                "$set": {
-                    "review_status": "expired",
-                    "updated_at": now,
-                    "updated_ts": _now_ts(),
-                    "expire_reason": "valid_until",
-                }
+                "entry_id": 1,
+                "version": 1,
+                "review_status": 1,
+                "published_at": 1,
+                "reviewed_at": 1,
+                "created_at": 1,
+                "updated_at": 1,
             },
         )
-        for eid in ids:
+        docs = [d async for d in cursor if d.get("entry_id")]
+        if not docs:
+            return 0
+        now = _now_shanghai_iso()
+        expired_ids: List[str] = []
+        for doc in docs:
+            eid = doc["entry_id"]
+            set_fields = {
+                "review_status": "expired",
+                "updated_at": now,
+                "updated_ts": _now_ts(),
+                "expire_reason": "valid_until",
+            }
+            filt = {
+                "entry_id": eid,
+                "review_status": "approved",
+                "valid_until": {"$ne": None, "$lt": day},
+            }
+            if "version" in doc:
+                filt["version"] = doc["version"]
+            result = await self._coll().update_one(
+                filt, _archive_update(set_fields, doc, now)
+            )
+            if getattr(result, "matched_count", 0) == 1:
+                expired_ids.append(eid)
+        for eid in expired_ids:
             await self._remove_index(eid)
-        return len(ids)
+        return len(expired_ids)
 
     async def merge_entry(
         self, source_id: str, target_id: str, actor: Optional[str] = None
@@ -531,8 +714,9 @@ class KnowledgeEntryService:
         if target.get("review_status") == "merged":
             raise KnowledgeStateError(f"目标条目 {target_id} 已被合并，不可作为合并目标")
 
-        now = _now_iso()
-        merged_citations = int(target.get("citation_count") or 0) + int(source.get("citation_count") or 0)
+        now = _now_shanghai_iso()
+        source_citations = int(source.get("citation_count") or 0)
+        target_citations = int(target.get("citation_count") or 0)
         src_fields = {
             "review_status": "merged",
             "superseded_by": target_id,
@@ -540,15 +724,26 @@ class KnowledgeEntryService:
             "updated_at": now,
             "updated_ts": _now_ts(),
         }
-        tgt_fields = {
-            "citation_count": merged_citations,
-            "updated_at": now,
-            "updated_ts": _now_ts(),
-        }
-        await self._coll().update_one({"entry_id": source_id}, {"$set": src_fields})
-        await self._coll().update_one({"entry_id": target_id}, {"$set": tgt_fields})
+        tgt_fields, tgt_filter = _freeze_publication_lower_bound(
+            target_id,
+            target,
+            {"updated_at": now, "updated_ts": _now_ts()},
+        )
+        src_result = await self._coll().update_one(
+            _state_filter(source_id, source), _archive_update(src_fields, source, now)
+        )
+        _ensure_matched(src_result, source_id)
+        tgt_result = await self._coll().update_one(
+            tgt_filter,
+            {"$set": tgt_fields, "$inc": {"citation_count": source_citations}},
+        )
+        _ensure_matched(tgt_result, target_id)
         await self._remove_index(source_id)
-        updated_target = {**target, **tgt_fields}
+        updated_target = {
+            **target,
+            **tgt_fields,
+            "citation_count": target_citations + source_citations,
+        }
         if updated_target.get("review_status") == "approved":
             await self._sync_index(updated_target)
         return {"source": _public({**source, **src_fields}), "target": _public(updated_target)}
@@ -571,15 +766,21 @@ class KnowledgeEntryService:
         c2 = list(other.get("conflict_with") or [])
         if entry_id not in c2:
             c2.append(entry_id)
-        await self._coll().update_one(
-            {"entry_id": entry_id},
-            {"$set": {"conflict_with": c1, "updated_at": now, "updated_ts": _now_ts()}},
+        fields1, filter1 = _freeze_publication_lower_bound(
+            entry_id,
+            doc,
+            {"conflict_with": c1, "updated_at": now, "updated_ts": _now_ts()},
         )
-        await self._coll().update_one(
-            {"entry_id": other_entry_id},
-            {"$set": {"conflict_with": c2, "updated_at": now, "updated_ts": _now_ts()}},
+        fields2, filter2 = _freeze_publication_lower_bound(
+            other_entry_id,
+            other,
+            {"conflict_with": c2, "updated_at": now, "updated_ts": _now_ts()},
         )
-        return _public({**doc, "conflict_with": c1, "updated_at": now})
+        res1 = await self._coll().update_one(filter1, {"$set": fields1})
+        _ensure_matched(res1, entry_id)
+        res2 = await self._coll().update_one(filter2, {"$set": fields2})
+        _ensure_matched(res2, other_entry_id)
+        return _public({**doc, **fields1})
 
     async def get_revisions(self, entry_id: str) -> List[Dict[str, Any]]:
         """修订历史（按 version 升序）。"""
@@ -591,9 +792,18 @@ class KnowledgeEntryService:
     # ── 检索与索引 ───────────────────────────────────────────────────
 
     async def search_entries(self, query: str = "", as_of: Optional[str] = None, **kwargs) -> Dict[str, Any]:
-        """检索已审核通过且未过期的经验条目（线程池执行同步数据层检索）。"""
+        """检索已审核通过且未过期的经验条目（线程池执行同步数据层检索）。
+
+        数据层对非法 as_of 抛 ValueError，这里转为 KnowledgeValidationError，
+        使路由按参数错误（4xx）返回而非 500。
+        """
         await self._ensure_indexes()
-        return await asyncio.to_thread(kb_entries.search_entries, query, as_of, **kwargs)
+        try:
+            return await asyncio.to_thread(kb_entries.search_entries, query, as_of, **kwargs)
+        except KnowledgeValidationError:
+            raise
+        except ValueError as e:
+            raise KnowledgeValidationError(f"检索参数非法: {e}") from e
 
     async def reindex_entries(self) -> Dict[str, Any]:
         """重建条目向量索引：清空集合后写入全部 approved 条目。"""
@@ -641,8 +851,14 @@ class KnowledgeEntryService:
         symbol: Optional[str] = None,
         as_of: Optional[str] = None,
         agent_key: Optional[str] = None,
+        entry_versions: Optional[List[int]] = None,
+        entry_previews: Optional[List[str]] = None,
     ) -> Optional[Dict[str, Any]]:
-        """记录一次知识注入（写 knowledge_injection_logs + 递增 citation_count）。"""
+        """记录一次知识注入（写 knowledge_injection_logs + 递增 citation_count）。
+
+        `entry_versions` / `entry_previews` 可选，与 `entry_ids` 顺序对齐；缺省时由
+        数据层按当前条目补全并冻结。
+        """
         await self._ensure_indexes()
         doc = await asyncio.to_thread(
             kb_entries.record_injection,
@@ -653,6 +869,8 @@ class KnowledgeEntryService:
             symbol,
             as_of,
             agent_key,
+            entry_versions=list(entry_versions) if entry_versions is not None else None,
+            entry_previews=list(entry_previews) if entry_previews is not None else None,
         )
         if doc is None:
             return None

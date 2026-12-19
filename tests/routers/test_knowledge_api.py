@@ -470,3 +470,21 @@ class TestKnowledgeApiEntries:
             assert ev2["entries"][0]["entry_id"] == eid
             assert ev2["entries"][0]["injection_count"] == 1
             assert ev2["entries"][0]["cited_count"] == 1
+
+    async def test_search_invalid_as_of_returns_4xx(self, kb_api_env):
+        env = kb_api_env
+        normal = _headers(env, "normal")
+        async with AsyncClient(transport=ASGITransport(app=env["app"]), base_url="http://test") as client:
+            for bad in ("not-a-date", "2024-02-30"):
+                r = await client.get(
+                    "/api/knowledge/entries",
+                    params={"search": "数据缺失 复盘", "as_of": bad},
+                    headers=normal,
+                )
+                assert r.status_code in (400, 422), f"GET got {r.status_code}: {r.text}"
+            r = await client.post(
+                "/api/knowledge/entries/search",
+                json={"query": "数据缺失 复盘", "as_of": "not-a-date"},
+                headers=normal,
+            )
+            assert r.status_code in (400, 422), f"POST got {r.status_code}: {r.text}"

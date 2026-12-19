@@ -12,6 +12,8 @@
 知识条目的落库与审核交给 `app/services/knowledge_entry_service.py`。
 """
 
+import hashlib
+import json
 import logging
 import time
 import uuid
@@ -705,23 +707,42 @@ class ReviewService:
             origin=req.origin or "auto_draft",
             review_status="pending_review",
         )
+        normalized_payload = entry_payload.model_dump(mode="json")
+        normalized_payload["tags"] = sorted(normalized_payload.get("tags") or [])
+        normalized_payload["scene"]["tags"] = sorted(normalized_payload["scene"].get("tags") or [])
+        for field in ("markets", "industries", "horizons", "strategies"):
+            normalized_payload["applicability"][field] = sorted(
+                normalized_payload["applicability"].get(field) or []
+            )
+        canonical = json.dumps(
+            {"record_id": record_id, "payload": normalized_payload},
+            ensure_ascii=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        promotion_key = (
+            f"review-promote:{record_id}:"
+            f"{hashlib.sha256(canonical.encode('utf-8')).hexdigest()}"
+        )
         try:
             entry = await self.entry_service.create_entry(
                 entry_payload,
                 actor=actor,
                 review_status="pending_review",
                 origin=req.origin or "auto_draft",
+                idempotency_key=promotion_key,
             )
         except KnowledgeValidationError as e:
             raise ReviewValidationError(str(e)) from e
 
-        now = _now_iso()
-        entry_ids = list(record.get("knowledge_entry_ids") or [])
-        if entry["entry_id"] not in entry_ids:
-            entry_ids.append(entry["entry_id"])
-        updates = {"knowledge_entry_ids": entry_ids, "updated_at": now, "updated_ts": _now_ts()}
-        await self._coll().update_one({"record_id": record_id}, {"$set": updates})
-        updated_record = _public({**record, **updates})
+        await self._coll().update_one(
+            {"record_id": record_id},
+            {
+                "$addToSet": {"knowledge_entry_ids": entry["entry_id"]},
+                "$set": {"updated_at": _now_iso(), "updated_ts": _now_ts()},
+            },
+        )
+        updated_record = _public(await self._load_record(record_id))
         return {"entry": entry, "review_record": updated_record}
 
 
