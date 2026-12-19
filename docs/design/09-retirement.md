@@ -79,3 +79,8 @@
 - `tests/conftest.py` 的 `temporary_mongo_db` 每例分配独立 UUID 库，`isolated_mongo_db` 同时绑定数据层及应用。真实用户查询后恢复连接。路由测试复用实际应用、请求和权限；港美同步用例持有原生进程内锁，验证不采集、无检查点，未访问外部市场。筛选回读实际快照，不清空其他集合。
 - `tests/security/test_review_fixes.py` 用独立临时库的唯一索引触发两次实际重复键错误，利用[仅绑定该客户端的写命令事件](https://pymongo.readthedocs.io/en/stable/api/pymongo/monitoring.html)安排第二条真实连接在重读前写入。不覆写数据库返回值。测试配置写入临时文件，退出时还原。模型删除的三个用例从新库真实写入、读取版本及剩余配置。
 - 主控用 `python -m pytest` 加 `tests/security/test_router_auth.py tests/security/test_pr3_auth_details.py tests/security/test_review_fixes_v3.py tests/routers/test_sync_market_routes.py tests/routers/test_screening_strategies_api.py tests/core/test_core_config.py tests/core/test_core_config_bridge.py tests/engine/test_engine_default_config.py tests/security/test_pr2_core_security.py tests/security/test_review_fixes.py tests/services/chat/test_chat_service.py tests/data/test_metadata_source_rename.py` 和 `-m "not ai" -q --show-capture=no`，两次各 228 项通过，后一次在删除替身后执行（86.50 秒）。路由和数据源扩展组另跑 108 项通过。此前组合中 3 项因工作区另一组路由改动漏导入脱敏函数而失败，恢复后已复验。Ruff、导入契约、CI 配置解析通过。20 文件合计净减 959 行，无运行库或生产配置变更。
+
+### Tushare 调用模板
+
+- `tests/data/test_tushare_common_client.py` 对应 `app/data/sources/tushare_common/{client,caller}.py` 及 `base/mappers.py`。移除自建客户端与专用异常类。当前环境 SDK 1.4.29，本地公式检查参数与返回，pandas 走真实空结果，未监听的本机预留端口产生连接拒绝，空配置由独立数据库读取。官方 SDK 的方法绑定与调用区分验证。
+- 主控 `python -m pytest tests/data/test_tushare_common_client.py -q --show-capture=no`，24 项通过，净减 16 行。5003/10001 的兼容输入使用公开数值 code 的原生异常对象直接测分类与映射；此 SDK 的本地方法不能触发上游业务码。没有访问港股接口，不以此证明外部授权有效。
