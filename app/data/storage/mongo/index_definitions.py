@@ -75,8 +75,8 @@ INDEX_DEFINITIONS: Dict[str, List[Tuple[List[tuple], bool]]] = {
     ],
     "news": [
         ([("content_hash", 1)], True),
-        # 发布时间字段是 publish_time（schema/adapter 写入口径）；此前定义在
-        # 不存在的 pub_date 上，等于该查询模式没有索引
+        # 全市场新闻没有 symbol 等值前缀，需独立的发布时间范围索引。
+        ([("publish_time", -1)], False),
         ([("symbol", 1), ("publish_time", -1)], False),
         ([("updated_at", -1)], False),
     ],

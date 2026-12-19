@@ -166,7 +166,6 @@ def test_exempt_files_snapshot():
         "services/favorites_service.py",
         "services/knowledge_entry_service.py",
         "services/model_capability_service.py",
-        "services/news_data_service.py",
         "services/notifications_service.py",
         "services/operation_log_service.py",
         "services/queue_service.py",

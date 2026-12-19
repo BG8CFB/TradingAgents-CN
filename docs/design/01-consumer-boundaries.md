@@ -46,3 +46,15 @@
 | 服务直连存储或来源仅靠豁免清单约束 | `pyproject.toml` 为 `app.services` 声明禁止直接导入 `app.data.storage`、`app.data.sources` 的契约，移除剩余两项相关豁免 | `ruff check app tests scripts` 通过，`lint-imports` 为 4 kept、0 broken |
 
 主控执行 `python -m pytest tests/routers/test_cache_delete_item.py tests/security/test_pr3_auth_details.py tests/security/test_review_fixes_v3.py tests/lint/test_data_access_conventions.py tests/core/test_core_redis_client.py tests/auth/test_auth_service.py tests/features/test_auth_and_user.py -m "not ai" -q`，101 项通过，11 条警告。本轮替换了与上述连接相关的旧内存 Redis 注入，并沿用原有非 Redis 测试设施；该结果不代表全仓早期测试均已改用真实基础设施。连接行为没有新增配置要求，撤回该提交即可恢复旧入口。
+
+### 新闻时窗与个股公告
+
+| 用户路径 | 代码和验收 |
+| --- | --- |
+| 工作台、个股查询 | `app/routers/news_data.py`、`app/services/news_data_service.py` 统一由 `DataInterface` 查库，移除无人调用的两套直写、私设索引和 lint 豁免。单股无数据才请求刷新，刷新成功后再读。只有本次写入且复查命中的语料可标记为实时。 |
+| 数据与索引 | `app/data/query/screening_query.py`、`app/data/storage/mongo/{repositories/news_repo,index_definitions}.py` 先按已索引时间范围选候选，再统一上海钟面、UTC、BSON 时间与时间戳，先过滤再稳定排序、计数和分页。18,000 条隔离数据中，24 小时市场窗口命中 200 条、个股 2 条，分别检查 400、4 条文档，均走索引。未重写历史行或在生产建索引。 |
+| 手动同步 | `POST /api/news/sync/start` 只接受市场空对象或 A 股 symbol。旧的 data_sources、hours_back、max_news_per_source 从未影响调度，显式传入现返回 422。市场走正式调度器，复用已有运行标识或说明未调度。单股返回写入、无新增、争锁、超时或失败，已移除 worker 的中转函数。 |
+| 详情页 | `app/routers/stocks.py`、`frontend/src/api/stocks.ts`、`frontend/src/views/Stocks/Detail.vue` 使 days 和 include_announcements 生效。新闻按实际时刻，公告索引按上海日期，合并后按相同链接或同日标题去重再截断。旧参数维持默认 30 天和 50 条，days 为 1–3650，limit 为 1–200。公告展示不为日精度记录补零点。刷新失败且有本地公告时仍展示并提示部分数据。 |
+| 现场 | 宁德时代[手机改前](../research/screenshots/process-stknews-before-mobile.png)把 12 份公告当成新闻。近 30 天库内有 15 份公告和 11 条重合语料，[桌面](../research/screenshots/process-stknews-final-desktop.png)和[手机](../research/screenshots/process-stknews-final-mobile.png)修复后均显示 15 条公告链接，纯新闻筛选有空状态。无控制台错误。 |
+
+6 个详情用例先失败。主控复跑 `python -m pytest tests/routers/test_stock_news.py tests/routers/test_news_data_query.py tests/routers/test_news_data_sync.py tests/data/test_news_repo_time.py tests/lint/test_data_access_conventions.py tests/lint/test_router_conventions.py tests/data/test_index_definitions.py tests/data/test_news_range_read.py tests/data/test_new_domains_adapters.py tests/data/sources/test_news_channels_contract.py tests/routers/test_sync_market_routes.py -m "not ai"`，132 通过。Node 160、类型检查、ESLint、生产构建、Ruff 和四条导入契约通过。真实验证涵盖 MongoDB、Redis 争锁超时、登记任务、来源适配和标准写入；未向外部触发一次全市场新闻抓取。回滚需前后端同时恢复，新增的读取索引可保留。

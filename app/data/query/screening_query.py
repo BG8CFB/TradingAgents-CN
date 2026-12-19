@@ -38,6 +38,7 @@ from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
 from app.data.storage.mongo.repositories.block_trade_repo import BlockTradeRepo
 from app.data.storage.mongo.repositories.daily_indicators_repo import DailyIndicatorsRepo
+from app.data.storage.mongo.repositories.news_repo import NewsRepo
 from app.models import screening_dsl as dsl
 
 logger = logging.getLogger(__name__)
@@ -355,6 +356,12 @@ class ScreeningQueryService:
             proj["_id"] = 0
 
         query = dict(filters) if filters else {}
+        if stage == "news" and market == "CN" and isinstance(query.get("publish_time"), dict):
+            bounds = query["publish_time"]
+            if bounds and bounds.keys() <= {"$gte", "$lte"} and all(isinstance(t, datetime) for t in bounds.values()):
+                return await NewsRepo().read_page(
+                    market, query, projection=proj, sort=sort, skip=skip, limit=limit, include_total=include_total,
+                )
         if stage == "daily_indicators":
             query = await DailyIndicatorsRepo.trading_query(market, query)
         if stage == "block_trade" and market == "CN":

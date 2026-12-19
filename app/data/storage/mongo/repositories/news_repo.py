@@ -1,15 +1,92 @@
 """新闻公告仓储。"""
 
+from datetime import timedelta
 from typing import Dict, List, Optional
 
 from pymongo import UpdateOne
 
+from app.data.core.market import get_market_timezone
 from app.data.storage.mongo.client import get_motor_db
 from app.data.storage.mongo.collections import get_collection_name
 from app.data.storage.mongo.bulk_utils import batched_bulk_write
+from app.utils.time_utils import ensure_tz
+
+
+def _publication_candidates(bounds: dict, tz) -> dict:
+    """先按原始字段圈定可走索引的日期范围。带时区的旧字符串可能与本地日期相差一天。"""
+    days = {}
+    if "$gte" in bounds:
+        days["$gte"] = (bounds["$gte"].astimezone(tz).date() - timedelta(days=1)).isoformat()
+    if "$lte" in bounds:
+        days["$lt"] = (bounds["$lte"].astimezone(tz).date() + timedelta(days=2)).isoformat()
+    return {"$or": [
+        {"publish_time": bounds},
+        {"publish_time": days},
+        {"publish_time": {"$in": [None, ""]}, "publish_ts": {op: dt.timestamp() for op, dt in bounds.items()}},
+    ]}
+
+
+def _publication_date(tz: str) -> dict:
+    """统一为 BSON 时间。无时区的来源字符串为交易所钟面，有偏移的 ISO 直接按偏移解析。"""
+    raw = "$publish_time"
+    return {"$switch": {
+        "branches": [
+            {"case": {"$eq": [{"$type": raw}, "date"]}, "then": raw},
+            {
+                "case": {"$in": [{"$ifNull": [raw, ""]}, [""]]},
+                "then": {"$cond": [
+                    {"$isNumber": "$publish_ts"},
+                    {"$convert": {"input": {"$multiply": ["$publish_ts", 1000]}, "to": "date", "onError": None}},
+                    None,
+                ]},
+            },
+            {
+                "case": {"$eq": [{"$type": raw}, "string"]},
+                "then": {"$dateFromString": {
+                    "dateString": raw, "timezone": tz,
+                    "onError": {"$convert": {"input": raw, "to": "date", "onError": None}},
+                }},
+            },
+        ],
+        "default": None,
+    }}
 
 
 class NewsRepo:
+
+    async def read_page(
+        self, market: str, filters: dict, *, projection: dict, sort: list | None,
+        skip: int, limit: int, include_total: bool,
+    ) -> dict:
+        """按发布时间闭区间查询。先限制候选集，再按同一时刻排序和计数，跨页同秒用 _id 稳定排序。"""
+        coll = get_motor_db()[get_collection_name("news", market)]
+        tz = get_market_timezone(market)
+        query = dict(filters)
+        bounds = {op: ensure_tz(value, default_to_utc=True) for op, value in query.pop("publish_time").items()}
+        pipeline = [
+            {"$match": {"$and": [query, _publication_candidates(bounds, tz)]}},
+            {"$set": {"publish_time": _publication_date(tz.key)}},
+            {"$match": {"publish_time": bounds}},
+        ]
+        order = dict(sort or [("publish_time", -1)])
+        order.setdefault("_id", order.get("publish_time", -1))
+        page = [{"$sort": order}]
+        if skip > 0:
+            page.append({"$skip": skip})
+        if limit > 0:
+            page.append({"$limit": limit})
+        page.extend([
+            {"$set": {"publish_time": {"$dateToString": {
+                "date": "$publish_time", "format": "%Y-%m-%d %H:%M:%S", "timezone": tz.key,
+            }}}},
+            {"$project": projection},
+        ])
+        if not include_total:
+            items = await coll.aggregate(pipeline + page).to_list(length=None)
+            return {"items": items, "total": None}
+        pipeline.append({"$facet": {"items": page, "counts": [{"$count": "total"}]}})
+        result = (await coll.aggregate(pipeline).to_list(length=1))[0]
+        return {"items": result["items"], "total": result["counts"][0]["total"] if result["counts"] else 0}
 
     async def upsert_many(self, records: List[Dict], market: str) -> int:
         if not records:

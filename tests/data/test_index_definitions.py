@@ -21,8 +21,6 @@ from app.data.storage.mongo.index_definitions import (
     get_unique_key,
 )
 
-pytestmark = pytest.mark.asyncio
-
 
 # real_mongo_db fixture 由 tests/data/conftest.py 提供（真实 MongoDB 容器）
 
@@ -51,6 +49,7 @@ class TestDefinitionsStatic:
 
 
 @pytest.mark.integration
+@pytest.mark.asyncio
 class TestCollectionsIndexes:
     """需真实 MongoDB（docker compose -f docker-compose.dev.yml up -d mongodb）。"""
 

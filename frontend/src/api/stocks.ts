@@ -63,8 +63,12 @@ export interface KlineResponse {
   items: KlineBar[]
 }
 
+/** 详情接口的 time 为北京时间字符串，只有公告日期时保留日精度。 */
 export interface NewsItem {
   title: string
+  summary?: string
+  publish_time?: string
+  data_source?: string
   source: string
   time: string
   url: string
@@ -77,7 +81,9 @@ export interface NewsResponse {
   days: number
   limit: number
   include_announcements: boolean
-  source?: string
+  source?: 'database' | 'realtime' | null
+  status?: 'database' | 'refreshed' | 'no_data' | 'already_running' | 'partial'
+  supported?: boolean
   items: NewsItem[]
 }
 

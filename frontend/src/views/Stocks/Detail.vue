@@ -202,23 +202,32 @@
         <el-card shadow="hover" class="news-card">
           <template #header>
             <div class="card-hd">
-              <div>近期新闻与公告</div>
-              <el-select v-model="newsFilter" size="small" style="width: 160px">
+              <div>近 30 天新闻与公告</div>
+              <el-select v-model="newsFilter" size="small" aria-label="筛选新闻与公告" style="width: 104px">
                 <el-option label="全部" value="all" />
                 <el-option label="新闻" value="news" />
                 <el-option label="公告" value="announcement" />
               </el-select>
             </div>
           </template>
-          <el-empty v-if="newsItems.length === 0" description="暂无新闻" />
-          <div v-else class="news-list">
+          <el-skeleton v-if="newsLoading" :rows="3" animated />
+          <el-alert v-else-if="newsError" type="warning" :title="newsError" show-icon :closable="false">
+            <el-button link type="primary" @click="fetchNews">重试</el-button>
+          </el-alert>
+          <template v-else>
+            <el-alert v-if="newsNotice" :title="newsNotice" type="info" :closable="false">
+              <el-button v-if="newsRetry" link type="primary" @click="fetchNews">重新加载</el-button>
+            </el-alert>
+            <el-empty v-if="!filteredNews.length && (!newsNotice || newsItems.length)" :description="emptyNews" />
+          </template>
+          <div v-if="filteredNews.length" class="news-list">
             <div v-for="(n, i) in filteredNews" :key="i" class="news-item">
               <div class="row">
                 <div class="left">
                   <el-tag size="small" effect="plain" :type="n.type==='announcement' ? 'warning' : 'info'" class="tag">{{ n.type==='announcement' ? '公告' : '新闻' }}</el-tag>
                   <div class="title">
-                    <template v-if="n.url && n.url !== '#'">
-                      <a :href="n.url" target="_blank" rel="noopener">{{ n.title || '查看详情' }}</a>
+                    <template v-if="n.url">
+                      <a :href="n.url" target="_blank" rel="noopener noreferrer">{{ n.title || '查看详情' }}</a>
                       <el-icon class="ext"><Link /></el-icon>
                     </template>
                     <template v-else>
@@ -226,9 +235,9 @@
                     </template>
                   </div>
                 </div>
-                <div class="right">{{ formatNewsTime(n.time) }}</div>
+                <div class="right">{{ formatNewsTime(n) }}</div>
               </div>
-              <div class="meta">{{ n.source || '-' }} · {{ newsSource || '-' }}</div>
+              <div class="meta">{{ n.source || '来源未注明' }}</div>
             </div>
           </div>
         </el-card>
@@ -353,7 +362,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { TrendCharts, Star, Refresh, Link, Document, Clock, Reading, Delete, Loading } from '@element-plus/icons-vue'
 import { renderMarkdown } from '@/utils/markdown'
-import { stocksApi } from '@/api/stocks'
+import { stocksApi, type NewsItem } from '@/api/stocks'
 import { analysisApi, type AnalysisTask } from '@/api/analysis'
 import { analysisPoints, confidenceLabel } from '@/utils/analysisScores'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
@@ -828,45 +837,42 @@ async function fetchKline() {
 }
 
 
-// 新闻
-const newsFilter = ref('all')
-const newsItems = ref<any[]>([])
-const newsSource = ref<string | undefined>(undefined)
+const newsFilter = ref<'all' | 'news' | 'announcement'>('all')
+const newsItems = ref<NewsItem[]>([])
+const newsLoading = ref(false)
+const newsError = ref('')
+const newsNotice = ref('')
+const newsRetry = ref(false)
+const filteredNews = computed(() => newsFilter.value === 'all'
+  ? newsItems.value : newsItems.value.filter(item => item.type === newsFilter.value))
+const emptyNews = computed(() => newsItems.value.length
+  ? `已加载的 ${newsItems.value.length} 条记录中没有${newsFilter.value === 'announcement' ? '公告' : '新闻'}`
+  : '近 30 天暂无新闻与公告')
 
-function cleanTitle(s: any): string {
-  const t = String(s || '')
-  return t.replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim()
-}
-
-let newsSeq = 0
 async function fetchNews() {
-  if (!symbol.value) return
-  const seq = ++newsSeq
+  if (!symbol.value || newsLoading.value) return
+  newsLoading.value = true
+  newsItems.value = []
+  newsError.value = newsNotice.value = ''
+  newsRetry.value = false
   try {
-    const res = await stocksApi.getNews(symbol.value, 30, 50, true)
-    if (seq !== newsSeq) return
-    const d: any = (res as any)?.data || {}
-    const itemsRaw: any[] = Array.isArray(d.items) ? d.items : []
-    newsItems.value = itemsRaw.map((it: any) => {
-      const title = cleanTitle(it.title || it.summary || it.name || '')
-      const url = it.url || it.link || '#'
-      const source = it.source || d.source || ''
-      const time = it.time || it.pub_time || it.publish_time || it.pub_date || ''
-      const type = it.type || 'news'
-      return { title, url, source, time, type }
-    })
-    newsSource.value = d.source
-  } catch (e) {
-    if (seq !== newsSeq) return
-    console.error('获取新闻失败', e)
+    const { data, message } = await stocksApi.getNews(symbol.value)
+    newsRetry.value = data.status === 'already_running' || data.status === 'partial'
+    if (data.supported === false || newsRetry.value) newsNotice.value = message
+    newsItems.value = data.items.map(item => ({
+      ...item,
+      title: (item.title || item.summary || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim(),
+      time: item.time || item.publish_time || '',
+      source: item.source || item.data_source || '',
+      url: /^https?:\/\//i.test(item.url) ? item.url : '',
+      type: item.type === 'announcement' ? 'announcement' : 'news'
+    }))
+  } catch {
+    newsError.value = '暂时无法加载新闻与公告'
+  } finally {
+    newsLoading.value = false
   }
 }
-
-const filteredNews = computed(() => {
-  if (newsFilter.value === 'news') return newsItems.value.filter(x => x.type === 'news')
-  if (newsFilter.value === 'announcement') return newsItems.value.filter(x => x.type === 'announcement')
-  return newsItems.value
-})
 
 // 基本面数据
 const basics = reactive({
@@ -1012,24 +1018,12 @@ function formatAnalysisTime(dateStr: any): string {
   return formatDateTimeWithRelative(dateStr)
 }
 
-// 格式化新闻时间（简洁格式：MM-DD HH:mm）
-function formatNewsTime(dateStr: string | null | undefined): string {
-  if (!dateStr) return '-'
-
-  try {
-    // 使用 formatDateTime 工具函数，自定义格式
-    return formatDateTime(dateStr, {
-      timeZone: 'Asia/Shanghai',
-      month: '2-digit',
-      day: '2-digit',
-      hour: '2-digit',
-      minute: '2-digit',
-      hour12: false
-    }).replace(/\//g, '-').replace(/,/g, '')  // 移除逗号和斜杠
-  } catch (e) {
-    console.error('新闻时间格式化错误:', e, dateStr)
-    return String(dateStr)
-  }
+// 标准记录已是交易所当地钟面。仅有日期的公告不能显示成零点发布。
+function formatNewsTime({ type, time: value }: NewsItem): string {
+  if (!value) return '时间未注明'
+  if (type === 'announcement' && value.endsWith(' 00:00:00')) return value.slice(0, 10)
+  if (/^\d{4}-\d{2}-\d{2}( \d{2}:\d{2}:\d{2})?$/.test(value)) return value.slice(0, 16)
+  return formatDateTime(value)
 }
 
 // 格式化报告名称
@@ -1182,7 +1176,13 @@ function exportReport() {
 .news-item .ext { color: var(--el-text-color-placeholder); font-size: 14px; }
 .news-item .title:hover .ext { color: var(--el-color-primary); }
 .news-item .right { color: var(--el-text-color-secondary); font-size: 12px; white-space: nowrap; margin-left: 8px; }
-.news-item .meta { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; }
+.news-item .meta { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 4px; overflow-wrap: anywhere; }
+@media (max-width: 640px) {
+  .news-item { padding-inline: 0; }
+  .news-item .row { flex-direction: column; gap: 4px; }
+  .news-item .left { width: 100%; overflow-wrap: anywhere; }
+  .news-item .right { margin-left: 0; }
+}
 
 .sentiment { font-size: 12px; }
 .sentiment.pos { color: var(--el-color-danger); }

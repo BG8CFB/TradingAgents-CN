@@ -11,7 +11,7 @@ import logging
 import re
 
 from app.routers.auth_db import get_current_user
-from app.core.response import ok, safe_error_message
+from app.core.response import fail, ok, safe_error_message
 from app.services.unified_stock_service import UnifiedStockService
 from app.utils.time_utils import now_config_tz, format_date_compact, format_date_short
 
@@ -434,125 +434,43 @@ async def get_kline(
 
 
 @router.get("/{code}/news", response_model=dict)
-async def get_news(code: str, days: int = 30, limit: int = 50, include_announcements: bool = True, current_user: dict = Depends(get_current_user)):
-    """获取新闻与公告（支持A股、港股、美股）"""
+async def get_news(
+    code: str, days: int = Query(30, ge=1, le=3650), limit: int = Query(50, ge=1, le=200),
+    include_announcements: bool = True, current_user: dict = Depends(get_current_user),
+):
+    """按时窗读取股票详情新闻和公告。境外仅保留既有只读入口。"""
+    from datetime import timedelta
+
     from app.data.core.interface import DataInterface
-    from app.services.news_data_service import get_news_data_service, NewsQueryParams
+    from app.data.core.symbols import normalize_symbol
+    from app.services.news_data_service import NewsQueryParams, news_data_service
+    from app.utils.time_utils import now_utc
 
-    # 检测股票类型
-    market, normalized_code = _detect_market_and_code(code)
+    market, symbol = _detect_market_and_code(code)
+    if market == "HK":
+        return ok({"symbol": symbol, "items": [], "supported": False}, "暂不支持港股新闻")
+    if market == "US":
+        result = await DataInterface.get_instance().read("US", "news", symbol=symbol, auto_refresh=False)
+        return ok({"symbol": symbol, "items": result.get("data") or [], "supported": True})
 
-    if market == 'US':
-        # 美股：使用 DataInterface
-        di = DataInterface.get_instance()
-        result = await di.read("US", "news", symbol=normalized_code)
-        news_items = result.get("data", [])
-        return ok(data={"symbol": normalized_code, "items": news_items or [], "supported": True})
-    elif market == 'HK':
-        # 港股新闻功能尚未实现
-        return ok(
-            data={
-                "symbol": normalized_code,
-                "items": [],
-                "supported": False,
-            },
-            message="港股新闻功能尚未实现，当前仅支持A股和美股新闻"
-        )
-    else:
-        # A股：直接调用同步服务的查询方法（包含智能回退逻辑）
-        try:
-            logger.info("=" * 80)
-            logger.info(f"📰 开始获取新闻: code={code}, normalized_code={normalized_code}, days={days}, limit={limit}")
-
-            # 直接使用 news_data 路由的查询逻辑
-            from app.services.news_data_service import get_news_data_service, NewsQueryParams
-            from datetime import datetime
-
-            service = await get_news_data_service()
-
-            # 计算时间范围
-            days * 24
-
-            # 🔥 不设置 start_time 限制，直接查询最新的 N 条新闻
-            # 因为数据库中的新闻可能不是最近几天的，而是历史数据
-            params = NewsQueryParams(
-                symbol=normalized_code,
-                limit=limit,
-                sort_by="publish_time",
-                sort_order=-1
-            )
-
-            logger.info(f"🔍 查询参数: symbol={params.symbol}, limit={params.limit} (不限制时间范围)")
-
-            # 1. 先从数据库查询
-            logger.info("📊 步骤1: 从数据库查询新闻...")
-            news_list = await service.query_news(params)
-            logger.info(f"📊 数据库查询结果: 返回 {len(news_list)} 条新闻")
-
-            data_source = "database"
-
-            # 2. 如果数据库没有数据，调用同步服务
-            if not news_list:
-                logger.info(f"⚠️ 数据库无新闻数据，通过 DataInterface 刷新: {normalized_code}")
-                try:
-                    from app.data.core.interface import DataInterface
-                    di = DataInterface.get_instance()
-                    await di.refresh("CN", normalized_code, domains=["news"], force=True)
-
-                    # 重新查询
-                    logger.info("🔄 步骤3: 重新从数据库查询...")
-                    news_list = await service.query_news(params)
-                    logger.info(f"📊 重新查询结果: 返回 {len(news_list)} 条新闻")
-                    data_source = "realtime"
-
-                except Exception as e:
-                    logger.error(f"❌ 同步服务异常: {e}", exc_info=True)
-
-            # 转换为旧格式（兼容前端）
-            logger.info("🔄 步骤4: 转换数据格式...")
-            items = []
-            for news in news_list:
-                # 🔥 将 datetime 对象转换为 ISO 字符串
-                publish_time = news.get("publish_time", "")
-                if isinstance(publish_time, datetime):
-                    publish_time = publish_time.isoformat()
-
-                items.append({
-                    "title": news.get("title", ""),
-                    "source": news.get("source", ""),
-                    "time": publish_time,
-                    "url": news.get("url", ""),
-                    "type": "news",
-                    "content": news.get("content", ""),
-                    "summary": news.get("summary", "")
-                })
-
-            logger.info(f"✅ 转换完成: {len(items)} 条新闻")
-
-            data = {
-                "symbol": normalized_code,
-                "days": days,
-                "limit": limit,
-                "include_announcements": include_announcements,
-                "source": data_source,
-                "items": items
-            }
-
-            logger.info(f"📤 最终返回: source={data_source}, items_count={len(items)}")
-            logger.info("=" * 80)
-            return ok(data)
-
-        except Exception as e:
-            logger.error(f"❌ 获取新闻失败: {e}", exc_info=True)
-            data = {
-                "symbol": normalized_code,
-                "days": days,
-                "limit": limit,
-                "include_announcements": include_announcements,
-                "source": None,
-                "items": []
-            }
-            return ok(data)
+    symbol = normalize_symbol(code, market)
+    if not re.fullmatch(r"[0-9]{6}", symbol) or symbol == "000000":
+        raise HTTPException(status_code=422, detail="请提供有效的 A 股股票代码")
+    end = now_utc()
+    data = {"symbol": symbol, "days": days, "limit": limit, "include_announcements": include_announcements}
+    try:
+        feed = await news_data_service.stock_feed(NewsQueryParams(
+            symbol=symbol, start_time=end - timedelta(days=days), end_time=end,
+            limit=limit, include_announcements=include_announcements,
+        ))
+    except Exception:
+        logger.exception("读取股票新闻和公告失败，股票代码 %s", symbol)
+        return fail("新闻与公告暂不可用，请稍后重试", code=503)
+    message, response_code = feed.pop("message"), feed.pop("code")
+    data.update(feed)
+    if response_code != 200:
+        return fail(message, code=response_code, data=data)
+    return ok(data, message)
 
 
 @router.get("/search", response_model=dict)
