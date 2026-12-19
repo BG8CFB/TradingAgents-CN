@@ -9,6 +9,7 @@ from typing import Any, List
 import pandas as pd
 
 from app.data.sources.base.adapter import BaseAdapter
+from app.data.schema.base.markets import get_full_symbol
 from app.data.schema.base.types import _safe_float, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.daily_quotes import DailyQuotesSchema
@@ -55,7 +56,7 @@ class BaoStockCNAdapter(BaseAdapter):
                 market="CN",
                 data_source="baostock",
                 name=get("name", "") or get("code_name", ""),
-                full_symbol=f"{symbol}.{exchange}" if exchange else symbol,
+                full_symbol=get_full_symbol(symbol, "CN", exchange) if exchange else symbol,
                 exchange=exchange,
                 industry=get("industry") or get("type"),
                 list_date=_parse_date(get("list_date") or get("ipoDate")),

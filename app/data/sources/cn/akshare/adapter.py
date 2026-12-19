@@ -23,6 +23,7 @@ from app.data.core.index_universe import is_cn_index_exchange_allowed
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.sources.base.exceptions import DataFormatError
 from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
+from app.data.schema.base.markets import get_full_symbol
 from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
@@ -542,7 +543,7 @@ class AKShareCNAdapter(BaseAdapter):
                 market="CN",
                 data_source="akshare",
                 name="" if name is None else str(name),
-                full_symbol=f"{symbol}.{exchange}" if exchange else symbol,
+                full_symbol=get_full_symbol(symbol, "CN", exchange) if exchange else symbol,
                 exchange=exchange,
                 industry=_first_not_none(row, "industry", "行业"),
                 list_date=_parse_date(_first_not_none(row, "list_date", "上市时间")),

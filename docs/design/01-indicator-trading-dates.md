@@ -33,3 +33,11 @@ python -m pytest tests/data/test_indicator_trading_dates.py tests/data/test_indi
 ```
 
 原验收库重放：11-07 和 11-08 均返回 14 行，截止 11-06，PE TTM 为 13.41。11-09 返回 15 行，截止 11-09，PE TTM 为 13.12。两个最新值入口与明细一致。日历含 4,365 个已知休市日，9 次调用中位耗时为区间 6.1 毫秒、最新 19.6 毫秒、三股批量最新 21.2 毫秒。只代表该开发样本，不作全市场吞吐承诺。日历缺失时保留未知日期，补齐日历后无需回填旧行即可按新日历过滤。
+
+### 三源证券后缀和市销率
+
+2026-12-20 核对 Tushare [股票列表 stock_basic](https://tushare.pro/document/2?doc_id=14)、[每日指标 daily_basic](https://tushare.pro/document/2?doc_id=32)、[实时日线](https://tushare.pro/document/1?doc_id=372)。交易所标识与证券代码后缀分开。最新年报营收与滚动营收分母不同。
+
+- `app/data/sources/cn/{akshare,baostock,tushare}/adapter.py` 共用 `get_full_symbol`，保留 SSE/SZSE/BSE 交易所标识，生成 .SH/.SZ/.BJ，含北交所历史号段。未知后缀不推断市场。
+- `tushare/api/daily_indicators.py` 两个入口均请求自由流通换手率。仅 `ps_ttm` 进入滚动市销率字段，缺失不以年报 `ps` 代填。移除 `akshare/api/daily_indicators.py` 未触发的市现率到市销率映射。
+- 主控运行 `python -m pytest tests/data/test_adapters_cn.py tests/data/test_tushare_adapter.py tests/data/test_review_fixes.py -q` 对应回归，与股票服务测试合跑共 81 项通过。由真实标准化、MongoDB 写入、按完整代码读取验证，含零值与缺值。没有迁移存量记录。旧库若未取得真实滚动口径，同键的缺值更新不保证清除历史错误值。

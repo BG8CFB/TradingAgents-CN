@@ -18,7 +18,7 @@ _DOMAIN = "daily_indicators"
 _SOURCE = "tushare"
 
 _DAILY_BASIC_FIELDS = (
-    "ts_code,trade_date,total_mv,circ_mv,pe,pb,turnover_rate,volume_ratio,"
+    "ts_code,trade_date,total_mv,circ_mv,pe,pb,turnover_rate,turnover_rate_f,volume_ratio,"
     "pe_ttm,ps,ps_ttm,dv_ttm"
 )
 

@@ -2,10 +2,36 @@
 
 import pandas as pd
 import numpy as np
+import pytest
 
+from app.data.core.symbols import normalize_symbol
 from app.data.sources.cn.tushare.adapter import TushareCNAdapter
 from app.data.sources.cn.akshare.adapter import AKShareCNAdapter
+from app.data.sources.cn.akshare.api.daily_indicators import _indicator_to_column
 from app.data.sources.cn.baostock.adapter import BaoStockCNAdapter
+
+
+@pytest.mark.parametrize(("symbol", "suffix", "exchange"), [
+    ("000001", "SZ", "SZSE"),
+    ("600000", "SH", "SSE"),
+    ("430047", "BJ", "BSE"),
+    ("830799", "BJ", "BSE"),
+    ("920001", "BJ", "BSE"),
+    ("111111", "", ""),
+])
+def test_basic_info_exchange_and_symbol_round_trip(symbol, suffix, exchange):
+    """交易所枚举与证券后缀独立，三源完整代码均能归一到同一查询主键。"""
+    full_symbol = f"{symbol}.{suffix}" if suffix else symbol
+    bao_code = f"{suffix.lower()}.{symbol}" if suffix else symbol
+    rows = (
+        (TushareCNAdapter(), {"ts_code": full_symbol, "symbol": symbol}),
+        (AKShareCNAdapter(), {"代码": symbol}),
+        (BaoStockCNAdapter(), {"code": bao_code}),
+    )
+    for adapter, row in rows:
+        (info,) = adapter.adapt_basic_info([row])
+        assert (info.symbol, info.exchange, info.full_symbol) == (symbol, exchange, full_symbol)
+        assert normalize_symbol(info.full_symbol, "CN") == symbol
 
 
 class TestTushareCNAdapter:
@@ -58,6 +84,7 @@ class TestTushareCNAdapter:
         r = results[0]
         assert r.total_mv == 100000 * 10000
         assert r.circ_mv == 80000 * 10000
+        assert r.ps_ttm is None
 
     def test_adapt_empty_df(self):
         df = pd.DataFrame()
@@ -94,6 +121,13 @@ class TestAKShareCNAdapter:
         assert r.symbol == "000001"
         assert r.data_source == "akshare"
         assert r.exchange == "SZSE"
+
+    def test_cash_flow_multiple_is_not_sales_ttm(self):
+        row = {"code": "000001", "date": "2024-01-15", _indicator_to_column("市现率"): 4.2}
+        (indicator,) = self.adapter.adapt_daily_indicators([row])
+        assert indicator.ps_ttm is None
+        (indicator,) = self.adapter.adapt_daily_indicators([{**row, "ps_ttm": 1.2}])
+        assert indicator.ps_ttm == 1.2
 
     def test_adapt_daily_quotes_eastmoney_lot_to_shares(self):
         """东财日线：成交量单位手→股(×100)，成交额已是元不换算。"""

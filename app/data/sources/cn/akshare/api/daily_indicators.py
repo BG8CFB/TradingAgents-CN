@@ -1,8 +1,8 @@
 """
-AKShare 每日指标 API（PE/PB/PS/市值/换手率等）
+AKShare 每日指标 API（PE/PB/市值/换手率）
 
 数据来源：百度股市通（stock_zh_valuation_baidu）+ 东方财富（stock_zh_a_hist）
-- 百度股市通提供：总市值、PE(TTM)、PE(静)、PB、市现率
+- 百度股市通取总市值、PE(TTM)、PB
 - 东方财富行情提供：换手率
 """
 import asyncio
@@ -28,7 +28,7 @@ async def fetch_daily_indicators_by_symbol(
     code: str, start_date: str = None, end_date: str = None
 ) -> pd.DataFrame:
     """
-    获取单只股票每日估值指标（PE/PB/PS/总市值/换手率）。
+    获取单只股票每日估值指标（PE/PB/总市值/换手率）。
 
     通过百度股市通获取估值数据，通过东方财富行情获取换手率，
     合并为一个 DataFrame 返回。
@@ -198,7 +198,6 @@ def _indicator_to_column(indicator: str) -> str:
         "市盈率(TTM)": "pe_ttm",
         "市盈率(静)": "pe",
         "市净率": "pb",
-        "市现率": "ps_ttm",
     }
     return mapping.get(indicator, indicator)
 

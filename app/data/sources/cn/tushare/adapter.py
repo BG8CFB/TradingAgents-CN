@@ -18,6 +18,7 @@ from app.data.core.as_of import financial_day
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.sources.base.exceptions import DataFormatError
 from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
+from app.data.schema.base.markets import MARKET_META, MarketType, get_full_symbol
 from app.data.schema.base.types import _safe_float, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
@@ -213,16 +214,19 @@ class TushareCNAdapter(BaseAdapter):
             symbol = str(
                 get("symbol", "") or _parse_symbol_from_ts_code(ts_code)
             ).zfill(6)
+            exchange = _parse_exchange(ts_code)
+            # 交易所代码与证券后缀不同。未知后缀保留原值，不能仅凭历史号段推为北交所。
+            full_symbol = ts_code if exchange else symbol
+            if exchange in MARKET_META[MarketType.CN].exchanges:
+                full_symbol = get_full_symbol(symbol, "CN", exchange)
             results.append(
                 StockBasicInfoSchema(
                     symbol=symbol,
                     market="CN",
                     data_source="tushare",
                     name=get("name", ""),
-                    full_symbol=f"{symbol}.{_parse_exchange(ts_code)}"
-                    if _parse_exchange(ts_code)
-                    else symbol,
-                    exchange=_parse_exchange(ts_code),
+                    full_symbol=full_symbol,
+                    exchange=exchange,
                     industry=get("industry"),
                     list_status=get("list_status"),
                     list_date=_parse_date(get("list_date")),
@@ -404,7 +408,8 @@ class TushareCNAdapter(BaseAdapter):
                     pb=_safe_float(get("pb")),
                     # 最新季度市净率只取输入明确给出的独立字段，不以 pb 代替
                     pb_mrq=_safe_float(get("pb_mrq")),
-                    ps_ttm=_safe_float(get("ps")),
+                    # daily_basic.ps 用最新年报营收，不能替代滚动十二个月口径。
+                    ps_ttm=_safe_float(get("ps_ttm")),
                     turnover_rate=_safe_float(get("turnover_rate")),
                     turnover_rate_f=_safe_float(get("turnover_rate_f")),
                     total_mv=total_mv,
