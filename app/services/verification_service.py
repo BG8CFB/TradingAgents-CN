@@ -35,7 +35,9 @@ from app.core.database import get_mongo_db
 from app.core.horizons import HORIZON_DEFAULT_POOL, horizon_days_of
 from app.data.core.adjusted import read_daily_quotes_adjusted
 from app.data.core.interface import DataInterface
+from app.engine.orchestrator.workflow.compiler import default_batch_selection
 from app.engine.orchestrator.workflow.loader import WorkflowLoadError, load_analysis_workflow
+from app.engine.orchestrator.workflow.spec import WorkflowSpec
 from app.models.analysis import AnalysisParameters, SingleAnalysisRequest
 from app.models.verification import (
     CONTROLLABLE_FACTOR_LABELS,
@@ -460,9 +462,13 @@ class VerificationService:
     # ── 参数构建 ──────────────────────────────────────────────────────
 
     @staticmethod
-    def _build_parameters_snapshot(req: CreateVerificationRequest) -> Dict[str, Any]:
+    def _build_parameters_snapshot(
+        req: CreateVerificationRequest, spec: WorkflowSpec
+    ) -> Dict[str, Any]:
         params = req.parameters.model_dump(exclude_none=True)
-        nodes = req.parameters.selected_nodes or list(HORIZON_DEFAULT_POOL.get(req.horizon, ()))
+        pool = HORIZON_DEFAULT_POOL.get(req.horizon, ())
+        # 无并行阶段也要保留执行器要求的非空参数，编译器不会据此新增阶段。
+        nodes = req.parameters.selected_nodes or default_batch_selection(spec, pool) or pool
         params["horizon"] = req.horizon
         params["selected_nodes"] = list(nodes)
         params["range_mode"] = req.parameters.range_mode
@@ -550,11 +556,11 @@ class VerificationService:
 
         as_of_date = parse_as_of_date(req.as_of_date)
         horizon_days = horizon_days_of(req.horizon) or DEFAULT_HORIZON_DAYS
-        params_snapshot = self._build_parameters_snapshot(req)
         try:
             spec, _ = await asyncio.to_thread(load_analysis_workflow, req.parameters.workflow_slug)
         except WorkflowLoadError as exc:
             raise VerificationValidationError(str(exc)) from exc
+        params_snapshot = self._build_parameters_snapshot(req, spec)
         params_snapshot["workflow_slug"] = spec.slug
         if not params_snapshot.get("analyst_model") or not params_snapshot.get("debate_model"):
             rec_analyst, rec_debate = await self._resolve_default_models()

@@ -497,22 +497,27 @@ def _default_selected_nodes() -> List[str]:
     return [str(s["slug"]) for s in specs if s.get("slug")]
 
 
-def _dry_run_params(payload: Optional[DryRunPayload]):
-    """试运行请求体 → CompileParams（缺省/留空分析师取默认集合；params 按 legacy 配置映射）。"""
-    from app.engine.orchestrator.workflow.compiler import params_from_legacy_config
+def _dry_run_params(payload: Optional[DryRunPayload], spec: WorkflowSpec):
+    """试运行请求体 → CompileParams；未指定分析师时按规格生成默认名单（池为 phase1 默认集合）。"""
+    from app.engine.orchestrator.workflow.compiler import (
+        default_batch_selection,
+        params_from_legacy_config,
+    )
     from app.engine.orchestrator.workflow.spec import CompileParams
 
-    if payload is None:
-        return CompileParams(selected_nodes=tuple(_default_selected_nodes()))
-    if payload.params:
-        config = dict(payload.params)
-        selected = (
-            payload.selected_nodes
-            if payload.selected_nodes is not None
-            else list(config.get("selected_analysts") or config.get("selected_nodes") or ())
-        )
-        if not selected:
-            selected = _default_selected_nodes()
+    config = dict(payload.params) if payload is not None and payload.params else None
+    if payload is not None and payload.selected_nodes is not None:
+        explicit = list(payload.selected_nodes)
+    elif config is not None:
+        explicit = list(config.get("selected_analysts") or config.get("selected_nodes") or ())
+    else:
+        explicit = []
+    selected = (
+        tuple(explicit)
+        if explicit
+        else default_batch_selection(spec, _default_selected_nodes())
+    )
+    if config is not None and payload is not None:
         params = params_from_legacy_config(config, selected)
         if payload.stage_overrides:
             overrides = dict(params.stage_overrides)
@@ -522,10 +527,9 @@ def _dry_run_params(payload: Optional[DryRunPayload]):
                 overrides[stage_id] = StageOverride.model_validate(base)
             params = params.model_copy(update={"stage_overrides": overrides})
         return params
-    selected = tuple(payload.selected_nodes or ()) or tuple(_default_selected_nodes())
     return CompileParams(
         selected_nodes=selected,
-        stage_overrides=dict(payload.stage_overrides),
+        stage_overrides=dict(payload.stage_overrides) if payload is not None else {},
     )
 
 
@@ -546,7 +550,7 @@ async def dry_run_workflow(
     spec_hash = ""
     try:
         spec, spec_hash = load_workflow_by_slug(slug)
-        params = _dry_run_params(payload)
+        params = _dry_run_params(payload, spec)
         plan = compile_workflow(spec, params, spec_hash=spec_hash)
         errors.extend(check_required_inputs(spec, plan))
     except (WorkflowLoadError, CompileError, WorkflowValidationError) as e:

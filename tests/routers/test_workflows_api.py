@@ -1279,3 +1279,39 @@ async def test_service_flows_builtin_readonly_after_unification(authed_client, w
         assert resp.status_code == 403, slug
         resp = await authed_client.delete(f"/api/workflows/{slug}")
         assert resp.status_code == 403, slug
+
+
+@pytest.mark.asyncio
+async def test_dry_run_fixed_analysts_outside_default_pool(authed_client, workflow_env):
+    """固定批次未选子集时以规格为准，显式与旧式筛选参数仍可裁剪。"""
+    spec = copy.deepcopy(workflow_env.get_workflow_spec("quick-2stage"))
+    spec.update(slug="fixed-fundamentals-check", name="固定基本面与快速研判", builtin=False)
+    # 交易员仍要求市场与短线两份上游输入，增补一个不在默认池内的固定成员。
+    required = ["market-analyst", "short-term-capital-analyst"]
+    all_members = [*required, "fundamentals-analyst"]
+    spec["stages"][0]["nodes"].append({"ref": "fundamentals-analyst"})
+    for stage in spec["stages"][1:]:
+        stage["inputs"]["analyst_reports"].append("fundamentals_report")
+    created = await authed_client.post("/api/workflows", json=spec)
+    assert created.status_code == 200, created.text
+    endpoint = f"/api/workflows/{spec['slug']}/dry-run"
+    for payload, expected in [
+        (None, all_members),
+        ({}, all_members),
+        ({"params": {"analyst_concurrency": 2}}, all_members),
+        ({"selected_nodes": required}, required),
+        ({"params": {"selected_analysts": required}}, required),
+        ({"params": {"selected_nodes": required}}, required),
+    ]:
+        response = await authed_client.post(endpoint, **({"json": payload} if payload is not None else {}))
+        assert response.status_code == 200, response.text
+        result = response.json()["data"]
+        assert result["valid"], result["errors"]
+        assert result["plan"]["stages"][0]["nodes"] == expected
+
+    omitted = await authed_client.post(endpoint, json={"selected_nodes": ["fundamentals-analyst"]})
+    assert omitted.status_code == 200, omitted.text
+    result = omitted.json()["data"]
+    assert result["plan"]["stages"][0]["nodes"] == ["fundamentals-analyst"]
+    assert not result["valid"]
+    assert any("short_term_capital_report" in error for error in result["errors"])

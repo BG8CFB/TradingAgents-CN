@@ -267,6 +267,20 @@ def _memory_reflections(stages: Tuple[Any, ...]) -> Tuple[MemoryReflection, ...]
     return tuple(out)
 
 
+def default_batch_selection(spec: WorkflowSpec, pool: Sequence[str]) -> tuple[str, ...]:
+    """未指定子集时，从并行阶段声明中生成默认名单，不修改规格或调用方的池。
+
+    所有批阶段共用 selected_nodes。先保留动态池顺序，再补入固定批次的启用成员，
+    避免用期限或全局默认值错误地裁剪固定批次。只含固定成员的规格不引入池中其他人。
+    """
+    batches = [stage for stage in spec.stages if isinstance(stage, ParallelBatchStage)]
+    selected = list(pool) if any(stage.pool is not None for stage in batches) else []
+    selected.extend(
+        node.ref for stage in batches if stage.pool is None for node in stage.nodes if not node.disabled
+    )
+    return tuple(dict.fromkeys(slug for slug in selected if slug))
+
+
 def compile_workflow(
     spec: WorkflowSpec,
     params: CompileParams,
@@ -278,7 +292,7 @@ def compile_workflow(
     - 阶段启停：override.enabled 显式优先，缺省启用；任意阶段均可由用户显式关闭
       （跳过阶段后下游缺报告由输入解析按 missing_policy 降级），但至少保留一个阶段
     - pool 批阶段：selected_nodes 为子集（保持提交序；空集留给装配层报错，与现状一致）；
-      显式 nodes 枚举的批阶段不受 selected_nodes 影响（P5 自定义工作流语义）
+      固定批次在 selected_nodes 非空时按交集裁剪，否则采用全部已启用的成员
     - 未知 stage id 的 override 条目忽略（兼容映射针对默认工作流 stage id）
     """
     stages_out = []
