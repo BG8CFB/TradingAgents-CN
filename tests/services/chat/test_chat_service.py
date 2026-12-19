@@ -175,10 +175,16 @@ async def test_record_audit_shape(chat_env):
         USER, session["session_id"], status="done", model="m1",
         question_digest="问", tokens_used=123,
     )
-    # 直接读集合校验形状（repo 无审计列表方法）
+    # 两次落库可能共用同一时刻，用业务状态识别记录，避免顺序影响字段核对。
     from app.data.storage.mongo.client import get_motor_db
-    docs = await get_motor_db()[AUDIT_COLLECTION].find({"user_id": USER}).sort("created_at", 1).to_list(10)
-    assert docs[0]["question_digest"] == "问" * 50
-    assert docs[0]["error"] == "错" * 500
-    assert docs[1]["tokens_used"] == 123
-    assert docs[1]["model"] == "m1"
+    docs = await get_motor_db()[AUDIT_COLLECTION].find(
+        {"user_id": USER, "session_id": session["session_id"]}
+    ).to_list(3)
+    assert len(docs) == 2
+    by_status = {doc["status"]: doc for doc in docs}
+    assert set(by_status) == {"failed", "done"}
+    assert by_status["failed"]["question_digest"] == "问" * 50
+    assert by_status["failed"]["error"] == "错" * 500
+    assert by_status["done"]["question_digest"] == "问"
+    assert by_status["done"]["tokens_used"] == 123
+    assert by_status["done"]["model"] == "m1"

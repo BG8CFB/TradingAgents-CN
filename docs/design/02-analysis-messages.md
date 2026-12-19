@@ -69,3 +69,11 @@ npm run build
 ## 影响与回退
 
 消息 ID、能力开关、握手快照和进度都是增量字段。没有数据迁移，老任务仍可回放。回退时停止接收新任务，等运行中分析结束后一起回退前后端提交并刷新页面。强制中断进程会丢失队列或尚未落库的事件。当前不支持不同进程之间直接投递，服务端在找不到活动收件箱时返回拒绝。
+
+## 问答审计记录回归
+
+全仓运行时 `tests/services/chat/test_chat_service.py::test_record_audit_shape` 将文本为「问」的完成记录断言成 50 字的失败摘要。此测试验证保存字段，原来仅按 created_at 排序并按数组位置取值。`app/services/chat/chat_service.py::record_audit` 逐次记录 ISO 时间；在独立库用同一服务实际写入 120 对与 400 对记录，分别出现 2 对与 6 对时间戳相同，单独探针没有复现倒序。因此时间并列是基于现有证据的推断，未确认它是唯一原因。
+
+只修改本项回归，按该用户和会话取完整记录，严格要求两条、状态各一个，按状态验证摘要、错误截断、模型和用量。既不依赖时间精度也不强加应用排序保证，不改变审计写入与配额。
+
+`python -m pytest tests/services/chat tests/services/test_report_evidence_export.py -m "not ai" -q` 返回 `86 passed, 1 deselected in 16.28s`。含 AI 的同一组两次为 `1 failed, 86 passed`，失败项均为 `test_conversation_runner_ai.py::test_run_chat_turn_single_question_with_tools`，原生接口返回 AuthError 401，仍按真实失败记录。Ruff 与四个导入约束均通过。
