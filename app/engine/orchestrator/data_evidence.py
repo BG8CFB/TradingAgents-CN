@@ -13,6 +13,8 @@ import re
 from datetime import date, datetime
 from typing import Any, Optional
 
+from app.engine.tools.common.index_snapshot import index_row
+
 ALLOWED_TOOL_IDS = frozenset(
     {
         "daily_quotes",
@@ -316,6 +318,31 @@ def compute_daily_stats(data: Any, *, tool_id: str, as_of: str) -> Optional[list
     return stats or None
 
 
+INDEX_SNAPSHOT_TOOL_ID = "china_market"
+INDEX_SNAPSHOT_LABEL = "市场概览·指数行情"
+
+
+def _standardize_index_rows(rows: Any, as_of: str) -> Optional[tuple[list[str], list[str]]]:
+    """只按实际指数快照构造可引用表格，排除板块文本与不稳定的耗时字段。"""
+    cutoff = _parse_trade_date(as_of)
+    if not cutoff or not isinstance(rows, list):
+        return None
+    lines: dict[str, str] = {}
+    for raw in rows:
+        row = index_row(raw, cutoff)
+        if not row:
+            continue
+        symbol = row["symbol"]
+        # 每个指数只应有一条实际展示的收盘价，不替工具决定两条里面用了哪条。
+        if symbol in lines:
+            return None
+        lines[symbol] = f"| {symbol} | {row['trade_date']} | {row['close']} | {row['data_source']} |"
+    if not lines:
+        return None
+    header = ["| symbol | trade_date | close | data_source |", "| --- | --- | --- | --- |"]
+    return header, [lines[key] for key in sorted(lines)]
+
+
 def build_data_evidence(
     *,
     tool_id: str,
@@ -326,12 +353,13 @@ def build_data_evidence(
 ) -> Optional[dict]:
     """从真实成功的数值数据工具载荷构建一条结构化证据；不合格载荷返回 None。
 
-    只接受白名单工具且 payload 为 status=success 的 ToolResult JSON。ref 与
-    sha256 均绑定标准化后的完整数据内容，ref 额外绑定 tool_id/symbol/as_of。
+    只接受白名单工具且 payload 为 status=success 的 ToolResult JSON；china_market
+    走独立的 index_snapshot 白名单分支，不使用 data 正文。ref 与 sha256 均绑定
+    标准化后的完整数据内容，ref 额外绑定 tool_id/symbol/as_of。
     excerpt 最多 MAX_EXCERPT_CHARS 字，保留列头与最近行，跳过含凭据、外部
     URL 或内部异常的行。
     """
-    if tool_id not in ALLOWED_TOOL_IDS or not isinstance(payload, str):
+    if not isinstance(payload, str) or (tool_id not in ALLOWED_TOOL_IDS and tool_id != INDEX_SNAPSHOT_TOOL_ID):
         return None
     try:
         envelope = json.loads(payload)
@@ -340,7 +368,11 @@ def build_data_evidence(
     if not isinstance(envelope, dict) or envelope.get("status") != "success":
         return None
 
-    standardized = _standardize_data(envelope.get("data"))
+    if tool_id == INDEX_SNAPSHOT_TOOL_ID:
+        standardized = _standardize_index_rows(envelope.get("index_snapshot"), as_of)
+        display_name = INDEX_SNAPSHOT_LABEL
+    else:
+        standardized = _standardize_data(envelope.get("data"))
     if standardized is None:
         return None
     header, body = standardized

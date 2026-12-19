@@ -62,3 +62,11 @@
 对最后一份样本重新从 `DataInterface.read("CN", "daily_quotes", "000001", start_date="2026-07-01", end_date="2026-11-09")` 只读取数并按日期升序排列。对每个 N 检查均值首日为倒数第 N 行、收益基期为倒数第 N+1 行，在末日收盘价除以基价后减一，再乘 100。3、5、10、20、60 期值分别为 1.2777%、3.0329%、5.2212%、1.3640%、6.2556%。20 日均量 141489212.5，末日成交量 119894296，倍数 0.8474。核对了[桌面原始快照和汇总](screenshots/report-000001-20261219-033753-proof.png)与[手机 20 期区间](screenshots/report-000001-20261219-033753-proof-window-mobile.png)，两种宽度均无页面横向溢出。
 
 该报告短线稿另提到创业板指 2458.562。独立查询 `index_daily_quotes` 的 399006.SZ 同日收盘价确为 2458.562，来源 akshare。提交事件 38 含该数字，原先只记录了个股日线的输入快照，无法仅靠这条提交证明模型实际读到了对应指数。保留这个证据缺口，旧稿不追补引用。
+
+## 指数证据回读
+
+300750 的 2026-11-09 快速分析 `300750_20261219_040516` 留下了个股日线 D62390bf9 与指数 D61175b40。后者包含 399006.SZ 的 11 月 9 日收盘 2458.562，来源 akshare，与库内同日记录一致。[桌面快照](screenshots/report-300750-20261219-040516-indexview.png)和[手机快照](screenshots/report-300750-20261219-040516-indexview-mobile.png)可直接核对，浏览器检查来源可见、无耗时字段，状态为“仅提供未引用”。
+
+本次报告本身未通过质量预检。市场技术、交易及总结完成提交，短线资金节点留下失败说明。独立评审分项 4、4、4、5、3、5、4，分数合计 29/35，按必需正文缺失的优先规则打回。保留这份失败样本和 44 条原始事件，覆盖[失败事件处理](../design/03-report-events.md)。证据可查与正文可用分别验收。
+
+主控执行 `python -m pytest tests/engine/test_data_evidence.py tests/engine/test_tool_asof_isolation.py tests/engine/test_daily_evidence_stats.py tests/engine/test_tool_layer_states.py -q`，112 项通过。前端 69 项原生测试、类型检查、ESLint 和构建通过。

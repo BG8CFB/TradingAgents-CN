@@ -7,6 +7,7 @@
 
 import json
 import logging
+from datetime import date as calendar_date
 from typing import Optional
 
 from app.utils.time_utils import now_utc, now_config_tz, get_current_date, get_current_date_compact
@@ -18,6 +19,7 @@ from app.engine.tools.common.tool_result import (
     ErrorCodes,
 )
 from app.engine.tools.common.date_window import normalize_day, resolve_window
+from app.engine.tools.common.index_snapshot import MARKET_INDICES, index_row
 from app.data.core.interface import DataInterface
 from app.core.async_utils import run_async
 
@@ -108,21 +110,17 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
     historical = date_day < today
 
     result_sections = []
+    index_snapshot = []
 
     if include_indices:
         # 指数统一读 index_quotes 标准域（带交易所后缀）。market_quotes 是
         # 个股实时快照域（无后缀代码），000001 会与平安银行撞码，不能用它兜底。
-        indices_to_fetch = [
-            ("000001.SH", "上证指数"),
-            ("399001.SZ", "深证成指"),
-            ("399006.SZ", "创业板指"),
-        ]
-
+        normalized = normalize_day(date_day)
+        cutoff_day = calendar_date.fromisoformat(normalized) if normalized else None
         indices_data = []
         try:
             di = DataInterface.get_instance()
-            for index_symbol, name in indices_to_fetch:
-                price = None
+            for index_symbol, name in MARKET_INDICES.items():
                 # 指数日线历史（基准日或之前最近交易日）
                 try:
                     result = run_async(
@@ -132,13 +130,20 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
                         )
                     )
                     rows = result.get("data")
-                    if isinstance(rows, list) and rows:
-                        doc = max(rows, key=lambda d: str(d.get("trade_date") or ""))
-                        price = doc.get("close", "N/A")
+                    valid_rows = [
+                        row for row in (
+                            index_row(doc, cutoff_day, expected=index_symbol)
+                            for doc in (rows if isinstance(rows, list) else [])
+                        ) if row is not None
+                    ]
+                    if valid_rows:
+                        latest = max(valid_rows, key=lambda row: row["trade_date"])
+                        indices_data.append(
+                            f"- **{name}**: {latest['close']}（交易日: {latest['trade_date']}）"
+                        )
+                        index_snapshot.append(latest)
                 except Exception as e:
                     logger.debug(f"读取 {name} 指数日线失败: {e}")
-                if price is not None and price != "N/A":
-                    indices_data.append(f"- **{name}**: {price}")
 
             if indices_data:
                 result_sections.append("## 主要指数\n\n" + "\n".join(indices_data))
@@ -146,6 +151,7 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
                 result_sections.append("## 主要指数\n\n无记录：index_quotes 无指数数据（未同步或读取失败，详见服务日志）")
         except Exception as e:
             logger.warning(f"获取指数数据异常: {e}")
+        index_snapshot.sort(key=lambda row: row["symbol"])
 
     if include_sectors:
         di = DataInterface.get_instance()
@@ -257,7 +263,10 @@ def get_china_market_overview(date: str = None, include_indices: bool = True, in
 *数据来源: {source_note}*
 """
     logger.info(f"[中国市场工具] 数据获取完成，总长度: {len(combined_result)}")
-    return format_tool_result(success_result(combined_result))
+    tool_result = success_result(combined_result)
+    if index_snapshot:
+        tool_result["index_snapshot"] = index_snapshot
+    return format_tool_result(tool_result)
 
 
 def get_dragon_tiger_inst(trade_date: Optional[str] = None, symbol: Optional[str] = None) -> str:

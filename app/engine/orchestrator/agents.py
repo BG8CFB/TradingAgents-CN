@@ -235,7 +235,7 @@ async def build_tool_data(
                     as_of=context.get("trade_date", ""), payload=result_str,
                 )
                 if entry:
-                    title += f" [{entry['ref']}]（截止 {entry['as_of']}）"
+                    title = f"### {entry['label']} [{entry['ref']}]（截止 {entry['as_of']}）"
                     evidence.append(entry)
                     if entry.get("daily_stats"):
                         review_entries.append(entry)

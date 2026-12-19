@@ -350,3 +350,142 @@ class TestValidateDataCitations:
         cleaned, cited = validate_data_citations(text, [ev_a, ev_b])
         assert cleaned == text
         assert cited == [ev_b["ref"], ev_a["ref"]]
+
+
+def _index_row(
+    symbol: str = "000001.SH",
+    trade_date: str = "2026-01-05",
+    close=3000.0,
+    data_source: str = "test",
+    **extra,
+):
+    row = {
+        "symbol": symbol,
+        "trade_date": trade_date,
+        "close": close,
+        "data_source": data_source,
+    }
+    row.update(extra)
+    return row
+
+
+def _index_result(rows, data: str = "# 中国A股市场概览\n**执行时间**: 1.23秒\n") -> str:
+    result = dict(success_result(data))
+    result["index_snapshot"] = rows
+    return format_tool_result(result)
+
+
+def _build_index(
+    payload: str,
+    *,
+    symbol: str = "000001.SZ",
+    as_of: str = "2026-01-15",
+    display_name: str = "市场概览",
+):
+    return build_data_evidence(
+        tool_id="china_market",
+        display_name=display_name,
+        symbol=symbol,
+        as_of=as_of,
+        payload=payload,
+    )
+
+
+class TestChinaMarketIndexEvidence:
+    def test_builds_fixed_columns_sorted_and_labeled_from_snapshot_only(self):
+        rows = [
+            _index_row("399006.SZ", "2026-01-14", 2458.562, "akshare"),
+            _index_row("000001.SH", "2026-01-14", 3000.0, "tushare"),
+            _index_row("399001.SZ", "2026-01-14", 10000.0, "test"),
+        ]
+        payload = _index_result(
+            rows,
+            data="# 中国A股市场概览\nWORK-DATA-MARKER\n**执行时间**: 9.99秒\n",
+        )
+        ev = _build_index(payload)
+        assert ev is not None
+        assert ev["tool_id"] == "china_market"
+        assert ev["label"] == "市场概览·指数行情"
+        assert re.fullmatch(r"D[0-9a-f]{8}", ev["ref"])
+        assert re.fullmatch(r"[0-9a-f]{64}", ev["sha256"])
+        assert "| symbol | trade_date | close | data_source |" in ev["excerpt"]
+        assert (
+            ev["excerpt"].index("000001.SH")
+            < ev["excerpt"].index("399001.SZ")
+            < ev["excerpt"].index("399006.SZ")
+        )
+        assert "2458.562" in ev["excerpt"]
+        assert "WORK-DATA-MARKER" not in ev["excerpt"]
+        assert "执行时间" not in ev["excerpt"] and "9.99" not in ev["excerpt"]
+
+    def test_fingerprint_ignores_duration_data_order_extra_fields_and_stock(self):
+        base = [_index_row("000001.SH"), _index_row("399006.SZ", close=2458.562)]
+        varied = [
+            _index_row("399006.SZ", close=2458.562, password="secret-marker", extra="x"),
+            _index_row("000001.SH", password="secret-marker"),
+        ]
+        ev_a = _build_index(_index_result(base, data="**执行时间**: 1.00秒\nMARK-A"))
+        ev_b = _build_index(_index_result(varied, data="**执行时间**: 8.88秒\nMARK-B"))
+        ev_other_stock = _build_index(
+            _index_result(base, data="**执行时间**: 2.00秒\n"), symbol="600000.SH",
+        )
+        assert ev_a is not None and ev_b is not None and ev_other_stock is not None
+        assert ev_a["sha256"] == ev_b["sha256"] == ev_other_stock["sha256"]
+        assert ev_a["ref"] == ev_b["ref"]
+        assert "secret-marker" not in ev_b["excerpt"] and "MARK-A" not in ev_a["excerpt"]
+
+    def test_filters_future_invalid_prices_dates_sources_and_non_index_symbols(self):
+        good = _index_row("399006.SZ", "2026-01-14", 2458.562, "test-source_1")
+        rows = [
+            _index_row("000001.SH", "2026-01-16", 3000.0, "test"),
+            _index_row("000001.SH", "not-a-date", 3000.0, "test"),
+            _index_row("000001.SH", "2026-01-14", 0.0, "test"),
+            _index_row("399001.SZ", "2026-01-14", float("nan"), "test"),
+            _index_row("399001.SZ", "2026-01-15", float("inf"), "test"),
+            _index_row("399001.SZ", "2026-01-15", True, "test"),
+            _index_row("399006.SZ", "2026-01-15", 2458.562, "bad source"),
+            _index_row("399006.SZ", "2026-01-15", 2458.562, "x" * 65),
+            _index_row("399006.SZ", "2026-01-15", 2458.562, "bad/source"),
+            _index_row("000001", "2026-01-15", 11.85, "test"),
+            _index_row("000300.SH", "2026-01-15", 4000.0, "test"),
+            good,
+        ]
+        ev = _build_index(_index_result(rows))
+        ev_clean = _build_index(_index_result([good]))
+        assert ev is not None and ev_clean is not None
+        assert ev["sha256"] == ev_clean["sha256"]
+        assert "2458.562" in ev["excerpt"] and "2026-01-14" in ev["excerpt"]
+        assert "3000.0" not in ev["excerpt"] and "11.85" not in ev["excerpt"]
+        assert _build_index(_index_result(rows[:-1])) is None
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            format_tool_result(error_result("DATA_FETCH_ERROR", "boom")),
+            format_tool_result(no_data_result(message="无指数")),
+            format_tool_result(
+                success_result("| symbol | close |\n| --- | --- |\n| 000001.SH | 3000 |")
+            ),
+            _index_result([]),
+            _index_result("not-a-list"),
+            json.dumps({
+                "status": "success",
+                "data": "x",
+                "index_snapshot": [{"symbol": "000001.SH"}],
+            }),
+            "",
+            "not-json",
+        ],
+    )
+    def test_rejects_empty_error_or_non_snapshot_payloads(self, payload):
+        assert _build_index(payload) is None
+
+    def test_rejects_duplicate_symbols_and_unparseable_as_of(self):
+        row = _index_row("000001.SH")
+        assert _build_index(_index_result([row, dict(row)])) is None
+        assert _build_index(_index_result([row]), as_of="bad-date") is None
+
+    def test_generic_whitelist_and_daily_path_remain_unchanged(self):
+        assert "china_market" not in ALLOWED_TOOL_IDS
+        assert len(ALLOWED_TOOL_IDS) == 6
+        assert _build(tool_id="china_market", payload=_quotes_payload()) is None

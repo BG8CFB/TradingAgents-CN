@@ -5,6 +5,7 @@ import {
   formatEvidenceUsage,
   isTableExcerptLine,
   labelForReportKey,
+  parseIndexEvidenceRows,
   parseReportDataEvidence,
   resolveReportDataEvidence,
 } from '../src/utils/reportDataEvidence.ts'
@@ -204,4 +205,125 @@ test('表格行判定只识别以竖线开头的行，普通文本保持普通�
   assert.equal(isTableExcerptLine('# 日线行情'), false)
   assert.equal(isTableExcerptLine('trade_date close'), false)
   assert.equal(isTableExcerptLine(''), false)
+})
+
+const INDEX_HEADER = '| symbol | trade_date | close | data_source |'
+const INDEX_SEPARATOR = '| --- | --- | --- | --- |'
+const indexRow = (
+  symbol = '000001.SH',
+  tradeDate = '2024-12-31',
+  close = '3351.76',
+  source = 'tushare',
+) => `| ${symbol} | ${tradeDate} | ${close} | ${source} |`
+const indexItem = (rows: string[] = [indexRow()], overrides: Record<string, unknown> = {}) => ({
+  tool_id: 'china_market',
+  as_of: '2024-12-31',
+  excerpt: [INDEX_HEADER, INDEX_SEPARATOR, ...rows].join('\n'),
+  ...overrides,
+})
+
+test('指数快照解析单行与多行，保留原始日期和数值文字', () => {
+  assert.deepEqual(parseIndexEvidenceRows(indexItem()), [
+    {
+      symbol: '000001.SH',
+      name: '上证指数',
+      trade_date: '2024-12-31',
+      close: '3351.76',
+      data_source: 'tushare',
+    },
+  ])
+  const rows = parseIndexEvidenceRows(
+    indexItem([
+      indexRow('000001.SH', '2024-12-30', '3351.50', 'AKShare'),
+      indexRow('399001.SZ', '2024-12-30', '10500.0', 'baostock-1'),
+      indexRow('399006.SZ', '2024-12-30', '2200.123456', 'src_2'),
+    ]),
+  )
+  assert.deepEqual(
+    rows.map((row) => [row.symbol, row.name, row.trade_date, row.close, row.data_source]),
+    [
+      ['000001.SH', '上证指数', '2024-12-30', '3351.50', 'AKShare'],
+      ['399001.SZ', '深证成指', '2024-12-30', '10500.0', 'baostock-1'],
+      ['399006.SZ', '创业板指', '2024-12-30', '2200.123456', 'src_2'],
+    ],
+  )
+})
+
+test('指数快照拒绝错误表头、错误分隔行与行数越界', () => {
+  const base = indexItem()
+  assert.deepEqual(parseIndexEvidenceRows({ ...base, excerpt: base.excerpt.replace('close', 'close_point') }), [])
+  assert.deepEqual(
+    parseIndexEvidenceRows({
+      ...base,
+      excerpt: [INDEX_HEADER.replace(INDEX_HEADER, '| trade_date | symbol | close | data_source |'), INDEX_SEPARATOR, indexRow()].join('\n'),
+    }),
+    [],
+  )
+  assert.deepEqual(
+    parseIndexEvidenceRows({
+      ...base,
+      excerpt: [INDEX_HEADER, '| -- | --- | --- | --- |', indexRow()].join('\n'),
+    }),
+    [],
+  )
+  assert.deepEqual(
+    parseIndexEvidenceRows({
+      ...base,
+      excerpt: '| symbol | trade_date | close | data_source | extra |\n| --- | --- | --- | --- | --- |\n',
+    }),
+    [],
+  )
+  assert.deepEqual(
+    parseIndexEvidenceRows({
+      ...base,
+      excerpt: [INDEX_HEADER, INDEX_SEPARATOR].join('\n'),
+    }),
+    [],
+  )
+  assert.deepEqual(parseIndexEvidenceRows(indexItem(Array.from({ length: 4 }, () => indexRow()))), [])
+})
+
+test('指数快照校验交易日合法且不晚于截止日', () => {
+  const read = (tradeDate: string, asOf = '2024-12-31') =>
+    parseIndexEvidenceRows(
+      indexItem([indexRow('000001.SH', tradeDate, '3351.76', 'tushare')], { as_of: asOf }),
+    )
+  assert.equal(read('2024-12-30').length, 1)
+  for (const bad of ['2025-01-01', '2024-11-31', '2024-02-30', '20241231', '2024-1-2', '']) {
+    assert.deepEqual(read(bad), [])
+  }
+  assert.deepEqual(read('2024-12-30', '2024-11-31'), [])
+  assert.deepEqual(read('2024-12-30', '20241231'), [])
+})
+
+test('指数快照校验有限正收盘价与来源标识', () => {
+  const read = (close: string, source = 'tushare') =>
+    parseIndexEvidenceRows(
+      indexItem([indexRow('000001.SH', '2024-12-31', close, source)]),
+    )
+  assert.equal(read('1e3', 'AKShare_1.2-x').length, 1)
+  assert.equal(read('0.01').length, 1)
+  for (const bad of ['0', '-1', 'abc', 'NaN', 'Infinity', '1e309', '10,000', '']) {
+    assert.deepEqual(read(bad), [])
+  }
+  for (const bad of ['', 'bad source', 'source/1', 'a'.repeat(65), '来源']) {
+    assert.deepEqual(read('3351.76', bad), [])
+  }
+})
+
+test('指数快照拒绝重复项、未知指数、非对应工具与部分行异常', () => {
+  assert.deepEqual(parseIndexEvidenceRows(indexItem([indexRow(), indexRow()])), [])
+  assert.deepEqual(parseIndexEvidenceRows(indexItem([indexRow('000002.SZ')])), [])
+  assert.deepEqual(
+    parseIndexEvidenceRows(indexItem([indexRow(), indexRow('399001.SZ', '2025-01-01')])),
+    [],
+  )
+  assert.deepEqual(parseIndexEvidenceRows({ ...indexItem(), tool_id: 'daily_quotes' }), [])
+  assert.deepEqual(
+    parseIndexEvidenceRows(
+      indexItem(['| 000001.SH | 2024-12-31 | 3351.76 | tushare | extra |']),
+    ),
+    [],
+  )
+  assert.equal(parseIndexEvidenceRows({ ...indexItem(), excerpt: `${indexItem().excerpt}\n` }).length, 1)
 })

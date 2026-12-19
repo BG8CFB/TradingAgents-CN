@@ -64,7 +64,45 @@
                 </template>
               </dl>
             </div>
-            <div v-if="row.lines.length" class="excerpt-block">
+            <div v-if="row.indexRows.length" class="index-evidence stats">
+              <strong>指数收盘快照</strong>
+              <p class="hint">
+                按原始指数快照字段重排，数值与日期保留原文；此展示不代表正文引用了该快照。
+              </p>
+              <dl
+                v-for="snap in row.indexRows"
+                :key="snap.symbol"
+                class="facts index-evidence-row"
+              >
+                <div class="index-evidence-field index-evidence-symbol">
+                  <dt>指数代码</dt>
+                  <dd>{{ snap.symbol }}<span class="index-evidence-name">（{{ snap.name }}）</span></dd>
+                </div>
+                <div class="index-evidence-field index-evidence-trade-date">
+                  <dt>交易日</dt>
+                  <dd>{{ snap.trade_date }}</dd>
+                </div>
+                <div class="index-evidence-field index-evidence-close">
+                  <dt>收盘点位</dt>
+                  <dd>{{ snap.close }}</dd>
+                </div>
+                <div class="index-evidence-field index-evidence-source">
+                  <dt>数据来源</dt>
+                  <dd>{{ snap.data_source }}</dd>
+                </div>
+              </dl>
+              <details class="index-evidence-raw">
+                <summary>查看原始指数表格</summary>
+                <div class="excerpt" tabindex="0" role="region" aria-label="指数证据原文">
+                  <div
+                    v-for="(line, index) in row.lines"
+                    :key="index"
+                    :class="['line', isTableExcerptLine(line) ? 'line-table' : 'line-text']"
+                  >{{ line || ' ' }}</div>
+                </div>
+              </details>
+            </div>
+            <div v-else-if="row.lines.length" class="excerpt-block">
               <div class="excerpt-title">截至当时的数据文本</div>
               <div class="excerpt" tabindex="0" role="region" aria-label="数据证据原文">
                 <div
@@ -87,6 +125,7 @@ import { computed } from 'vue'
 import {
   formatEvidenceUsage,
   isTableExcerptLine,
+  parseIndexEvidenceRows,
   type ReportDataEvidenceItem,
 } from '@/utils/reportDataEvidence'
 
@@ -106,6 +145,7 @@ const rows = computed(() =>
   props.items.map((item) => ({
     item,
     usage: formatEvidenceUsage(item, props.reportTitles),
+    indexRows: parseIndexEvidenceRows(item),
     lines: item.excerpt ? item.excerpt.split(/\r?\n/) : [],
   })),
 )
@@ -251,6 +291,36 @@ dd {
   .stat-window { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .stat-days { grid-column: 1 / -1; }
 }
+
+.index-evidence-row {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 12px;
+  margin: 6px 0 0;
+  padding: 8px 0;
+  border-bottom: 1px solid var(--el-border-color-lighter);
+  font-variant-numeric: tabular-nums;
+}
+.index-evidence-row > div { min-width: 0; }
+.index-evidence-field dd { min-width: 0; overflow-wrap: anywhere; }
+.index-evidence-name { color: var(--el-text-color-secondary); }
+@container (max-width: 420px) {
+  .index-evidence-row { grid-template-columns: minmax(0, 1fr); }
+}
+
+.index-evidence-raw { margin-top: 8px; }
+.index-evidence-raw > summary {
+  padding: 4px 0;
+  font-size: 12px;
+  color: var(--el-text-color-secondary);
+}
+.evidence-item details.index-evidence-raw:not([open]) > summary::before {
+  transform: none;
+}
+.evidence-item details.index-evidence-raw[open] > summary::before {
+  transform: rotate(90deg);
+}
+.index-evidence-raw .excerpt { margin-top: 4px; }
 
 .excerpt-title {
   margin-bottom: 4px;

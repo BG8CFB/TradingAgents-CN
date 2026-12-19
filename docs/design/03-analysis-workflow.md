@@ -218,3 +218,23 @@
 | 两处报告显示相同量价口径 | `frontend/src/utils/reportDataEvidence.ts::parseReportDataEvidence`、`frontend/src/components/Analysis/ReportDataEvidence.vue` | `frontend/tests/reportDataEvidence.test.ts`、[真实样本与交叉评审](../research/2026-12-19-analysis-quality.md) |
 
 运行 `python -m pytest tests/engine/test_daily_evidence_stats.py tests/engine/test_data_evidence.py tests/engine/test_tool_asof_isolation.py tests/engine/test_tool_layer_states.py tests/engine/workflow tests/llm/test_tool_markup.py tests/engine/test_engine_summary_agent.py tests/engine/test_engine_signal_processing.py -m "not ai" -q`，另在前端执行 `node --test tests/*.test.ts` 和 `npm run build`。存量报告没有基期时只显示原有证据。新角色通过现有种子更新流程进入内置库，不覆盖自定义角色。撤回代码后旧消费者忽略新增的可选汇总字段。
+
+### 指数可核对输入 v1.5
+
+在 000001 的短线稿中，创业板指收盘价可在标准库中核对，却没有输入快照。市场概览含执行耗时和可变板块描述，直接对整段正文留档会导致相同行情产生不同指纹。注册工具 `china_market` 声明实际依赖的 `index_quotes` 和 `sector_quotes`。保留原来的 `data` 文本，在确有有效指数时额外返回 `index_snapshot`。每行只取指数代码、真实交易日、有限正收盘价和可验证的来源标识。行情只能来自本次调用实际读到的 000001.SH、399001.SZ 或 399006.SZ，展示实际交易日，即使该日早于查询日。无有效行时不留指数证据。
+
+指数证据仅由这份结构化白名单生成，按代码稳定排序，沿用 D 编号、报告归属和原始指纹展示。标签指明仅覆盖指数，不证明板块和其他行情。重复、未来、错误、非有限数据均不能生成有效证据。旧工具文本维持原状，不回填旧稿。
+
+#### v1.5.1 指数摘录窄屏可读性
+
+375 像素实测看得到指数与数值，但四列原表末尾的来源要横向滚动。保留可核对的原文和指纹，在原文前以中文字段显示指数代码、交易日、收盘点位和数据来源。只解析 `china_market` 的固定四列快照，校验表头、日期上限、代码、重复项、来源和有限正数，任一行异常回到原文。数值和日期使用原始文字，不四舍五入，不扩大引用范围。保留现有日线窗口与长表滚动。
+
+#### v1.5 与 v1.5.1 实现对照
+
+| 约定 | 文件 | 验收 |
+| --- | --- | --- |
+| 返回值兼容，标准化指数交易日与来源 | `app/engine/tools/common/{tool_result,index_snapshot}.py`、`datasources/{china_market,registry}.py` | `tests/engine/test_tool_asof_isolation.py` 检查日期、来源与可用工具 |
+| 固定列、去除耗时、绑定报告 | `app/engine/orchestrator/{agents,data_evidence}.py` | `tests/engine/test_data_evidence.py` 覆盖重复代码、坏数据、异常来源和不同正文相同快照 |
+| 手机与桌面核对同一快照 | `frontend/src/utils/reportDataEvidence.ts`、`components/Analysis/ReportDataEvidence.vue` | `frontend/tests/reportDataEvidence.test.ts` 验证日期、字段、重复及原文回退。见[真实样本](../research/2026-12-19-analysis-quality.md#指数证据回读) |
+
+原表仍可展开。已保存报告不重新生成编号。撤回这组更改仅取消附加快照和可读视图，不改变原工具的 `data` 文本。

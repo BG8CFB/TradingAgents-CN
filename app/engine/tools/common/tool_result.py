@@ -8,8 +8,16 @@
 import json
 from typing import Optional, Literal, TypedDict, Union
 
+from .index_snapshot import IndexSnapshotRow
 
-class ToolResult(TypedDict):
+
+class _OptionalToolFields(TypedDict, total=False):
+    """兼容原有四字段工具结果，只有市场概览在实际取得指数时携带快照。"""
+
+    index_snapshot: list[IndexSnapshotRow]
+
+
+class ToolResult(_OptionalToolFields):
     """
     统一的工具返回格式，用于 AI 智能体调用的所有工具。
 

@@ -488,3 +488,82 @@ async def test_china_market_overview_current_degrades_to_db_when_refresh_skipped
     assert "库内旧快照板块" in data and "1.11" in data
     assert "当日板块行情暂未入库，以下为库内最近交易日数据" in data
     assert "数据日期: 2026-01-14" in data
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_overview_snapshot_filters_invalid_and_future_rows(tool_db):
+    from app.engine.tools.datasources.china_market import get_china_market_overview
+
+    idx = tool_db[get_collection_name("index_quotes", "CN")]
+    await idx.insert_many([
+        {"symbol": "000001.SH", "trade_date": "2026-01-05", "close": 3000.0,
+         "data_source": "test-source_1"},
+        {"symbol": "000001.SH", "trade_date": "2026-03-10", "close": 9999.0,
+         "data_source": "test"},
+        {"symbol": "399001.SZ", "trade_date": "2026-01-04", "close": 10000.0,
+         "data_source": "test"},
+        {"symbol": "399001.SZ", "trade_date": "2026-01-10", "close": 0.0,
+         "data_source": "test"},
+        {"symbol": "399006.SZ", "trade_date": "2026-01-05", "close": 2001.0,
+         "data_source": "bad source"},
+    ])
+    await tool_db[get_collection_name("market_quotes", "CN")].insert_one(
+        {"symbol": "000001", "trade_date": "2026-01-10", "last_price": 11.85,
+         "data_source": "test"}
+    )
+
+    out = await asyncio.to_thread(get_china_market_overview, AS_OF, True, False)
+    parsed = _parse(out)
+    assert parsed["status"] == "success", parsed
+    assert parsed["index_snapshot"] == [
+        {"symbol": "000001.SH", "trade_date": "2026-01-05", "close": 3000.0,
+         "data_source": "test-source_1"},
+        {"symbol": "399001.SZ", "trade_date": "2026-01-04", "close": 10000.0,
+         "data_source": "test"},
+    ]
+    data = parsed["data"]
+    assert "2026-01-05" in data and "2026-01-04" in data
+    assert "9999" not in data and "2001.0" not in data and "11.85" not in data
+
+    empty = await asyncio.to_thread(get_china_market_overview, "2024-01-01", True, False)
+    empty_parsed = _parse(empty)
+    assert empty_parsed["status"] == "success"
+    assert "index_snapshot" not in empty_parsed
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_china_market_evidence_uses_only_stable_index_snapshot(tool_db):
+    from app.data.core.interface import database_reads_only
+    from app.engine.orchestrator.agents import build_tool_data
+    from app.engine.tools.datasources.registry import get_spec_by_id
+
+    idx = tool_db[get_collection_name("index_quotes", "CN")]
+    await idx.insert_many([
+        {"symbol": "000001.SH", "trade_date": "2026-01-05", "close": 3000.0,
+         "data_source": "test"},
+        {"symbol": "399006.SZ", "trade_date": "2026-01-05", "close": 2458.562,
+         "data_source": "test"},
+    ])
+    spec = get_spec_by_id("china_market")
+    assert spec is not None
+    assert spec.domains == ["index_quotes", "sector_quotes"]
+
+    first, second = [], []
+    with database_reads_only():
+        content_a = await build_tool_data(
+            "市场分析", [spec], [], {"ticker": SYMS[0], "trade_date": AS_OF}, evidence=first,
+        )
+        content_b = await build_tool_data(
+            "市场分析", [spec], [], {"ticker": SYMS[1], "trade_date": AS_OF}, evidence=second,
+        )
+    assert len(first) == 1 and len(second) == 1
+    entry_a, entry_b = first[0], second[0]
+    assert entry_a["label"] == "市场概览·指数行情"
+    assert entry_a["sha256"] == entry_b["sha256"]
+    assert "| symbol | trade_date | close | data_source |" in entry_a["excerpt"]
+    assert "2458.562" in entry_a["excerpt"]
+    assert "执行时间" not in entry_a["excerpt"]
+    assert "中国A股市场概览" in content_a
+    assert f"[{entry_a['ref']}]" in content_a and f"[{entry_b['ref']}]" in content_b

@@ -203,11 +203,11 @@ def _build_registry() -> List[DatasourceSpec]:
         DatasourceSpec(
             tool_id="china_market",
             display_name="市场概览",
-            domains=["market_quotes"],
+            domains=["index_quotes", "sector_quotes"],
             markets=["CN"],
             fn=_lazy_import(f"{_M}.china_market", "get_china_market_overview"),
             inject_args={"date": "trade_date"},
-            description="A股市场指数 + 板块涨跌概览",
+            description="A股主要指数（index_quotes）与板块涨跌概览（sector_quotes）",
         ),
         DatasourceSpec(
             tool_id="dragon_tiger",

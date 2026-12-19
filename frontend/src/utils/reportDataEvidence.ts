@@ -51,6 +51,25 @@ export interface ReportDataEvidenceUsage {
   text: string
 }
 
+/** 指数快照可读行，字段值与原始 Markdown 表格文字一致。 */
+export interface IndexEvidenceRow {
+  symbol: string
+  name: string
+  trade_date: string
+  close: string
+  data_source: string
+}
+
+const INDEX_NAMES: Record<string, string> = {
+  '000001.SH': '上证指数',
+  '399001.SZ': '深证成指',
+  '399006.SZ': '创业板指',
+}
+const INDEX_HEADER = ['symbol', 'trade_date', 'close', 'data_source']
+const INDEX_SEPARATOR = ['---', '---', '---', '---']
+const INDEX_SOURCE_RE = /^[A-Za-z0-9._-]{1,64}$/
+const INDEX_CLOSE_RE = /^(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/
+
 function asRecord(value: unknown): Record<string, unknown> | null {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return null
   return value as Record<string, unknown>
@@ -201,6 +220,63 @@ export function formatEvidenceUsage(
     }
   }
   return { cited: false, text: '仅提供未引用' }
+}
+
+function tableCells(line: string): string[] | null {
+  const text = line.trim()
+  if (text.length < 2 || !text.startsWith('|') || !text.endsWith('|')) return null
+  return text.slice(1, -1).split('|').map((cell) => cell.trim())
+}
+
+/**
+ * 将 `china_market` 的标准指数快照摘录解析为可读行；任一校验失败返回空数组，
+ * 由调用方回退到原始文本。摘录须为固定四列表头、分隔行和 1 至 3 行数据，
+ * 指数代码在支持列表内且不重复，交易日不晚于 as_of，收盘价为有限正数文字。
+ */
+export function parseIndexEvidenceRows(
+  item: Pick<ReportDataEvidenceItem, 'tool_id' | 'as_of' | 'excerpt'>,
+): IndexEvidenceRow[] {
+  if (
+    !item ||
+    item.tool_id !== 'china_market' ||
+    typeof item.as_of !== 'string' ||
+    !validDay(item.as_of) ||
+    typeof item.excerpt !== 'string'
+  ) {
+    return []
+  }
+  const lines = item.excerpt.split(/\r?\n/)
+  while (lines.length && lines[lines.length - 1].trim() === '') lines.pop()
+  if (lines.length < 3 || lines.length > 5) return []
+  const header = tableCells(lines[0])
+  if (!header || header.length !== INDEX_HEADER.length || header.some((cell, i) => cell !== INDEX_HEADER[i])) {
+    return []
+  }
+  const separator = tableCells(lines[1])
+  if (
+    !separator ||
+    separator.length !== INDEX_SEPARATOR.length ||
+    separator.some((cell, i) => cell !== INDEX_SEPARATOR[i])
+  ) {
+    return []
+  }
+  const rows: IndexEvidenceRow[] = []
+  const seen = new Set<string>()
+  for (const line of lines.slice(2)) {
+    const cells = tableCells(line)
+    if (!cells || cells.length !== 4) return []
+    const [symbol, tradeDate, close, source] = cells
+    const name = INDEX_NAMES[symbol]
+    if (typeof name !== 'string' || seen.has(symbol)) return []
+    if (!validDay(tradeDate) || tradeDate > item.as_of) return []
+    if (!INDEX_CLOSE_RE.test(close)) return []
+    const closeValue = Number(close)
+    if (!Number.isFinite(closeValue) || closeValue <= 0) return []
+    if (!INDEX_SOURCE_RE.test(source)) return []
+    seen.add(symbol)
+    rows.push({ symbol, name, trade_date: tradeDate, close, data_source: source })
+  }
+  return rows.length ? rows : []
 }
 
 /** 判断证据文本行是否为 Markdown 表格行（需要保持等宽与独立横向滚动）。 */
