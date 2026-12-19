@@ -264,6 +264,12 @@ class OutcomeOut(BaseModel):
     actual_direction: Optional[str] = None
     failure_reason: Optional[str] = None
     events: List[Dict[str, Any]] = Field(default_factory=list)
+    events_total: Optional[int] = Field(
+        default=None, description="事件截取前的可见总条数（旧记录可能缺失，缺失不能视为已完整覆盖）"
+    )
+    event_errors: List[str] = Field(
+        default_factory=list, description="事件读取失败的域名列表（corporate_actions/news）"
+    )
     window_quotes: Optional[List[WindowQuoteOut]] = Field(
         default=None, description="持有期 K 线快照（不复权原价，按 trade_date 升序）"
     )

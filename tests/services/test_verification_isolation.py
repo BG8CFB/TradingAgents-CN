@@ -353,10 +353,28 @@ class TestOutcomeNoLeak:
                 {
                     "symbol": FAKE_AFTER, "ex_date": days[3], "announce_date": as_of,
                     "action_type": "cash_dividend", "amount": 0.05,
+                    "currency": "CNY", "record_date": days[2], "pay_date": days[4],
+                    "data_source": "cninfo",
+                    "components": [
+                        {
+                            "report_period": "2025-12-31", "distribution": "年度分红",
+                            "per_share": 0.05,
+                        }
+                    ],
                 },
                 {
                     "symbol": FAKE_AFTER, "ex_date": days[9], "announce_date": as_of,
                     "action_type": "stock_split", "ratio_from": 1, "ratio_to": 2,
+                },
+                # 同窗除权但出场后才公告（as_of=出场日必须剔除）
+                {
+                    "symbol": FAKE_AFTER, "ex_date": days[4], "announce_date": days[8],
+                    "action_type": "cash_dividend", "amount": 0.33, "currency": "CNY",
+                },
+                # 同窗除权但缺失实施公告日（A 股不可见）
+                {
+                    "symbol": FAKE_AFTER, "ex_date": days[5],
+                    "action_type": "capital_transfer", "ratio_from": 1, "ratio_to": 1.5,
                 },
             ]
         )
@@ -390,3 +408,127 @@ class TestOutcomeNoLeak:
         assert "区间内公告" in titles
         assert "出场后新闻" not in titles
         assert not any(e.get("action_type") == "stock_split" for e in out["outcome"]["events"])
+        corp_events = [
+            e for e in out["outcome"]["events"] if e.get("type") == "corporate_action"
+        ]
+        assert len(corp_events) == 1
+        cash_ev = corp_events[0]
+        assert cash_ev["action_type"] == "cash_dividend"
+        assert cash_ev["data_source"] == "cninfo"
+        detail = cash_ev["detail"]
+        assert detail["amount"] == 0.05
+        assert detail["currency"] == "CNY"
+        assert detail["announce_date"] == as_of
+        assert detail["ex_date"] == days[3]
+        assert detail["record_date"] == days[2]
+        assert detail["pay_date"] == days[4]
+        assert detail["components"][0]["distribution"] == "年度分红"
+        assert all(e.get("detail", {}).get("amount") != 0.33 for e in out["outcome"]["events"])
+        assert not any(
+            e.get("action_type") == "capital_transfer" for e in out["outcome"]["events"]
+        )
+        assert out["outcome"]["events_total"] == 2
+        assert out["outcome"]["event_errors"] == []
+
+
+class TestEventTruncationAndExport:
+    async def test_events_truncate_by_priority_and_export_explain(self, real_mongo_db, trade_days):
+        db = real_mongo_db
+        as_of = trade_days[-15]
+        days = trade_days[-14:]
+        exit_day = days[6]
+        prev = 9.95
+        for i in range(7):
+            close = round(10.0 + i * 0.1, 2)
+            await _seed_quote(
+                db, FAKE_AFTER, days[i], close, round(close + 0.05, 2),
+                round(close - 0.05, 2), close, prev,
+            )
+            prev = close
+        await _seed_index(db, INDEX_HS300, days[0], 4000.0, 4000.0)
+        await _seed_index(db, INDEX_HS300, exit_day, 4040.0, 4040.0)
+
+        await db[get_collection_name("corporate_actions", "CN")].insert_many(
+            [
+                {
+                    "symbol": FAKE_AFTER, "ex_date": days[1], "announce_date": as_of,
+                    "action_type": action_type, "amount": 0.1, "currency": "CNY",
+                    "data_source": "cninfo",
+                }
+                for action_type in ("cash_dividend", "bonus_issue", "capital_transfer")
+            ]
+        )
+        news_docs = [
+            {
+                "symbol": FAKE_AFTER, "title": f"新闻-{i:02d}", "content": "x", "summary": "x",
+                "content_hash": f"h-{uuid.uuid4().hex}",
+                "publish_time": f"{days[1 + i // 12]} {9 + i % 12:02d}:00:00",
+                "type": "news", "source": "测试源",
+            }
+            for i in range(60)
+        ]
+        ann_docs = [
+            {
+                "symbol": FAKE_AFTER, "title": f"公告-{i:02d}", "content": "x", "summary": "x",
+                "content_hash": f"h-{uuid.uuid4().hex}",
+                "publish_time": f"{days[1 + i]} 08:00:00",
+                "type": "announcement", "source": "测试源",
+            }
+            for i in range(4)
+        ]
+        await db[get_collection_name("news", "CN")].insert_many(news_docs + ann_docs)
+
+        svc = VerificationService(
+            analysis_runner=_runner({"signal": "Buy", "confidence": 80.0, "key_indicators": {}}, [])
+        )
+        task = await svc.create_task(
+            CreateVerificationRequest.model_validate(
+                {"symbol": FAKE_AFTER, "market": "CN", "as_of_date": as_of, "horizon": "short"}
+            ),
+            "iso-user",
+        )
+        await svc.run_analysis_task(task["task_id"])
+        res = await svc.score_task(task["task_id"])
+        assert res["scored"] is True
+        outcome = res["task"]["outcome"]
+        events = outcome["events"]
+        assert outcome["events_total"] == 67
+        assert len(events) == 50
+        assert outcome["event_errors"] == []
+        assert sum(1 for e in events if e["type"] == "corporate_action") == 3
+        assert sum(1 for e in events if e["type"] == "announcement") == 4
+        # 同类按时间从早到晚截取前 43 条新闻
+        assert {e["title"] for e in events if e["type"] == "news"} == {
+            f"新闻-{i:02d}" for i in range(43)
+        }
+        dates = [e["date"] for e in events]
+        assert dates == sorted(dates)
+
+        md, _ = await svc.export_task(task["task_id"], "md")
+        assert "事件已截断" in md and "67" in md and "50" in md
+        assert "实施公告日=" in md and "除权日=" in md and "来源=cninfo" in md
+        json_text, _ = await svc.export_task(task["task_id"], "json")
+        payload = json.loads(json_text)
+        assert payload["outcome"]["events_total"] == 67
+        assert len(payload["outcome"]["events"]) == 50
+        assert payload["outcome"]["event_errors"] == []
+        csv_text, _ = await svc.export_task(task["task_id"], "csv")
+        csv_lines = csv_text.splitlines()
+        headers = csv_lines[0].split(",")
+        cells = csv_lines[1].split(",")
+        assert cells[headers.index("events_count")] == "50"
+
+        # 旧记录缺少 events_total 仍可读取导出，并给出未覆盖提示
+        old_id = f"vt-old-{uuid.uuid4().hex}"
+        now = datetime.now()
+        await db["verification_tasks"].insert_one(
+            {
+                "task_id": old_id, "user_id": "iso-user", "symbol": FAKE_AFTER,
+                "market": "CN", "as_of_date": as_of, "horizon": "short",
+                "horizon_days": 7, "status": "scored",
+                "outcome": {"settlement_status": "settled", "events": [], "window_quotes": []},
+                "created_at": now, "updated_at": now,
+            }
+        )
+        old_md, _ = await svc.export_task(old_id, "md")
+        assert "未覆盖提示：旧记录" in old_md

@@ -890,43 +890,61 @@ class VerificationService:
 
     async def _collect_events(
         self, market: str, symbol: str, start_date: str, end_date: str
-    ) -> List[Dict[str, Any]]:
-        """区间内事件摘要：公司行为（除权除息）与新闻/公告，仅经 DataInterface 标准库读取。"""
+    ) -> Tuple[List[Dict[str, Any]], int, List[str]]:
+        """区间内事件摘要：公司行为（除权除息）与新闻/公告，仅经 DataInterface 标准库读取。
+
+        两域统一以出场日为 as_of 只读，晚于出场日公告或缺失实施日/公告日的 A 股
+        公司行动不可见。返回 (截取后的可见事件, 截取前总条数, 读取失败域名)。
+        截取优先公司行为、公告、新闻，同类按时间从早到晚，超过上限后按日期重排。
+        """
         events: List[Dict[str, Any]] = []
+        event_errors: List[str] = []
         di = DataInterface.get_instance()
         try:
             resp = await di.read(
-                market, "corporate_actions", symbol, start_date=start_date, end_date=end_date
+                market,
+                "corporate_actions",
+                symbol,
+                start_date=start_date,
+                end_date=end_date,
+                as_of=end_date,
             )
             for r in (resp or {}).get("data") or []:
                 day = str(r.get("ex_date") or r.get("announce_date") or "")[:10]
                 if not day or not (start_date <= day <= end_date):
                     continue
+                detail: Dict[str, Any] = {
+                    k: r.get(k)
+                    for k in (
+                        "action_type",
+                        "amount",
+                        "currency",
+                        "ratio_from",
+                        "ratio_to",
+                        "rights_price",
+                        "announce_date",
+                        "ex_date",
+                        "record_date",
+                        "pay_date",
+                    )
+                    if r.get(k) is not None
+                }
+                if r.get("components") is not None:
+                    detail["components"] = r.get("components")
                 events.append(
                     {
                         "type": "corporate_action",
                         "date": day,
                         "action_type": r.get("action_type"),
+                        "data_source": r.get("data_source"),
                         "title": f"除权除息：{r.get('action_type') or '公司行为'}",
-                        "detail": {
-                            k: r.get(k)
-                            for k in (
-                                "action_type",
-                                "amount",
-                                "currency",
-                                "ratio_from",
-                                "ratio_to",
-                                "rights_price",
-                                "announce_date",
-                                "ex_date",
-                            )
-                            if r.get(k) is not None
-                        },
+                        "detail": detail,
                         "source_domain": "corporate_actions",
                     }
                 )
         except Exception as e:
-            logger.debug(f"读取公司行为事件失败(跳过) {market}/{symbol}: {e}")
+            event_errors.append("corporate_actions")
+            logger.debug(f"读取公司行为事件失败 {market}/{symbol}: {e}")
 
         try:
             resp = await di.read(
@@ -949,10 +967,22 @@ class VerificationService:
                     }
                 )
         except Exception as e:
-            logger.debug(f"读取新闻事件失败(跳过) {market}/{symbol}: {e}")
+            event_errors.append("news")
+            logger.debug(f"读取新闻事件失败 {market}/{symbol}: {e}")
 
-        events.sort(key=lambda e: (str(e.get("date") or ""), str(e.get("publish_time") or "")))
-        return events[:_EVENT_LIMIT]
+        events_total = len(events)
+        priority = {"corporate_action": 0, "announcement": 1, "news": 2}
+        ordered = sorted(
+            events,
+            key=lambda e: (
+                priority.get(str(e.get("type")), 3),
+                str(e.get("date") or ""),
+                str(e.get("publish_time") or ""),
+            ),
+        )
+        selected = ordered[:_EVENT_LIMIT]
+        selected.sort(key=lambda e: (str(e.get("date") or ""), str(e.get("publish_time") or "")))
+        return selected, events_total, event_errors
 
     @staticmethod
     def _has_human_judgment(doc: Dict[str, Any]) -> bool:
@@ -1085,6 +1115,8 @@ class VerificationService:
                 "entry_price": evaluation.get("entry_price"),
                 "failure_reason": evaluation.get("failure_reason"),
                 "events": [],
+                "events_total": 0,
+                "event_errors": [],
             }
             prelim: Dict[str, Any] = {
                 "direction_hit": None,
@@ -1106,7 +1138,9 @@ class VerificationService:
             )
             direction_hit = evaluation.get("direction_hit")
             bench_hit = evaluation.get("direction_hit_vs_benchmark")
-            events = await self._collect_events(market, symbol, as_of_date, exit_date)
+            events, events_total, event_errors = await self._collect_events(
+                market, symbol, as_of_date, exit_date
+            )
             outcome = {
                 "settlement_status": "settled",
                 "entry_date": entry_date,
@@ -1122,6 +1156,8 @@ class VerificationService:
                 "max_drawdown_pct": max_dd,
                 "actual_direction": evaluation.get("actual_direction"),
                 "events": events,
+                "events_total": events_total,
+                "event_errors": event_errors,
                 "window_quotes": window_quotes,
             }
             calibrated = None
@@ -1784,8 +1820,53 @@ class VerificationService:
                     f"- {self._fmt_val(ev.get('date'))} [{self._fmt_val(ev.get('type'))}] "
                     f"{self._fmt_val(ev.get('title'))}"
                 )
+                if ev.get("type") == "corporate_action":
+                    detail = ev.get("detail") if isinstance(ev.get("detail"), dict) else {}
+                    fields: List[str] = []
+                    for label, key in (
+                        ("公司行为", "action_type"),
+                        ("实施公告日", "announce_date"),
+                        ("除权日", "ex_date"),
+                        ("登记日", "record_date"),
+                        ("到账日", "pay_date"),
+                        ("金额", "amount"),
+                        ("币种", "currency"),
+                    ):
+                        value = detail.get(key) if key in detail else ev.get(key)
+                        if value is not None:
+                            fields.append(f"{label}={value}")
+                    if detail.get("ratio_from") is not None or detail.get("ratio_to") is not None:
+                        fields.append(
+                            f"比例={self._fmt_val(detail.get('ratio_from'))}"
+                            f"→{self._fmt_val(detail.get('ratio_to'))}"
+                        )
+                    if detail.get("components"):
+                        fields.append(
+                            f"分项={json.dumps(detail['components'], ensure_ascii=False)}"
+                        )
+                    source = ev.get("data_source") or detail.get("data_source")
+                    if source:
+                        fields.append(f"来源={source}")
+                    if fields:
+                        lines.append(f"  - 明细：{'；'.join(fields)}")
+                elif ev.get("source"):
+                    lines.append(f"  - 来源：{self._fmt_val(ev.get('source'))}")
         else:
             lines.append("- 无")
+        if outcome.events_total is not None and outcome.events_total > len(outcome.events):
+            lines.append(
+                f"- 事件已截断：可见共 {outcome.events_total} 条，仅保存前 {len(outcome.events)} 条"
+            )
+        if outcome.event_errors:
+            lines.append(
+                "- 未覆盖提示：事件读取失败域 "
+                + "、".join(outcome.event_errors)
+                + "，缺失内容不能视为没有发生"
+            )
+        if outcome.events_total is None:
+            lines.append("- 未覆盖提示：旧记录未记录事件可见总数，不能据此断定已完整覆盖")
+        elif not outcome.events and not outcome.event_errors:
+            lines.append("- 未覆盖提示：未记录到事件不代表未发生，数据可能未覆盖该区间")
         lines.extend(
             [
                 "",

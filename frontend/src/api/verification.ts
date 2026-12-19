@@ -56,6 +56,47 @@ export interface VerificationWindowQuote {
   close: number
 }
 
+/** 公司行为分项（v1 新增字段，旧记录可能缺失） */
+export interface VerificationEventComponent {
+  report_period?: string | null
+  distribution?: string | null
+  announce_date?: string | null
+  per_share?: number | null
+  record_date?: string | null
+  pay_date?: string | null
+}
+
+/** 公司行为事件 detail（字段按 v1 契约，旧记录可能缺失） */
+export interface VerificationCorporateActionDetail {
+  action_type?: string | null
+  amount?: number | null
+  currency?: string | null
+  ratio_from?: number | null
+  ratio_to?: number | null
+  announce_date?: string | null
+  ex_date?: string | null
+  record_date?: string | null
+  pay_date?: string | null
+  components?: VerificationEventComponent[] | null
+  rights_price?: number | null
+  [key: string]: unknown
+}
+
+/** 区间事件：公司行为 / 公告 / 新闻（摘要与标题均为纯文本） */
+export interface VerificationWindowEvent {
+  type?: string | null
+  date?: string | null
+  publish_time?: string | null
+  title?: string | null
+  summary?: string | null
+  source?: string | null
+  source_domain?: string | null
+  action_type?: string | null
+  data_source?: string | null
+  detail?: VerificationCorporateActionDetail | null
+  [key: string]: unknown
+}
+
 export interface VerificationOutcome {
   settlement_status?: string | null
   entry_date?: string | null
@@ -71,7 +112,11 @@ export interface VerificationOutcome {
   failure_reason?: string | null
   /** 持有期不复权日线（旧任务缺失或为空） */
   window_quotes?: VerificationWindowQuote[] | null
-  events?: Record<string, unknown>[]
+  events?: VerificationWindowEvent[] | null
+  /** 截取前可见事件总数（v1 新增；旧记录缺失） */
+  events_total?: number | null
+  /** 读取失败的域名列表：corporate_actions / news（v1 新增；旧记录缺失） */
+  event_errors?: string[] | null
 }
 
 export interface VerificationPrelimScore {

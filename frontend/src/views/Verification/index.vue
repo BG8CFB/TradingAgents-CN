@@ -369,12 +369,22 @@
             <el-descriptions-item label="区间收益">{{ formatPct(detail.outcome.return_pct) }}</el-descriptions-item>
             <el-descriptions-item label="基准/超额">{{ formatPct(detail.outcome.benchmark_return_pct) }} / {{ formatPct(detail.outcome.alpha_pct) }}</el-descriptions-item>
             <el-descriptions-item label="最大回撤">{{ formatPct(detail.outcome.max_drawdown_pct) }}</el-descriptions-item>
-            <el-descriptions-item label="区间事件">{{ (detail.outcome.events || []).length }} 条</el-descriptions-item>
+            <el-descriptions-item label="区间事件">{{ outcomeEventCount(detail.outcome) }}</el-descriptions-item>
           </el-descriptions>
           <WindowQuotesChart
             v-if="detail.outcome.settlement_status === 'settled'"
             :quotes="detail.outcome.window_quotes ?? []"
             :entry-date="detail.outcome.entry_date"
+            :exit-date="detail.outcome.exit_date"
+          />
+          <WindowEvents
+            v-if="shouldShowEvents(detail.outcome)"
+            :key="detail.task_id"
+            :events="detail.outcome.events"
+            :total="detail.outcome.events_total"
+            :errors="detail.outcome.event_errors"
+            :market="detail.market"
+            :as-of-date="detail.as_of_date"
             :exit-date="detail.outcome.exit_date"
           />
         </template>
@@ -496,11 +506,13 @@ import {
   listVerificationTasks,
   reviewVerificationTask,
   scoreVerificationTask,
+  type VerificationOutcome,
   type VerificationParameters,
   type VerificationStatistics,
   type VerificationTask
 } from '@/api/verification'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
+import WindowEvents from './WindowEvents.vue'
 import WindowQuotesChart from './WindowQuotesChart.vue'
 import VerificationWorkflow from './VerificationWorkflow.vue'
 
@@ -935,6 +947,18 @@ const formatRate = (v: number | null | undefined) =>
   v == null ? '—' : `${(v * 100).toFixed(1)}%`
 const formatPct = (v: number | null | undefined) =>
   v == null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`
+const outcomeEventCount = (outcome: VerificationOutcome) => {
+  if (typeof outcome.events_total === 'number' && Number.isFinite(outcome.events_total)) {
+    return `${outcome.events_total} 条`
+  }
+  if (Array.isArray(outcome.events)) return `${outcome.events.length} 条`
+  return '—'
+}
+const shouldShowEvents = (outcome: VerificationOutcome) =>
+  outcome.settlement_status === 'settled' ||
+  Array.isArray(outcome.events) ||
+  typeof outcome.events_total === 'number' ||
+  Array.isArray(outcome.event_errors)
 const boolText = (v: boolean | null | undefined) => (v == null ? '未判定' : v ? '命中' : '未中')
 const detailNotice = computed(() => {
   const decision = detail.value?.decision
