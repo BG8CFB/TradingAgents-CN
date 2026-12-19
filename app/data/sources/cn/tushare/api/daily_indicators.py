@@ -19,7 +19,7 @@ _SOURCE = "tushare"
 
 _DAILY_BASIC_FIELDS = (
     "ts_code,trade_date,total_mv,circ_mv,pe,pb,turnover_rate,volume_ratio,"
-    "pe_ttm,pb_mrq,ps,ps_ttm,dv_ttm"
+    "pe_ttm,ps,ps_ttm,dv_ttm"
 )
 
 

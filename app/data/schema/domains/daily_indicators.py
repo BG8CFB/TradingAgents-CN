@@ -11,11 +11,12 @@ class DailyIndicatorsSchema(CommonFields):
     trade_date: Optional[str] = None
     pe_ttm: Optional[float] = None
     pb: Optional[float] = None
+    pb_mrq: Optional[float] = None           # 最新季度市净率（仅来源明确提供，不以 pb 代替）
     ps_ttm: Optional[float] = None
     turnover_rate: Optional[float] = None
     turnover_rate_f: Optional[float] = None  # 自由流通换手率
-    total_mv: Optional[float] = None         # 总市值
-    circ_mv: Optional[float] = None          # 流通市值
+    total_mv: Optional[float] = None         # 总市值（元）
+    circ_mv: Optional[float] = None          # 流通市值（元）
     volume_ratio: Optional[float] = None     # 量比
     dividend_yield: Optional[float] = None   # 股息率 %
     dividend_yield_ttm: Optional[float] = None  # TTM 股息率

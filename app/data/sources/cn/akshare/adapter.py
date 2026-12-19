@@ -674,6 +674,8 @@ class AKShareCNAdapter(BaseAdapter):
                     _first_not_none(row, "pe_ttm", "市盈率-动态", "pe")
                 ),
                 pb=_safe_float(_first_not_none(row, "pb", "市净率")),
+                # 最新季度市净率只取来源明确给出的独立字段，不以普通市净率代替
+                pb_mrq=_safe_float(_first_not_none(row, "pb_mrq")),
                 ps_ttm=_safe_float(_first_not_none(row, "ps_ttm")),
                 turnover_rate=_safe_float(
                     _first_not_none(row, "turnover_rate", "换手率")

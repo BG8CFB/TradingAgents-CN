@@ -28,6 +28,7 @@
           自由组合行业/市值/估值等条件筛选（与策略模板相互独立），支持嵌套条件树、字段比较、排序分页与结果导出
         </p>
         <!-- 筛选条件面板 -->
+        <div ref="filterPanelRef" class="filter-panel-anchor" tabindex="-1"></div>
         <el-card class="filter-panel" shadow="never">
           <template #header>
             <div class="card-header">
@@ -356,10 +357,11 @@
         <el-card v-if="hasSearched" class="results-panel" shadow="never">
           <template #header>
             <div class="card-header">
-              <span>
+              <span v-if="hasCompletedResult">
                 筛选结果（共 {{ screeningTotal }} 只，本页 {{ screeningResults.length }} 只）
               </span>
-              <div class="header-actions">
+              <span v-else>筛选结果</span>
+              <div v-if="hasCompletedResult" class="header-actions">
                 <el-button
                   type="primary"
                   @click="batchAnalyze"
@@ -393,11 +395,20 @@
               type="error"
               :closable="false"
               show-icon
-              :title="`筛选失败：${screeningError}`"
+              :title="`筛选请求失败：${screeningError}`"
               class="block-gap"
             >
               <el-button size="small" @click="retryScreening">重试</el-button>
             </el-alert>
+
+            <div
+              v-else-if="screeningLoading && !hasCompletedResult"
+              class="result-loading"
+              role="status"
+              aria-live="polite"
+            >
+              正在筛选，请稍候…
+            </div>
 
             <template v-else>
               <div class="result-summary">
@@ -600,15 +611,28 @@
                 </template>
               </MobileTable>
 
-              <!-- 空状态 -->
+              <!-- 空状态：与加载/异常互斥；按已完成查询快照区分缺失、翻页超出与普通空 -->
               <el-empty
-                v-if="!screeningLoading && screeningResults.length === 0"
-                description="未找到符合条件的股票"
-                :image-size="160"
+                v-if="emptyResultState.kind !== 'none'"
+                class="empty-state"
+                :image-size="120"
               >
-                <el-button type="primary" @click="resetFilters">
-                  重新筛选
-                </el-button>
+                <template #description>
+                  <div class="empty-state-copy">
+                    <p class="empty-state-title">{{ emptyResultState.title }}</p>
+                    <p class="empty-state-desc">{{ emptyResultState.description }}</p>
+                  </div>
+                </template>
+                <div class="empty-state-actions">
+                  <template v-if="emptyResultState.kind === 'page-out-of-range'">
+                    <el-button type="primary" @click="handleCurrentChange(1)">返回第一页</el-button>
+                    <el-button @click="returnToFilterForm">调整条件</el-button>
+                  </template>
+                  <template v-else>
+                    <el-button type="primary" @click="returnToFilterForm">调整条件</el-button>
+                    <el-button @click="resetFilters">重置条件</el-button>
+                  </template>
+                </div>
               </el-empty>
 
               <!-- 服务端分页 -->
@@ -641,7 +665,7 @@
 // script-setup 无显式名时推断名为文件名 index，缓存永不生效
 defineOptions({ name: 'StockScreening' })
 import { normalizeMarketCode } from '@/constants/market'
-import { ref, computed, reactive, onMounted, onActivated } from 'vue'
+import { ref, computed, reactive, nextTick, onMounted, onActivated } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
@@ -703,6 +727,7 @@ const activeTab = ref('daily')
 const screeningLoading = ref(false)
 let screeningSeq = 0 // 竞态保护：用于丢弃旧请求的过期响应
 const hasSearched = ref(false)
+const hasCompletedResult = ref(false)
 const screeningResults = ref<ScreeningResultRow[]>([])
 const rawResultItems = ref<ScreeningRunItem[]>([])
 const screeningTotal = ref(0)
@@ -728,6 +753,46 @@ const lastPayload = ref<ScreeningRunReq | null>(null)
 // 选择器值：空串/null 均表示最新；运行时清除可能写回 null
 const asOfDate = ref('')
 const resultDate = ref<string | null>(null)
+const filterPanelRef = ref<HTMLElement | null>(null)
+
+const missingExclusionCount = computed(() => {
+  const missing = lastExclusions.value?.missing
+  return typeof missing === 'number' && Number.isFinite(missing) && missing > 0 ? missing : 0
+})
+
+type EmptyResultKind = 'none' | 'missing' | 'page-out-of-range' | 'plain'
+
+interface EmptyResultState {
+  kind: EmptyResultKind
+  title: string
+  description: string
+}
+
+/** 空状态只依据上一次已完成查询的响应快照；加载中或失败时不显示 */
+const emptyResultState = computed<EmptyResultState>(() => {
+  if (screeningLoading.value || screeningError.value || screeningResults.value.length > 0) {
+    return { kind: 'none', title: '', description: '' }
+  }
+  if (screeningTotal.value > 0) {
+    return {
+      kind: 'page-out-of-range',
+      title: '当前页超出结果范围',
+      description: `当前查询共命中 ${screeningTotal.value} 只股票，第 ${currentPage.value} 页暂无记录。请返回第一页查看。`
+    }
+  }
+  if (missingExclusionCount.value > 0) {
+    return {
+      kind: 'missing',
+      title: '没有可确认的匹配结果',
+      description: `有 ${missingExclusionCount.value} 只股票缺少所需数据，无法判断是否匹配。请调整条件或选择数据更完整的日期。`
+    }
+  }
+  return {
+    kind: 'plain',
+    title: '没有符合条件的股票',
+    description: '当前条件下未找到匹配的股票，可调整筛选条件或截止日期后重试。'
+  }
+})
 
 // 路由 & 自选集
 const router = useRouter()
@@ -923,6 +988,7 @@ const clearCustomResult = () => {
   screeningError.value = ''
   selectedStocks.value = []
   hasSearched.value = false
+  hasCompletedResult.value = false
   currentPage.value = 1
   resultDate.value = null
   lastRunId.value = ''
@@ -974,11 +1040,21 @@ const runQuery = async (snapshot: ScreeningRunReq | null) => {
     lastExclusions.value = data?.exclusions || null
     lastDataStatus.value = data?.data_status || []
     selectedStocks.value = []
-    ElMessage.success(`筛选完成，共命中 ${screeningTotal.value} 只股票`)
+    hasCompletedResult.value = true
+    if (screeningTotal.value > 0 && screeningResults.value.length > 0) {
+      ElMessage.success(`筛选完成，共命中 ${screeningTotal.value} 只股票`)
+    } else if (screeningTotal.value > 0) {
+      ElMessage.warning(`筛选完成，共命中 ${screeningTotal.value} 只股票，但当前页没有可显示的记录`)
+    } else if (missingExclusionCount.value > 0) {
+      ElMessage.warning(`${missingExclusionCount.value} 只股票因数据缺失无法判断`)
+    } else {
+      ElMessage.info('筛选完成，没有符合条件的股票')
+    }
   } catch (error) {
     if (seq !== screeningSeq) return
     const msg = extractApiErrorMessage(error)
     screeningError.value = msg
+    hasCompletedResult.value = false
     screeningResults.value = []
     rawResultItems.value = []
     screeningTotal.value = 0
@@ -987,7 +1063,7 @@ const runQuery = async (snapshot: ScreeningRunReq | null) => {
     lastExclusions.value = null
     lastDataStatus.value = []
     selectedStocks.value = []
-    ElMessage.error(`筛选失败：${msg}`)
+    ElMessage.error(`筛选请求失败：${msg}`)
   } finally {
     if (seq === screeningSeq) screeningLoading.value = false
   }
@@ -1024,6 +1100,15 @@ const performScreening = async () => {
 
 const retryScreening = async () => {
   await runQuery(lastPayload.value)
+}
+
+/** 回到筛选条件面板，不改动已填写的条件与截止日 */
+const returnToFilterForm = async () => {
+  await nextTick()
+  const anchor = filterPanelRef.value
+  if (!anchor) return
+  anchor.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  anchor.focus({ preventScroll: true })
 }
 
 const resetFilters = () => {
@@ -1326,20 +1411,26 @@ onActivated(() => {
     line-height: 1.5;
   }
 
-  .filter-panel {
-    margin-bottom: 24px;
+  .card-header {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
 
-    .card-header {
+    .header-actions {
       display: flex;
-      justify-content: space-between;
-      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
 
-      .header-actions {
-        display: flex;
-        flex-wrap: wrap;
-        gap: 8px;
+      .el-button + .el-button {
+        margin-left: 0;
       }
     }
+  }
+
+  .filter-panel {
+    margin-bottom: 24px;
 
     .mode-switch {
       display: flex;
@@ -1399,7 +1490,66 @@ onActivated(() => {
     }
   }
 
+  .filter-panel-anchor {
+    scroll-margin-top: 76px;
+
+    &:focus {
+      outline: none;
+    }
+  }
+
   .results-panel {
+    .result-loading {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 180px;
+      padding: 24px 12px;
+      color: var(--el-text-color-secondary);
+      font-size: 14px;
+      text-align: center;
+    }
+
+    .empty-state {
+      padding: 8px 0;
+
+      .empty-state-copy {
+        width: 100%;
+        max-width: 520px;
+        margin: 0 auto;
+        text-align: center;
+      }
+
+      .empty-state-title {
+        margin: 0 0 8px;
+        color: var(--el-text-color-primary);
+        font-size: 16px;
+        font-weight: 600;
+        line-height: 1.5;
+      }
+
+      .empty-state-desc {
+        margin: 0;
+        color: var(--el-text-color-regular);
+        font-size: 13px;
+        line-height: 1.6;
+        word-break: break-word;
+      }
+
+      .empty-state-actions {
+        display: flex;
+        flex-wrap: wrap;
+        justify-content: center;
+        gap: 8px;
+        width: 100%;
+        margin-top: 16px;
+
+        .el-button {
+          margin-left: 0;
+        }
+      }
+    }
+
     .block-gap {
       margin-bottom: 12px;
     }

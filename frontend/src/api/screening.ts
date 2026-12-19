@@ -346,6 +346,7 @@ export function extractApiErrorMessage(error: unknown): string {
     const msg = (data as { message?: unknown }).message
     if (typeof msg === 'string' && msg) return msg
   }
+  if (e?.message === 'Network Error') return '无法连接到服务器，请检查网络连接后重试'
   return e?.message || '请求失败'
 }
 

@@ -1,0 +1,31 @@
+# 筛选市值、最新市净率与量比 v1.0
+
+## 调研
+
+[每日指标 32](https://tushare.pro/document/2?doc_id=32)（2026-12-19 查阅）列出 total_mv、circ_mv 的源单位万元，量比为倍数，pb 是普通市净率，公开列清单未列独立 pb_mrq。项目的日指标适配器将市值标准化成元，`app/models/screening.py` 对外的两个市值单位均为亿元，普通和最新季度市净率独立。历史验收库 120 条估值都有 pb，没有独立 pb_mrq、circ_mv 或 volume_ratio。不能拿普通市净率冒充季度值。
+
+代码审查定位了三种可复现偏差。最新期按股分组遗漏 pb_mrq，筛选条件推到 MongoDB 时只给 total_mv 换算单位，量比既可由指标也可由因子提供却被限制为指标列下推。返回值也忽略了因子回退。均可从筛选字段清单进入。
+
+## 冻结规则
+
+1. 保持对外字段和单位，total_mv、circ_mv 均按亿元输入/展示，数据库标准单位元。标量、闭区间、集合条件换算一致，字段对字段比较仅可在同量纲下推，不能重复转换。最终匹配、排序、解释、输出与未下推求值一致。
+2. 日指标标准 schema 和适配器允许来源明确给出的最新季度市净率 pb_mrq。缺失保留 None，0 保留。A 股两类适配器不得把 pb、市净率、历史截止日以后的数据当作该字段，Tushare daily_basic 只请求文档中存在的字段。最新指标分组、历史筛选和结果投影需保留有值的 pb_mrq。
+3. 量比以每日指标为准，包括 0，仅缺值时回退现有因子值。不做会提前剔除混合来源的单集合强制过滤。筛选、排序和返回均使用同一个合并值。历史筛选继续遵守各域截止日。普通市净率、历史财报可见性、缺失值默认语义和来源选择规则不变。
+4. 真实 MongoDB 独立库验证显式季度市净率与仅普通市净率、流通市值 50 至 100 亿元的内外及端点、量比回退/优先/缺失，覆盖正常和历史日期两个入口，补充实际适配器转换断言。网页验证数据不全时的解释及可操作性。无需迁移，回退对应提交即可。
+
+### v1.1 零命中状态
+
+网页实测条件“最新市净率 > 0”、截止 2026-11-09，服务端返回 0 命中、缺失字段 5583，页面只提示“未找到符合条件的股票”。用户无法区分有完整信息但不符合条件和无法判断。对自定义筛选页，若服务返回 total=0 且 exclusions.missing>0，显示“没有可确认的匹配结果”和缺失股票数，解释这些股票未能判定，提供“调整条件”回到表单并保留当前输入和截止日。其余零命中明确可修改条件，无结果翻页或请求失败不再伪装为条件未命中。保留已有重置条件入口和查询历史。加载、异常、无记录三个状态互斥；历史结果文案随已完成查询保持稳定。双端确认。
+
+## 代码与复验记录（2026-12-19）
+
+| 契约 | 实现 | 复验 |
+|---|---|---|
+| v1.0 源值、单位 | `app/data/schema/domains/daily_indicators.py`、`app/data/sources/cn/{akshare,tushare}/adapter.py`、`tushare/api/daily_indicators.py` | 仅保留源端明确提供的季度值。官方字段清单不据本地测试数据扩充。 |
+| v1.0 字段筛选与返回 | `app/data/query/screening_query.py` | `tests/data/test_screening_field_parity.py` 在独立 MongoDB 验证历史和最新查询、金额边界、排序、条件比较。两条服务路径量比升序为 0、1.2、2.5、缺失，0 不回退。 |
+| v1.1 页面状态 | `frontend/src/views/Screening/index.vue`、`frontend/src/api/screening.ts` | 仅已完成查询显示命中计数和导出按钮。375 和 1440 像素视口验证缺失、保留条件、离线与复网。 |
+
+- 在 Miniconda tradingagents 和开发容器独立测试库执行 `python -m pytest tests/models/test_models_screening.py tests/services/test_screening_status.py tests/services/test_screening_dsl.py tests/routers/test_screening_strategies_api.py tests/routers/test_screening_knowledge_api.py tests/routers/test_screening_api.py tests/data/test_screening_repos.py tests/data/test_screening_query.py tests/data/test_screening_field_parity.py tests/data/test_screening_as_of.py tests/data/test_adapters_cn.py tests/data/test_financial_history.py tests/data/test_indicator_calendar_consumers.py -q`，初版字段测试有 10 项未过，修正并扩展服务测试后合计 `150 passed in 96.51s`。前端目录运行 `node --test tests/*.test.ts` 74 项通过，`npm run type-check`、ESLint 和 `npm run build` 成功，构建 18.86 秒。
+- 浏览器高级构造器选择历史截止日 2026-11-09、总市值大于 0，关闭 ST、停牌和新股排除。隔离库 5583 只基础股票中，[补采前](../research/screenshots/screen-fields-desktop-total-mv.png)有 2 只有日指标。用 `DataInterface.refresh` 限定 CN、600519、daily_indicators、30 日及同一截止日，AKShare 实际入库 21 行，截止日后行数仍为 0。[补采后](../research/screenshots/screen-fields-plus-ready-final-desktop-total-mv.png)两端均命中 600519、300750、000001，分别为 18063.55、11505.19、2307.36 亿元，其余 5580 只缺数据。这反映验收库的覆盖范围。
+- 改为流通市值、最新市净率或量比大于 0，三个条件分别返回 0 命中、缺 5583 只。[缺失解释](../research/screenshots/screen-fields-plus-ready-final-mobile-pb-mrq.png)、[调整条件](../research/screenshots/screen-fields-plus-ready-final-mobile-adjusted.png)保留日期、字段和阈值 0。回到表单顶部的纵坐标桌面 75.5、手机 76，标题未被顶栏遮住。[浏览器断网](../research/screenshots/screen-fields-plus-offline-fixed-mobile-error.png)产生预期的网络错误，不显示零命中。[联网重试](../research/screenshots/screen-fields-plus-offline-fixed-mobile-recovery.png)按原参数返回 3 只。常规流程浏览器错误为 0。
+- 没有据此推断其他日期的行情覆盖或源端长期可用性。回滚仅撤回该次字段与页面提交，不删除已采集的行情。

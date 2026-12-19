@@ -277,6 +277,8 @@ class TushareCNAdapter(BaseAdapter):
                     trade_date=trade_date,
                     pe_ttm=_safe_float(get("pe_ttm")),
                     pb=_safe_float(get("pb")),
+                    # 最新季度市净率只取输入明确给出的独立字段，不以 pb 代替
+                    pb_mrq=_safe_float(get("pb_mrq")),
                     ps_ttm=_safe_float(get("ps")),
                     turnover_rate=_safe_float(get("turnover_rate")),
                     turnover_rate_f=_safe_float(get("turnover_rate_f")),

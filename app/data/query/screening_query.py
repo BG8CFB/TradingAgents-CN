@@ -63,8 +63,11 @@ _FINANCIAL_FIELDS = {"roe", "gross_margin", "debt_ratio"}
 # stock_factor_scores 集合中的字段（最新交易日）
 _FACTOR_FIELDS = set(FACTOR_FIELDS)
 
-# 需要合并优先级求值的字段（financial → indicator / factor 回退）
-_MIXED_FIELDS = {"roe", "gross_margin", "debt_ratio"}
+# 需要合并优先级求值的字段（financial → indicator / factor、indicator → factor 回退）
+_MIXED_FIELDS = {"roe", "gross_margin", "debt_ratio", "volume_ratio"}
+
+# 对外以亿元输入输出、库内以元存储的市值字段
+_MARKET_CAP_FIELDS = {"total_mv", "circ_mv", "market_cap"}
 
 # 前端字段名 → indicators 集合字段名映射（处理别名）
 _INDICATOR_FIELD_MAP = {
@@ -95,7 +98,8 @@ for _f in _FACTOR_FIELDS:
 
 # 指标集合聚合时保留的字段
 _INDICATOR_GROUP_FIELDS = [
-    "total_mv", "circ_mv", "pe_ttm", "pb", "turnover_rate", "volume_ratio", "roe",
+    "total_mv", "circ_mv", "pe_ttm", "pb", "pb_mrq",
+    "turnover_rate", "volume_ratio", "roe",
 ]
 
 
@@ -745,6 +749,10 @@ class ScreeningQueryService:
             if debt_ratio is None:
                 debt_ratio = fac.get("debt_ratio")
 
+        volume_ratio = ind.get("volume_ratio")
+        if volume_ratio is None:
+            volume_ratio = fac.get("volume_ratio")
+
         values: Dict[str, Any] = {
             "symbol": sym,
             "code": sym,
@@ -761,7 +769,7 @@ class ScreeningQueryService:
             "pe_ttm": ind.get("pe_ttm"),
             "pb_mrq": ind.get("pb_mrq"),
             "turnover_rate": ind.get("turnover_rate"),
-            "volume_ratio": ind.get("volume_ratio"),
+            "volume_ratio": volume_ratio,
             "roe": roe,
             "gross_margin": gross_margin,
             "debt_ratio": debt_ratio,
@@ -775,9 +783,7 @@ class ScreeningQueryService:
             "dif": None, "dea": None, "macd_hist": None,
         }
         for f in _FACTOR_FIELDS:
-            if f in ("roe", "gross_margin", "debt_ratio"):
-                continue
-            if f == "volume_ratio" and values.get(f) is not None:
+            if f in ("roe", "gross_margin", "debt_ratio", "volume_ratio", "pb_mrq"):
                 continue
             values[f] = fac.get(f)
         return values
@@ -816,7 +822,7 @@ class ScreeningQueryService:
             "pb_mrq": ind.get("pb_mrq"),
             "roe": values.get("roe"),
             "turnover_rate": ind.get("turnover_rate"),
-            "volume_ratio": ind.get("volume_ratio"),
+            "volume_ratio": values.get("volume_ratio"),
 
             "close": qd.get("close"),
             "pct_chg": qd.get("pct_chg"),
@@ -954,10 +960,13 @@ class ScreeningQueryService:
             ]}
 
         value = leaf.get("value")
-        if dataset == "indicator" and db_field == "total_mv":
+        if dataset == "indicator" and db_field in ("total_mv", "circ_mv"):
             if isinstance(value, list):
-                value = [v * 1e8 if isinstance(v, (int, float)) else v for v in value]
-            elif isinstance(value, (int, float)):
+                value = [
+                    v * 1e8 if isinstance(v, (int, float)) and not isinstance(v, bool) else v
+                    for v in value
+                ]
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
                 value = value * 1e8
 
         if operator == "between":
@@ -987,8 +996,12 @@ class ScreeningQueryService:
         datasets = set()
         for leaf in dsl.leaves(node):
             fields = [leaf.get("field")]
-            if leaf.get("target_field"):
-                fields.append(leaf["target_field"])
+            target = leaf.get("target_field")
+            if target:
+                fields.append(target)
+                # 市值字段对外为亿元、库内为元；与非市值字段比较量纲不同，禁止下推
+                if (leaf.get("field") in _MARKET_CAP_FIELDS) != (target in _MARKET_CAP_FIELDS):
+                    return None
             if leaf.get("operator") in ("cross_up", "cross_down"):
                 return None
             for f in fields:
