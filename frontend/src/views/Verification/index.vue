@@ -131,7 +131,7 @@
                     :title="analysisIntegrity(row.decision).notice"
                   >{{ row.decision.summary_fallback ? (row.decision.signal ? '交易员结论' : '汇总失败') : '分析不完整' }}</el-tag>
                 </template>
-                <span v-else class="muted">—</span>
+                <span v-else class="muted">{{ noSignal(row) ? '无信号' : '—' }}</span>
               </template>
             </el-table-column>
             <el-table-column label="初步评分" min-width="180">
@@ -224,7 +224,12 @@
             <div class="stat-tile">
               <div class="tile-label">样本总数</div>
               <div class="tile-value">{{ stats.total }}</div>
-              <div class="tile-sub">已结算 {{ stats.settled_count }} · 未到期 {{ stats.not_due_count }} · 待执行 {{ stats.pending_count }}</div>
+              <div class="tile-sub">
+                已结算 {{ stats.settled_count }} ·
+                <template v-if="stats.no_signal_count != null">待评分 {{ stats.not_due_count }} · 无信号 {{ stats.no_signal_count }}</template>
+                <template v-else>未到期 {{ stats.not_due_count }}</template>
+                · 待执行 {{ stats.pending_count }}
+              </div>
             </div>
             <div class="stat-tile">
               <div class="tile-label">方向命中率</div>
@@ -357,7 +362,7 @@
           <el-descriptions-item label="止损价">{{ detail.decision.summary_fallback ? '—' : (detail.decision.stop_loss ?? '—') }}</el-descriptions-item>
           <el-descriptions-item label="摘要" :span="detailColumns">{{ detail.decision.summary || (detail.decision.summary_fallback ? '无完整摘要' : '—') }}</el-descriptions-item>
         </el-descriptions>
-        <el-empty v-else description="分析尚未完成" :image-size="48" />
+        <el-empty v-else :description="detailNoSignal ? '无有效交易信号' : '分析尚未完成'" :image-size="48" />
 
         <h4 class="sub-title">真实结果对照</h4>
         <template v-if="detail.outcome">
@@ -388,6 +393,7 @@
             :exit-date="detail.outcome.exit_date"
           />
         </template>
+        <div v-else-if="detailNoSignal" class="muted mt-12">没有可对照的交易方向，本次不结算。</div>
         <div v-else class="muted mt-12">尚未到期结算或未执行对照评分。</div>
 
         <h4 class="sub-title">自动初步评分</h4>
@@ -397,7 +403,7 @@
           <el-tag :type="boolTag(detail.prelim_score.range_hit)" effect="plain">区间命中：{{ boolText(detail.prelim_score.range_hit) }}</el-tag>
           <el-tag type="info" effect="plain">口径：{{ detail.prelim_score.range_mode === 'return_band' ? '收益区间' : '目标价与止损价' }}</el-tag>
         </div>
-        <div v-else class="muted mt-12">暂无评分。</div>
+        <div v-else class="muted mt-12">{{ detailNoSignal ? '不参与评分与命中率统计。' : '暂无评分。' }}</div>
 
         <h4 class="sub-title">人工审核</h4>
         <template v-if="reviewState.allowed">
@@ -626,6 +632,8 @@ const createTask = async () => {
   }
 }
 
+const noSignal = (row: VerificationTask) => row.status === 'analyzed' && !row.decision?.signal
+const detailNoSignal = computed(() => detail.value && noSignal(detail.value))
 const canScoreRow = (row: VerificationTask) =>
   (row.status === 'analyzed' || row.status === 'scored') && !row.review?.verdict && !!row.decision?.signal
 
@@ -709,6 +717,7 @@ const sameFactorSet = (a: string[], b: string[]) => {
 const reviewUnavailableHint = computed(() => {
   const d = detail.value
   if (!d) return ''
+  if (detailNoSignal.value) return '本次没有有效方向，无法审核预测准确性。可改用含交易决策的工作流重新验证。'
   if (!d.prelim_score) return '暂无自动初步评分，完成对照评分后才可人工审核'
   return '当前状态暂不可人工审核，需先完成对照评分'
 })

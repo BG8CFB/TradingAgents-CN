@@ -259,6 +259,53 @@ class TestScoreDueTasks:
             assert "auto_score_queue_at" not in content
         assert await db.decision_settlements.count_documents({"task_id": task_id, "status": "pending"}) == 1
 
+    @pytest.mark.parametrize(("raw_hold", "fallback", "source"), [
+        ("\u3000观望\xa0", True, "decision"),
+        ("\tHoLd\n", False, "summary"),
+        ("持有", [True], "summary"),  # 只有布尔值 true 表示占位，数组成员不构成标记。
+    ])
+    async def test_legacy_no_signal_cannot_displace_real_hold(
+        self, price_window, queue_user, raw_hold, fallback, source,
+    ):
+        """旧占位、空值和未知方向不占批次，真实观望仍须结算。"""
+        db, task_id = price_window
+        tasks = db.verification_tasks
+        hold = await _analyzed(db, queue_user, task_id=task_id, queue_at=now_config_tz())
+        await tasks.update_one({"_id": hold["_id"]}, {"$set": {
+            "decision.signal": raw_hold, "decision.summary_fallback": fallback, "decision.signal_source": source,
+        }})
+        # 旧档既有从未入队的，也有先前被反复轮转的，均排在有效记录之前。
+        base = {k: v for k, v in hold.items() if k not in ("_id", "task_id", "decision", "auto_score_queue_at")}
+        ignored = [
+            {**base, "task_id": _task_uid(), "decision": {"signal": None}},
+            {**base, "task_id": _task_uid(), "decision": {"signal": "暂不判断"}},
+            {**base, "task_id": _task_uid(), "decision": {"signal": ["Hold"]}},
+            {**base, "task_id": _task_uid(), "decision": {"signal": "\u017fell"}},
+            {
+                **base, "task_id": _task_uid(), "auto_score_queue_at": hold["auto_score_queue_at"] - timedelta(days=1),
+                "decision": {"signal": "Hold", "summary_fallback": True, "signal_source": "summary"},
+            },
+        ]
+        await tasks.insert_many(ignored)
+        service = VerificationService()
+        assert await service.score_due_tasks(limit=1) == {"checked": 1, "scored": 1, "skipped": 0, "failed": 0}
+        assert await service.score_due_tasks(limit=1) == {"checked": 0, "scored": 0, "skipped": 0, "failed": 0}
+        for doc in ignored:
+            result = await service.score_task(doc["task_id"], queue_user)
+            assert result["reason"] == "no_signal" and result["task"]["decision"]["signal"] is None
+            assert await tasks.find_one({"_id": doc["_id"]}) == doc
+        scored = await service.get_task(task_id, queue_user)
+        assert scored["decision"]["signal"] == "Hold" and scored["status"] == "scored"
+        assert scored["outcome"]["return_pct"] == pytest.approx((12.04 / 11.83 - 1) * 100, abs=0.01)
+        assert (await tasks.find_one({"_id": hold["_id"]}))["decision"]["signal"] == raw_hold
+        assert await db.decision_settlements.count_documents({"user_id": queue_user}) == 1
+        settlement = await db.decision_settlements.find_one({"task_id": task_id, "channel": "backtest"})
+        assert settlement["signal"] == "Hold" and settlement["status"] == "settled"
+        stats = await service.get_statistics(user_id=queue_user)
+        assert stats.total == len(ignored) + 1 and stats.no_signal_count == len(ignored)
+        assert stats.settled_count == stats.hold_count == 1
+        assert stats.not_due_count == stats.hit_n == stats.calibration_n == 0
+
     async def test_legacy_long_task_yields_to_ready_short_task_after_restart(self, price_window, queue_user):
         db, task_id = price_window
         now = now_config_tz()

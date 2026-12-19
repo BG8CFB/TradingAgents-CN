@@ -62,6 +62,7 @@ from app.models.verification import (
 from app.services.analysis import lifecycle
 from app.services.settlement_service import (
     DEFAULT_HORIZON_DAYS,
+    SIGNAL_ALIASES,
     get_settlement_service,
     infer_board,
     normalize_signal,
@@ -241,6 +242,40 @@ def _scoreable_signal(decision: Dict[str, Any]) -> Optional[str]:
     if decision.get("summary_fallback") is True and decision.get("signal_source") != "decision":
         return None
     return normalize_signal(decision.get("signal"))
+
+
+# MongoDB 的 \s 不含全角空格等 Unicode 分隔符。按 str.strip 的边界匹配，
+# 再以小写别名精确比对，避免正则忽略大小写时把长 s（ſ）也视作 s。
+_SIGNAL_PADDING = r"[\s\p{Z}\x1c-\x1f\x85]*"
+_SIGNAL_PATTERN = f"^{_SIGNAL_PADDING}(?:{'|'.join(map(re.escape, SIGNAL_ALIASES))}){_SIGNAL_PADDING}$"
+# 用表达式比较原值，避免查询语法把 [true] 也认作 true。只转换字符串，
+# 单条旧档的异常方向类型不能使整批查询报错。
+_SCOREABLE_SIGNAL_EXPR = {
+    "$cond": [
+        {"$and": [
+            {"$eq": [{"$type": "$decision.signal"}, "string"]},
+            {"$or": [
+                {"$ne": ["$decision.summary_fallback", True]},
+                {"$eq": ["$decision.signal_source", "decision"]},
+            ]},
+        ]},
+        {"$regexMatch": {"input": {"$toLower": "$decision.signal"}, "regex": _SIGNAL_PATTERN}},
+        False,
+    ],
+}
+
+# 在 MongoDB 限量前按 _scoreable_signal 的口径过滤旧档。缺少评分必需字段
+# 的损坏行仍交由调度器报告失败，不能当成合法的无信号报告悄悄跳过。
+_AUTO_SCORE_FILTER = {
+    "status": "analyzed",
+    "$or": [
+        {"task_id": {"$in": [None, ""]}},
+        {"market": {"$exists": False}},
+        {"symbol": {"$exists": False}},
+        {"as_of_date": {"$exists": False}},
+        {"$expr": _SCOREABLE_SIGNAL_EXPR},
+    ],
+}
 
 
 def _valid_quote_price(value: Any) -> Optional[float]:
@@ -437,13 +472,13 @@ class VerificationService:
             logger.warning(f"verification_tasks 索引创建失败(忽略): {e}")
 
     def _to_out(self, doc: Dict[str, Any]) -> VerificationTaskOut:
-        # 旧快照可能带有占位分数。只清理输出副本，保留原始记录、审核和客观行情。
+        # 旧快照可能带有占位方向和分数。只清理输出副本，保留原始记录、审核和客观行情。
         decision = self._decision_of(doc)
         prelim = self._prelim_of(doc)
         signal = _scoreable_signal(decision)
         if decision:
             confidence = to_confidence(decision.get("confidence"), unit="percent") if signal else None
-            doc = {**doc, "decision": {**decision, "confidence": confidence}}
+            doc = {**doc, "decision": {**decision, "signal": signal, "confidence": confidence}}
         if prelim:
             confidence = to_confidence(prelim.get("confidence"), unit="percent") if signal else None
             cleaned = {**prelim, "confidence": confidence}
@@ -782,17 +817,19 @@ class VerificationService:
             report_id = result.get("analysis_id")
 
         decision = extract_decision(result)
+        signal = _scoreable_signal(decision)
         data_cutoff = result.get("data_cutoff") or doc["as_of_date"]
-        queued_at = now_tz()
+        published_at = now_tz()
         update = {
             "status": "analyzed",
-            "auto_score_queue_at": queued_at,
             "report_id": report_id,
             "decision": decision,
             "data_cutoff": data_cutoff,
             "error": None,
-            "updated_at": queued_at,
+            "updated_at": published_at,
         }
+        if signal is not None:
+            update["auto_score_queue_at"] = published_at
         written = await coll.update_one(
             {"task_id": task_id, "status": "running", "analysis_run_id": run_id}, {"$set": update}
         )
@@ -801,7 +838,7 @@ class VerificationService:
         doc.update(update)
 
         # 仅在分析结果已成功发布后登记回测结算，取消或失败路径不落结算
-        if decision.get("signal"):
+        if signal is not None:
             try:
                 await self.settlement.register_backtest(
                     task_id=task_id,
@@ -810,7 +847,7 @@ class VerificationService:
                     stock_name=None,
                     market=doc["market"],
                     decision_date=doc["as_of_date"],
-                    signal=decision["signal"],
+                    signal=signal,
                     stated_confidence=decision.get("confidence"),
                     key_prices=decision.get("key_indicators") or {},
                     horizon_days=doc.get("horizon_days") or DEFAULT_HORIZON_DAYS,
@@ -1089,7 +1126,7 @@ class VerificationService:
         symbol = doc["symbol"]
         as_of_date = doc["as_of_date"]
         horizon_days = doc.get("horizon_days") or horizon_days_of(doc.get("horizon")) or DEFAULT_HORIZON_DAYS
-        decision = doc.get("decision") if isinstance(doc.get("decision"), dict) else {}
+        decision = self._decision_of(doc)
         signal = _scoreable_signal(decision)
         if signal is None:
             return self._score_stored_result(doc, reason="no_signal")
@@ -1223,26 +1260,25 @@ class VerificationService:
             return self._score_stored_result(latest, reason=reason)
         doc.update(update)
 
-        if decision.get("signal"):
-            try:
-                await settlement.register_backtest(
-                    task_id=task_id,
-                    user_id=doc["user_id"],
-                    symbol=symbol,
-                    stock_name=None,
-                    market=market,
-                    decision_date=as_of_date,
-                    signal=decision.get("signal") or signal,
-                    stated_confidence=confidence,
-                    key_prices=decision.get("key_indicators") or {},
-                    horizon_days=horizon_days,
-                    board=board,
-                    decision_summary=decision.get("summary") or "",
-                    signal_source=decision.get("signal_source") or "verification",
-                    outcome=evaluation,
-                )
-            except Exception as e:
-                logger.warning(f"验证任务回测结算同步失败(忽略) task_id={task_id}: {e}")
+        try:
+            await settlement.register_backtest(
+                task_id=task_id,
+                user_id=doc["user_id"],
+                symbol=symbol,
+                stock_name=None,
+                market=market,
+                decision_date=as_of_date,
+                signal=signal,
+                stated_confidence=confidence,
+                key_prices=decision.get("key_indicators") or {},
+                horizon_days=horizon_days,
+                board=board,
+                decision_summary=decision.get("summary") or "",
+                signal_source=decision.get("signal_source") or "verification",
+                outcome=evaluation,
+            )
+        except Exception as e:
+            logger.warning(f"验证任务回测结算同步失败(忽略) task_id={task_id}: {e}")
 
         return {
             "task_id": task_id,
@@ -1256,7 +1292,7 @@ class VerificationService:
     async def score_due_tasks(self, limit: int = 200) -> Dict[str, int]:
         """批量对到期 analyzed 任务执行对照评分（每日调度入口）。
 
-        固定队首至多 limit 条，逐条复用 score_task。尚未到期和异常条目留在
+        无方向报告不占评分名额。固定队首至多 limit 条，逐条复用 score_task。尚未到期和异常条目留在
         analyzed 并移到队尾，不改变业务时间或复核版本。旧记录无排队时间，
         按原创建时间和唯一编号排在已有排队时间的记录前，首次尝试后自然轮转。
         返回 checked、scored、skipped 和 failed 计数。单条异常不阻断其他任务。
@@ -1266,7 +1302,7 @@ class VerificationService:
         batch = max(1, int(limit or 200))
         coll = self._coll()
         docs = await (
-            coll.find({"status": "analyzed"}, {"task_id": 1, "auto_score_queue_at": 1})
+            coll.find(_AUTO_SCORE_FILTER, {"task_id": 1, "auto_score_queue_at": 1})
             .sort(_AUTO_SCORE_ORDER)
             .limit(batch)
             .to_list(length=batch)
@@ -1277,7 +1313,7 @@ class VerificationService:
         # BSON 日期只保留毫秒。检查时间若与队尾同毫秒或遇到时钟回拨，
         # 按队尾后一毫秒入队，否则较早的 created_at 会让本条一直占据队首。
         last = await coll.find_one(
-            {"status": "analyzed", "auto_score_queue_at": {"$type": "date"}},
+            {**_AUTO_SCORE_FILTER, "auto_score_queue_at": {"$type": "date"}},
             {"auto_score_queue_at": 1},
             sort=[("auto_score_queue_at", -1)],
         )
@@ -1303,7 +1339,7 @@ class VerificationService:
                     await coll.update_one(
                         {
                             "_id": doc["_id"],
-                            "status": "analyzed",
+                            **_AUTO_SCORE_FILTER,
                             "auto_score_queue_at": doc.get("auto_score_queue_at"),
                         },
                         {"$set": {"auto_score_queue_at": tail}},
@@ -1556,7 +1592,8 @@ class VerificationService:
             if d.get("status") in scored_status
             and self._outcome_of(d).get("settlement_status") == "unfillable"
         ]
-        not_due = [d for d in docs if d.get("status") == "analyzed"]
+        analyzed = [self._decision_of(d) for d in docs if d.get("status") == "analyzed"]
+        no_signal_count = sum(_scoreable_signal(decision) is None for decision in analyzed)
         pending = [d for d in docs if d.get("status") in ("pending", "running")]
         failed = [d for d in docs if d.get("status") == "failed"]
         reviewed_docs = [
@@ -1707,7 +1744,8 @@ class VerificationService:
             filters=filters_used,
             total=len(docs),
             settled_count=len(settled),
-            not_due_count=len(not_due),
+            not_due_count=len(analyzed) - no_signal_count,
+            no_signal_count=no_signal_count,
             pending_count=len(pending),
             unfillable_count=len(unfillable),
             failed_count=len(failed),

@@ -99,6 +99,17 @@ async def test_empty_publication_does_not_queue_verification_or_mask_valid_text(
         assert task["status"] == "completed"
         assert published["status"] == "analyzed" and stored["report_id"]
         assert not stored["decision"].get("signal")
+        assert "auto_score_queue_at" not in stored
+        manual = await service.score_task(vid, owner)
+        assert not manual["scored"] and manual["reason"] == "no_signal"
+        assert manual["task"]["report_id"] == stored["report_id"]
+        for _ in range(2):
+            assert await service.score_due_tasks(limit=1) == {"checked": 0, "scored": 0, "skipped": 0, "failed": 0}
+        assert await db.verification_tasks.find_one({"task_id": vid}) == stored
+        assert not await db.decision_settlements.count_documents({"task_id": vid})
+        stats = await service.get_statistics(user_id=owner)
+        assert stats.total == stats.no_signal_count == 1
+        assert stats.not_due_count == stats.hold_count == stats.settled_count == 0
     else:
         assert task["status"] == published["status"] == "failed"
         assert stored["error"] == task["last_error"] == lifecycle.NO_ANALYSIS_OUTPUT

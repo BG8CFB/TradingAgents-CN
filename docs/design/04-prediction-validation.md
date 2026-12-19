@@ -172,3 +172,16 @@
 | `app/services/verification_service.py` 的 _AUTO_SCORE_ORDER、_ensure_indexes、_publish_analysis、score_due_tasks | 取队尾与实际时钟较大值，保留毫秒间隔。用文档 ID、原位置和 analyzed 状态限制轮转写入 |
 | `tests/services/test_verification_auto_score.py` 的 limit=1、旧任务、同毫秒、异常与重启 | 旧逻辑 `4 failed, 4 passed`，修正并补充确认态不动后 9 项通过。移除该文件里的替身 runner，使用归档分析字段与真实结算逻辑 |
 | 与现有评分、验证页面 API 协同 | `python -m pytest tests/services/test_verification_auto_score.py tests/services/test_verification_prices.py tests/services/test_verification_lifecycle.py tests/services/test_verification_service.py tests/services/test_verification_isolation.py tests/services/test_verification_workflow_selection.py tests/services/test_verification_default_models.py tests/routers/test_verification_api.py -q --disable-warnings -rs` 返回 `122 passed in 67.78s`。两处 Python 文件 Ruff 通过。无需新开定时器 |
+
+### 无交易信号的报告
+
+实测有效分析正文未生成方向后，人工评分返回 no_signal，却计为未到期，连续两轮自动评分各消耗一个检查名额。保持已分析 analyzed 和原始报告可读。方向以 `_scoreable_signal` 为准，真实 Hold 仍有收益和原有分母口径。新任务无信号不入队，既有无信号记录与旧占位不占用 limit，缺日期等损坏任务保留失败可见性。不因清队列更新业务时间或改写存量文档，不改变已评分及已审核的历史结论。
+
+| 契约 | 文件与位置 | 验收 |
+|---|---|---|
+| 发布、规范方向、队列及统计 | `app/services/verification_service.py` 的发布、输出、score_task、score_due_tasks 和统计；`app/models/verification.py` 统计新增 no_signal_count，not_due_count 不含无信号 | `python -m pytest tests/services/test_verification_lifecycle.py tests/services/test_verification_auto_score.py tests/services/test_verification_service.py`。含两轮原样重跑、混排占位及真实 Hold、缺日期损坏行 |
+| 区分无预测和待到期 | `frontend/src/api/verification.ts`、`frontend/src/views/Verification/index.vue` 统计与评分动作 | 兼容旧响应，在 1440 和 375 宽度检查无信号和正常评分 |
+
+按提交回退可恢复旧计数，无数据迁移。
+
+主控通过浏览器发起平安银行 000001，截止 2026-11-11，短线 7 个交易日，验证编号 `56d01aa1-8411-4cfe-8f1c-b52adcbf5ee8`，关联分析 `e718417b-0b7b-4094-af78-f66b4dd2cf65`。仅启用市场技术分析师，跳过交易员与总结。实际模型完成分析，验证状态 analyzed，方向、自动评分排队时间、对照均为空。抽屉说明原因和重试方式，评分按钮禁用。[375 详情](../research/screenshots/verify-ns-mobile.png) 与 [1440 统计](../research/screenshots/verify-ns-desktop-stats.png) 由同一任务验收，双端无控制台错误及页面横向溢出。隔离库统计已结算 5、待评分 10、无信号 1、待执行 0，其他状态另计。旧接口缺少 `no_signal_count` 时沿用原标签。主控运行验证任务、生命周期、行情、隔离、基准、知识截止日期与 HTTP 套件，非模型 160 项通过，另 1 项进入模型套件。全前端 160 项、类型、ESLint、构建通过。

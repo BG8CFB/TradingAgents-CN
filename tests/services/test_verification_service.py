@@ -1357,6 +1357,8 @@ class TestStatistics:
         assert (await service.get_task(independent))["decision"]["confidence"] == 0
         masked = await service.get_task(placeholder)
         assert masked["outcome"]["return_pct"] == 3.0
+        assert masked["decision"]["signal"] is None
+        assert stats.no_signal_count == stats.not_due_count == 0
         assert masked["decision"]["confidence"] is None
         assert masked["prelim_score"]["confidence"] is None
         assert masked["prelim_score"]["confidence_calibrated"] is None

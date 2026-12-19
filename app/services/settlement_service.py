@@ -43,7 +43,8 @@ DEFAULT_HORIZON_DAYS = 7
 _PRICE_EPS = 0.001
 
 _MARKET_MAP = {"A股": "CN", "港股": "HK", "美股": "US", "CN": "CN", "HK": "HK", "US": "US"}
-_SIGNAL_MAP = {
+# 以去除首尾空白、转为小写的原文为键。验证队列按相同别名筛选历史方向。
+SIGNAL_ALIASES = {
     "buy": "Buy", "买入": "Buy", "看多": "Buy",
     "sell": "Sell", "卖出": "Sell", "看空": "Sell",
     "hold": "Hold", "持有": "Hold", "观望": "Hold", "中性": "Hold",
@@ -62,7 +63,7 @@ def normalize_signal(raw: Any) -> Optional[str]:
     """把 summary/trader 的信号归一为 Buy/Sell/Hold；无法识别返回 None。"""
     if not isinstance(raw, str):
         return None
-    return _SIGNAL_MAP.get(raw.strip().lower())
+    return SIGNAL_ALIASES.get(raw.strip().lower())
 
 
 def to_confidence(raw: Any, *, unit: Optional[Literal["ratio", "percent"]] = None) -> Optional[float]:

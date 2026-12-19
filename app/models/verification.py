@@ -387,7 +387,8 @@ class VerificationStatisticsOut(BaseModel):
     filters: Dict[str, Any] = Field(default_factory=dict)
     total: int = 0
     settled_count: int = Field(default=0, description="已结算样本（status scored/reviewed 且 settlement_status=settled）")
-    not_due_count: int = Field(default=0, description="分析完成但尚未到期评分的样本")
+    not_due_count: int = Field(default=0, description="分析完成、有有效方向但尚未评分的样本")
+    no_signal_count: int = Field(default=0, description="分析完成、无有效交易方向且不参与评分的样本")
     pending_count: int = Field(default=0, description="排队/执行中样本")
     unfillable_count: int = Field(default=0, description="不可成交样本")
     failed_count: int = 0

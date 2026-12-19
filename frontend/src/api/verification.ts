@@ -187,7 +187,9 @@ export interface CalibrationBucket {
 export interface VerificationStatistics {
   total: number
   settled_count: number
+  /** 新版仅含已产生方向且尚未评分的样本，旧版同时包含无信号报告。 */
   not_due_count: number
+  no_signal_count?: number
   pending_count: number
   unfillable_count: number
   failed_count: number
