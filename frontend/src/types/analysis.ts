@@ -277,3 +277,12 @@ export interface AnalysisReport {
   created_at: string
   download_url?: string
 }
+
+// 报告摘要中展示用的历史经验条目（区分台账注入与模型自述）
+export interface ReportExperienceItem {
+  entry_id: string
+  text: string
+  version: number | null
+  source: 'injected' | 'model'
+  missingEvidence?: boolean
+}

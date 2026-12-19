@@ -127,3 +127,12 @@
 表中未带目录的用例在 `tests/services/`。旧版 v2 以上没有独立发布时间时，使用审批或创建时间与更新时间中更晚的有效时点。单条知识的状态和版本条件更新受单文档原子性保护。修订集合和复盘关联跨集合操作可能分别失败，重试时核对既有记录。缺失修订快照的历史文本无法完整重建。新增字段可增量读取，无批量迁移。
 
 主控在独立测试库运行 `python -m pytest tests/services/test_knowledge_entries.py tests/services/test_knowledge_publication_history.py tests/services/test_knowledge_historical_search.py tests/services/test_knowledge_injection_versions.py tests/services/test_review_promotion_idempotency.py tests/routers/test_knowledge_api.py tests/routers/test_review_api.py tests/services/test_learning_loop.py tests/services/test_learning_loop_e2e.py tests/engine/test_knowledge_injection.py tests/engine/workflow/test_service_workflow_nodes.py tests/services/test_knowledge_eval_cutoff.py tests/services/test_experience_refs_backfill.py tests/services/test_report_injection_snapshots.py tests/routers/test_screening_knowledge_api.py -q`，90 passed，3 warnings，90.48 秒。另执行 `ruff check app tests scripts` 与 `lint-imports`，静态检查通过，三条依赖契约均满足。
+
+### 报告中的经验来源
+
+任务详情和独立报告按同一规则分组。只有服务端的 `injected_experiences` 能证明当时提供了哪些知识，不能据此推断模型采纳了它。报告文本额外提到的经验标明来源未核实。旧报告没有快照时只呈现原引用，缺失的历史摘要不以当前版本补齐。同一编号、同一摘要的回填记录只显示一次。有编号且编号不同的引用即使同文也分别保留。匿名引用按摘要去重。
+
+| 文档要求 | 代码对应 | 验收 |
+|---|---|---|
+| 区分来源、缺失值与版本，兼容字符串和对象 | `frontend/src/utils/reportExperiences.ts::resolveReportExperiences` 和 `frontend/src/types/analysis.ts::ReportExperienceItem` | 跨组编号不同、空摘要等两项曾失败，修正后 `node --test frontend/tests/reportExperiences.test.ts` 为 8 passed |
+| 两个入口采用相同的分组、出处、版本和缺证据提示 | `frontend/src/components/Analysis/ReportExperiences.vue`，由 `TaskReportPanel.vue` 和 `frontend/src/views/Reports/ReportDetail.vue` 渲染 | 真实旧记录在报告详情打开，控制台无错误，缺台账不额外展示实际注入 |

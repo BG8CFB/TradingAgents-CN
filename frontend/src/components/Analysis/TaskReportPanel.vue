@@ -135,7 +135,7 @@
 
       <!-- 数据来源与参考（analysis_reference 兼容对象数组与旧版字符串数组） -->
       <div
-        v-if="references.length || freshnessEntries.length || dataSourceList.length || experienceList.length"
+        v-if="references.length || freshnessEntries.length || dataSourceList.length || experiences.injected.length || experiences.model.length"
         class="overview-section"
       >
         <h4 class="section-title">📚 数据来源与参考</h4>
@@ -157,16 +157,7 @@
               </li>
             </ul>
           </div>
-          <div v-if="experienceList.length" class="overview-summary">
-            <h5>引用的历史经验与规则:</h5>
-            <ul>
-              <li v-for="(exp, idx) in experienceList" :key="idx">
-                <strong v-if="exp.entry_id">{{ exp.entry_id }}</strong>
-                <span v-if="exp.entry_id && exp.text">：</span>
-                <span style="white-space: pre-wrap;">{{ exp.text }}</span>
-              </li>
-            </ul>
-          </div>
+          <ReportExperiences :items="experiences" />
           <div v-if="references.length" class="overview-summary">
             <h5>参考来源:</h5>
             <ul>
@@ -231,6 +222,8 @@ import { reportsApi } from '@/api/reports'
 import SettlementBadge from '@/components/Settlement/SettlementBadge.vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { loadAgentDisplayNames } from '@/utils/agentDisplayNames'
+import { resolveReportExperiences } from '@/utils/reportExperiences'
+import ReportExperiences from '@/components/Analysis/ReportExperiences.vue'
 
 /** 后端 GET /tasks/{id}/result 返回 data 的消费字段（app/routers/analysis.py final_result_data） */
 interface TaskResultData {
@@ -268,6 +261,7 @@ interface TaskResultData {
     uncertainty?: string
     non_investment_advice?: boolean
     experience_refs?: unknown[]
+    injected_experiences?: unknown[]
     data_sources?: unknown[]
   } | Record<string, never>
   reports?: Record<string, string>
@@ -412,23 +406,7 @@ const freshnessEntries = computed(() => {
     value: formatFreshnessValue(value),
   }))
 })
-const experienceList = computed<{ entry_id: string; text: string }[]>(() => {
-  const raw = structured.value?.experience_refs
-  if (!Array.isArray(raw)) return []
-  const items: { entry_id: string; text: string }[] = []
-  for (const item of raw) {
-    if (typeof item === 'string') {
-      if (item.trim()) items.push({ entry_id: '', text: item })
-    } else if (item && typeof item === 'object') {
-      const obj = item as Record<string, unknown>
-      const id = obj.entry_id == null ? '' : String(obj.entry_id)
-      const text = obj.lesson ?? obj.title ?? obj.summary ?? obj.rule ?? ''
-      const str = typeof text === 'object' ? JSON.stringify(text) : String(text ?? '')
-      if (id || str) items.push({ entry_id: id, text: str })
-    }
-  }
-  return items
-})
+const experiences = computed(() => resolveReportExperiences(structured.value))
 
 const dataSourceList = computed<DataSourceItem[]>(() => {
   const raw = structured.value?.data_sources
