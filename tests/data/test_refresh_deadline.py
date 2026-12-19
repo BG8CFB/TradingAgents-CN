@@ -49,9 +49,6 @@ def _cooldown_key(symbol: str, as_of: str | None, history_days: int | None) -> s
 
 @pytest.fixture
 async def refresh_env(real_mongo_db, real_app_redis):
-    from app.data.storage.redis.client import reset_client
-
-    reset_client()
     DataInterface.reset_instance()
     try:
         yield real_mongo_db, real_app_redis
@@ -62,7 +59,6 @@ async def refresh_env(real_mongo_db, real_app_redis):
         for symbol in SYMBOLS:
             _cooldown_cache.invalidate_pattern(f"cooldown:CN:{symbol}:")
         DataInterface.reset_instance()
-        reset_client()
 
 
 class TestOverallTimeout:

@@ -243,11 +243,9 @@ async def test_queued_batch_round_trips_workflow_owner_and_calendar_day(queue_en
 async def test_cancel_stops_inflight_work_and_rejects_late_prefetch(queue_env):
     """真实 Redis 锁等待中取消任务，主循环不得继续等待整个超时，也不得启动迟到的预取。"""
     from app.core.async_utils import get_main_loop, set_main_loop
-    from app.data.storage.redis.client import reset_client
     from app.data.storage.redis.locks import DistributedLock
 
     db, redis, _, state = queue_env
-    reset_client()
     previous = get_main_loop()
     set_main_loop(asyncio.get_running_loop())
     service = AnalysisService()
@@ -286,7 +284,6 @@ async def test_cancel_stops_inflight_work_and_rejects_late_prefetch(queue_env):
         await service.memory_manager.remove_task(tid)
         service._shutdown_pool(wait=True)
         set_main_loop(previous)
-        reset_client()
 
 
 async def test_queued_task_cancelled_while_waiting_never_executes_after_slot_released(queue_env):

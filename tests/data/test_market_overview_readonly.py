@@ -10,7 +10,6 @@ from app.core.async_utils import get_main_loop, set_main_loop
 from app.data.core.index_universe import get_index_symbols
 from app.data.core.interface import database_reads_only
 from app.data.storage.mongo.collections import get_collection_name
-from app.data.storage.redis.client import reset_client
 from app.data.storage.redis.locks import DistributedLock
 from app.engine.tools.common.index_snapshot import MARKET_INDICES
 from app.engine.tools.datasources.china_market import get_china_market_overview
@@ -44,7 +43,6 @@ async def test_readonly_does_not_attempt_sector_refresh_but_normal_read_observes
     coll = patrol_db[get_collection_name("sector_quotes", "CN")]
     await coll.insert_one({"sector_code": "BK0001", "trade_date": old, "sector_name": "食品饮料", "pct_chg": 1.5})
     previous = get_main_loop()
-    reset_client()
     set_main_loop(asyncio.get_running_loop())
     lock = DistributedLock("lock:CN:sector_quotes:__all__", ttl=45)
     try:
@@ -66,4 +64,3 @@ async def test_readonly_does_not_attempt_sector_refresh_but_normal_read_observes
             await lock.release()
     finally:
         set_main_loop(previous)
-        reset_client()

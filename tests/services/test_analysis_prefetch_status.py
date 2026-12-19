@@ -63,13 +63,11 @@ def test_empty_exception_or_no_domains_does_not_report_success():
 @pytest.mark.parametrize("as_of", ["2025-01-15", None], ids=["historical", "current"])
 async def test_prefetch_passes_as_of_to_refresh(as_of, real_mongo_db, real_app_redis):
     """工作线程调用真实预取。持锁避免出网，历史基础资料应在尝试加锁之前跳过。"""
-    from app.data.storage.redis.client import reset_client
     from app.data.storage.redis.locks import DistributedLock
 
     symbol = f"TESTPREFETCH{uuid4().hex}"
     locks = []
     previous = get_main_loop()
-    reset_client()
     set_main_loop(asyncio.get_running_loop())
     try:
         for domain in DataDomain:
@@ -95,7 +93,6 @@ async def test_prefetch_passes_as_of_to_refresh(as_of, real_mongo_db, real_app_r
         set_main_loop(previous)
         for lock in locks:
             await lock.release()
-        reset_client()
 
 
 def test_resolve_prefetch_as_of_from_analysis_date():

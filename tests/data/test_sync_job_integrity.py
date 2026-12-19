@@ -51,17 +51,6 @@ def _quote(symbol: str, day: str, close: float = 10.0):
     }
 
 
-@pytest.fixture
-async def real_redis_for_lock(real_app_redis):
-    from app.data.storage.redis import client as redis_client_module
-
-    redis_client_module.reset_client()
-    try:
-        yield real_app_redis
-    finally:
-        redis_client_module.reset_client()
-
-
 def _assert_utc_iso(value: str) -> None:
     ts = datetime.fromisoformat(value)
     assert ts.tzinfo is not None
@@ -190,7 +179,7 @@ async def test_non_trading_day_skip_writes_event_with_utc_time(patrol_db):
     _assert_utc_iso(event["created_at"])
 
 
-async def test_locked_skip_writes_event_with_utc_time(patrol_db, real_redis_for_lock):
+async def test_locked_skip_writes_event_with_utc_time(patrol_db, real_app_redis):
     from app.data.storage.redis.locks import DistributedLock
 
     lock_key = "lock:sync:CN:sector_quotes"

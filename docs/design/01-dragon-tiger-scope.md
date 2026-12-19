@@ -32,7 +32,7 @@
 ### v1.3 连接生命周期
 
 - 原组合 (单股空窗口 → refresh_service → index_refresh) 按相同顺序两次 49 项通过、1 项失败，错误为 bound to a different event loop，单跑同一周日边界用例通过。单股测试完成时归还真实 Redis 连接，数据层重复缓存的客户端仍指向上个事件循环。
-- 数据层按调用读取应用当前可用的 Redis 连接，复用 core.redis_client.get_optional_redis，连接不可用仍允许既有降级。保留旧 reset_client 调用，避免破坏重连与退出流程。增加两条真实连接先后激活与关闭验证，无需改动业务键、凭据、服务配置。
+- 数据层按调用读取应用当前可用的 Redis 连接，复用 core.redis_client.get_optional_redis，连接不可用仍允许既有降级。连接关闭与重连由应用连接管理器统一负责，不再提供空重置钩子。增加两条真实连接先后激活与关闭验证，无需改动业务键、凭据、服务配置。
 
 ### v1.4 单股明细回读
 
@@ -57,3 +57,7 @@
 - 300750 首次 1.914 秒、重复 7 毫秒、强刷 1.570 秒，均为 no_data，明细和成功检查点各 0 条。此结论仅适用于本次窗口和可用源。
 - 000520 强刷 7.774 秒，仅落 11-09 的 1 行，检查点 single、000520、akshare、manual、1 行。截至 11-09 回读 1 行，改为 11-08 后 0 行。300750 仍为 0 行。
 - 复测命令使用 Miniconda 环境和独立测试库。运行 `python -m pytest tests/data/sources/test_akshare_dragon_tiger_scope.py tests/data/sources/test_tushare_dragon_tiger_scope.py tests/data/test_single_event_read_ranges.py -q` 可核对范围契约。连接组合为 `python -m pytest tests/data/test_redis_bridge_lifecycle.py tests/data/test_dragon_tiger_scope_refresh.py tests/data/test_refresh_service.py tests/data/test_index_refresh.py tests/data/test_refresh_deadline.py tests/data/test_market_overview_readonly.py tests/core/test_core_redis_client.py tests/services/test_analysis_prefetch_status.py tests/services/test_analysis_execution_ownership.py -q`。
+
+### Redis 客户端生命周期复查
+
+`app/data/storage/redis/client.py` 只保留向应用层索取当前连接的 `get_redis` 入口。核对应用退出及重连路径后删除空的 `reset_client`，六个测试文件移除共十二次无效调用及其独立包装夹具，仍使用真实连接。MongoDB 与知识库的重置操作管理实际对象，未作修改。独立开发库运行 `python -m pytest tests/data/test_market_overview_readonly.py tests/data/test_redis_bridge_lifecycle.py tests/data/test_refresh_deadline.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_prefetch_status.py tests/data/test_sync_job_integrity.py -q -m "not ai"`，35 项通过，包括前后两次不同连接池、预取截止日期与分布式锁跳过事件。
