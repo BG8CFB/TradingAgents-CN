@@ -155,6 +155,31 @@ class RunResult:
     salvaged_after_max_turns: bool = False  # 工具循环耗尽后经一次无工具收敛调用抢救出正文
 
 
+def _record_usage(
+    result: RunResult,
+    client: BaseLLMClient,
+    resp: ChatResponse,
+    *,
+    task_id: str = "",
+    user_id: str = "",
+    agent_key: str = "",
+    phase: str = "",
+) -> None:
+    """常规轮和收尾轮按实际响应累计一次。未注入记录器时仍保留本次对话总量。"""
+    result.total_tokens += resp.usage.total
+    if _usage_recorder is None:
+        return
+    _usage_recorder(
+        provider=getattr(client, "protocol", "unknown"),
+        model_name=getattr(resp, "model", "") or getattr(client, "model", ""),
+        usage=resp.usage,
+        task_id=task_id,
+        user_id=user_id,
+        agent_key=agent_key,
+        phase=phase,
+    )
+
+
 async def run_conversation(
     client: BaseLLMClient,
     user_message: str,
@@ -218,24 +243,7 @@ async def run_conversation(
         if event_sink is not None:
             await event_sink.emit(event_type, agent_key=agent_key, phase=phase, **payload)
 
-    def record_usage(c: BaseLLMClient, resp: ChatResponse) -> None:
-        """token 用量落库（fire-and-forget，recorder 自吞错）。
-
-        记录函数由应用层启动时注入（set_usage_recorder）；未注入时跳过——
-        llm 层不 import services（依赖方向：应用层 → llm）。
-        """
-        if _usage_recorder is None:
-            return
-        _usage_recorder(
-            provider=getattr(c, "protocol", "unknown"),
-            model_name=getattr(resp, "model", "") or getattr(c, "model", ""),
-            usage=resp.usage,
-            task_id=task_id,
-            user_id=user_id,
-            agent_key=agent_key,
-            phase=phase,
-        )
-
+    usage_context = dict(task_id=task_id, user_id=user_id, agent_key=agent_key, phase=phase)
     messages = history if history is not None else []
     messages.append(Message(role=Role.USER, content=user_message))
 
@@ -362,8 +370,7 @@ async def run_conversation(
             break
 
         messages.append(resp.message)
-        result.total_tokens += resp.usage.total
-        record_usage(active_client, resp)
+        _record_usage(result, active_client, resp, **usage_context)
 
         # 推理模型 thinking/reasoning 块（canonical 层不保留，从 raw 响应防御式提取）。
         # 必须先于 llm_response 发射：思考在生成顺序上先于正文，事件 seq 决定
@@ -524,8 +531,7 @@ async def run_conversation(
             resp = await with_retry(
                 _salvage_call, max_retries=retry_times if retry_times is not None else DEFAULT_MAX_RETRIES
             )
-            result.total_tokens += resp.usage.total
-            record_usage(active_client, resp)
+            _record_usage(result, active_client, resp, **usage_context)
             salvage_text = resp.text()
             if has_tool_markup(salvage_text):
                 # max_turns 抢救也不得把伪工具调用标记当作正文放行

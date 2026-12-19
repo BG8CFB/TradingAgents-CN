@@ -107,3 +107,12 @@
 - `app/routers/analysis.py::get_task_result` 只处理请求与返回，删除第二套正文搜索、固定日期与猜测本地目录的实现。`app/services/analysis/tasks.py::get_task_result_data` 先按任务与用户读归档，再读同归属的持久任务。`app/services/analysis/reports.py::_archive_reports`、`_result_reports`、`_find_report_by_task_id` 与 `app/services/reports_service.py` 共用提取链。兼容旧键与历史消息正文，档案回连必须同归属且对应原分析。无可核对关系的导出目录仍在磁盘，不能据同股票同日替代该任务。撤回本提交可恢复旧读法，不改数据库。
 - `python -m pytest tests/services/test_analysis_result_fields.py tests/routers/test_analysis_task_result.py tests/routers/test_reports_access_control.py tests/integration/test_task_overview_api.py tests/services/test_analysis_snapshot.py tests/services/test_reports_service.py tests/services/test_report_ownership.py tests/services/test_report_exporter.py tests/routers/test_websocket_token_extract.py tests/engine/test_analysis_output.py tests/services/test_report_disclaimer.py tests/services/test_report_injection_snapshots.py tests/services/test_report_analyst_participation.py tests/services/test_analysis_execution_ownership.py tests/services/test_report_rendering.py tests/engine/test_report_event_integrity.py tests/services/test_report_evidence_export.py -m "not ai" -q`，203 通过。含早期红测中的错误归属、旧正文、缺失记录等，另确认清理未移除仍由 WebSocket 使用的日志标识。
 - 实际浏览器 1440、375 宽度先看当前账号空历史，再跑 000001（分析日 2026-11-09）仅市场技术分析师。任务 `54f0bb4f-c6e2-4861-b165-5ba6c53f749c` 产生 11 个事件，批算 19 项全部成功，归档 `000001_20261219_175111` 仅含 market_report，任务与归档计划相同，未结算。依次看已决策旧档（55%、7/10）、另一轮无决策旧档，回到股票页两个尺寸均只请求本人新任务并显示“信心度：暂无”。浏览器错误为零，文档宽度等于视口。
+
+### 单次响应单次入账
+
+- `app/llm/runner.py::_record_usage` 统一普通轮与最后收尾轮的累计和记录，`tests/llm/test_usage_recording_hooks.py` 删除脚本化客户端和捕获器。以 SDK 对象和真实数据库验证每次记一笔、无记录器仍保留总量、真实唯一索引冲突不吞当次用量、客户端关闭后两个入口失败均不计费。主控复跑见上文双协议 67 项。
+- 本次代码下另用隔离开发服务真实模型和历史数据完成 `5493a621-d5fe-4b32-be89-3606f4bfb1bd`，归档 `000001_20261219_175828`。11 个事件中有 2 个请求和 2 个响应，token_usage 正好 2 条，task_id、session_id 和 user_id 均与原任务对应，输入 110358、输出 5970。批算 18 项成功，无交易决策和结算。375、1440 像素从股票页打开均回到本任务，浏览器错误为零。该验证针对应用记账，隔离客户端计数不代表厂商账单。回退无需改库。
+
+### 跨线程测试库契约
+
+真实 HTTP 创建验证任务时，测试中的 Motor 请求和 PyMongo 工作线程必须读写同一用例临时库。旧夹具只绑定异步连接，导致同步进度首次确认所属 run_id 即失败。使用专用夹具复用同库、主循环和缓存复位逻辑，取代各文件的重复切换，不更改生产执行权。离线固定样本覆盖排队、认领、发布、真实评分及复核；单列 ai 标记经项目 SDK 真正请求模型，外部失败保持可见。
