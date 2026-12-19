@@ -1,772 +1,429 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import { Coin, Download, Refresh, Search } from '@element-plus/icons-vue'
+import VChart from 'vue-echarts'
+import type { EChartsOption } from 'echarts'
+import { use as echartsUse } from 'echarts/core'
+import { BarChart, LineChart, PieChart } from 'echarts/charts'
+import { GridComponent, LegendComponent, TooltipComponent } from 'echarts/components'
+import { CanvasRenderer } from 'echarts/renderers'
+import { deleteOldRecords, getUsageRecords, getUsageStatistics, type UsageRecord, type UsageStatistics } from '@/api/usage'
+import { useAuthStore } from '@/stores/auth'
+import { formatDate, formatDateTime } from '@/utils/datetime'
+import { recordLimit, tokenCount, usageCost, usageQuery, usageSummary } from '@/utils/usageStatistics'
+
+echartsUse([BarChart, LineChart, PieChart, GridComponent, LegendComponent, TooltipComponent, CanvasRenderer])
+
+const providerNames: Record<string, string> = {
+  dashscope: '阿里百炼', openai: 'OpenAI', google: 'Google', deepseek: 'DeepSeek',
+  anthropic: 'Anthropic', siliconflow: '硅基流动', openrouter: 'OpenRouter'
+}
+const providerName = (name: string) => providerNames[name] || name
+const providers = ref(Object.keys(providerNames))
+const props = defineProps<{ adminSettings?: boolean }>()
+const authStore = useAuthStore()
+const canClean = computed(() => props.adminSettings && authStore.isAdmin)
+const days = ref(props.adminSettings ? 7 : 30)
+const provider = ref('')
+const chartCurrency = ref('')
+const loading = ref(true)
+const taskFilter = ref('')
+const activeTask = ref('')
+const recordsLoading = ref(false)
+const records = shallowRef<UsageRecord[] | null>(null)
+const snapshot = shallowRef<{
+  stats: UsageStatistics
+  summary: ReturnType<typeof usageSummary>
+  filters: ReturnType<typeof usageQuery>['filters']
+} | null>(null)
+const summary = computed(() => snapshot.value?.summary)
+const config = { skipErrorHandler: true, retryCount: 0 }
+let query: ReturnType<typeof usageQuery>
+let latestRequest = 0
+let latestDetail = 0
+let disposed = false
+
+async function loadRecords() {
+  const request = ++latestDetail
+  recordsLoading.value = true
+  records.value = null
+  currentPage.value = 1
+  const params = query.records(taskFilter.value)
+  activeTask.value = params.task_id || ''
+  const response = await getUsageRecords(params, config).catch(() => null)
+  if (disposed || request !== latestDetail) return
+  if (response?.success && Array.isArray(response.data?.records)) records.value = response.data.records
+  recordsLoading.value = false
+}
+
+// 汇总和明细并行读取，各自隔离过期响应，失败时对应区域单独报错。
+async function loadStatistics() {
+  const request = ++latestRequest
+  query = usageQuery(days.value, provider.value, Date.now())
+  loading.value = true
+  snapshot.value = null
+  void loadRecords()
+  const overview = await getUsageStatistics(query.statistics, config).catch(() => null)
+  if (disposed || request !== latestRequest) return
+  if (overview?.success && Number.isFinite(overview.data?.total_requests)) {
+    const stats = overview.data
+    const result = usageSummary(stats)
+    snapshot.value = { stats, summary: result, filters: query.filters }
+    if (!result.currencies.includes(chartCurrency.value)) chartCurrency.value = result.currencies[0] || ''
+    providers.value = [...new Set([...providers.value, ...result.providers.map(row => row.name)])]
+  }
+  loading.value = false
+}
+
+onMounted(loadStatistics)
+onBeforeUnmount(() => { disposed = true })
+
+const cleaning = ref(false)
+async function confirmCleanup() {
+  if (!canClean.value || cleaning.value) return
+  const confirmed = await ElMessageBox.confirm(
+    '将永久删除所有用户 90 天前的用量记录。时间、供应商和任务等筛选条件不会缩小清理范围。此操作不可恢复。',
+    '清理旧记录',
+    { type: 'warning', confirmButtonText: '确认清理', cancelButtonText: '取消' }
+  ).catch(() => null)
+  if (!confirmed || disposed || !canClean.value) return
+  cleaning.value = true
+  const response = await deleteOldRecords(90).catch(() => null)
+  cleaning.value = false
+  if (!response || disposed) return
+  if (!response.success || !Number.isInteger(response.data?.deleted_count)) {
+    ElMessage.error('未能确认清理结果，请刷新核对记录')
+    return
+  }
+  ElMessage.success(`已删除 ${response.data.deleted_count} 条旧记录`)
+  await loadStatistics()
+}
+
+const numberLabel = (value?: number | null) =>
+  value != null && Number.isFinite(value) ? value.toLocaleString('zh-CN') : '—'
+const metrics = computed(() => {
+  if (!snapshot.value) return []
+  const { stats, summary: data } = snapshot.value
+  return [
+    { label: '总请求数', value: numberLabel(stats.total_requests), note: '关联任务数 ' + data.taskCount },
+    {
+      label: '总 Token 数', value: numberLabel(data.tokens),
+      note: '输入 ' + numberLabel(stats.total_input_tokens) + ' · 输出 ' + numberLabel(stats.total_output_tokens)
+    },
+    { label: '总成本', value: data.costs, note: data.costs === '—' ? '未记录分币种成本' : '按原币种列示' },
+    {
+      label: '平均单次成本', value: data.average,
+      note: data.currencies.length > 1 ? '缺少各币种请求数，无法计算均价' : data.average === '—' ? '缺少成本数据' : ''
+    }
+  ]
+})
+
+// 趋势和分布只展示所选币种，不能把另一币种的费用补作零或参与占比。
+const grid = { left: 10, right: 12, top: 48, bottom: 10, containLabel: true }
+const trendOption = computed<EChartsOption>(() => {
+  const daily = summary.value?.dates ?? []
+  const currency = chartCurrency.value
+  return {
+    grid, tooltip: { trigger: 'axis' }, legend: { top: 0 },
+    xAxis: { type: 'category', data: daily.map(([date]) => date) },
+    yAxis: [{ type: 'value' }, { type: 'value', show: !!currency }],
+    series: [
+      {
+        name: 'Token', type: 'line',
+        data: daily.map(([, row]) => tokenCount(row.input_tokens, row.output_tokens) ?? '-')
+      },
+      ...(currency ? [{
+        name: '成本（' + currency + '）', type: 'line' as const, yAxisIndex: 1,
+        data: daily.map(([, row]) => row.cost_by_currency?.[currency] ?? '-')
+      }] : [])
+    ]
+  }
+})
+const costShares = computed(() => (summary.value?.providers ?? [])
+  .map(row => ({ name: providerName(row.name), value: row.cost_by_currency?.[chartCurrency.value] }))
+  .filter(row => Number.isFinite(row.value) && row.value > 0))
+const costOption = computed<EChartsOption>(() => ({
+  tooltip: { trigger: 'item' },
+  legend: { type: 'scroll', bottom: 0 },
+  series: [{
+    name: '成本（' + chartCurrency.value + '）', type: 'pie', radius: ['36%', '64%'],
+    center: ['50%', '44%'], label: { show: false }, data: costShares.value
+  }]
+}))
+const providerOption = computed<EChartsOption>(() => {
+  const rows = summary.value?.providers ?? []
+  return {
+    grid, tooltip: { trigger: 'axis' },
+    xAxis: { type: 'category', data: rows.map(row => providerName(row.name)), axisLabel: { rotate: 25 } },
+    yAxis: { type: 'value', name: '请求数', minInterval: 1 },
+    series: [{ type: 'bar', name: '请求数', data: rows.map(row => row.requests), barMaxWidth: 48 }]
+  }
+})
+
+const currentPage = ref(1)
+const pageSize = ref(20)
+const searchKeyword = ref('')
+watch([searchKeyword, pageSize], () => { currentPage.value = 1 })
+const filteredRecords = computed(() => {
+  const keyword = searchKeyword.value.trim().toLowerCase()
+  return (records.value ?? []).filter(row => !keyword ||
+    [row.task_id, row.agent_key, row.model_name, row.stock_code].some(text => text?.toLowerCase().includes(keyword))
+  )
+})
+const pageRecords = computed(() => {
+  const start = (currentPage.value - 1) * pageSize.value
+  return filteredRecords.value.slice(start, start + pageSize.value)
+})
+
+// 只导出已展示的聚合口径与筛选范围，排除用户、任务、会话和原始调用记录。
+function exportData() {
+  if (!snapshot.value) return
+  const { filters, stats } = snapshot.value
+  const report = {
+    filters, total_requests: stats.total_requests,
+    total_input_tokens: stats.total_input_tokens, total_output_tokens: stats.total_output_tokens,
+    total_cache_read_tokens: stats.total_cache_read_tokens, total_cache_creation_tokens: stats.total_cache_creation_tokens,
+    total_cache_inconsistent_requests: stats.total_cache_inconsistent_requests,
+    cost_by_currency: stats.cost_by_currency
+  }
+  const link = document.createElement('a')
+  link.href = URL.createObjectURL(new Blob([JSON.stringify(report, null, 2)], { type: 'application/json' }))
+  link.download = 'token-statistics-' + formatDate(filters.end_date).split('/').join('-') + '.json'
+  link.click()
+  URL.revokeObjectURL(link.href)
+}
+</script>
+
 <template>
   <div class="token-statistics">
-    <!-- 页面标题 -->
-    <div class="page-header">
-      <h1 class="page-title">
-        <el-icon><Coin /></el-icon>
-        Token使用统计
-      </h1>
-      <p class="page-description">
-        Token使用情况、成本分析和统计图表
-      </p>
-    </div>
+    <header>
+      <h1 class="page-title"><el-icon><Coin /></el-icon>Token 使用统计</h1>
+      <p class="muted">统计范围为{{ authStore.isAdmin ? '所有用户' : '本人' }}，费用按本地定价估算，未配置单价时也会记为 0。</p>
+    </header>
 
-    <!-- 控制面板 -->
     <el-card class="control-panel" shadow="never">
-      <el-row :gutter="24" align="middle">
-        <el-col :span="6">
-          <el-form-item label="统计时间范围">
-            <el-select v-model="timeRange" @change="loadStatistics">
-              <el-option label="今天" value="today" />
-              <el-option label="最近7天" value="week" />
-              <el-option label="最近30天" value="month" />
-              <el-option label="最近90天" value="quarter" />
-              <el-option label="全部" value="all" />
-            </el-select>
-          </el-form-item>
-        </el-col>
-        <el-col :span="6">
-          <el-form-item label="供应商筛选">
-            <el-select v-model="providerFilter" @change="loadStatistics" clearable>
-              <el-option label="全部供应商" value="" />
-              <el-option label="阿里百炼" value="dashscope" />
-              <el-option label="OpenAI" value="openai" />
-              <el-option label="Google" value="google" />
-              <el-option label="DeepSeek" value="deepseek" />
-            </el-select>
-          </el-form-item>
-        </el-col>
-        <el-col :span="12">
-          <div class="control-buttons">
-            <el-button @click="loadStatistics" :loading="loading">
-              <el-icon><Refresh /></el-icon>
-              刷新数据
-            </el-button>
-            <el-button @click="exportData">
-              <el-icon><Download /></el-icon>
-              导出统计
-            </el-button>
-          </div>
-        </el-col>
-      </el-row>
+      <el-form label-position="top" class="controls">
+        <el-form-item label="统计时间范围">
+          <el-select v-model="days" @change="loadStatistics">
+            <el-option label="最近 24 小时" :value="1" />
+            <el-option v-for="day in [7, 30, 90, 365]" :key="day" :label="'最近 ' + day + ' 天'" :value="day" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="供应商筛选">
+          <el-select v-model="provider" clearable filterable placeholder="全部供应商" @change="loadStatistics">
+            <el-option label="全部供应商" value="" />
+            <el-option v-for="name in providers" :key="name" :label="providerName(name)" :value="name" />
+          </el-select>
+        </el-form-item>
+        <div class="control-buttons">
+          <el-button :icon="Refresh" :loading="loading" @click="loadStatistics">刷新数据</el-button>
+          <el-button :icon="Download" :disabled="!snapshot?.stats.total_requests" @click="exportData">导出统计</el-button>
+        </div>
+      </el-form>
     </el-card>
 
-    <!-- 概览指标 -->
-    <el-row :gutter="24" style="margin-top: 24px">
-      <el-col :span="6">
-        <el-card class="metric-card" shadow="never">
-          <div class="metric-content">
-            <div class="metric-value">{{ formatNumber(overview.totalRequests) }}</div>
-            <div class="metric-label">总请求数</div>
-            <div class="metric-change" :class="getChangeClass(overview.requestsChange)">
-              {{ formatChange(overview.requestsChange) }}
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card class="metric-card" shadow="never">
-          <div class="metric-content">
-            <div class="metric-value">{{ formatNumber(overview.totalTokens) }}</div>
-            <div class="metric-label">总Token数</div>
-            <div class="metric-change" :class="getChangeClass(overview.tokensChange)">
-              {{ formatChange(overview.tokensChange) }}
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card class="metric-card" shadow="never">
-          <div class="metric-content">
-            <div class="metric-value">¥{{ formatNumber(overview.totalCost) }}</div>
-            <div class="metric-label">总成本</div>
-            <div class="metric-change" :class="getChangeClass(overview.costChange)">
-              {{ formatChange(overview.costChange) }}
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-      <el-col :span="6">
-        <el-card class="metric-card" shadow="never">
-          <div class="metric-content">
-            <div class="metric-value">¥{{ formatNumber(overview.avgCostPerRequest) }}</div>
-            <div class="metric-label">平均单次成本</div>
-            <div class="metric-change" :class="getChangeClass(overview.avgCostChange)">
-              {{ formatChange(overview.avgCostChange) }}
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
+    <el-skeleton v-if="loading" :rows="6" animated aria-label="正在加载统计数据" />
+    <template v-else>
+      <el-alert v-if="!snapshot" type="error" title="统计数据加载失败，请刷新重试" :closable="false" show-icon />
+      <el-empty v-else-if="!snapshot.stats.total_requests" description="当前筛选范围内暂无 Token 使用记录" />
+      <template v-else-if="summary">
+        <section class="metrics">
+          <el-card v-for="item in metrics" :key="item.label" class="metric-card" shadow="never">
+            <span class="muted">{{ item.label }}</span>
+            <div class="metric-value">{{ item.value }}</div>
+            <small v-if="item.note" class="muted">{{ item.note }}</small>
+          </el-card>
+        </section>
 
-    <!-- 图表区域 -->
-    <el-row :gutter="24" style="margin-top: 24px">
-      <!-- Token使用趋势 -->
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="never">
-          <template #header>
-            <h3>📈 Token使用趋势</h3>
-          </template>
-          <div ref="tokenTrendChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
-
-      <!-- 成本分布 -->
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="never">
-          <template #header>
-            <h3>💰 成本分布</h3>
-          </template>
-          <div ref="costDistributionChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
-    </el-row>
-
-    <el-row :gutter="24" style="margin-top: 24px">
-      <!-- 供应商统计 -->
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="never">
-          <template #header>
-            <h3>🏢 供应商统计</h3>
-          </template>
-          <div ref="providerChart" class="chart-container"></div>
-        </el-card>
-      </el-col>
-
-      <!-- 模型使用排行 -->
-      <el-col :span="12">
-        <el-card class="chart-card" shadow="never">
-          <template #header>
-            <h3>🏆 模型使用排行</h3>
-          </template>
-          <div class="model-ranking">
-            <div
-              v-for="(model, index) in modelRanking"
-              :key="model.name"
-              class="ranking-item"
-            >
-              <div class="rank-number">{{ index + 1 }}</div>
-              <div class="model-info">
-                <div class="model-name">{{ model.name }}</div>
-                <div class="model-stats">
-                  {{ formatNumber(model.requests) }} 次请求 · 
-                  {{ formatNumber(model.tokens) }} Token · 
-                  ¥{{ formatNumber(model.cost) }}
-                </div>
-              </div>
-              <div class="usage-bar">
-                <el-progress
-                  :percentage="modelRanking[0]?.requests ? (model.requests / modelRanking[0].requests) * 100 : 0"
-                  :show-text="false"
-                  :stroke-width="6"
-                />
-              </div>
-            </div>
-          </div>
-        </el-card>
-      </el-col>
-    </el-row>
-
-    <!-- 详细记录表 -->
-    <el-card class="records-table" shadow="never" style="margin-top: 24px">
-      <template #header>
-        <div class="table-header">
-          <h3>📋 详细记录</h3>
-          <el-input
-            v-model="searchKeyword"
-            placeholder="搜索股票代码或模型名称"
-            style="width: 200px"
-            @input="filterRecords"
-          >
-            <template #prefix>
-              <el-icon><Search /></el-icon>
+        <div class="chart-controls">
+          <span class="muted">
+            缓存读取 {{ numberLabel(snapshot.stats.total_cache_read_tokens) }} Token ·
+            写入 {{ numberLabel(snapshot.stats.total_cache_creation_tokens) }} Token
+            <template v-if="summary.incompatible">
+              <br>{{ snapshot.stats.total_cache_inconsistent_requests || '部分' }} 笔调用的缓存与输入计数不符，保留原记录，不计算占比。
             </template>
-          </el-input>
+            <template v-else-if="summary.cacheReadShare !== '—'"> · 读取占输入 {{ summary.cacheReadShare }}</template>
+          </span>
+          <el-select
+            v-if="summary.currencies.length > 1"
+            v-model="chartCurrency"
+            aria-label="图表币种"
+            class="currency-filter"
+          >
+            <el-option v-for="code in summary.currencies" :key="code" :label="'图表币种 ' + code" :value="code" />
+          </el-select>
         </div>
+
+        <section class="charts">
+          <el-card shadow="never" class="chart-card">
+            <template #header><h3>Token 使用趋势 <small class="muted">按上海日期</small></h3></template>
+            <VChart v-if="summary.dates.length" class="chart-container" :option="trendOption" autoresize />
+            <el-empty v-else description="暂无每日统计" />
+          </el-card>
+          <el-card shadow="never" class="chart-card">
+            <template #header><h3>成本分布 {{ chartCurrency }}</h3></template>
+            <VChart v-if="costShares.length" class="chart-container" :option="costOption" autoresize />
+            <el-empty v-else description="该币种暂无可计算占比的成本" />
+          </el-card>
+          <el-card shadow="never" class="chart-card">
+            <template #header><h3>供应商统计</h3></template>
+            <VChart v-if="summary.providers.length" class="chart-container" :option="providerOption" autoresize />
+            <el-empty v-else description="暂无供应商统计" />
+          </el-card>
+          <el-card shadow="never" class="chart-card">
+            <template #header><h3>模型使用排行</h3></template>
+            <ol v-if="summary.models.length" class="model-ranking">
+              <li v-for="model in summary.models" :key="model.name" class="ranking-item">
+                <strong>{{ model.name }}</strong>
+                <p class="muted">
+                  {{ numberLabel(model.requests) }} 次请求 · {{ numberLabel(model.tokens) }} Token · {{ model.costs }}
+                </p>
+                <el-progress
+                  v-if="summary.models[0].requests > 0 && Number.isFinite(model.requests)"
+                  :percentage="model.requests / summary.models[0].requests * 100"
+                  :show-text="false"
+                  :stroke-width="5"
+                />
+              </li>
+            </ol>
+            <el-empty v-else description="暂无模型统计" />
+          </el-card>
+        </section>
       </template>
 
-      <el-table
-        :data="filteredRecords"
-        v-loading="loading"
-        style="width: 100%"
-        :default-sort="{ prop: 'timestamp', order: 'descending' }"
-      >
-        <el-table-column prop="timestamp" label="时间" width="180" sortable>
-          <template #default="{ row }">
-            {{ formatDateTime(row.timestamp) }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="provider" label="供应商" width="100">
-          <template #default="{ row }">
-            <el-tag size="small">{{ getProviderName(row.provider) }}</el-tag>
-          </template>
-        </el-table-column>
-        <el-table-column prop="model" label="模型" width="150" />
-        <el-table-column prop="agent_key" label="智能体" width="150" show-overflow-tooltip />
-        <el-table-column prop="phase" label="阶段" width="100" />
-        <el-table-column prop="task_id" label="任务ID" min-width="160" show-overflow-tooltip />
-        <el-table-column prop="prompt_tokens" label="输入Token" width="100" sortable />
-        <el-table-column prop="completion_tokens" label="输出Token" width="100" sortable />
-        <el-table-column prop="cache_read" label="缓存命中" width="100" sortable />
-        <el-table-column prop="total_tokens" label="总Token" width="100" sortable />
-        <el-table-column prop="cost" label="成本(¥)" width="100" sortable>
-          <template #default="{ row }">
-            ¥{{ formatNumber(row.cost) }}
-          </template>
-        </el-table-column>
-        <el-table-column prop="duration" label="耗时(ms)" width="100" sortable />
-        <el-table-column label="操作" width="100">
-          <template #default="{ row }">
-            <el-button size="small" @click="viewDetails(row)">
-              详情
-            </el-button>
-          </template>
-        </el-table-column>
-      </el-table>
-
-      <!-- 分页 -->
-      <el-pagination
-        v-if="totalRecords > 0"
-        v-model:current-page="currentPage"
-        v-model:page-size="pageSize"
-        :total="totalRecords"
-        :page-sizes="[10, 20, 50, 100]"
-        layout="total, sizes, prev, pager, next, jumper"
-        style="margin-top: 16px; text-align: right"
-        @size-change="loadRecords"
-        @current-change="loadRecords"
-      />
-    </el-card>
-
-    <!-- 空状态 -->
-    <el-empty
-      v-if="!loading && overview.totalRequests === 0"
-      description="暂无Token使用记录"
-      :image-size="200"
-    >
-      <template #description>
-        <div class="empty-description">
-          <p>暂无Token使用记录</p>
-          <div class="empty-tips">
-            <h4>💡 如何开始记录Token使用？</h4>
-            <ul>
-              <li>进行股票分析：使用股票分析功能</li>
-              <li>确保API配置：检查API密钥是否正确配置</li>
-              <li>启用成本跟踪：在配置管理中启用Token成本跟踪</li>
-            </ul>
+      <el-card class="records-table" shadow="never">
+        <template #header>
+          <h3>详细记录 <small class="muted">最多显示最新 {{ numberLabel(recordLimit) }} 条</small></h3>
+          <div class="record-filters">
+            <el-input
+              v-model="taskFilter" class="task-filter" placeholder="完整任务 ID" aria-label="按任务 ID 精确查询"
+              clearable @keyup.enter="loadRecords" @clear="loadRecords"
+            >
+              <template #append><el-button @click="loadRecords">精确查询</el-button></template>
+            </el-input>
+            <el-input
+              v-model="searchKeyword" class="record-search" aria-label="搜索已加载记录" clearable
+              placeholder="在结果中搜股票、任务、模型或智能体" :prefix-icon="Search"
+            />
           </div>
-        </div>
-      </template>
-    </el-empty>
+          <p class="muted record-scope" aria-live="polite">
+            任务 ID 仅筛选明细，上方统计和导出涵盖所选时间与供应商的全部任务。当前查询{{ activeTask ? '任务 ' + activeTask : '全部任务' }}。
+          </p>
+        </template>
+        <el-skeleton v-if="recordsLoading" :rows="3" animated aria-label="正在查询详细记录" />
+        <el-alert v-else-if="!records" type="error" title="详细记录加载失败，请重试" :closable="false" show-icon />
+        <template v-else>
+          <el-table :data="pageRecords" :empty-text="searchKeyword ? '没有匹配的记录' : '暂无详细记录'">
+            <el-table-column type="expand">
+              <template #default="{ row }">
+                <div class="record-detail">
+                  <span>任务 ID {{ row.task_id || '—' }}</span>
+                  <span>股票代码 {{ row.stock_code || '—' }}</span>
+                  <span>智能体 {{ row.agent_key || '—' }}</span>
+                  <span>阶段 {{ row.phase || '—' }}</span>
+                </div>
+              </template>
+            </el-table-column>
+            <el-table-column prop="timestamp" label="时间" width="175" sortable>
+              <template #default="{ row }">{{ formatDateTime(row.timestamp) }}</template>
+            </el-table-column>
+            <el-table-column prop="provider" label="供应商" min-width="115" show-overflow-tooltip>
+              <template #default="{ row }">{{ providerName(row.provider) }}</template>
+            </el-table-column>
+            <el-table-column prop="model_name" label="模型" min-width="150" show-overflow-tooltip />
+            <el-table-column label="成本" min-width="150">
+              <template #default="{ row }">{{ usageCost(row.cost, row.currency) }}</template>
+            </el-table-column>
+            <el-table-column label="总 Token" min-width="110">
+              <template #default="{ row }">{{ numberLabel(tokenCount(row.input_tokens, row.output_tokens)) }}</template>
+            </el-table-column>
+            <el-table-column prop="input_tokens" label="输入" width="95" sortable>
+              <template #default="{ row }">{{ numberLabel(row.input_tokens) }}</template>
+            </el-table-column>
+            <el-table-column prop="output_tokens" label="输出" width="95" sortable>
+              <template #default="{ row }">{{ numberLabel(row.output_tokens) }}</template>
+            </el-table-column>
+            <el-table-column prop="cache_read_input_tokens" label="缓存命中" width="115" sortable>
+              <template #default="{ row }">{{ numberLabel(row.cache_read_input_tokens) }}</template>
+            </el-table-column>
+            <el-table-column prop="cache_creation_input_tokens" label="缓存写入" width="115" sortable>
+              <template #default="{ row }">{{ numberLabel(row.cache_creation_input_tokens) }}</template>
+            </el-table-column>
+          </el-table>
+          <el-pagination
+            v-if="filteredRecords.length"
+            v-model:current-page="currentPage"
+            v-model:page-size="pageSize"
+            :total="filteredRecords.length"
+            :page-sizes="[10, 20, 50, 100]"
+            :pager-count="5"
+            layout="total, sizes, prev, pager, next"
+          />
+        </template>
+      </el-card>
+    </template>
+    <div v-if="canClean" class="cleanup">
+      <span class="muted">清理所有用户 90 天前的用量记录，不受本页筛选条件限制。</span>
+      <el-button type="danger" plain :loading="cleaning" @click="confirmCleanup">清理旧记录</el-button>
+    </div>
   </div>
 </template>
 
-<script setup lang="ts">
-import { ref, reactive, onMounted, onBeforeUnmount } from 'vue'
-import { ElMessage } from 'element-plus'
-import {
-  Coin,
-  Refresh,
-  Download,
-  Search
-} from '@element-plus/icons-vue'
-// echarts 按需引入：本页用折线（成本趋势）+ 饼图（成本分布）+ 柱图（供应商请求）
-import {
-  init as echartsInit,
-  getInstanceByDom as echartsGetInstanceByDom,
-  use as echartsUse,
-  type EChartsType,
-} from 'echarts/core'
-import { BarChart, LineChart, PieChart } from 'echarts/charts'
-import {
-  GridComponent,
-  LegendComponent,
-  TitleComponent,
-  TooltipComponent,
-} from 'echarts/components'
-import { CanvasRenderer } from 'echarts/renderers'
-import { getUsageStatistics, getUsageRecords } from '@/api/usage'
-
-echartsUse([
-  BarChart,
-  LineChart,
-  PieChart,
-  GridComponent,
-  LegendComponent,
-  TitleComponent,
-  TooltipComponent,
-  CanvasRenderer,
-])
-
-// 时间范围 → 天数映射
-const timeRangeDays: Record<string, number> = {
-  today: 1,
-  week: 7,
-  month: 30,
-  quarter: 90,
-  all: 365
-}
-
-// 响应式数据
-const loading = ref(false)
-const timeRange = ref('month')
-const providerFilter = ref('')
-const searchKeyword = ref('')
-const currentPage = ref(1)
-const pageSize = ref(20)
-const totalRecords = ref(0)
-
-// 图表引用和实例
-const tokenTrendChart = ref()
-const costDistributionChart = ref()
-const providerChart = ref()
-let chartInstances: EChartsType[] = []
-
-/**
- * 在指定 DOM 上创建 ECharts 实例，自动 dispose 旧实例以避免内存泄漏。
- * 返回的实例会被统一追踪，在 onBeforeUnmount 中批量 dispose。
- */
-const createChart = (dom: HTMLElement): EChartsType => {
-  const existing = echartsGetInstanceByDom(dom)
-  if (existing) existing.dispose()
-  const chart = echartsInit(dom)
-  chartInstances.push(chart)
-  return chart
-}
-
-// 数据
-const overview = reactive({
-  totalRequests: 0,
-  totalTokens: 0,
-  totalCost: 0,
-  avgCostPerRequest: 0,
-  requestsChange: 0,
-  tokensChange: 0,
-  costChange: 0,
-  avgCostChange: 0
-})
-
-const records = ref<any[]>([])
-const filteredRecords = ref<any[]>([])
-const modelRanking = ref<any[]>([])
-
-// 方法
-const formatNumber = (num: number): string => {
-  if (!Number.isFinite(num)) return '0'
-  if (num >= 1000000) {
-    return (num / 1000000).toFixed(1) + 'M'
-  } else if (num >= 1000) {
-    return (num / 1000).toFixed(1) + 'K'
-  }
-  return num.toFixed(2)
-}
-
-const formatChange = (change: number): string => {
-  if (!Number.isFinite(change)) return '0%'
-  if (change > 0) return `+${change.toFixed(1)}%`
-  if (change < 0) return `${change.toFixed(1)}%`
-  return '0%'
-}
-
-const getChangeClass = (change: number): string => {
-  if (change > 0) return 'positive'
-  if (change < 0) return 'negative'
-  return 'neutral'
-}
-
-const formatDateTime = (timestamp: string): string => {
-  if (!timestamp) return '-'
-  return new Date(timestamp).toLocaleString('zh-CN')
-}
-
-const getProviderName = (provider: string): string => {
-  const names: Record<string, string> = {
-    'dashscope': '阿里百炼',
-    'openai': 'OpenAI',
-    'google': 'Google',
-    'deepseek': 'DeepSeek',
-    'anthropic': 'Anthropic',
-    'siliconflow': '硅基流动',
-    'openrouter': 'OpenRouter'
-  }
-  return names[provider] || provider
-}
-
-// 加载统计数据（对接后端）
-const loadStatistics = async () => {
-  loading.value = true
-  try {
-    const days = timeRangeDays[timeRange.value] || 30
-    const res: any = await getUsageStatistics({
-      days,
-      provider: providerFilter.value || undefined
-    })
-    const data = res?.data ?? res
-
-    if (data) {
-      overview.totalRequests = data.total_requests ?? 0
-      overview.totalTokens = (data.total_input_tokens ?? 0) + (data.total_output_tokens ?? 0)
-      overview.totalCost = data.total_cost ?? 0
-      overview.avgCostPerRequest = overview.totalRequests > 0
-        ? overview.totalCost / overview.totalRequests
-        : 0
-      // 后端暂不返回环比数据，保持为 0
-      overview.requestsChange = 0
-      overview.tokensChange = 0
-      overview.costChange = 0
-      overview.avgCostChange = 0
-
-      // 构建模型排行
-      if (data.by_model && typeof data.by_model === 'object') {
-        modelRanking.value = Object.entries(data.by_model)
-          .map(([name, info]: [string, any]) => ({
-            name,
-            requests: info?.total_requests ?? info?.count ?? 0,
-            tokens: (info?.total_input_tokens ?? 0) + (info?.total_output_tokens ?? 0),
-            cost: info?.total_cost ?? 0
-          }))
-          .sort((a, b) => b.requests - a.requests)
-      } else {
-        modelRanking.value = []
-      }
-    }
-
-    // 并行加载图表数据
-    await Promise.all([
-      loadDailyCostChart(days),
-      loadCostByProviderChart(days),
-      loadProviderBarChart(days)
-    ])
-  } catch (error: any) {
-    console.error('加载统计数据失败:', error)
-    ElMessage.error('加载统计数据失败')
-  } finally {
-    loading.value = false
-  }
-}
-
-// 加载使用记录（对接后端）
-const loadRecords = async () => {
-  try {
-    const res: any = await getUsageRecords({
-      provider: providerFilter.value || undefined,
-      limit: pageSize.value
-    })
-    const data = res?.data ?? res
-
-    if (data?.records) {
-      records.value = data.records.map((r: any) => ({
-        timestamp: r.timestamp ?? r.created_at,
-        provider: r.provider,
-        model: r.model_name ?? r.model,
-        agent_key: r.agent_key ?? '-',
-        phase: r.phase ?? '-',
-        task_id: r.task_id ?? '',
-        prompt_tokens: r.input_tokens ?? 0,
-        completion_tokens: r.output_tokens ?? 0,
-        cache_read: r.cache_read_input_tokens ?? 0,
-        total_tokens: (r.input_tokens ?? 0) + (r.output_tokens ?? 0),
-        cost: r.cost ?? 0,
-        duration: r.duration_ms ?? r.duration ?? 0
-      }))
-      totalRecords.value = data.total ?? records.value.length
-    } else {
-      records.value = []
-      totalRecords.value = 0
-    }
-    filterRecords()
-  } catch (error: any) {
-    console.error('加载记录失败:', error)
-    records.value = []
-    totalRecords.value = 0
-    filteredRecords.value = []
-  }
-}
-
-// 加载每日成本趋势图
-const loadDailyCostChart = async (days: number) => {
-  if (!tokenTrendChart.value) return
-  try {
-    const res: any = await (await import('@/api/usage')).getDailyCost(days)
-    const data = res?.data ?? res
-    const items = Array.isArray(data) ? data : (data?.items ?? [])
-
-    const dates = items.map((d: any) => d.date ?? d.day ?? '')
-    const costs = items.map((d: any) => d.total_cost ?? d.cost ?? 0)
-    const tokens = items.map((d: any) => d.total_tokens ?? d.tokens ?? 0)
-
-    const chart = createChart(tokenTrendChart.value)
-    chart.setOption({
-      tooltip: { trigger: 'axis' },
-      legend: { data: ['成本 (¥)', 'Token 数'] },
-      xAxis: { type: 'category', data: dates },
-      yAxis: [
-        { type: 'value', name: '成本 (¥)' },
-        { type: 'value', name: 'Token' }
-      ],
-      series: [
-        { name: '成本 (¥)', data: costs, type: 'line', smooth: true },
-        { name: 'Token 数', data: tokens, type: 'line', smooth: true, yAxisIndex: 1 }
-      ]
-    })
-  } catch {
-    // 接口失败时渲染空图表
-    if (tokenTrendChart.value) {
-      const chart = createChart(tokenTrendChart.value)
-      chart.setOption({
-        title: { text: '暂无数据', left: 'center', top: 'center', textStyle: { color: '#999', fontSize: 14 } },
-        xAxis: { show: false },
-        yAxis: { show: false },
-        series: []
-      })
-    }
-  }
-}
-
-// 加载成本分布饼图
-const loadCostByProviderChart = async (days: number) => {
-  if (!costDistributionChart.value) return
-  try {
-    const res: any = await (await import('@/api/usage')).getCostByProvider(days)
-    const data = res?.data ?? res
-    const items = Array.isArray(data) ? data : (data?.items ?? [])
-
-    const pieData = items.map((d: any) => ({
-      value: d.total_cost ?? d.cost ?? 0,
-      name: getProviderName(d.provider ?? d.name ?? '')
-    }))
-
-    const chart = createChart(costDistributionChart.value)
-    chart.setOption({
-      tooltip: { trigger: 'item', formatter: '{b}: ¥{c} ({d}%)' },
-      series: [{
-        type: 'pie',
-        radius: ['40%', '70%'],
-        data: pieData.length > 0 ? pieData : [{ value: 0, name: '暂无数据' }],
-        emphasis: { itemStyle: { shadowBlur: 10, shadowOffsetX: 0, shadowColor: 'rgba(0,0,0,0.5)' } }
-      }]
-    })
-  } catch {
-    if (costDistributionChart.value) {
-      const chart = createChart(costDistributionChart.value)
-      chart.setOption({
-        title: { text: '暂无数据', left: 'center', top: 'center', textStyle: { color: '#999', fontSize: 14 } },
-        series: []
-      })
-    }
-  }
-}
-
-// 加载供应商柱状图
-const loadProviderBarChart = async (days: number) => {
-  if (!providerChart.value) return
-  try {
-    const res: any = await (await import('@/api/usage')).getCostByProvider(days)
-    const data = res?.data ?? res
-    const items = Array.isArray(data) ? data : (data?.items ?? [])
-
-    const names = items.map((d: any) => getProviderName(d.provider ?? d.name ?? ''))
-    const values = items.map((d: any) => d.total_requests ?? d.count ?? 0)
-
-    const chart = createChart(providerChart.value)
-    chart.setOption({
-      tooltip: { trigger: 'axis' },
-      xAxis: { type: 'category', data: names },
-      yAxis: { type: 'value', name: '请求数' },
-      series: [{ data: values, type: 'bar' }]
-    })
-  } catch {
-    if (providerChart.value) {
-      const chart = createChart(providerChart.value)
-      chart.setOption({
-        title: { text: '暂无数据', left: 'center', top: 'center', textStyle: { color: '#999', fontSize: 14 } },
-        xAxis: { show: false },
-        yAxis: { show: false },
-        series: []
-      })
-    }
-  }
-}
-
-const filterRecords = () => {
-  if (!searchKeyword.value) {
-    filteredRecords.value = records.value
-  } else {
-    const keyword = searchKeyword.value.toLowerCase()
-    filteredRecords.value = records.value.filter(record =>
-      (record.task_id ?? '').toLowerCase().includes(keyword) ||
-      (record.agent_key ?? '').toLowerCase().includes(keyword) ||
-      (record.model ?? '').toLowerCase().includes(keyword)
-    )
-  }
-}
-
-const exportData = () => {
-  ElMessage.info('导出功能开发中...')
-}
-
-const viewDetails = (_row: any) => {
-  ElMessage.info('详情功能开发中...')
-}
-
-// 生命周期
-onMounted(async () => {
-  await loadStatistics()
-  await loadRecords()
-})
-
-onBeforeUnmount(() => {
-  chartInstances.forEach(c => c.dispose())
-  chartInstances = []
-})
-</script>
-
 <style lang="scss" scoped>
 .token-statistics {
-  .page-header {
-    margin-bottom: 24px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 18px;
+  color: var(--el-text-color-primary);
 
-    .page-title {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      font-size: 24px;
-      font-weight: 600;
-      color: var(--el-text-color-primary);
-      margin: 0 0 8px 0;
-    }
-
-    .page-description {
-      color: var(--el-text-color-regular);
-      margin: 0;
-    }
+  h1, h3, p { margin: 0; }
+  h3 { font-size: 16px; }
+  .muted { color: var(--el-text-color-regular); font-size: 13px; font-weight: 400; }
+  .page-title { display: flex; align-items: center; gap: 8px; font-size: 24px; margin-bottom: 6px; }
+  .controls, .metrics, .charts { display: grid; gap: 16px; }
+  .controls { grid-template-columns: repeat(2, minmax(0, 1fr)) auto; align-items: end; }
+  .controls :deep(.el-form-item) { margin-bottom: 0; }
+  .control-buttons, .chart-controls, .record-filters, .record-detail, .cleanup {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
   }
-
-  .control-panel {
-    .control-buttons {
-      display: flex;
-      gap: 12px;
-      justify-content: flex-end;
-    }
+  .control-buttons :deep(.el-button) { margin: 0; flex: 1; }
+  .metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .metric-value {
+    margin: 6px 0;
+    font-size: clamp(18px, 1.6vw, 26px);
+    font-weight: 600;
+    color: var(--el-color-primary);
+    overflow-wrap: anywhere;
   }
+  .currency-filter { width: 160px; }
+  .charts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .chart-container, .model-ranking { height: 290px; }
+  .model-ranking { margin: 0; overflow: auto; padding: 0 8px 0 26px; }
+  .ranking-item { padding: 10px 0; overflow-wrap: anywhere; }
+  .ranking-item p { margin: 4px 0 8px; }
+  .record-filters { margin: 12px 0 8px; }
+  .record-filters .el-input { flex: 1 1 290px; min-width: 0; }
+  .record-scope { overflow-wrap: anywhere; }
+  .record-detail { padding: 0 16px; overflow-wrap: anywhere; }
+  .el-pagination { flex-wrap: wrap; gap: 8px 0; margin-top: 14px; justify-content: flex-end; }
 
-  .metric-card {
-    .metric-content {
-      text-align: center;
-      
-      .metric-value {
-        font-size: 28px;
-        font-weight: 600;
-        color: var(--el-color-primary);
-        margin-bottom: 8px;
-      }
-      
-      .metric-label {
-        font-size: 14px;
-        color: var(--el-text-color-regular);
-        margin-bottom: 4px;
-      }
-      
-      .metric-change {
-        font-size: 12px;
-        
-        &.positive {
-          color: var(--el-color-success);
-        }
-        
-        &.negative {
-          color: var(--el-color-danger);
-        }
-        
-        &.neutral {
-          color: var(--el-text-color-placeholder);
-        }
-      }
-    }
+  @media (max-width: 960px) {
+    .metrics, .controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .control-buttons { grid-column: 1 / -1; }
+    .charts { grid-template-columns: minmax(0, 1fr); }
   }
-
-  .chart-card {
-    .chart-container {
-      height: 300px;
-    }
-    
-    .model-ranking {
-      .ranking-item {
-        display: flex;
-        align-items: center;
-        padding: 12px 0;
-        border-bottom: 1px solid var(--el-border-color-lighter);
-        
-        &:last-child {
-          border-bottom: none;
-        }
-        
-        .rank-number {
-          width: 32px;
-          height: 32px;
-          border-radius: 50%;
-          background: var(--el-color-primary);
-          color: var(--app-btn-on-color);
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          font-weight: 600;
-          margin-right: 12px;
-        }
-        
-        .model-info {
-          flex: 1;
-          
-          .model-name {
-            font-weight: 600;
-            margin-bottom: 4px;
-          }
-          
-          .model-stats {
-            font-size: 12px;
-            color: var(--el-text-color-regular);
-          }
-        }
-        
-        .usage-bar {
-          width: 100px;
-        }
-      }
-    }
-  }
-
-  .records-table {
-    .table-header {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      
-      h3 {
-        margin: 0;
-      }
-    }
-  }
-
-  .empty-description {
-    .empty-tips {
-      margin-top: 16px;
-      text-align: left;
-      
-      h4 {
-        margin: 0 0 8px 0;
-        color: var(--el-text-color-primary);
-      }
-      
-      ul {
-        margin: 0;
-        padding-left: 20px;
-        
-        li {
-          margin-bottom: 4px;
-          color: var(--el-text-color-regular);
-        }
-      }
-    }
+  @media (max-width: 600px) {
+    gap: 12px;
+    .controls, .metrics { gap: 10px; }
+    :deep(.el-card__body), :deep(.el-card__header) { padding: 12px; }
+    .el-pagination { justify-content: center; }
+    .el-pagination :deep(.el-pager li) { min-width: 26px; }
+    .chart-container { height: 250px; }
   }
 }
 </style>

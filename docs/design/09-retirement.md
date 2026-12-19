@@ -90,3 +90,14 @@
 - `app/llm/core/types.py::Usage` 的输入包含缓存。两个协议各保留一份转换，`app/llm/protocols/anthropic_client.py::_message_usage` 处理完整响应和[流事件](https://platform.claude.com/docs/en/build-with-claude/streaming)的逐字段累计值，缺失继承，显式零更新。1000 + 200 + 3000 得 4200，800 + 100 + 2000 得 2900。`app/llm/protocols/openai_client.py::_completion_usage` 接受含缓存的 5000，结果仍为 5000。旧记录不变。
 - `_stream_to_canonical` 退出时释放底层响应。对比 OpenAI Python [1.0.0](https://github.com/openai/openai-python/blob/v1.0.0/src/openai/_streaming.py#L62) 与 [1.109.1](https://github.com/openai/openai-python/blob/v1.109.1/src/openai/_streaming.py#L186) 的响应资源接口，未要求早期迭代器支持异步上下文。实测安装版本 openai 1.109.1、anthropic 0.102.0。移除手写流替身，`tests/llm/test_usage_parsing.py` 用 SDK 对象与真实 AnyIO 通道覆盖取消、断流与正常结束，不把它当作上游账单核验。
 - 主控执行 `python -m pytest tests/llm/test_usage_parsing.py tests/llm/test_provider_protocol.py tests/llm/test_retry_policies.py tests/llm/test_runner_max_turns.py tests/llm/test_runner_terminal_tool.py tests/services/test_token_usage_recorder.py tests/services/test_usage_statistics.py tests/llm/test_usage_recording_hooks.py -q`，当前工作树联合 67 通过。同步与流式用量规则可独立随本提交撤回，回退可能重新低估输入。
+
+### 两个用量入口共用报表
+
+| 契约 | 文件与位置 | 回归 |
+|---|---|---|
+| 同一窗口、用户归属与币种 | `app/routers/usage_statistics.py`、`app/services/usage_statistics_service.py::_record_stages`、`_group`、`get_usage_statistics`、`app/models/config.py` | 普通用户仅本人，管理员全量。逐条标记缓存异常，按上海日归组，明细与统计对齐至请求截止时刻 |
+| 清理旧记录 | 同服务 `delete_old_records`，按 [MongoDB 7.0 $convert](https://www.mongodb.com/docs/v7.0/reference/operator/aggregation/convert/) 和 [$expr](https://www.mongodb.com/docs/v7.0/reference/operator/query/expr/) 转换可识别的 ISO 或 BSON 日期 | 真实临时库同时验证历史日期、错误日期保留及失败上报，严禁使用词序删除未知时间记录 |
+| 路由复用 | `frontend/src/router/index.ts` 两条路径 → `views/Reports/TokenStatistics.vue`，`api/usage.ts`、`utils/usageStatistics.ts`、菜单及 `frontend/tests/usageStatistics.test.ts` | 删除重复设置页，精确任务查询、导出、取消及空状态保留。旧路径与数据不迁移，回退本提交会恢复旧口径 |
+
+- `python -m pytest tests/services/test_usage_statistics.py tests/services/test_token_usage_recorder.py tests/models/test_models_config.py -q` 主控 59 项通过。前端 `node --test tests/*.test.ts` 153 通过，类型、ESLint、生产构建通过。对 498 次隔离环境调用，输入 8384512、输出 3661492、缓存 10076032，其中 284 次缓存超过输入，页面不显示失真比例，不回填旧账。零费用不能推断实际免费。
+- 1440 与 375 像素实测两个入口。初载 2 请求，任务号精确查询 1 请求得到 2 条，页内搜索无额外请求，换到无记录的供应商再次请求 2 次。桌面 JSON 导出 498 条且未携带用户和任务号，管理入口取消清理没有 DELETE。四次无横向溢出与浏览器错误。[移动端异常计量提示](../research/screenshots/process-usage-mobile.png)。

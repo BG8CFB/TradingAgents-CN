@@ -381,7 +381,7 @@ const routes: RouteRecordRaw[] = [
         name: 'TokenStatistics',
         component: () => import('@/views/Reports/TokenStatistics.vue'),
         meta: {
-          title: 'Token统计',
+          title: 'Token 使用统计',
           requiresAuth: true
         }
       }
@@ -503,7 +503,8 @@ const routes: RouteRecordRaw[] = [
       {
         path: 'usage',
         name: 'UsageStatistics',
-        component: () => import('@/views/Settings/UsageStatistics.vue'),
+        component: () => import('@/views/Reports/TokenStatistics.vue'),
+        props: { adminSettings: true },
         meta: {
           title: '使用统计',
           requiresAuth: true,

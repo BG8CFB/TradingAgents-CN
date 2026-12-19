@@ -1,18 +1,127 @@
-"""
-使用统计服务
-管理模型使用记录和成本统计
-"""
+"""按统一时间和用户范围读取模型调用记录，在 MongoDB 内聚合用量。"""
 # data-access-exempt: 应用层集合（用量统计）
 
 import logging
-from datetime import datetime, timedelta
-from app.utils.timezone import now_utc
-from typing import List, Dict, Optional
+from datetime import UTC, date, datetime, timedelta
 
 from app.core.database import get_mongo_db
 from app.models.config import UsageRecord, UsageStatistics
+from app.utils.time_utils import now_utc
 
-logger = logging.getLogger("app.services.usage_statistics_service")
+logger = logging.getLogger(__name__)
+
+_METRICS = {
+    "requests": 1,
+    "input_tokens": "$input_tokens",
+    "output_tokens": "$output_tokens",
+    "cache_read_tokens": "$cache_read_input_tokens",
+    "cache_creation_tokens": "$cache_creation_input_tokens",
+    "cost": "$cost",  # 旧接口保留总额；对外展示按 cost_by_currency 取值。
+}
+_SHANGHAI_DAY = {"$dateToString": {"date": "$_at", "format": "%Y-%m-%d", "timezone": "Asia/Shanghai"}}
+_PROVIDER = {"$ifNull": ["$provider", "unknown"]}
+
+
+def usage_time_utc(value: datetime) -> datetime:
+    """将账目时间换算成 UTC。旧 ISO 和 BSON 无时区值均以 UTC 解释。"""
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
+def _record_stages(*, user_id, provider=None, model_name=None, task_id=None, start_date=None, end_date=None):
+    """共用范围过滤。先走原字段索引缩小范围，再用精确 UTC 时刻匹配闭区间。"""
+    query = {k: v for k, v in (("provider", provider), ("model_name", model_name), ("task_id", task_id)) if v}
+    if user_id is not None:
+        if not user_id.strip():
+            raise PermissionError("缺少用量查询用户")
+        query["user_id"] = user_id
+
+    # BSON 可按 UTC 直接预筛。带偏移的 ISO 字符串可能跨日，预筛多取相邻两天。
+    bounds = {op: usage_time_utc(value) for op, value in (("$gte", start_date), ("$lte", end_date)) if value}
+    iso_days = {}
+    if "$gte" in bounds and bounds["$gte"].date() > date.min:
+        iso_days["$gte"] = (bounds["$gte"].date() - timedelta(days=1)).isoformat()
+    if "$lte" in bounds and bounds["$lte"].date() < date.max - timedelta(days=1):
+        iso_days["$lt"] = (bounds["$lte"].date() + timedelta(days=2)).isoformat()
+    if iso_days:
+        query["$or"] = [{"timestamp": bounds}, {"timestamp": iso_days}]
+
+    # Mongo Date 精度为毫秒。ISO 记录器额外的三位必须保留，否则会跨入相邻窗口。
+    tail = {"$regexFind": {"input": {"$toString": "$timestamp"}, "regex": r"\.\d{3}(\d{1,3})"}}
+    micros = {"$ifNull": [{"$first": "$_tail.captures"}, ""]}
+    normalized = {
+        "$concat": [
+            {"$dateToString": {"date": "$_at", "format": "%Y-%m-%dT%H:%M:%S.%L"}},
+            {"$substrBytes": [{"$concat": [micros, "000"]}, 0, 3]},
+            "+00:00",
+        ]
+    }
+    stages = [
+        {"$match": query},
+        {"$set": {"_at": {"$toDate": "$timestamp"}, "_tail": tail}},
+        {"$set": {"timestamp": normalized}},
+    ]
+    if bounds:
+        exact = {op: value.isoformat(timespec="microseconds") for op, value in bounds.items()}
+        stages.append({"$match": {"timestamp": exact}})
+    return stages
+
+
+def _window(days, user_id, end_date=None, **filters):
+    end = usage_time_utc(end_date) if end_date else now_utc()
+    start = end - min(timedelta(days=days), end - datetime.min.replace(tzinfo=UTC))
+    return _record_stages(user_id=user_id, start_date=start, end_date=end, **filters)
+
+
+def _group(key, *, recent_tasks=False, rank=False):
+    """先按币种分组，再按维度合并。任务数限制作用于完整任务，不能截掉其部分币种。"""
+    first = {
+        "_id": {"key": key, "currency": {"$ifNull": ["$currency", "CNY"]}},
+        **{name: {"$sum": field} for name, field in _METRICS.items()},
+    }
+    merged = {
+        "_id": "$_id.key",
+        **{name: {"$sum": f"${name}"} for name in _METRICS},
+        "cost_by_currency": {"$push": {"k": "$_id.currency", "v": "$cost"}},
+    }
+    if key is None:
+        # 部分旧供应商只记未缓存输入。逐笔检查，避免被同组正常记录抵消，不倒推历史值。
+        read = {"$ifNull": ["$cache_read_input_tokens", 0]}
+        write = {"$ifNull": ["$cache_creation_input_tokens", 0]}
+        invalid = {
+            "$or": [
+                {"$lt": [read, 0]},
+                {"$lt": [write, 0]},
+                {"$gt": [{"$add": [read, write]}, {"$ifNull": ["$input_tokens", 0]}]},
+            ]
+        }
+        first["inconsistent"] = {"$sum": {"$cond": [invalid, 1, 0]}}
+        merged["inconsistent"] = {"$sum": "$inconsistent"}
+    stages = []
+    if recent_tasks:
+        stages.append({"$match": {"task_id": {"$nin": ["", None]}}})
+        first["last_timestamp"] = {"$max": "$timestamp"}
+        merged["last_timestamp"] = {"$max": "$last_timestamp"}
+    stages.extend(
+        [
+            {"$group": first},
+            {"$group": merged},
+            {"$set": {"cost_by_currency": {"$arrayToObject": "$cost_by_currency"}}},
+        ]
+    )
+    if recent_tasks:
+        stages.extend([{"$sort": {"last_timestamp": -1, "_id": 1}}, {"$limit": 200}])
+    elif rank:
+        stages.append({"$sort": {"input_tokens": -1, "_id": 1}})
+    return stages
+
+
+async def _aggregate(collection, stages, groups):
+    """各维度共用同一批匹配记录；查询异常由调用方报告。"""
+    pipeline = [*stages, {"$facet": {"totals": _group(None), **groups}}]
+    (facet,) = await collection.aggregate(pipeline).to_list(length=1)
+    totals = (facet.pop("totals") or [{}])[0]
+    totals.pop("_id", None)
+    return totals, facet
 
 
 class UsageStatisticsService:
@@ -39,489 +148,119 @@ class UsageStatisticsService:
 
     async def get_usage_records(
         self,
-        provider: Optional[str] = None,
-        model_name: Optional[str] = None,
-        start_date: Optional[datetime] = None,
-        end_date: Optional[datetime] = None,
+        provider: str | None = None,
+        model_name: str | None = None,
+        start_date: datetime | None = None,
+        end_date: datetime | None = None,
         limit: int = 100,
-        user_id: Optional[str] = None,
-        task_id: Optional[str] = None,
-    ) -> List[UsageRecord]:
-        """获取使用记录。
-
-        当 user_id 提供时，仅返回该用户的记录（普通用户访问）。
-        当 user_id 为 None 时，返回所有记录（admin 访问）。
-        task_id 可选：按任务过滤。
-        """
-        try:
-            db = get_mongo_db()
-            collection = db[self.collection_name]
-
-            # 构建查询条件
-            query = {}
-            if provider:
-                query["provider"] = provider
-            if model_name:
-                query["model_name"] = model_name
-            if user_id:
-                query["user_id"] = user_id
-            if task_id:
-                query["task_id"] = task_id
-            if start_date or end_date:
-                query["timestamp"] = {}
-                if start_date:
-                    query["timestamp"]["$gte"] = start_date.isoformat()
-                if end_date:
-                    query["timestamp"]["$lte"] = end_date.isoformat()
-
-            # 查询记录
-            cursor = collection.find(query).sort("timestamp", -1).limit(limit)
-            records = []
-
-            async for doc in cursor:
-                doc["id"] = str(doc.pop("_id"))
-                records.append(UsageRecord(**doc))
-
-            logger.info(f"✅ 获取使用记录成功: {len(records)} 条")
-            return records
-        except Exception as e:
-            logger.error(f"❌ 获取使用记录失败: {e}", exc_info=True)
-            return []
+        user_id: str | None = None,
+        task_id: str | None = None,
+    ) -> list[UsageRecord]:
+        """返回范围内最近的调用，user_id=None 仅供管理员或内部统计使用。"""
+        stages = _record_stages(
+            user_id=user_id,
+            provider=provider,
+            model_name=model_name,
+            start_date=start_date,
+            end_date=end_date,
+            task_id=task_id,
+        )
+        stages.extend([{"$sort": {"timestamp": -1, "_id": -1}}, {"$limit": limit}])
+        cursor = get_mongo_db()[self.collection_name].aggregate(stages)
+        records = []
+        async for doc in cursor:
+            doc["id"] = str(doc.pop("_id"))
+            # 旧档把可选属性显式存为 null 时沿用 UsageRecord 的字段缺省值。
+            records.append(UsageRecord(**{key: value for key, value in doc.items() if value is not None}))
+        return records
 
     async def get_usage_statistics(
         self,
         days: int = 7,
-        provider: Optional[str] = None,
-        model_name: Optional[str] = None,
+        provider: str | None = None,
+        model_name: str | None = None,
+        *,
+        user_id: str | None = None,
+        end_date: datetime | None = None,
     ) -> UsageStatistics:
-        """获取使用统计"""
-        try:
-            db = get_mongo_db()
-            collection = db[self.collection_name]
+        """统计结束时刻前 days 个完整 24 小时，按上海自然日展示跨日结果。"""
+        stages = _window(days, user_id, end_date, provider=provider, model_name=model_name)
+        model_key = {"$concat": [_PROVIDER, "/", {"$ifNull": ["$model_name", "unknown"]}]}
+        agent = {"$ifNull": ["$agent_key", ""]}
+        totals, groups = await _aggregate(
+            get_mongo_db()[self.collection_name],
+            stages,
+            {
+                "by_provider": _group(_PROVIDER),
+                "by_model": _group(model_key),
+                "by_date": _group(_SHANGHAI_DAY),
+                "by_task": _group("$task_id", recent_tasks=True),
+                "by_agent": _group({"$cond": [{"$eq": [agent, ""]}, "(unattributed)", agent]}),
+            },
+        )
+        return UsageStatistics(
+            **{f"total_{name}": totals.get(name, 0) for name in _METRICS},
+            cost_by_currency=totals.get("cost_by_currency", {}),
+            total_cache_inconsistent_requests=totals.get("inconsistent", 0),
+            **{name: {row.pop("_id"): row for row in rows} for name, rows in groups.items()},
+        )
 
-            # 计算时间范围
-            end_date = now_utc()
-            start_date = end_date - timedelta(days=days)
+    async def get_task_usage(self, task_id: str, *, user_id: str | None = None) -> dict:
+        """普通用户须拥有任务。保留该任务未记用户的旧账，排除明确属于其他参与者的记录。"""
+        db = get_mongo_db()
+        task = await db.analysis_tasks.find_one({"task_id": task_id}, {"user_id": 1})
+        owner = str((task or {}).get("user_id") or "")
+        query = {"task_id": task_id}
+        if user_id is not None:
+            if not user_id.strip() or owner != user_id:
+                raise PermissionError("无权访问该任务的用量数据")
+            query["user_id"] = {"$in": [user_id, "", None]}
+        totals, groups = await _aggregate(
+            db[self.collection_name],
+            [{"$match": query}],
+            {
+                "by_agent": _group("$agent_key", rank=True),
+                "by_phase": _group("$phase", rank=True),
+            },
+        )
+        totals.pop("inconsistent", None)
+        for group, field in (("by_agent", "agent_key"), ("by_phase", "phase")):
+            for row in groups[group]:
+                row[field] = row.pop("_id", "")
+        return {"task_id": task_id, "owner_user_id": owner, "totals": totals, **groups}
 
-            # 构建查询条件
-            query = {
-                "timestamp": {
-                    "$gte": start_date.isoformat(),
-                    "$lte": end_date.isoformat(),
-                }
-            }
-            if provider:
-                query["provider"] = provider
-            if model_name:
-                query["model_name"] = model_name
+    async def _cost_by(self, key, days, user_id):
+        """兼容旧费用接口的扁平数值结构，仅计算请求的单个维度。"""
+        stages = _window(days, user_id)
+        stages.append({"$group": {"_id": key, "cost": {"$sum": "$cost"}}})
+        cursor = get_mongo_db()[self.collection_name].aggregate(stages)
+        return {row["_id"]: row["cost"] async for row in cursor}
 
-            # 使用 MongoDB aggregation 服务端聚合，避免全量文档加载到内存
-            pipeline = [
-                {"$match": query},
-                {
-                    "$facet": {
-                        "overall": [
-                            {
-                                "$group": {
-                                    "_id": "$currency",
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {
-                                        "$sum": {"$ifNull": ["$input_tokens", 0]}
-                                    },
-                                    "output_tokens": {
-                                        "$sum": {"$ifNull": ["$output_tokens", 0]}
-                                    },
-                                    "cache_read_input_tokens": {
-                                        "$sum": {"$ifNull": ["$cache_read_input_tokens", 0]}
-                                    },
-                                    "cache_creation_input_tokens": {
-                                        "$sum": {"$ifNull": ["$cache_creation_input_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                }
-                            },
-                        ],
-                        "by_provider": [
-                            {
-                                "$group": {
-                                    "_id": {
-                                        "provider": {
-                                            "$ifNull": ["$provider", "unknown"]
-                                        },
-                                        "currency": {"$ifNull": ["$currency", "CNY"]},
-                                    },
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {
-                                        "$sum": {"$ifNull": ["$input_tokens", 0]}
-                                    },
-                                    "output_tokens": {
-                                        "$sum": {"$ifNull": ["$output_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                }
-                            },
-                        ],
-                        "by_model": [
-                            {
-                                "$group": {
-                                    "_id": {
-                                        "provider": {
-                                            "$ifNull": ["$provider", "unknown"]
-                                        },
-                                        "model_name": {
-                                            "$ifNull": ["$model_name", "unknown"]
-                                        },
-                                        "currency": {"$ifNull": ["$currency", "CNY"]},
-                                    },
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {
-                                        "$sum": {"$ifNull": ["$input_tokens", 0]}
-                                    },
-                                    "output_tokens": {
-                                        "$sum": {"$ifNull": ["$output_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                }
-                            },
-                        ],
-                        "by_date": [
-                            {
-                                "$group": {
-                                    "_id": {
-                                        "date": {
-                                            "$substrCP": [
-                                                {"$ifNull": ["$timestamp", ""]},
-                                                0,
-                                                10,
-                                            ]
-                                        },
-                                        "currency": {"$ifNull": ["$currency", "CNY"]},
-                                    },
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {
-                                        "$sum": {"$ifNull": ["$input_tokens", 0]}
-                                    },
-                                    "output_tokens": {
-                                        "$sum": {"$ifNull": ["$output_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                }
-                            },
-                        ],
-                        "by_task": [
-                            {
-                                "$match": {"task_id": {"$nin": ["", None]}}
-                            },
-                            {
-                                "$group": {
-                                    "_id": {
-                                        "task_id": "$task_id",
-                                        "currency": {"$ifNull": ["$currency", "CNY"]},
-                                    },
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {"$sum": {"$ifNull": ["$input_tokens", 0]}},
-                                    "output_tokens": {"$sum": {"$ifNull": ["$output_tokens", 0]}},
-                                    "cache_read_input_tokens": {
-                                        "$sum": {"$ifNull": ["$cache_read_input_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                    "last_ts": {"$max": {"$ifNull": ["$timestamp", ""]}},
-                                }
-                            },
-                            {"$sort": {"last_ts": -1}},
-                            {"$limit": 200},
-                        ],
-                        "by_agent": [
-                            {
-                                "$group": {
-                                    "_id": {
-                                        # 空/缺失 agent_key 归为 (unattributed)
-                                        "agent_key": {
-                                            "$cond": [
-                                                {"$in": [{"$ifNull": ["$agent_key", ""]}, ["", None]]},
-                                                "(unattributed)",
-                                                "$agent_key",
-                                            ]
-                                        },
-                                        "currency": {"$ifNull": ["$currency", "CNY"]},
-                                    },
-                                    "requests": {"$sum": 1},
-                                    "input_tokens": {"$sum": {"$ifNull": ["$input_tokens", 0]}},
-                                    "output_tokens": {"$sum": {"$ifNull": ["$output_tokens", 0]}},
-                                    "cache_read_input_tokens": {
-                                        "$sum": {"$ifNull": ["$cache_read_input_tokens", 0]}
-                                    },
-                                    "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-                                }
-                            },
-                        ],
-                    }
-                },
-            ]
+    async def get_cost_by_provider(self, days: int = 7, *, user_id: str | None = None) -> dict[str, float]:
+        """按供应商返回兼容旧接口的成本总额。"""
+        return await self._cost_by(_PROVIDER, days, user_id)
 
-            facet_result = await collection.aggregate(pipeline).to_list(length=1)
-            facet = facet_result[0] if facet_result else {}
-
-            # 构建 UsageStatistics 结果
-            stats = UsageStatistics()
-            stats.total_requests = sum(
-                doc.get("requests", 0) for doc in facet.get("overall", [])
-            )
-            stats.total_input_tokens = sum(
-                doc.get("input_tokens", 0) for doc in facet.get("overall", [])
-            )
-            stats.total_output_tokens = sum(
-                doc.get("output_tokens", 0) for doc in facet.get("overall", [])
-            )
-            stats.total_cache_read_tokens = sum(
-                doc.get("cache_read_input_tokens", 0) for doc in facet.get("overall", [])
-            )
-            stats.total_cache_creation_tokens = sum(
-                doc.get("cache_creation_input_tokens", 0) for doc in facet.get("overall", [])
-            )
-            stats.total_cost = sum(
-                doc.get("cost", 0.0) for doc in facet.get("overall", [])
-            )
-            stats.cost_by_currency = {
-                doc["_id"]: doc.get("cost", 0.0)
-                for doc in facet.get("overall", [])
-                if doc.get("_id")
-            }
-
-            # 按供应商聚合（合并不同货币到 cost_by_currency 子字典）
-            by_provider: Dict[str, Dict] = {}
-            for doc in facet.get("by_provider", []):
-                key = doc["_id"]["provider"]
-                currency = doc["_id"].get("currency", "CNY")
-                entry = by_provider.setdefault(
-                    key,
-                    {
-                        "requests": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cost": 0.0,
-                        "cost_by_currency": {},
-                    },
-                )
-                entry["requests"] += doc.get("requests", 0)
-                entry["input_tokens"] += doc.get("input_tokens", 0)
-                entry["output_tokens"] += doc.get("output_tokens", 0)
-                cost = doc.get("cost", 0.0)
-                entry["cost"] += cost
-                entry["cost_by_currency"][currency] = (
-                    entry["cost_by_currency"].get(currency, 0.0) + cost
-                )
-            stats.by_provider = by_provider
-
-            # 按模型聚合
-            by_model: Dict[str, Dict] = {}
-            for doc in facet.get("by_model", []):
-                key = f"{doc['_id']['provider']}/{doc['_id']['model_name']}"
-                currency = doc["_id"].get("currency", "CNY")
-                entry = by_model.setdefault(
-                    key,
-                    {
-                        "requests": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cost": 0.0,
-                        "cost_by_currency": {},
-                    },
-                )
-                entry["requests"] += doc.get("requests", 0)
-                entry["input_tokens"] += doc.get("input_tokens", 0)
-                entry["output_tokens"] += doc.get("output_tokens", 0)
-                cost = doc.get("cost", 0.0)
-                entry["cost"] += cost
-                entry["cost_by_currency"][currency] = (
-                    entry["cost_by_currency"].get(currency, 0.0) + cost
-                )
-            stats.by_model = by_model
-
-            # 按日期聚合
-            by_date: Dict[str, Dict] = {}
-            for doc in facet.get("by_date", []):
-                date_key = doc["_id"].get("date", "")
-                if not date_key:
-                    continue
-                currency = doc["_id"].get("currency", "CNY")
-                entry = by_date.setdefault(
-                    date_key,
-                    {
-                        "requests": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cost": 0.0,
-                        "cost_by_currency": {},
-                    },
-                )
-                entry["requests"] += doc.get("requests", 0)
-                entry["input_tokens"] += doc.get("input_tokens", 0)
-                entry["output_tokens"] += doc.get("output_tokens", 0)
-                cost = doc.get("cost", 0.0)
-                entry["cost"] += cost
-                entry["cost_by_currency"][currency] = (
-                    entry["cost_by_currency"].get(currency, 0.0) + cost
-                )
-            stats.by_date = by_date
-
-            # 按任务聚合（top 200，按最近活动排序）
-            by_task: Dict[str, Dict] = {}
-            for doc in facet.get("by_task", []):
-                key = doc["_id"]["task_id"]
-                currency = doc["_id"].get("currency", "CNY")
-                entry = by_task.setdefault(
-                    key,
-                    {
-                        "requests": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "cost": 0.0,
-                        "cost_by_currency": {},
-                        "last_timestamp": doc.get("last_ts", ""),
-                    },
-                )
-                entry["requests"] += doc.get("requests", 0)
-                entry["input_tokens"] += doc.get("input_tokens", 0)
-                entry["output_tokens"] += doc.get("output_tokens", 0)
-                entry["cache_read_tokens"] += doc.get("cache_read_input_tokens", 0)
-                cost = doc.get("cost", 0.0)
-                entry["cost"] += cost
-                entry["cost_by_currency"][currency] = (
-                    entry["cost_by_currency"].get(currency, 0.0) + cost
-                )
-            stats.by_task = by_task
-
-            # 按智能体聚合
-            by_agent: Dict[str, Dict] = {}
-            for doc in facet.get("by_agent", []):
-                key = doc["_id"]["agent_key"]
-                currency = doc["_id"].get("currency", "CNY")
-                entry = by_agent.setdefault(
-                    key,
-                    {
-                        "requests": 0,
-                        "input_tokens": 0,
-                        "output_tokens": 0,
-                        "cache_read_tokens": 0,
-                        "cost": 0.0,
-                        "cost_by_currency": {},
-                    },
-                )
-                entry["requests"] += doc.get("requests", 0)
-                entry["input_tokens"] += doc.get("input_tokens", 0)
-                entry["output_tokens"] += doc.get("output_tokens", 0)
-                entry["cache_read_tokens"] += doc.get("cache_read_input_tokens", 0)
-                cost = doc.get("cost", 0.0)
-                entry["cost"] += cost
-                entry["cost_by_currency"][currency] = (
-                    entry["cost_by_currency"].get(currency, 0.0) + cost
-                )
-            stats.by_agent = by_agent
-
-            logger.info(f"✅ 获取使用统计成功: {stats.total_requests} 条记录")
-            return stats
-        except Exception as e:
-            logger.error(f"❌ 获取使用统计失败: {e}", exc_info=True)
-            return UsageStatistics()
-
-    async def get_task_usage(self, task_id: str) -> Dict:
-        """按任务聚合 token 用量（总览 + 按 agent_key/phase 分摊明细）。
-
-        Returns:
-            Dict: {task_id, owner_user_id, totals: {...}, by_agent: [...], by_phase: [...]}
-        """
-        result: Dict = {"task_id": task_id, "owner_user_id": "", "totals": {}, "by_agent": [], "by_phase": []}
-        try:
-            db = get_mongo_db()
-            collection = db[self.collection_name]
-
-            # 任务归属（analysis_tasks 存有 user_id，供路由层做越权校验）
-            task_doc = await db["analysis_tasks"].find_one(
-                {"task_id": task_id}, {"user_id": 1}
-            )
-            if task_doc:
-                result["owner_user_id"] = str(task_doc.get("user_id") or "")
-
-            group_fields = {
-                "requests": {"$sum": 1},
-                "input_tokens": {"$sum": {"$ifNull": ["$input_tokens", 0]}},
-                "output_tokens": {"$sum": {"$ifNull": ["$output_tokens", 0]}},
-                "cache_read_tokens": {"$sum": {"$ifNull": ["$cache_read_input_tokens", 0]}},
-                "cache_creation_tokens": {"$sum": {"$ifNull": ["$cache_creation_input_tokens", 0]}},
-                "cost": {"$sum": {"$ifNull": ["$cost", 0.0]}},
-            }
-            pipeline = [
-                {"$match": {"task_id": task_id}},
-                {
-                    "$facet": {
-                        "totals": [{"$group": {"_id": None, **group_fields}}],
-                        "by_agent": [
-                            {"$group": {"_id": "$agent_key", **group_fields}},
-                            {"$sort": {"input_tokens": -1}},
-                        ],
-                        "by_phase": [
-                            {"$group": {"_id": "$phase", **group_fields}},
-                            {"$sort": {"input_tokens": -1}},
-                        ],
-                    }
-                },
-            ]
-            facet_result = await collection.aggregate(pipeline).to_list(length=1)
-            facet = facet_result[0] if facet_result else {}
-
-            totals = (facet.get("totals") or [{}])[0]
-            totals.pop("_id", None)
-            result["totals"] = totals
-
-            def _rows(facet_rows, key_name: str):
-                out = []
-                for r in facet_rows or []:
-                    r = dict(r)
-                    r[key_name] = r.pop("_id", "")
-                    out.append(r)
-                return out
-
-            result["by_agent"] = _rows(facet.get("by_agent"), "agent_key")
-            result["by_phase"] = _rows(facet.get("by_phase"), "phase")
-            return result
-        except Exception as e:
-            logger.error(f"❌ 获取任务用量失败: {e}", exc_info=True)
-            return result
-
-    async def get_cost_by_provider(self, days: int = 7) -> Dict[str, float]:
-        """获取按供应商的成本统计"""
-        stats = await self.get_usage_statistics(days=days)
-        return {provider: data["cost"] for provider, data in stats.by_provider.items()}
-
-    async def get_daily_cost(self, days: int = 7) -> Dict[str, float]:
-        """获取每日成本统计"""
-        stats = await self.get_usage_statistics(days=days)
-        return {date: data["cost"] for date, data in stats.by_date.items()}
+    async def get_daily_cost(self, days: int = 7, *, user_id: str | None = None) -> dict[str, float]:
+        """按上海自然日返回兼容旧接口的成本总额。"""
+        return await self._cost_by(_SHANGHAI_DAY, days, user_id)
 
     async def delete_old_records(self, days: int = 90) -> int:
-        """删除旧记录"""
-        try:
-            db = get_mongo_db()
-            collection = db[self.collection_name]
-
-            # 计算截止日期
-            cutoff_date = now_utc() - timedelta(days=days)
-
-            # 删除旧记录
-            result = await collection.delete_many(
-                {"timestamp": {"$lt": cutoff_date.isoformat()}}
-            )
-
-            deleted_count = result.deleted_count
-            logger.info(f"✅ 删除旧记录成功: {deleted_count} 条")
-            return deleted_count
-        except Exception as e:
-            logger.error(f"❌ 删除旧记录失败: {e}", exc_info=True)
-            return 0
+        """按 UTC 截止时刻清理已过保留期的用量，未知时间保留，写入异常交给调用方。"""
+        if not 30 <= days <= 365:
+            raise ValueError("用量保留天数须在 30 至 365 之间")
+        cutoff = now_utc() - timedelta(days=days)
+        # 只识别记录器的完整时间戳。MongoDB 日期精确到毫秒，边界同毫秒的记录下次再清。
+        iso = r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?(?:Z|[+-]\d{2}:?\d{2})?$"
+        timestamp = {"$convert": {"input": "$timestamp", "to": "date", "onError": cutoff, "onNull": cutoff}}
+        result = await get_mongo_db()[self.collection_name].delete_many(
+            {
+                "$or": [{"timestamp": {"$type": "date"}}, {"timestamp": {"$regex": iso}}],
+                "$expr": {"$lt": [timestamp, cutoff]},
+            }
+        )
+        logger.info("清理过期用量记录 %d 条", result.deleted_count)
+        return result.deleted_count
 
 
 # 创建全局实例
 usage_statistics_service = UsageStatisticsService()
-

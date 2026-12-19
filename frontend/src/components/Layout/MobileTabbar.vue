@@ -86,6 +86,7 @@ const moreItems = [
   { path: '/verification', label: '预测验证', icon: Aim },
   { path: '/favorites', label: '我的自选', icon: Star },
   { path: '/reports', label: '分析报告', icon: TrendCharts },
+  { path: '/reports/token', label: 'Token 使用统计', icon: Coin },
   { path: '/data', label: '数据中心', icon: Coin },
   { path: '/learning', label: '学习中心（教程）', icon: Reading },
   { path: '/knowledge', label: '知识库', icon: Collection },

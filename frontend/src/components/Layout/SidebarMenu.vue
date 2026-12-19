@@ -32,6 +32,7 @@
       <el-menu-item index="/analysis/single">单股分析</el-menu-item>
       <el-menu-item index="/analysis/batch">批量分析</el-menu-item>
       <el-menu-item index="/reports">分析报告</el-menu-item>
+      <el-menu-item index="/reports/token">Token 使用统计</el-menu-item>
     </el-sub-menu>
 
     <!-- 任务中心 -->
@@ -96,7 +97,7 @@
         <el-menu-item index="/settings/agents">智能体管理</el-menu-item>
         <el-menu-item index="/settings/workflows">工作流管理</el-menu-item>
         <el-menu-item index="/settings/cache">缓存管理</el-menu-item>
-        <el-menu-item index="/settings/usage">使用统计</el-menu-item>
+        <el-menu-item v-if="authStore.isAdmin" index="/settings/usage">使用统计</el-menu-item>
       </el-sub-menu>
 
       <!-- 系统运维 -->
@@ -121,6 +122,7 @@
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
 import { useAppStore } from '@/stores/app'
+import { useAuthStore } from '@/stores/auth'
 import {
   Odometer,
   DataLine,
@@ -137,6 +139,7 @@ import {
 
 const route = useRoute()
 const appStore = useAppStore()
+const authStore = useAuthStore()
 
 const activeMenu = computed(() => {
   const path = route.path

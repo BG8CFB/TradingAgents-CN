@@ -369,6 +369,7 @@ class UsageStatistics(BaseModel):
     total_output_tokens: int = Field(default=0, description="总输出token数")
     total_cache_read_tokens: int = Field(default=0, description="缓存命中token总数")
     total_cache_creation_tokens: int = Field(default=0, description="缓存写入token总数")
+    total_cache_inconsistent_requests: int = Field(default=0, description="缓存读写数与输入数不相容的请求数")
     total_cost: float = Field(default=0.0, description="总成本（已废弃，使用 cost_by_currency）")
     cost_by_currency: Dict[str, float] = Field(default_factory=dict, description="按货币统计的成本")
     by_provider: Dict[str, Any] = Field(default_factory=dict, description="按供应商统计")
