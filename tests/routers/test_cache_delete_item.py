@@ -8,31 +8,12 @@
 - Redis 不可用时优雅降级；可用时验证真实删除
 """
 
-import socket
+from uuid import uuid4
 
 import pytest
 
 from app.data.storage.cache.memory_cache import TTLCache
-from app.data.storage.redis.client import reset_client
 from app.routers.cache import set_memory_cache
-
-
-def _check_redis_available() -> bool:
-    """检测 Redis 是否可用"""
-    try:
-        s = socket.create_connection(("localhost", 6379), timeout=1)
-        s.close()
-        return True
-    except OSError:
-        return False
-
-
-@pytest.fixture(autouse=True)
-def _isolate_redis_client():
-    """每个测试前后重置 redis 客户端缓存，避免跨用例污染。"""
-    reset_client()
-    yield
-    reset_client()
 
 
 @pytest.mark.asyncio
@@ -103,38 +84,10 @@ async def test_delete_cache_item_requires_admin(user_client):
 
 
 @pytest.mark.asyncio
-@pytest.mark.skipif(
-    not _check_redis_available(),
-    reason="Redis 不可用",
-)
-async def test_delete_cache_item_from_redis(authed_client):
-    """Redis 可用时验证从 Redis 真实删除。
-
-    手动注入真实 Redis 客户端到 redis.client._redis_client（不依赖 lifespan）。
-    """
-    import os
-    import redis.asyncio as redis_async
-    from app.data.storage.redis import client as redis_client_module
-
-    password = os.environ.get("REDIS_PASSWORD", "tradingagents123")
-    redis = redis_async.Redis(
-        host=os.environ.get("REDIS_HOST", "localhost"),
-        port=int(os.environ.get("REDIS_PORT", "6379")),
-        password=password,
-        decode_responses=True,
-    )
-
-    # 测试连通性
-    try:
-        await redis.ping()
-    except Exception as e:
-        pytest.skip(f"Redis 无法连接: {e}")
-
-    # 注入到全局，让 cache.py 的 get_redis() 拿到此实例
-    original = redis_client_module._redis_client
-    redis_client_module._redis_client = redis
-
-    test_key = "test:redis:delete:item:key"
+async def test_delete_cache_item_from_redis(authed_client, real_app_redis):
+    """通过真实应用连接写入测试键，再经 API 删除并读回确认。"""
+    redis = real_app_redis
+    test_key = f"test:redis:delete:item:{uuid4().hex}"
     try:
         await redis.set(test_key, "value", ex=60)
         assert await redis.exists(test_key) == 1
@@ -147,17 +100,7 @@ async def test_delete_cache_item_from_redis(authed_client):
 
         assert await redis.exists(test_key) == 0
     finally:
-        # 清理 Redis 残留
-        try:
-            await redis.delete(test_key)
-        except Exception:
-            pass
-        # 恢复全局状态
-        redis_client_module._redis_client = original
-        try:
-            await redis.aclose()
-        except Exception:
-            pass
+        await redis.delete(test_key)
 
 
 def test_ttl_cache_invalidate_returns_bool():

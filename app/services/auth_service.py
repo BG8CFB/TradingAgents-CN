@@ -1,4 +1,3 @@
-# data-access-exempt: Redis 连接直连；连接生命周期治理（阶段 3）后收敛
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 import hashlib
@@ -7,6 +6,7 @@ import logging
 import uuid
 from pydantic import BaseModel
 from app.core.config import settings
+from app.core.redis_client import get_optional_redis
 
 logger = logging.getLogger(__name__)
 
@@ -100,8 +100,7 @@ class AuthService:
         if not token:
             return False
         try:
-            from app.data.storage.redis.client import get_redis
-            redis = get_redis()
+            redis = get_optional_redis()
             if not redis:
                 return False
             await redis.set(
@@ -128,8 +127,7 @@ class AuthService:
         if not token:
             return False
         try:
-            from app.data.storage.redis.client import get_redis
-            redis = get_redis()
+            redis = get_optional_redis()
             if not redis:
                 if fail_closed:
                     logger.warning(

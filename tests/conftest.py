@@ -211,6 +211,27 @@ def redis_available():
     return True
 
 
+@pytest_asyncio.fixture
+async def real_app_redis(redis_available):
+    """在用例当前事件循环内连接真实 Redis，结束时关闭并恢复原应用连接。"""
+    from app.core import database
+    from app.core.redis_client import get_optional_redis
+
+    previous = database.redis_client, database.redis_pool
+    manager = database.DatabaseManager()
+    try:
+        await manager.init_redis()
+        database.redis_client, database.redis_pool = manager.redis_client, manager.redis_pool
+        assert get_optional_redis() is manager.redis_client
+        yield manager.redis_client
+    finally:
+        try:
+            await manager.close_connections()
+            assert get_optional_redis() is None
+        finally:
+            database.redis_client, database.redis_pool = previous
+
+
 # ============================================================
 # 模拟数据 Fixtures（真实数据结构，非 MagicMock）
 # ============================================================

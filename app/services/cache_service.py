@@ -1,4 +1,3 @@
-# data-access-exempt: Redis/TTLCache 直连；连接生命周期治理（阶段 3）后收敛
 """缓存服务 — 封装 Redis + 内存 TTLCache 访问，供 routers 调用。
 
 设计目标：
@@ -8,10 +7,9 @@
 """
 
 import logging
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Protocol, Tuple
 
-from app.data.storage.cache.memory_cache import TTLCache
-from app.data.storage.redis.client import get_redis
+from app.core.redis_client import get_optional_redis
 
 logger = logging.getLogger(__name__)
 
@@ -30,11 +28,27 @@ FORBIDDEN_KEY_PREFIXES: Tuple[str, ...] = (
 BUSINESS_CACHE_PATTERN = "foreign_stock:*"
 
 
+class MemoryCache(Protocol):
+    """缓存管理接口仅统计、清空和移除条目，不读取缓存的具体数据。"""
+
+    def size(self) -> int:
+        """返回当前条目数。"""
+        ...
+
+    def clear(self) -> None:
+        """清除已注册内存缓存的条目。"""
+        ...
+
+    def invalidate(self, key: str) -> bool:
+        """根据键移除条目，返回是否命中。"""
+        ...
+
+
 class CacheService:
     """Redis + 内存 TTLCache 统一访问入口。"""
 
     _instance: Optional["CacheService"] = None
-    _memory_cache: Optional[TTLCache] = None
+    _memory_cache: Optional[MemoryCache] = None
 
     @classmethod
     def get_instance(cls) -> "CacheService":
@@ -43,7 +57,7 @@ class CacheService:
         return cls._instance
 
     @classmethod
-    def register_memory_cache(cls, cache: TTLCache) -> None:
+    def register_memory_cache(cls, cache: MemoryCache) -> None:
         """注入全局 TTLCache 实例（app 启动时调用一次）。"""
         cls._memory_cache = cache
 
@@ -60,20 +74,13 @@ class CacheService:
             return False
         return any(key.startswith(prefix) for prefix in FORBIDDEN_KEY_PREFIXES)
 
-    @staticmethod
-    def _get_redis():
-        """获取 Redis 客户端（可能返回 None）。"""
-        try:
-            return get_redis()
-        except Exception:
-            return None
-
-    def get_memory_cache(self) -> Optional[TTLCache]:
+    def get_memory_cache(self) -> Optional[MemoryCache]:
+        """返回启动时注册的缓存，尚未注册时返回 None。"""
         return self._memory_cache
 
     async def get_stats(self) -> Dict:
         """返回 Redis 与内存缓存的汇总统计。"""
-        redis = self._get_redis()
+        redis = get_optional_redis()
         redis_info: Dict = {}
         total_keys = 0
         if redis:
@@ -102,7 +109,7 @@ class CacheService:
 
     async def cleanup_old_cache(self) -> int:
         """清理 ``BUSINESS_CACHE_PATTERN`` 下未设置 TTL 的键。"""
-        redis = self._get_redis()
+        redis = get_optional_redis()
         deleted = 0
         if not redis:
             return 0
@@ -126,7 +133,7 @@ class CacheService:
 
     async def clear_all(self) -> int:
         """清空 ``BUSINESS_CACHE_PATTERN`` 下所有键 + 内存缓存。"""
-        redis = self._get_redis()
+        redis = get_optional_redis()
         deleted = 0
         if redis:
             try:
@@ -148,7 +155,7 @@ class CacheService:
 
     async def list_details(self, page: int, page_size: int) -> Dict:
         """分页列出 ``BUSINESS_CACHE_PATTERN`` 下键的详情。"""
-        redis = self._get_redis()
+        redis = get_optional_redis()
         items: List[Dict] = []
         total = 0
         if not redis:
@@ -192,7 +199,7 @@ class CacheService:
             raise PermissionError("forbidden system cache key")
 
         redis_deleted = False
-        redis = self._get_redis()
+        redis = get_optional_redis()
         if redis:
             try:
                 deleted = await redis.delete(key)

@@ -10,24 +10,24 @@ PR3 认证细节测试
 import hashlib
 import logging
 from typing import Optional
+from uuid import uuid4
 
 import pytest
 
 
-# ---------------------------------------------------------------------------
-# 通用：注入 SimulatedRedis（让 _add_token_to_blacklist / _is_token_blacklisted 生效）
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture
-def inject_sim_redis(sim_redis):
-    """把 SimulatedRedis 注入到 app.data.storage.redis.client._redis_client。"""
-    from app.data.storage.redis import client as redis_client
+async def track_test_revocation(real_app_redis):
+    """只清理由当前用例生成的临时记录，保留同一 Redis 下的其他数据。"""
+    keys: set[str] = set()
 
-    original = redis_client._redis_client
-    redis_client._redis_client = sim_redis
-    yield sim_redis
-    redis_client._redis_client = original
+    def track(value: str) -> None:
+        keys.add("token_blacklist:" + hashlib.sha256(value.encode()).hexdigest())
+
+    try:
+        yield track
+    finally:
+        if keys:
+            await real_app_redis.delete(*keys)
 
 
 # ---------------------------------------------------------------------------
@@ -167,11 +167,12 @@ class TestRefreshTokenRotation:
     """S6：refresh_token 用一次后必须进入黑名单，二次使用必须 401。"""
 
     @pytest.mark.asyncio
-    async def test_add_and_check_blacklist_round_trip(self, inject_sim_redis):
+    async def test_add_and_check_blacklist_round_trip(self, track_test_revocation):
         """_add_token_to_blacklist 写入后 _is_token_blacklisted 立即可见。"""
         from app.routers.auth_db import _add_token_to_blacklist, _is_token_blacklisted
 
-        token = "my-test-refresh-token-123"
+        token = uuid4().hex
+        track_test_revocation(token)
         assert await _is_token_blacklisted(token) is False
         ok = await _add_token_to_blacklist(token, ttl_days=7)
         assert ok is True
@@ -180,23 +181,14 @@ class TestRefreshTokenRotation:
     @pytest.mark.asyncio
     async def test_check_blacklist_returns_false_when_redis_missing(self):
         """Redis 不可用时 _is_token_blacklisted 必须 fail-open 返回 False。"""
-        from app.data.storage.redis import client as redis_client
+        from app.core.redis_client import get_optional_redis
         from app.routers.auth_db import _is_token_blacklisted
 
-        # 确保 Redis 客户端为 None（get_redis 在 _redis_client=None 且数据库未初始化时返回 None）
-        original = redis_client._redis_client
-        redis_client._redis_client = None
-        # 同时让 reset 让 get_redis 走 try/except 返回 None
-        try:
-            # 即使 redis_client._redis_client=None，get_redis 会尝试 get_redis_client()
-            # 若失败返回 None，最终 _is_token_blacklisted 返回 False
-            result = await _is_token_blacklisted("any-token")
-            assert result is False
-        finally:
-            redis_client._redis_client = original
+        assert get_optional_redis() is None
+        assert await _is_token_blacklisted(uuid4().hex) is False
 
     @pytest.mark.asyncio
-    async def test_refresh_token_rotates_on_success(self, inject_sim_redis, inject_sim_db):
+    async def test_refresh_token_rotates_on_success(self, track_test_revocation, inject_sim_db):
         """refresh 成功后旧 refresh_token 必须立即被加入黑名单。
 
         真实 DB 路径：在 sim_db.users 写入真实 User 文档，让 user_service.get_user_by_username
@@ -237,6 +229,7 @@ class TestRefreshTokenRotation:
             from app.routers.auth_db import _is_token_blacklisted
 
             # 调用前不在黑名单
+            track_test_revocation(refresh_token)
             assert await _is_token_blacklisted(refresh_token) is False
 
             # 直接调用路由函数（用户通过真实 DB 路径查到，不替换 service 方法）
@@ -261,7 +254,7 @@ class TestRefreshTokenRotation:
             user_service.set_database(original_db)
 
     @pytest.mark.asyncio
-    async def test_old_refresh_token_rejected_after_rotation(self, inject_sim_redis, inject_sim_db):
+    async def test_old_refresh_token_rejected_after_rotation(self, track_test_revocation, inject_sim_db):
         """轮换后再用旧 refresh_token 必须 401（真实 DB 路径）。"""
         from app.services.auth_service import AuthService
         from app.services.user_service import user_service
@@ -299,6 +292,7 @@ class TestRefreshTokenRotation:
         )
 
         try:
+            track_test_revocation(refresh_token)
             # 第一次 refresh 成功，旧 token 被加入黑名单
             payload = RefreshTokenRequest(refresh_token=refresh_token)
             first = await refresh_endpoint(payload)
@@ -316,7 +310,7 @@ class TestRefreshTokenRotation:
             user_service.set_database(original_db)
 
     @pytest.mark.asyncio
-    async def test_revoked_token_via_logout_blocks_refresh(self, inject_sim_redis):
+    async def test_revoked_token_via_logout_blocks_refresh(self, track_test_revocation):
         """logout 后的 refresh_token 必须 401。"""
         from app.services.auth_service import AuthService
         from fastapi import HTTPException
@@ -333,6 +327,7 @@ class TestRefreshTokenRotation:
         )
 
         # 模拟 logout 时把 token 加入黑名单
+        track_test_revocation(refresh_token)
         await _add_token_to_blacklist(refresh_token, ttl_days=7)
 
         # 立即尝试 refresh 必须 401
@@ -475,7 +470,7 @@ class TestRefreshEndpointLogMasking:
     """S6+S7 综合：refresh 端点的日志和响应中不能泄漏敏感信息。"""
 
     @pytest.mark.asyncio
-    async def test_refresh_log_uses_fingerprint_not_token(self, inject_sim_redis, caplog):
+    async def test_refresh_log_uses_fingerprint_not_token(self, real_app_redis, caplog):
         """refresh 端点日志应使用 token_fingerprint 而非原 token。"""
         from app.routers.auth_db import RefreshTokenRequest, refresh_token as refresh_endpoint
 

@@ -154,8 +154,6 @@ def test_exempt_files_snapshot():
         "services/analysis/service.py",
         "services/analysis/tasks.py",
         "services/analysis_events.py",
-        "services/auth_service.py",
-        "services/cache_service.py",
         "services/config/data_source_service.py",
         "services/config/database_service.py",
         "services/config/llm_service.py",

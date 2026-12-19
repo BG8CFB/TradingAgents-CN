@@ -8,11 +8,12 @@
 - 修复5: logout 同时拉黑 access_token，TTL 与其过期时间对齐
 - 修复6: llm_service 删除方法不再枚举全表、日志级别合理
 
-全部使用真实代码与 SimulatedRedis/SimulatedMongoDB（内存实现），无 mock。
+注销状态通过真实应用 Redis 连接验证，其他模块沿用原有测试设施。
 """
 
 import asyncio
 import hashlib
+from uuid import uuid4
 import inspect
 
 import pytest
@@ -256,50 +257,24 @@ class TestLogoutAccessTokenBlacklist:
         expected = (settings.ACCESS_TOKEN_EXPIRE_MINUTES + 1) * 60
         assert ttl == expected
 
-    def test_add_token_to_blacklist_with_ttl_seconds(self):
-        """ttl_seconds 优先于 ttl_days，直接用秒数写黑名单。"""
-        from app.data.storage.redis import client as redis_client_mod
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        ("lifetime", "seconds"),
+        [pytest.param({"ttl_seconds": 120}, 120, id="seconds"),
+         pytest.param({"ttl_days": 7}, 7 * 86400, id="days")],
+    )
+    async def test_add_token_to_blacklist_with_ttl(self, real_app_redis, lifetime, seconds):
+        """真实 Redis 既要存入标记，也应按入参单位设置过期时间。"""
         from app.routers import auth_db
 
-        sim = SimulatedRedis()
-        original = redis_client_mod.get_redis
-        redis_client_mod._redis_client = sim
-
-        token = "test.access.token.for.ttl_seconds"
+        token = uuid4().hex
+        key = "token_blacklist:" + hashlib.sha256(token.encode()).hexdigest()
         try:
-            ok = asyncio.run(auth_db._add_token_to_blacklist(token, ttl_seconds=120))
-            assert ok is True
-
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            key = f"token_blacklist:{token_hash}"
-            value = asyncio.run(sim.get(key))
-            assert value == "1"
+            assert await auth_db._add_token_to_blacklist(token, **lifetime) is True
+            assert await real_app_redis.get(key) == "1"
+            assert seconds - 5 <= await real_app_redis.ttl(key) <= seconds
         finally:
-            redis_client_mod._redis_client = None
-            redis_client_mod.get_redis = original
-
-    def test_add_token_to_blacklist_with_ttl_days(self):
-        """ttl_days 仍可用，换算为秒。"""
-        from app.data.storage.redis import client as redis_client_mod
-        from app.routers import auth_db
-
-        sim = SimulatedRedis()
-        original_get = getattr(redis_client_mod, "get_redis", None)
-        redis_client_mod._redis_client = sim
-
-        token = "test.refresh.token.for.ttl_days"
-        try:
-            ok = asyncio.run(auth_db._add_token_to_blacklist(token, ttl_days=7))
-            assert ok is True
-
-            token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-            key = f"token_blacklist:{token_hash}"
-            value = asyncio.run(sim.get(key))
-            assert value == "1"
-        finally:
-            redis_client_mod._redis_client = None
-            if original_get is not None:
-                redis_client_mod.get_redis = original_get
+            await real_app_redis.delete(key)
 
     def test_add_token_to_blacklist_empty_token_returns_false(self):
         from app.routers import auth_db
@@ -307,24 +282,19 @@ class TestLogoutAccessTokenBlacklist:
         ok = asyncio.run(auth_db._add_token_to_blacklist("", ttl_seconds=60))
         assert ok is False
 
-    def test_is_token_blacklisted_detects_blacklisted(self):
-        """写入黑名单后，_is_token_blacklisted 返回 True。"""
-        from app.data.storage.redis import client as redis_client_mod
+    @pytest.mark.asyncio
+    async def test_is_token_blacklisted_detects_blacklisted(self, real_app_redis):
+        """同一应用连接上的标记应只匹配写入的测试记录。"""
         from app.routers import auth_db
 
-        sim = SimulatedRedis()
-        redis_client_mod._redis_client = sim
-
-        token = "test.token.blacklist.detect"
+        token = uuid4().hex
+        key = "token_blacklist:" + hashlib.sha256(token.encode()).hexdigest()
         try:
-            asyncio.run(auth_db._add_token_to_blacklist(token, ttl_seconds=300))
-            assert asyncio.run(auth_db._is_token_blacklisted(token)) is True
-            assert (
-                asyncio.run(auth_db._is_token_blacklisted("not.blacklisted.token"))
-                is False
-            )
+            await auth_db._add_token_to_blacklist(token, ttl_seconds=300)
+            assert await auth_db._is_token_blacklisted(token) is True
+            assert await auth_db._is_token_blacklisted(uuid4().hex) is False
         finally:
-            redis_client_mod._redis_client = None
+            await real_app_redis.delete(key)
 
     def test_logout_endpoint_signature_exists(self):
         """logout 端点存在且签名正确。"""

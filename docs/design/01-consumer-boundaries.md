@@ -36,3 +36,13 @@
 | 筛选记录、洞察、策略模板与推荐 | `app/services/screening/{run_service,insight_service,strategy_service}.py` | 分用户查询记录，区分完成与失败，模板增改删和每日推荐实库回读 |
 
 主控使用隔离测试库执行 `python -m pytest tests/data/test_application_repositories.py tests/lint/test_data_access_conventions.py tests/services/chat tests/routers/test_chat_api.py tests/data/test_screening_repos.py tests/services/test_strategy_service.py tests/routers/test_screening_strategies_api.py tests/routers/test_screening_api.py tests/services/test_screening_status.py tests/routers/test_screening_knowledge_api.py -m "not ai" -q`，73 项通过，1 个 AI 用例未选中。移除 `tests/lint/test_data_access_conventions.py` 五个文件的豁免，Ruff 和原有三项导入约束通过。
+
+### v1.1 共享连接对应表
+
+| 原做法 | 新入口和边界 | 验证 |
+| --- | --- | --- |
+| 两个服务依赖存储层 Redis 包，服务端可能持有旧连接 | `app/core/redis_client.py::get_optional_redis` 每次取当前应用连接，生命周期结束后返回空值，进程内首次告警。保留原有严格入口和调用方的降级策略 | `tests/conftest.py::real_app_redis` 在独立事件循环初始化、检查当前连接身份、关闭并检查不再返回旧连接 |
+| 缓存管理依赖数据层具体内存实现 | `app/services/cache_service.py::MemoryCache` 只要求统计、清除和按键移除，和 `auth_service.py` 共用应用连接 | `tests/routers/test_cache_delete_item.py` 实库确认删除。原有状态标记用例通过真实 Redis 读回并检查秒、天两种 TTL，只清理单个用例生成的键 |
+| 服务直连存储或来源仅靠豁免清单约束 | `pyproject.toml` 为 `app.services` 声明禁止直接导入 `app.data.storage`、`app.data.sources` 的契约，移除剩余两项相关豁免 | `ruff check app tests scripts` 通过，`lint-imports` 为 4 kept、0 broken |
+
+主控执行 `python -m pytest tests/routers/test_cache_delete_item.py tests/security/test_pr3_auth_details.py tests/security/test_review_fixes_v3.py tests/lint/test_data_access_conventions.py tests/core/test_core_redis_client.py tests/auth/test_auth_service.py tests/features/test_auth_and_user.py -m "not ai" -q`，101 项通过，11 条警告。本轮替换了与上述连接相关的旧内存 Redis 注入，并沿用原有非 Redis 测试设施；该结果不代表全仓早期测试均已改用真实基础设施。连接行为没有新增配置要求，撤回该提交即可恢复旧入口。

@@ -135,6 +135,13 @@ forbidden_modules = ["app.data.sources"]
 # engine 只经 DataInterface 读取标准库，不得直连数据源层
 allow_indirect_imports = true
 
+[[tool.importlinter.contracts]]
+name = "Services must not import data storage or source internals"
+type = "forbidden"
+source_modules = ["app.services"]
+forbidden_modules = ["app.data.storage", "app.data.sources"]
+allow_indirect_imports = true
+
 [tool.pytest.ini_options]
 markers = [
     "asyncio: async test",

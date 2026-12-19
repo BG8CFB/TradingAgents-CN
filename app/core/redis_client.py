@@ -21,6 +21,24 @@ def get_redis():
     return client
 
 
+_unavailable_logged = False
+
+
+def get_optional_redis() -> Optional[Redis]:
+    """按调用获取当前应用连接，未启动或已关闭时返回 None 并在进程内告警一次。
+
+    仅供支持降级的调用方使用。数据库重连或事件循环切换后不可复用旧客户端。
+    """
+    global _unavailable_logged
+    try:
+        return get_redis()
+    except RuntimeError as exc:
+        if not _unavailable_logged:
+            logger.warning("Redis 尚未初始化，可选缓存本次不可用（进程内仅提示一次）: %s", exc)
+            _unavailable_logged = True
+        return None
+
+
 class RedisKeys:
     """Redis键名常量"""
     
