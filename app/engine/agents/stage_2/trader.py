@@ -115,7 +115,7 @@ def create_trader(llm, memory, horizon=None):
                 company_name, market_info, state.get("trade_date", "")
             )
 
-            # 期限锚点（mid/long）：压着角色定义里的 3 天/7 天硬文案，环境信息垫底
+            # 期限锚点（短、中、长三档）：压着角色定义里的 3 天/7 天硬文案，环境信息垫底
             from app.engine.prompts.horizon import build_horizon_anchor
 
             horizon_anchor = build_horizon_anchor(horizon, role="trader")

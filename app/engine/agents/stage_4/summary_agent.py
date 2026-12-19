@@ -273,7 +273,7 @@ def _debate_state_text(value: object) -> str:
 
 
 def build_summary_system_prompt(horizon: str | None = None) -> str:
-    """结构化总结 system prompt：基础提示词 + 投资期限锚点（mid/long 注入）。"""
+    """结构化总结 system prompt：基础提示词 + 投资期限锚点（显式选择期限时注入）。"""
     from app.engine.prompts.horizon import build_horizon_anchor
 
     return SYSTEM_PROMPT + build_horizon_anchor(horizon, role="summary")

@@ -59,7 +59,7 @@ def create_research_manager(llm, memory, horizon=None):
             # 动态构建环境上下文（KV 格式）并拼接配置指令
             from app.engine.prompts.builder import context_prefix as build_context_prefix
 
-            # 期限锚点（mid/long）：裁决按本次分析期限评估双方证据
+            # 期限锚点（短、中、长三档）：裁决按本次分析期限评估双方证据
             from app.engine.prompts.horizon import build_horizon_anchor
 
             system = (

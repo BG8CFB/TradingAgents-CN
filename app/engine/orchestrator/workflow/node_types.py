@@ -266,6 +266,7 @@ def _materialize_debater(node, deps, context: NodeMaterializeContext):
             deps.debate_client,
             side=_BUILTIN_RISK_SIDES[node.slug],
             group=context.group,
+            horizon=horizon,
         )
     from app.engine.agents.debaters import create_generic_debater
     from .debate import DebateNodeBinding

@@ -118,7 +118,13 @@ _SIDE_CONFIG = {
 }
 
 
-def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, group=None):
+def create_debator(
+    llm,
+    side: Literal["risky", "safe", "neutral"] = "risky",
+    *,
+    group=None,
+    horizon=None,
+):
     """
     创建 Stage 3 风险辩论节点。
 
@@ -129,6 +135,7 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
             缺省 None = 内置三方行为（per_turn=3 / risk_debate_state / risk 视图）；
             传入时 per_turn = len(sides)、state_key / 报告视图 / 对手集合按组拓扑驱动，
             内置对手的文案仍查本表（与缺省路径逐字一致）
+        horizon: 投资期限档位（short/mid/long；None/非法值不注入期限锚点）
 
     Returns:
         节点执行函数
@@ -211,7 +218,14 @@ def create_debator(llm, side: Literal["risky", "safe", "neutral"] = "risky", *, 
                 logger.warning(error_msg)
                 raise ValueError(error_msg)
 
-            system = build_context_prefix(ticker, company_name, currency) + "\n\n" + base_prompt
+            from app.engine.prompts.horizon import build_horizon_anchor
+
+            system = (
+                build_context_prefix(ticker, company_name, currency)
+                + "\n\n"
+                + base_prompt
+                + build_horizon_anchor(horizon, role="debater")
+            )
             messages = inject_report_messages(
                 all_reports,
                 {},

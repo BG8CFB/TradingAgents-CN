@@ -104,7 +104,7 @@ def create_researcher(llm, memory, side: Literal["bull", "bear"] = "bull", *, gr
             缺省 None = 内置双方行为（per_turn=2 / investment_debate_state / investment 视图）；
             传入时 per_turn = len(sides)、state_key / 报告视图 / 对手集合按组拓扑驱动，
             内置对手的文案仍查本表（与缺省路径逐字一致）
-        horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        horizon: 投资期限档位（short/mid/long；未指定期限时不注入锚点）
 
     Returns:
         节点执行函数
@@ -195,7 +195,7 @@ def create_researcher(llm, memory, side: Literal["bull", "bear"] = "bull", *, gr
                 inject_report_messages,
             )
 
-            # 期限锚点（mid/long）：尾置最高显著位，重解读「未来 7 天协同性」等周期表述
+            # 期限锚点（短、中、长三档）：尾置最高显著位，重解读「未来 7 天协同性」等周期表述
             from app.engine.prompts.horizon import build_horizon_anchor
 
             system = (

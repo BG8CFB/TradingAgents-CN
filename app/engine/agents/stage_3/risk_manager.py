@@ -21,7 +21,7 @@ from app.engine.orchestrator.invoker import empty_response_reason, run_node_turn
 def build_risk_manager_system_prompt(
     context_prefix: str, base_prompt: str, horizon: str | None = None
 ) -> str:
-    """风控官 system prompt：上下文前缀 + 角色定义 + 投资期限锚点（mid/long 注入）。"""
+    """风控官 system prompt：上下文前缀 + 角色定义 + 投资期限锚点（显式选择期限时注入）。"""
     from app.engine.prompts.horizon import build_horizon_anchor
 
     return context_prefix + "\n\n" + base_prompt + build_horizon_anchor(horizon, role="risk_manager")

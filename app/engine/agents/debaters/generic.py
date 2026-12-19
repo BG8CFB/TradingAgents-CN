@@ -87,7 +87,7 @@ def create_generic_debater(
         llm: LLM 客户端实例
         node: 成员物化指令（slug/event_key/报告键；roleDefinition 按 slug 读 agent_specs）
         group: 辩论组拓扑（side_key = node.side_key；per_turn = len(group.sides)）
-        horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        horizon: 投资期限档位（short/mid/long；未指定期限时不注入锚点）
         tools_enabled/toolkit/mcp_tools/max_tool_calls: 工具能力按需（默认关，保持公平轮次）
 
     Returns:
@@ -137,7 +137,7 @@ def create_generic_debater(
                 logger.warning(error_msg)
                 raise ValueError(error_msg)
 
-            # 期限锚点（mid/long）：尾置，重解读周期表述
+            # 期限锚点（短、中、长三档）：尾置，重解读周期表述
             from app.engine.prompts.horizon import build_horizon_anchor
 
             system = (
@@ -249,7 +249,7 @@ def create_generic_judge(
         node: 成员物化指令（slug/event_key/report_key/terminal）
         group: 辩论组拓扑（state_key / sides 顺序 / 报告视图）
         memory: 金融记忆实例（可空；非空时注入裁决前相似情景反思）
-        horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        horizon: 投资期限档位（short/mid/long；未指定期限时不注入锚点）
         tools_enabled/toolkit/mcp_tools/max_tool_calls: 工具能力按需
     """
 
@@ -291,7 +291,7 @@ def create_generic_judge(
                 logger.warning(error_msg)
                 raise ValueError(error_msg)
 
-            # 期限锚点（mid/long）：裁决按本次分析期限评估各方证据
+            # 期限锚点（短、中、长三档）：裁决按本次分析期限评估各方证据
             from app.engine.prompts.horizon import build_horizon_anchor
 
             system = (

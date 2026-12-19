@@ -1,4 +1,4 @@
-"""期限贯通 prompt 注入测试：mid/long 注入锚点、short/None 零注入、state 键集不变。
+"""期限贯通 prompt 注入测试：short/mid/long 注入锚点、None/非法值零注入、state 键集不变。
 
 红线（golden 基线零重生成）：horizon 不进 state 顶层键、不进事件序列——
 本文件内置键集一致性断言局部复验该红线。
@@ -27,6 +27,7 @@ BASKET = [
 ]
 
 ANCHOR_MARK = "【投资期限指令"
+ROLES = ("analyst", "debater", "judge", "trader", "risk_manager", "summary")
 
 
 class _RecordingClient(BaseLLMClient):
@@ -79,10 +80,70 @@ async def _run_with_horizon(horizon: Any):
 
 
 class TestAnchorBuilder:
-    def test_short_and_none_return_empty(self):
-        assert build_horizon_anchor(None, "trader") == ""
-        assert build_horizon_anchor("short", "analyst") == ""
-        assert build_horizon_anchor("bogus", "debater") == ""
+    def test_none_and_invalid_return_empty(self):
+        for horizon in (None, "", "bogus", "week", " "):
+            for role in ROLES:
+                assert build_horizon_anchor(horizon, role) == ""
+
+    def test_short_anchor_all_roles(self):
+        for role in ROLES:
+            a = build_horizon_anchor("short", role)
+            assert ANCHOR_MARK in a
+            assert "7 个交易日" in a
+            assert "短线口径" in a
+            # 7 日档不得携带长线条款
+            assert "长线" not in a
+            assert "60 日均线" not in a
+            assert "季度" not in a
+
+    def test_short_trader_plan_constraints(self):
+        t = build_horizon_anchor("short", "trader")
+        # 角色定义硬文案按 7 日重解读，卖出窗口落在第 5–7 个交易日
+        assert "未来 3 天每天买入价格区间" in t
+        assert "未来 7 天每天卖出价格区间" in t
+        assert "第 5 至第 7 个交易日" in t
+        assert "持有期固定为 7 个交易日" in t
+        assert "参考 5 日均线破位" in t
+        # 不得另给冲突期限，历史回看与预测期限分离
+        assert "不得另给与本次持有期冲突的预测期限" in t
+        assert "2–6 周" not in t
+        assert "历史回看窗口" in t and "不得当作预测期限" in t
+        # 做多买入区下沿严格高于同期止损位，否则撤销
+        assert "买入区下沿必须严格高于" in t
+        assert "必须撤销该买入区" in t
+        # 收益风险比同一价格锚，说明触发条件，不承诺收益
+        assert "同一价格锚" in t
+        assert "不得承诺收益" in t
+        assert "触发条件" in t
+        assert "更长持有期" not in t
+
+    def test_short_risk_debater_summary_constraints(self):
+        r = build_horizon_anchor("short", "risk_manager")
+        assert ANCHOR_MARK in r and "7 个交易日" in r
+        assert "参考 5 日均线破位" in r
+        assert "买入区下沿是否严格高于" in r and "必须撤销该买入区" in r
+        assert "同一价格锚" in r and "触发条件" in r and "不得承诺收益" in r
+        assert "更短周期" not in r and "不得继续沿用角色定义" not in r
+        assert "2–6 周" not in r
+        assert "长线" not in r and "60 日均线" not in r
+
+        for role in ("debater", "judge"):
+            d = build_horizon_anchor("short", role)
+            assert ANCHOR_MARK in d and "7 个交易日" in d
+            assert "历史回看窗口" in d and "不得当作预测期限" in d
+            assert "不得另给与本次持有期冲突的预测期限" in d
+            assert "2–6 周" not in d
+            assert "长线" not in d and "60 日均线" not in d
+
+        s = build_horizon_anchor("short", "summary")
+        assert ANCHOR_MARK in s and "7 个交易日" in s
+        assert "不得另给与本次持有期冲突的预测期限" in s and "历史回看窗口" in s
+        assert "2–6 周" not in s
+        assert "长线" not in s and "60 日均线" not in s
+
+        a = build_horizon_anchor("short", "analyst")
+        assert "7 个交易日窗口" in a and "历史回看窗口" in a
+        assert "短线 1-5 日" in a
 
     def test_mid_long_anchor_content(self):
         for horizon, n in (("mid", 20), ("long", 60)):
@@ -96,8 +157,15 @@ class TestAnchorBuilder:
         assert "未来 7 天每天卖出价格区间" in t
         assert "持有周期" in t
         assert "20 日均线破位" in t
+        assert "以更短周期（3~7 日盘口）" not in t
         # long 版止损锚升级
-        assert "60 日均线" in build_horizon_anchor("long", "trader")
+        long_t = build_horizon_anchor("long", "trader")
+        assert "60 日均线" in long_t
+        assert "长线止损参考 60 日均线/季度趋势破位" in long_t
+        # mid 保留原风控表述，不混入 short 专用买入区条款
+        mid_r = build_horizon_anchor("mid", "risk_manager")
+        assert "以更短周期（3~7 日盘口）" in mid_r
+        assert "撤销该买入区" not in mid_r
 
 
 @pytest.mark.asyncio
@@ -106,11 +174,20 @@ class TestPipelineInjection:
     async def test_mid_injects_all_roles(self):
         _, analyst, debate = await _run_with_horizon("mid")
         # 分析师（analyst client）与辩论链（debate client：trader 也走 debate_client）
-        assert any(s and ANCHOR_MARK in s for s in analyst.systems), "分析师未注入期限锚点"
-        assert any(s and ANCHOR_MARK in s for s in debate.systems), "trader/辩手未注入期限锚点"
+        assert analyst.systems and all(s and ANCHOR_MARK in s and "20 个交易日" in s for s in analyst.systems)
+        assert debate.systems and all(s and ANCHOR_MARK in s and "20 个交易日" in s for s in debate.systems)
 
-    async def test_short_and_none_inject_nothing(self):
-        for horizon in (None, "short"):
+    async def test_short_injects_all_roles(self):
+        _, analyst, debate = await _run_with_horizon("short")
+        assert analyst.systems and all(
+            s and ANCHOR_MARK in s and "7 个交易日" in s and "短线口径" in s for s in analyst.systems
+        ), "分析师未注入 7 日短线锚点"
+        assert debate.systems and all(
+            s and ANCHOR_MARK in s and "7 个交易日" in s and "短线口径" in s for s in debate.systems
+        ), "trader/辩手/裁决未注入 7 日短线锚点"
+
+    async def test_none_and_invalid_inject_nothing(self):
+        for horizon in (None, "bogus"):
             _, analyst, debate = await _run_with_horizon(horizon)
             assert not any(s and ANCHOR_MARK in s for s in analyst.systems)
             assert not any(s and ANCHOR_MARK in s for s in debate.systems)
@@ -119,7 +196,8 @@ class TestPipelineInjection:
         """golden 红线局部复验：horizon 不进 state 顶层键集"""
         base_state, _, _ = await _run_with_horizon(None)
         mid_state, _, _ = await _run_with_horizon("mid")
-        assert set(base_state.keys()) == set(mid_state.keys())
+        short_state, _, _ = await _run_with_horizon("short")
+        assert set(base_state.keys()) == set(mid_state.keys()) == set(short_state.keys())
 
 
 class TestRiskManagerAndSummaryInjection:
@@ -128,7 +206,9 @@ class TestRiskManagerAndSummaryInjection:
         s = build_horizon_anchor("long", "summary")
         assert ANCHOR_MARK in r and "止损位" in r and "20 日均线破位" in r
         assert ANCHOR_MARK in s and "60 个交易日" in s
-        assert build_horizon_anchor("short", "risk_manager") == ""
+        assert ANCHOR_MARK in build_horizon_anchor("short", "risk_manager")
+        assert "7 个交易日" in build_horizon_anchor("short", "risk_manager")
+        assert "7 个交易日" in build_horizon_anchor("short", "summary")
         assert build_horizon_anchor(None, "summary") == ""
 
     def test_system_prompt_builders(self):
@@ -138,12 +218,28 @@ class TestRiskManagerAndSummaryInjection:
         rm_mid = build_risk_manager_system_prompt("ctx", "角色定义", "mid")
         assert ANCHOR_MARK in rm_mid and "20 个交易日" in rm_mid
         rm_short = build_risk_manager_system_prompt("ctx", "角色定义", "short")
-        assert ANCHOR_MARK not in rm_short and rm_short == "ctx\n\n角色定义"
+        assert ANCHOR_MARK in rm_short and "7 个交易日" in rm_short
+        assert "参考 5 日均线破位" in rm_short
 
         sum_long = build_summary_system_prompt("long")
         assert ANCHOR_MARK in sum_long and "60 个交易日" in sum_long
+        sum_short = build_summary_system_prompt("short")
+        assert ANCHOR_MARK in sum_short and "7 个交易日" in sum_short
         sum_none = build_summary_system_prompt(None)
         assert ANCHOR_MARK not in sum_none
+
+    def test_risk_debator_factory_horizon_contract(self):
+        import inspect
+
+        from app.engine.agents.stage_3.debator_factory import create_debator
+
+        param = inspect.signature(create_debator).parameters["horizon"]
+        assert param.kind is inspect.Parameter.KEYWORD_ONLY
+        assert param.default is None
+        assert 'build_horizon_anchor(horizon, role="debater")' in inspect.getsource(create_debator)
+        # 无 horizon 参数兼容旧调用
+        node = create_debator(None, side="risky")
+        assert callable(node)
 
     def test_materializer_passes_horizon(self):
         import inspect
@@ -151,5 +247,6 @@ class TestRiskManagerAndSummaryInjection:
         from app.engine.orchestrator.workflow import node_types
 
         src = inspect.getsource(node_types)
-        assert "create_risk_manager(\n            deps.debate_client, deps.risk_manager_memory, horizon=_horizon(deps)"
+        assert "create_risk_manager(\n            deps.debate_client, deps.risk_manager_memory, horizon=_horizon(deps)" in src
         assert "create_summary_agent(deps.debate_client, horizon=_horizon(deps))" in src
+        assert "side=_BUILTIN_RISK_SIDES[node.slug],\n            group=context.group,\n            horizon=horizon," in src

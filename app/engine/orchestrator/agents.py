@@ -562,7 +562,7 @@ async def build_analyst_specs(
         toolkit: Toolkit 实例（enable_mcp 开关）
         max_tool_calls: 工具调用循环上限（防循环兜底）
         mcp_tools: 已发现的新层 MCP 工具（pipeline 统一发现后传入）
-        horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        horizon: 投资期限档位（short/mid/long；未指定期限时不注入锚点）
         historical: 本次任务是否为历史分析或回放
     """
     from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
@@ -572,7 +572,7 @@ async def build_analyst_specs(
     from app.llm.skills.loader import SkillStore
     from app.llm.tools.wrappers import func_to_tooldef
 
-    # 期限锚点（mid/long 档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
+    # 期限锚点（短、中、长三档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
     horizon_anchor = build_horizon_anchor(horizon, role="analyst")
 
     specs: Dict[str, AnalystSpec] = {}
@@ -655,7 +655,7 @@ async def build_analyst_specs(
         cache = AvailabilityCache.get_instance()
         unavailable = [s.tool_id for s in inject_specs if not cache.is_available(s.tool_id)]
 
-        # 期限锚点（mid/long 档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
+        # 期限锚点（短、中、长三档）：夹在角色定义与计算硬规则之间，重解读周期硬文案
         specs[internal_key] = AnalystSpec(
             internal_key=internal_key,
             name=f"{icon} {name}",

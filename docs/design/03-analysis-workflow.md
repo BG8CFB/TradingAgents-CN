@@ -48,7 +48,7 @@
 
 - 关键数值必须带来源（工具名/数据域/日期）；引用历史经验用 `experience_refs`；引用新闻语料沿用 `[n]` 引用校验。
 - 末尾固定包含：数据截止时间、不确定性说明、非投资建议提示。**执行口径**：摘要/结构化字段强制 `non_investment_advice=true` 并在前端渲染静态免责声明；各节点正文除提示词引导外，报告保存路径 `app/services/analysis/reports.py::_save_analysis_result_web_style` 会对缺少「不构成投资建议/非投资建议」字样的报告自动追加统一免责声明脚注（已含则不重复，测试 `tests/services/test_report_disclaimer.py`）。
-- 投资期限锚点（`app/engine/prompts/horizon.py`）：mid/long 扩展到 risk-manager 与 summary（不注入风险组辩手）；short/None 保持零注入（golden 红线）。
+- `app/engine/prompts/horizon.py` 根据明确选择的 short、mid、long 在各角色提示中给出 7、20、60 个交易日的持有期，包括三方风险辩手、风控裁决和汇总。未传期限的旧请求不追加指令。见 [投资期限贯通](../投资期限贯通.md)。
 
 ## 4. 提示词清理与校验
 
