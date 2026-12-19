@@ -93,7 +93,7 @@ async def get_screening_fields(user: dict = Depends(get_current_user)):
             "financial": ["pe", "pb", "pe_ttm", "pb_mrq", "roe"],
             "trading": ["turnover_rate", "volume_ratio"],
             "price": ["close", "pct_chg", "amount", "volume"],
-            "technical": ["ma20", "rsi14", "kdj_k", "kdj_d", "kdj_j", "dif", "dea", "macd_hist"],
+            "technical": [name for name, info in BASIC_FIELDS_INFO.items() if info.data_domain == "daily_quotes"],
             "factor": list(FACTOR_FIELDS_INFO.keys()),
         }
         fields: Dict[str, FieldInfo] = {**FACTOR_FIELDS_INFO, **BASIC_FIELDS_INFO}

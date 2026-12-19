@@ -8,18 +8,13 @@ import time
 from typing import Any, Dict, List, Optional
 
 from app.data.query.screening_query import ScreeningQueryService
-from app.models.screening import ScreeningCondition, BASIC_FIELDS_INFO, FieldType
 from app.models import screening_dsl as dsl
+from app.models.screening import BASIC_FIELDS_INFO, FieldType
 from app.services.database_screening_service import get_database_screening_service
-from app.services.screening_service import ScreeningService, ScreeningParams
+from app.services.screening_service import TECH_FIELDS, ScreeningService, ScreeningParams
 from app.services.screening.status_service import get_data_status
 
 logger = logging.getLogger(__name__)
-
-from app.services.enhanced_screening.utils import (  # noqa: E402 (intentional late import)
-    analyze_conditions as _analyze_conditions_util,
-    convert_conditions_to_traditional_format as _convert_to_traditional_util,
-)
 
 
 class EnhancedScreeningService:
@@ -28,9 +23,6 @@ class EnhancedScreeningService:
     def __init__(self):
         self.db_service = get_database_screening_service()
         self.traditional_service = ScreeningService()
-
-        # 支持数据库优化的字段
-        self.db_supported_fields = set(BASIC_FIELDS_INFO.keys())
 
     async def screen_stocks(
         self,
@@ -53,10 +45,18 @@ class EnhancedScreeningService:
             dsl.validate_screening_date(date)
             node = dsl.parse_and_validate(conditions)
             order_norm = self._normalize_order_by(order_by)
-            needs_traditional = self._needs_traditional(node)
+            # 量比与换手率条件沿用合并路径。只有需要日线计算的排序字段才额外切换路径。
+            needs_traditional = (
+                any(item["field"] in TECH_FIELDS for item in order_norm or [])
+                or any(leaf["operator"] in ("cross_up", "cross_down") for leaf in dsl.leaves(node))
+                or any(
+                    BASIC_FIELDS_INFO[field].field_type == FieldType.TECHNICAL
+                    for field in dsl.collect_fields(node) if field in BASIC_FIELDS_INFO
+                )
+            )
 
             if use_database_optimization and not needs_traditional:
-                result = await self.db_service.query_stocks(
+                stub = await self.db_service.query_stocks(
                     conditions=node,
                     limit=limit,
                     offset=offset,
@@ -68,7 +68,6 @@ class EnhancedScreeningService:
                     exclude_new_days=exclude_new_days,
                     universe=universe,
                 )
-                stub = result
             else:
                 params = ScreeningParams(
                     market=market, date=date, adj=adj,
@@ -78,9 +77,8 @@ class EnhancedScreeningService:
                     exclude_new_days=exclude_new_days,
                     universe=universe,
                 )
-                eval_cond = dsl.to_eval_dict(node) if node else {}
                 stub = await asyncio.to_thread(
-                    self.traditional_service.run, eval_cond, params
+                    self.traditional_service.run, node, params
                 )
 
             items = stub.get("items", [])
@@ -160,75 +158,6 @@ class EnhancedScreeningService:
                 raise dsl.ScreeningDSLError(f"不支持的排序方向: {item.get('direction')}")
             out.append({"field": field, "direction": direction})
         return out
-
-    @staticmethod
-    def _needs_traditional(node: Optional[Dict[str, Any]]) -> bool:
-        """含 cross_up/cross_down 或技术指标字段（ma20/rsi14/kdj/dif/dea/macd_hist）时走传统路径。"""
-        if not node:
-            return False
-        for leaf in dsl.leaves(node):
-            if leaf.get("operator") in ("cross_up", "cross_down"):
-                return True
-            for f in (leaf.get("field"), leaf.get("target_field")):
-                info = BASIC_FIELDS_INFO.get(f) if f else None
-                if info is not None and info.field_type == FieldType.TECHNICAL:
-                    return True
-        return False
-
-    def _analyze_conditions(self, conditions: List[ScreeningCondition]) -> Dict[str, Any]:
-        """Delegate condition analysis to utils（兼容旧入口）。"""
-        analysis = _analyze_conditions_util(conditions)
-        logger.info(f"📊 筛选条件分析: {analysis}")
-        return analysis
-
-    async def _screen_with_database(
-        self,
-        conditions: Any,
-        limit: int,
-        offset: int,
-        order_by: Optional[List[Dict[str, str]]],
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """使用数据库优化筛选"""
-        logger.info("🚀 使用数据库优化筛选")
-        return await self.db_service.query_stocks(
-            conditions=conditions,
-            limit=limit,
-            offset=offset,
-            order_by=order_by,
-            **kwargs,
-        )
-
-    async def _screen_with_traditional_method(
-        self,
-        conditions: Any,
-        market: str,
-        date: Optional[str],
-        adj: str,
-        limit: int,
-        offset: int,
-        order_by: Optional[List[Dict[str, str]]],
-        **kwargs,
-    ) -> Dict[str, Any]:
-        """使用传统筛选方法"""
-        logger.info("🔄 使用传统筛选方法")
-        node = dsl.normalize_tree(conditions)
-        traditional_conditions = dsl.to_eval_dict(node) if node else {}
-        params = ScreeningParams(
-            market=market, date=date, adj=adj,
-            limit=limit, offset=offset, order_by=order_by,
-            **kwargs,
-        )
-        return await asyncio.to_thread(
-            self.traditional_service.run, traditional_conditions, params
-        )
-
-    def _convert_conditions_to_traditional_format(
-        self,
-        conditions: List[ScreeningCondition]
-    ) -> Dict[str, Any]:
-        """Delegate condition conversion to utils."""
-        return _convert_to_traditional_util(conditions)
 
     async def get_industries(self) -> Dict[str, Any]:
         """获取可用行业列表（委托数据层按数据源优先级读取标准库）。"""

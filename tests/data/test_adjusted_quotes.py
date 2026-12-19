@@ -214,56 +214,125 @@ async def test_read_latest_as_of_returns_latest_row_not_after_date(real_mongo_db
     assert latest["adj_factor"] == 3.0
 
 
-class _RecordingDataInterface:
-    """只实现 read / read_latest 的替身：在内存里按日期范围筛选并记录每次调用。
+@pytest.fixture
+async def observed_quotes(isolated_mongo_db):
+    """只读监听本例临时库的实际查询范围，避免把读全历史误判成有界查询。"""
+    from motor.motor_asyncio import AsyncIOMotorClient
+    from pymongo.monitoring import CommandListener
 
-    read_factor_rows 读多少是一个 I/O 量的问题，真实库里从返回值上看不出来
-    （读全历史与只读窗口的结果相同），所以用记录下来的调用范围做断言。
-    """
+    from app.core.config import settings
+    from app.data.storage.mongo import client as storage
 
-    def __init__(self, factors):
-        self._factors = sorted(factors, key=lambda r: r["trade_date"])
-        self.calls = []
+    queries = []
 
-    async def read(self, market, domain, symbol, start_date=None, end_date=None):
-        self.calls.append(("read", start_date, end_date))
-        return {"data": [
-            r for r in self._factors
-            if (start_date is None or r["trade_date"] >= start_date)
-            and (end_date is None or r["trade_date"] <= end_date)
-        ]}
+    class Reads(CommandListener):
+        def started(self, event):
+            if event.database_name == isolated_mongo_db.name and event.command_name in ("find", "aggregate"):
+                queries.append(event.command)
 
-    async def read_latest(self, market, domain, symbol, projection=None, as_of_date=None):
-        self.calls.append(("read_latest", as_of_date))
-        rows = [r for r in self._factors if as_of_date is None or r["trade_date"] <= as_of_date]
-        return rows[-1] if rows else None
+        def succeeded(self, event):
+            pass
+
+        def failed(self, event):
+            pass
+
+    client = AsyncIOMotorClient(settings.MONGO_URI, event_listeners=[Reads()])
+    previous = storage._motor_db
+    try:
+        storage._motor_db = client[isolated_mongo_db.name]
+        yield isolated_mongo_db, queries
+    finally:
+        storage._motor_db = previous
+        client.close()
 
 
-async def test_read_factor_rows_reads_window_plus_prior_row_only():
+async def test_read_factor_rows_reads_window_plus_prior_row_only(observed_quotes):
     """读取范围 = [窗口首日, end_date] 的因子行 + 窗口首日之前最近的一行（点查）。
 
     逐日因子序列的长历史股有数千行，逐股调用的消费方（选股）不能每只都读全历史。
     日线入参乱序时窗口首日仍取最早的一天；期初行与窗口内的行同一天时不重复带。
     """
-    factors = [
-        {"trade_date": d, "adj_factor": float(i + 1)}
+    db, queries = observed_quotes
+    await db[F_COLL].insert_many([
+        {"symbol": SYMBOL, "trade_date": d, "adj_factor": float(i + 1)}
         for i, d in enumerate(["2001-01-01", "2010-06-01", "2026-01-01", "2026-01-03", "2026-01-05"])
-    ]
-    di = _RecordingDataInterface(factors)
+    ])
+    di = DataInterface.get_instance()
     quotes = [{"trade_date": "2026-01-05"}, {"trade_date": "2026-01-02"}]
 
     rows = await read_factor_rows(di, "CN", SYMBOL, quotes, end_date="2026-01-06")
 
     assert [r["trade_date"] for r in rows] == ["2026-01-01", "2026-01-03", "2026-01-05"]
-    assert di.calls == [("read", "2026-01-02", "2026-01-06"), ("read_latest", "2026-01-02")]
+    window, previous = [q for q in queries if q.get("find") == F_COLL]
+    assert window["filter"] == {"symbol": SYMBOL, "trade_date": {"$gte": "2026-01-02", "$lte": "2026-01-06"}}
+    assert previous["filter"] == {"symbol": SYMBOL, "trade_date": {"$lte": "2026-01-02"}}
+    assert previous["sort"]["trade_date"] == -1 and previous["limit"] == 1
 
 
-async def test_read_factor_rows_skips_factor_read_without_quotes():
+async def test_read_factor_rows_skips_factor_read_without_quotes(observed_quotes):
     """窗口里没有日线就不读因子（选股时大量标的无行情，省掉两次查询）。"""
-    di = _RecordingDataInterface([{"trade_date": "2026-01-01", "adj_factor": 1.0}])
-
+    db, queries = observed_quotes
+    await _seed_factor(db, SYMBOL, "2026-01-01", 1.0)
+    di = DataInterface.get_instance()
     assert await read_factor_rows(di, "CN", SYMBOL, [], end_date="2026-01-06") == []
-    assert di.calls == []
+    assert queries == []
+
+
+async def test_technical_batch_matches_single_symbol_and_limits_queries(observed_quotes):
+    from app.data.query.screening_query import ScreeningQueryService
+
+    db, queries = observed_quotes
+    start, end = "2026-03-01", "2026-03-20"
+    symbols = [f"{600001 + i:06}" for i in range(100)]
+    for symbol in symbols[:3]:
+        for day in ("2026-03-20", "2026-03-02", "2026-03-01", "2026-03-21", "2026-02-28"):
+            await _seed_quote(db, symbol, day, 11, 12, 9, 10, 11)
+    await db[Q_COLL].insert_many([
+        {"symbol": symbols[0], "trade_date": end, "period": "weekly", "close": 88},
+        {"symbol": symbols[0], "trade_date": end, "close": 99},
+    ])
+    for day, value in (
+        ("2018-01-01", 0.5), ("2025-05-01", "invalid"), ("2026-02-01", 0), ("2026-03-02", 1),
+        ("2026-03-03", -1), ("2026-03-04", float("inf")), ("2026-03-05", True), ("2026-03-21", 4),
+    ):
+        await _seed_factor(db, symbols[0], day, value)
+    await _seed_factor(db, symbols[1], "2026-03-02", 2)
+    await _seed_factor(db, symbols[2], "2026-03-21", 3)
+    actual = await ScreeningQueryService().fetch_technical_windows(symbols, start, end)
+    assert len([q for q in queries if q.get("find") == Q_COLL]) == 1
+    assert len(queries) <= 3
+    assert set(actual) == set(symbols[:3])
+    assert [row["adj_factor"] for row in actual[symbols[0]]] == [0.5, 1, 1]
+    for symbol in symbols[:3]:
+        expected = await read_daily_quotes_adjusted("CN", symbol, start, end)
+        fields = ("trade_date", "close", "close_adj", "adj_factor", "volume", "data_source")
+        assert [tuple(row[f] for f in fields) for row in actual[symbol]] == [
+            tuple(row[f] for f in fields) for row in expected
+        ]
+    queries.clear()
+    assert await ScreeningQueryService().fetch_technical_windows(symbols[3:], start, end) == {}
+    assert len(queries) == 1 and queries[0]["find"] == Q_COLL
+
+
+async def test_technical_indicator_filter_only_reads_needed_domains(observed_quotes, threaded_mongo_db):
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    db, queries = observed_quotes
+    day = "2026-03-20"
+    await db.stock_basic_info.insert_one({"symbol": SYMBOL, "market": "CN"})
+    await db.stock_daily_indicators.insert_one({"symbol": SYMBOL, "trade_date": day, "pe_ttm": 8})
+    await _seed_quote(db, SYMBOL, day, 9, 11, 8, 10, 9)
+    conditions = [
+        {"field": "pe_ttm", "operator": "<", "value": 10},
+        {"field": "ma20", "operator": ">", "value": 9},
+    ]
+    result = await asyncio.to_thread(ScreeningService().run, conditions, ScreeningParams(date=day, exclude_new_days=0))
+    assert [(it["symbol"], it["ma20"], it["pe_ttm"]) for it in result["items"]] == [(SYMBOL, 10, 8)]
+    assert len([q for q in queries if q.get("find") == "stock_basic_info"]) == 1
+    assert not any(q.get("aggregate") == "stock_financial_data" for q in queries)
+    assert not any(
+        stage.get("$lookup", {}).get("from") == Q_COLL for q in queries for stage in q.get("pipeline", [])
+    )
 
 
 async def test_read_daily_quotes_adjusted_carries_prior_factor_across_long_gap(real_mongo_db):
@@ -463,7 +532,10 @@ async def test_screening_pct_chg_and_indicators_adjusted(real_mongo_db):
             {"field": "close", "op": "<", "value": 15},
         ],
     }
-    params = ScreeningParams(market="CN", date=ex_date)
+    params = ScreeningParams(market="CN", date=ex_date, order_by=[
+        {"field": field, "direction": "desc"}
+        for field in ("ma10", "ema12", "ema26", "boll_mid", "boll_upper", "boll_lower", "atr14")
+    ])
 
     loop = asyncio.get_running_loop()
     set_main_loop(loop)
@@ -476,7 +548,13 @@ async def test_screening_pct_chg_and_indicators_adjusted(real_mongo_db):
     assert len(items) == 1, f"复权口径条件应命中 {SYMBOL}: {result['items']}"
     assert items[0]["pct_chg"] == pytest.approx(5.0, abs=1e-6)
     assert items[0]["close"] == 10.5
-    # ma5 前复权口径 10.1（不复权 18.1）
+    # 内部旧字段在条件或排序引用时按需返回，与展示字段共用前复权价格。
+    assert items[0]["ma5"] == pytest.approx(10.1)
+    assert items[0]["ma10"] == pytest.approx(10.05)
+    assert items[0]["ema12"] == pytest.approx(10 + 1 / 13)
+    assert items[0]["ema26"] == pytest.approx(10 + 1 / 27)
+    assert items[0]["boll_lower"] < items[0]["boll_mid"] < items[0]["boll_upper"]
+    assert items[0]["atr14"] == pytest.approx((13 * 0.15 + 0.6) / 14)
     assert items[0]["ma20"] is not None  # 指标列已计算
 
 

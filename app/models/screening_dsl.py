@@ -250,27 +250,6 @@ def parse_and_validate(raw: Any, known_fields: Optional[Iterable[str]] = None) -
     return node
 
 
-def to_eval_dict(node: Optional[Dict[str, Any]]) -> Dict[str, Any]:
-    """转为 eval_utils 期望的旧 DSL 结构（group/leaf，op/right_field）。"""
-    if not node:
-        return {}
-    if is_group(node):
-        return {
-            "op": "group",
-            "logic": node.get("logic", "AND"),
-            "children": [to_eval_dict(c) for c in node.get("children", [])],
-        }
-    out: Dict[str, Any] = {
-        "field": node["field"],
-        "op": node["operator"],
-    }
-    if node.get("target_field") is not None:
-        out["right_field"] = node["target_field"]
-    else:
-        out["value"] = node.get("value")
-    return out
-
-
 def prune_tree(node: Optional[Dict[str, Any]],
                allowed_fields: Iterable[str]) -> Optional[Dict[str, Any]]:
     """裁剪掉字段不在白名单的叶子；裁剪后为空的组合节点一并移除。"""
@@ -357,14 +336,24 @@ def compare_values(actual: Any, operator: str, right: Any,
     return False
 
 
-def evaluate_detail(node: Optional[Dict[str, Any]],
-                    get_value: Callable[[str], Any]) -> Dict[str, Any]:
-    """求值并生成解释：{matched, hits, missing_fields}。"""
+def evaluate_detail(
+    node: Optional[Dict[str, Any]],
+    get_value: Callable[[str], Any],
+    *,
+    get_previous: Optional[Callable[[str], Any]] = None,
+) -> Dict[str, Any]:
+    """求值并返回匹配、命中解释及缺失字段。技术筛选可提供前一交易日的取值函数。
+
+    未提供前值函数的单日查询沿用原比较规则，不判定穿越。提供时前一日允许相等，
+    本日须严格越过目标。任何一侧缺少任一日的值都不构成穿越。
+    """
     if not node:
         return {"matched": True, "hits": [], "missing_fields": []}
 
     if is_group(node):
-        child_results = [evaluate_detail(c, get_value) for c in node.get("children", [])]
+        child_results = [
+            evaluate_detail(c, get_value, get_previous=get_previous) for c in node.get("children", [])
+        ]
         logic = node.get("logic", "AND")
         flags = [r["matched"] for r in child_results]
         if logic == "AND":
@@ -394,7 +383,19 @@ def evaluate_detail(node: Optional[Dict[str, Any]],
         target_actual = get_value(target)
         if target_actual is None or (isinstance(target_actual, float) and target_actual != target_actual):
             missing.append(target)
-        matched = compare_values(actual, operator, target_actual, is_field_compare=True)
+        if operator in _CROSS_OPS and get_previous is not None:
+            previous, previous_target = get_previous(field), get_previous(target)
+            for key, value in ((field, previous), (target, previous_target)):
+                if (value is None or (isinstance(value, float) and value != value)) and key not in missing:
+                    missing.append(key)
+            before, after = ("<=", ">") if operator == "cross_up" else (">=", "<")
+            matched = (
+                not missing
+                and compare_values(previous, before, previous_target, is_field_compare=True)
+                and compare_values(actual, after, target_actual, is_field_compare=True)
+            )
+        else:
+            matched = compare_values(actual, operator, target_actual, is_field_compare=True)
         hit: Dict[str, Any] = {
             "field": field, "operator": operator, "value": target,
             "actual": actual, "target_field": target, "actual_target": target_actual,

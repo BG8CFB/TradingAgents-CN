@@ -132,11 +132,56 @@ async def test_fields_metadata(api_env):
     fields = data["fields"]
     assert fields["amount"]["display_name"] == "成交额"
     assert fields["amount"]["unit"] == "元"
+    assert fields["volume"]["unit"] == "股"
+    assert fields["volume_ratio"]["unit"] == "倍"
     assert fields["pe_ttm"]["data_domain"] == "daily_indicators"
     assert fields["pe_ttm"]["freshness"]
     assert fields["symbol"]["data_domain"] == "basic_info"
     assert fields["ret_5d"]["data_domain"] == "factor_scores"
     assert "factor" in data["categories"]
+    assert "ma60" in data["categories"]["technical"]
+    assert set(data["categories"]["technical"]).isdisjoint(data["categories"]["trading"])
+    assert fields["ma60"]["data_domain"] == "daily_quotes"
+    assert fields["ma60"]["freshness"] == fields["ma20"]["freshness"]
+    assert fields["ma60"]["unit"] == "元"
+
+
+@pytest.mark.parametrize("field", ["ma20", "ma60"])
+async def test_technical_sort_without_technical_filter_runs_before_paging(api_env, threaded_mongo_db, field):
+    """条件只用收盘价，仍须按日线技术值在全部命中股票间排序。"""
+    client, db = api_env
+    await db.stock_daily_quotes.insert_many([
+        {"symbol": sym, "trade_date": "2026-12-16", "close": price, "period": "daily"}
+        for sym, price in zip(SYMS[:2], [20, 60])
+    ])
+    response = await client.post("/api/screening/run", json={
+        "conditions": [{"field": "close", "operator": ">", "value": 0}],
+        "sort": [{"field": field, "direction": "desc"}], "limit": 1, "date": "2026-12-17",
+        "universe": {"symbols": SYMS[:2]}, "exclude_new_days": 0,
+    })
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["optimization_used"] == "traditional"
+    assert data["total"] == 2
+    assert [(it["symbol"], it[field]) for it in data["items"]] == [(SYMS[1], 36)]
+
+
+@pytest.mark.parametrize("technical", [False, True])
+async def test_volume_matches_100_shares_without_rescaling(api_env, threaded_mongo_db, technical):
+    client, db = api_env
+    await db.stock_daily_quotes.update_one({"symbol": SYMS[0]}, {"$set": {"volume": 100}})
+    conditions = [{"field": "volume", "operator": "==", "value": 100}]
+    if technical:
+        conditions.append({"field": "ma60", "operator": ">", "value": 0})
+    response = await client.post("/api/screening/run", json={
+        "conditions": conditions, "date": "2026-12-17", "universe": {"symbols": SYMS[:2]},
+        "exclude_new_days": 0,
+    })
+    assert response.status_code == 200, response.text
+    data = response.json()["data"]
+    assert data["optimization_used"] == ("traditional" if technical else "database")
+    assert [(it["symbol"], it["volume"]) for it in data["items"]] == [(SYMS[0], 100)]
+    assert data["items"][0]["hits"][0]["actual"] == 100
 
 
 async def test_run_nested_sort_paging_and_response_fields(api_env):

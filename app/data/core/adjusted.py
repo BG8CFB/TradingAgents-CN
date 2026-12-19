@@ -28,6 +28,7 @@ daily_quotes 存不复权价（冻结约定），跨除权除息日的涨跌幅 
 """
 
 from bisect import bisect_right
+from math import isfinite
 from typing import Any, Dict, List, Optional
 
 from app.data.core.interface import DataInterface
@@ -37,12 +38,11 @@ _ADJ_PRICE_FIELDS = ("open", "high", "low", "close", "pre_close")
 
 
 def _is_valid_factor_row(row: Any) -> bool:
-    """因子行能否参与对齐：有业务日期，且 adj_factor 是数值。"""
-    return (
-        isinstance(row, dict)
-        and bool(row.get("trade_date"))
-        and isinstance(row.get("adj_factor"), (int, float))
-    )
+    """累计因子可小于一，但须为有业务日期的有限正数。"""
+    if not isinstance(row, dict) or not row.get("trade_date"):
+        return False
+    value = row.get("adj_factor")
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and isfinite(value) and value > 0
 
 
 def apply_adj_factors(
@@ -95,13 +95,8 @@ async def read_factor_rows(
 
     只读两段，不读全历史：[窗口首日, end_date] 的因子行，加窗口首日当天及之前
     最近的一行（``di.read_latest(as_of_date=…)`` 按主键点查）。阶跃语义下更早
-    的行用不到——它们只决定窗口首日之前的因子。因子序列可能是逐日的（长历史
-    股数千行），全历史读取会让逐股调用的消费方（选股）为每个标的反复读几十年
-    的因子。
-
-    ``di`` 由调用方传入（``DataInterface.get_instance()``），读取范围因此可以
-    不连库测试。期初行不是有效因子行（缺日期或因子非数值）时退回全历史读取：
-    该用的是更早的最近一行有效因子，点查拿不到。
+    的行只决定窗口首日之前的因子。若期初行缺少日期或有效的有限正因子，
+    则读取截止日及以前的历史，供对齐时回退到最近的有效因子。
 
     Args:
         di: 数据读取入口

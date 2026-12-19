@@ -62,3 +62,16 @@
 | 用户路径 | [手机真实筛选](../research/screenshots/board-screen-mobile.png)。1440 和 375 两种视口按 20 日均线大于零查询，返回 600519、300750、000001，桌面展开解释，CSV 和 JSON 各三行，跳转验证页后股票和市场一致，未触发额外模型任务。 |
 
 主控执行 `python -m pytest tests/data/factors tests/data/test_factor_score_job.py tests/services/test_strategy_service.py tests/services/test_insight_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/data/test_indicator_calendar_consumers.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/models/test_models_screening.py tests/data/test_adjusted_quotes.py -m "not ai"`，191 项通过。Ruff 与四条导入契约通过。该次现场基于 5,583 条资料、三只有足够行情的隔离库，首轮界面耗时 8.3–8.9 秒，须继续消除逐股往返。撤回本提交即可恢复旧查询，历史样本和用户配置均无需改写。
+
+### 技术筛选的批量窗口
+
+| 边界 | 运行代码与观察 |
+| --- | --- |
+| 请求与求值 | `app/services/enhanced_screening_service.py` 根据条件、交叉和排序字段选路。`app/models/screening_dsl.py` 的 `evaluate_detail` 和 `sort_records` 供两条路径共用，移除中间树转换、旧求值器和未注册的辅助目录。缺数据不冒充零值，按缺字段统计。 |
+| 读库 | `app/data/query/screening_query.py` 的 `fetch_technical_windows` 按批查截至当日、起点前推 220 个自然日的日线和复权因子，`app/data/core/adjusted.py` 复用复权算法。日历与行情回退均按交易日去重，字符串及 BSON 日期混存不再把上市两天的股票误计为一天。 |
+| 运算 | `app/services/screening_service.py` 每批至多 200 只。按条件和排序字段计算技术序列，分页后补展示列。交叉使用相邻两根可见 K 线，MA60 与其他均线沿用 `app/utils/indicators.py` 的 `min_periods=1`，短历史的均线取已有样本。成交量按股。 |
+| 稀疏实测 | 5,583 条资料和 467 根日线，20 日均线大于零。MongoDB 命令监听记录日线 find 从 5,583 次降至 28 次，总命令 5,594 → 39，分组计时 8.398–9.086 秒 → 0.284–0.369 秒。3 只结果和顺序不变，缺失数从 0 纠正到 5,580。 |
+| 密集实测 | 600 只，窗口内每股 155 根，另有 60 根更早记录及对应因子。日线和因子各 3 次查询，按索引每批各读 31,000 行，600 只命中，总耗时 2.866–3.050 秒。未以稀疏样本估算完整市场耗时。 |
+| 交互复验 | 桌面 1440 和手机 375 显示 191、187 毫秒，见[手机改前](../research/screenshots/board-screen-mobile.png)与[改后](../research/screenshots/speed-screen-mobile.png)。CSV、JSON 各三条，验证跳转预填正确。工作流 `8ac9081e-1c18-424d-a02f-25a08879811e` 重跑 2026-11-09，000001、300750、600519 分别 11.89、248.64、1444.99，来源均为当日 akshare 记录。 |
+
+主控在独立库运行 `python -m pytest tests/data/factors tests/data/test_factor_score_job.py tests/services/test_strategy_service.py tests/services/test_insight_service.py tests/data/test_screening_as_of.py tests/data/test_screening_query.py tests/data/test_indicator_calendar_consumers.py tests/services/test_screening_dsl.py tests/routers/test_screening_api.py tests/routers/test_screening_strategies_api.py tests/models/test_models_screening.py tests/data/test_adjusted_quotes.py tests/data/test_screening_field_parity.py -m "not ai"`，229 项通过，Ruff 与四条导入契约通过。撤回本批代码即可恢复旧路径，历史快照与用户数据不变。

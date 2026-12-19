@@ -270,20 +270,26 @@ BASIC_FIELDS_INFO = {
         field_type=FieldType.FUNDAMENTAL,  # 改为 FUNDAMENTAL，因为现在在视图中可以直接查询
         data_type="number",
         description="成交量",
-        unit="手",
+        unit="股",
         supported_operators=[OperatorType.GT, OperatorType.LT, OperatorType.GTE, OperatorType.LTE, OperatorType.BETWEEN]
     ),
 
     # 技术指标字段
-    "ma20": FieldInfo(
-        name="ma20",
-        display_name="20日均线",
-        field_type=FieldType.TECHNICAL,
-        data_type="number",
-        description="20日移动平均线",
-        unit="元",
-        supported_operators=[OperatorType.GT, OperatorType.LT, OperatorType.GTE, OperatorType.LTE, OperatorType.BETWEEN]
-    ),
+    **{
+        f"ma{days}": FieldInfo(
+            name=f"ma{days}",
+            display_name=f"{days}日均线",
+            field_type=FieldType.TECHNICAL,
+            data_type="number",
+            description=f"最近{days}个交易日的前复权收盘均价，样本不足时按可用日线计算",
+            unit="元",
+            supported_operators=[
+                OperatorType.GT, OperatorType.LT, OperatorType.GTE, OperatorType.LTE, OperatorType.BETWEEN,
+                OperatorType.CROSS_UP, OperatorType.CROSS_DOWN,
+            ],
+        )
+        for days in (20, 60)
+    },
     "rsi14": FieldInfo(
         name="rsi14",
         display_name="RSI指标",
@@ -385,7 +391,7 @@ _BASIC_FIELD_DOMAIN = {
     "roe": "financial_data",
     "close": "market_quotes", "pct_chg": "market_quotes",
     "amount": "market_quotes", "volume": "market_quotes",
-    "ma20": "daily_quotes", "rsi14": "daily_quotes",
+    "ma20": "daily_quotes", "ma60": "daily_quotes", "rsi14": "daily_quotes",
     "kdj_k": "daily_quotes", "kdj_d": "daily_quotes", "kdj_j": "daily_quotes",
     "dif": "daily_quotes", "dea": "daily_quotes", "macd_hist": "daily_quotes",
 }

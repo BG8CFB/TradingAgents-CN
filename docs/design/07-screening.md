@@ -25,7 +25,7 @@
 
 - 节点类型：条件叶子 `{field, operator, value}` 或字段比较 `{field, operator, target_field}`；组合节点 `{logic: AND|OR|NOT, children: [...]}`（可嵌套任意层，限制最大深度 5、最大叶子数 100，超限 400）。
 - 操作符：`>` `>=` `<` `<=` `==` `!=` `in` `not_in` `contains` `between` `cross_up` `cross_down`（传统 K 线路径）。
-- 路径语义：字段全部来自 `BASIC_FIELDS_INFO` 与因子字段；同时依赖 `daily_indicators`/`market_quotes`/`financial_data`/`factor_scores` 的字段走 DB 四阶段聚合路径（`app/data/query/screening_query.py`），技术形态类字段走传统 K 线路径（`screening_service.py`）；嵌套逻辑在 DB 路径下用 MongoDB `$and/$or/$nor` 等价表达，传统路径用已有 `eval_utils`；两路径结果一致（同一组条件写对拍测试）。
+- 财务、估值、行情和因子走 `app/data/query/screening_query.py` 批量查询，安全的谓词才下推。包含技术指标、交叉或按技术字段排序时由 `app/services/screening_service.py` 分批读取复权行情，两条路径共享 `screening_dsl.evaluate_detail` 求值和解释。见[字段口径与批量窗口](07-screening-field-parity.md#技术筛选的批量窗口)。
 - 字段元数据 `GET /api/screening/fields` 增：`data_domain`（依赖数据域）、`freshness`（该域更新频率/时效说明）、`unit`（单位）、`label`（中文标签，修正「成交量」→「成交额」口径错误）。
 
 ## 3. 排序、分页、解释、导出
@@ -80,7 +80,7 @@
 
 | 设计条目 | 代码位置 | 状态 |
 |---|---|---|
-| DSL 解析/校验（嵌套/字段比较/深度限制） | `app/models/screening_dsl.py`、`app/models/screening.py`（FieldInfo/data_domain/freshness）、`app/services/screening/eval_utils.py` | 已落地（DSL 后端提交） |
+| DSL 解析/校验（嵌套/字段比较/深度限制） | `app/models/screening_dsl.py`、`app/models/screening.py`（FieldInfo/data_domain/freshness）、`app/services/screening_service.py` | 已落地（DSL 后端提交） |
 | DB 路径嵌套 $and/$or/$nor 与 sort/offset | `app/data/query/screening_query.py`（`translate_tree_to_mongo` 等）、`app/services/database_screening_service.py`、`enhanced_screening_service.py` | 已落地（DSL 后端提交） |
 | 统一排除规则与 data_status | `app/models/screening_dsl.py`（规则纯函数）、`app/services/screening/status_service.py`、`routers/screening.py` | 已落地（DSL 后端提交） |
 | 结果存储/导出 | `app/services/screening/run_service.py`、`app/data/storage/mongo/repositories/screening_runs_repo.py`、`routers/screening.py`（/runs、/runs/{id}/export、/daily/export） | 已落地（DSL 后端提交） |

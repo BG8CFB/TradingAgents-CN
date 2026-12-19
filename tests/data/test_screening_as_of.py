@@ -7,7 +7,7 @@
 import asyncio
 import csv
 import io
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -682,6 +682,140 @@ async def test_historical_technical_filter_reports_the_actual_quote_source(scree
     assert result["total"] == 1
     item = result["items"][0]
     assert (item["close"], item["trade_date"], item["data_source"]) == (10, request.date, "akshare")
+
+
+@pytest.mark.parametrize("as_datetime", [False, True])
+async def test_technical_cross_uses_adjusted_prices_even_when_last_factor_is_one(threaded_mongo_db, as_datetime):
+    """旧因子 0.5 回到 1，末日从均线下方向上穿越；旧记录和周线不能覆盖同日日线。"""
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    db = threaded_mongo_db
+    symbol = "300001"
+    cutoff = datetime(2026, 7, 21)
+
+    def day(delta):
+        dt = cutoff + timedelta(days=delta)
+        return dt if as_datetime else dt.date().isoformat()
+
+    await db.stock_basic_info.insert_one({"symbol": symbol, "market": "CN"})
+    await db.stock_daily_quotes.insert_many([
+        {"symbol": symbol, "period": "daily", "trade_date": day(i), "data_source": "history",
+         "close": close, "volume": 100, "open": close, "high": close + 1, "low": close - 1}
+        for i, close in enumerate([20] * 59 + [9, 11, 90], start=-60)
+    ] + [
+        {"symbol": symbol, "trade_date": day(0), "period": "weekly", "close": 100},
+        {"symbol": symbol, "trade_date": day(0), "close": 99, "volume": 0},
+    ])
+    await db.stock_adj_factors.insert_many([
+        {"symbol": symbol, "trade_date": day(i), "adj_factor": factor}
+        for i, factor in [(-600, 0.5), (-1, 1.0), (1, 8.0)]
+    ])
+    tree = {"logic": "AND", "children": [
+        {"field": "close", "operator": "cross_up", "target_field": "ma60"},
+        {"field": "ma20", "operator": "==", "value": 10},
+        {"field": "volume", "operator": "==", "value": 100},
+    ]}
+    params = ScreeningParams(date="2026-07-21", exclude_new_days=0)
+    result = await asyncio.to_thread(ScreeningService().run, tree, params)
+    assert result["total"] == 1
+    item = result["items"][0]
+    assert (item["trade_date"], item["data_source"], item["volume"]) == (params.date, "history", 100)
+    assert (item["close"], item["ma20"], item["ma60"]) == (11, 10, 10)
+    assert item["pct_chg"] == pytest.approx((11 / 9 - 1) * 100)
+    assert item["hits"][0]["actual_target"] == 10
+    assert all(item[field] is not None for field in ("rsi14", "dif", "dea", "macd_hist", "kdj_k", "kdj_d", "kdj_j"))
+
+
+async def test_technical_exclusions_and_sparse_close_only_quotes(threaded_mongo_db):
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    db = threaded_mongo_db
+    cutoff = "2026-07-21"
+    symbols = [f"{300001 + i:06}" for i in range(6)]
+    await db.stock_basic_info.insert_many([
+        {"symbol": symbol, "name": "ST名称" if i == 1 else "公司", "market": "CN",
+         "updated_at": "2026-01-01", "list_date": cutoff if i == 2 else "2020-01-01"}
+        for i, symbol in enumerate(symbols)
+    ])
+    await db.stock_daily_quotes.insert_many([
+        {"symbol": symbols[0], "trade_date": cutoff, "close": 12.0, "volume": 100, "pct_chg": 0},
+        {"symbol": symbols[2], "trade_date": cutoff, "close": 1, "volume": 100},
+        {"symbol": symbols[3], "trade_date": cutoff, "close": 5, "volume": 0},
+        {"symbol": symbols[4], "trade_date": cutoff, "close": 6, "period": "weekly"},
+        {"symbol": symbols[5], "trade_date": "2026-07-22", "close": 7},
+    ])
+    await db.trade_calendar.insert_many([
+        {"exchange": "SSE", "cal_date": day, "is_open": True} for day in ("2026-07-20", cutoff)
+    ])
+    params = ScreeningParams(date=cutoff, exclude_new_days=2)
+    condition = {"field": "ma20", "operator": ">", "value": 0}
+    result = await asyncio.to_thread(ScreeningService().run, condition, params)
+    assert result["exclusions"] == {"st": 1, "suspended": 1, "new": 1, "missing": 2}
+    assert result["total"] + sum(result["exclusions"].values()) == len(symbols)
+    assert [(v["symbol"], v["ma20"], v["pct_chg"], v["kdj_k"]) for v in result["items"]] == [
+        (symbols[0], 12, 0, None)
+    ]
+
+
+@pytest.mark.parametrize("with_calendar", [True, False])
+async def test_technical_new_stock_counts_mixed_dates_once(threaded_mongo_db, with_calendar):
+    """无日历时回退到日线。两种存储格式在截止日都算开市，重复日期不增加上市天数。"""
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    db = threaded_mongo_db
+    symbol, cutoff = "300003", "2026-03-20"
+    dates = [datetime(2026, 3, 19), datetime(2026, 3, 20, 15), cutoff, "2026-03-23"]
+    await db.stock_basic_info.insert_one({"symbol": symbol, "market": "CN", "list_date": "2026-03-19"})
+    await db.stock_daily_quotes.insert_many([
+        {"symbol": symbol, "trade_date": day, "close": 10, "volume": 100} for day in dates
+    ] + [{"symbol": symbol, "period": "weekly", "trade_date": "2026-03-27", "close": 99}])
+    if with_calendar:
+        await db.trade_calendar.insert_many([{"cal_date": day, "is_open": True} for day in dates])
+
+    service = ScreeningService()
+    condition = {"field": "ma20", "operator": ">", "value": 0}
+    for limit, expected in [(2, 1), (3, 0)]:
+        params = ScreeningParams(date=cutoff, exclude_new_days=limit)
+        result = await asyncio.to_thread(service.run, condition, params)
+        assert (result["total"], result["exclusions"]["new"]) == (expected, 1 - expected)
+    query = ScreeningQueryService()
+    assert await query.get_trade_dates(start="2026-03-19", end=cutoff) == ["2026-03-19", cutoff]
+    assert await query.get_trade_dates() == ["2026-03-19", cutoff, "2026-03-23"]
+    assert await query.get_latest_trade_date() == "2026-03-23"
+
+
+async def test_technical_crossing_boundaries_nested_conditions_and_order(threaded_mongo_db):
+    """昨日相等可穿越，今日相等不算穿越。只缺昨收时不把可用的昨日均线也记为缺失。"""
+    from app.models import screening_dsl as dsl
+    from app.services.screening_service import ScreeningParams, ScreeningService
+
+    db = threaded_mongo_db
+    codes = ["300010", "300011", "300012", "300013"]
+    await db.stock_basic_info.insert_many([{"symbol": symbol, "market": "CN"} for symbol in codes])
+    days = ["2026-03-17", "2026-03-18", "2026-03-19"]
+    await db.stock_daily_quotes.insert_many([
+        {"symbol": code, "trade_date": day, "close": close, "volume": volume}
+        for code, prices, volume in zip(codes, ([10, 10, 11], [10, 10, 9], [10, 10, 10], [10, None, 12]), (1, 2, 3, 4))
+        for day, close in zip(days, prices)
+    ])
+    up = {"field": "close", "operator": "cross_up", "target_field": "ma20"}
+    down = {**up, "operator": "cross_down"}
+    tree = {"logic": "AND", "children": [
+        {"field": "close", "operator": ">=", "value": 9},
+        {"logic": "OR", "children": [up, down, {"field": "volume", "operator": "==", "value": 4}]},
+    ]}
+    params = ScreeningParams(
+        date=days[-1], exclude_new_days=0, order_by=[{"field": "ma20", "direction": "desc"}]
+    )
+    result = await asyncio.to_thread(ScreeningService().run, tree, params)
+    assert [it["symbol"] for it in result["items"]] == [codes[3], codes[0], codes[1]]
+    for item, previous, operator in zip(result["items"], [None, 10, 10], ["==", "cross_up", "cross_down"]):
+        assert item["hits"][-1]["operator"] == operator
+        assert item["missing_fields"] == (["close"] if previous is None else [])
+        prior = {"close": previous, "ma20": 10}
+        detail = dsl.evaluate_detail(dsl.normalize_tree(tree), item.get, get_previous=prior.get)
+        assert detail == {"matched": True, "hits": item["hits"], "missing_fields": item["missing_fields"]}
+    assert not dsl.evaluate_detail(up, result["items"][1].get)["matched"]
 
 
 @pytest.mark.asyncio

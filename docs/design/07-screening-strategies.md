@@ -74,4 +74,4 @@
 | 策略定义/权重/风险/适用场景/数据依赖 | `config/screening/strategies.yaml`（6 策略 + score_weights + factor_groups） | 已落地（c5c1ab75） |
 | 策略服务读取与自定义 CRUD/运行叠加 | `app/services/screening/strategy_service.py` | 已落地（c5c1ab75） |
 | 策略 API 返回字段 | `app/routers/screening.py`（`/strategies`、`/strategies/custom`、`/run`） | 已落地（c5c1ab75） |
-| 条件 DSL 解释与排除规则 | `app/models/screening_dsl.py`、`app/services/screening/eval_utils.py` | 已落地（c5c1ab75） |
+| 条件 DSL 解释与排除规则 | `app/models/screening_dsl.py` 的 `evaluate_detail`、`app/services/screening_service.py` | 已落地，两条路径共用条件树和缺失语义 |

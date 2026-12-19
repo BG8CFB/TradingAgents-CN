@@ -19,12 +19,16 @@
 
 import logging
 import re
+from datetime import datetime, timedelta
+from functools import lru_cache
 from typing import Any, Dict, List, Optional, Tuple
 
+from app.data.core.adjusted import apply_adj_factors
 from app.data.core.as_of import (
     as_of_day,
     is_record_visible,
     mongo_as_of_filter,
+    normalize_day,
     project_basic_info_for_as_of,
 )
 from app.data.core.domain import daily_quote_rows
@@ -102,6 +106,19 @@ _INDICATOR_GROUP_FIELDS = [
     "total_mv", "circ_mv", "pe_ttm", "pb", "pb_mrq",
     "turnover_rate", "volume_ratio", "roe",
 ]
+
+
+def _day_window(field: str, start: Optional[str], end: Optional[str]) -> Dict:
+    """按业务日闭区间读 ISO 字符串和旧 BSON 日期，保留两类索引的范围查询。"""
+    if not start and not end:
+        return {}
+    bounds = {}
+    if start:
+        bounds["$gte"] = datetime.fromisoformat(start)
+    if end:
+        bounds["$lt"] = datetime.fromisoformat(end) + timedelta(days=1)
+    iso = {op: value.date().isoformat() for op, value in bounds.items()}
+    return {"$or": [{field: iso}, {field: bounds}]}
 
 
 class ScreeningQueryService:
@@ -211,7 +228,7 @@ class ScreeningQueryService:
                 if exclude_st and dsl.is_st_name(bi.get("name"), symbol=sym):
                     exclusions["st"] += 1
                     continue
-                if exclude_suspended and self._is_suspended_at(qd, as_of):
+                if exclude_suspended and self.is_suspended_at(qd, as_of):
                     exclusions["suspended"] += 1
                     continue
                 if dsl.is_new_stock(bi.get("list_date"), trade_dates or [],
@@ -374,7 +391,7 @@ class ScreeningQueryService:
     # ── 数据集抓取 ──────────────────────────────────────
 
     @staticmethod
-    def _is_suspended_at(quote: Dict[str, Any], as_of: Optional[str]) -> bool:
+    def is_suspended_at(quote: Dict[str, Any], as_of: Optional[str]) -> bool:
         """历史模式只认截止日当天的行情记录，未知或旧日记录不推断停牌。"""
         if as_of and dsl.normalize_date(quote.get("trade_date")) != as_of_day(as_of):
             return False
@@ -503,6 +520,72 @@ class ScreeningQueryService:
             quotes_map[str(symbol)] = doc
         return quotes_map
 
+    async def fetch_technical_windows(
+        self, symbols: List[str], start_date: str, end_date: str,
+    ) -> Dict[str, List[Dict]]:
+        """读取一批 A 股在闭区间内的复权日线，各股日期升序，缺行情的股票不返回。
+
+        调用方分批传入股票。只为有日线的股票读取窗口内因子，必要时按索引取期初值。
+        库故障原样抛出，不能将读取失败当成无复权事件。
+        """
+        if not symbols:
+            return {}
+        db = get_motor_db()
+        quotes = db[get_collection_name("daily_quotes", "CN")]
+        factors = db[get_collection_name("adj_factors", "CN")]
+        window = _day_window("trade_date", start_date, end_date)
+        projection = dict.fromkeys((
+            "symbol", "trade_date", "period", "data_source", "open", "high", "low", "close",
+            "pre_close", "pct_chg", "volume", "vol", "amount", "status", "suspended",
+        ), 1)
+        by_symbol: Dict[str, List[Dict]] = {}
+        # 交易日跨股票、行情与因子反复出现，只在本批次内复用日期解析结果。
+        day = lru_cache(maxsize=512)(normalize_day)
+        rows = quotes.find(
+            {"symbol": {"$in": symbols}, "period": {"$in": [None, "daily"]}, **window},
+            {"_id": 0, **projection},
+        )
+        async for row in rows:
+            row["trade_date"] = day(row["trade_date"])
+            if row["trade_date"]:
+                if row.get("volume") is None and row.get("vol") is not None:
+                    row["volume"] = row["vol"]
+                by_symbol.setdefault(row["symbol"], []).append(row)
+        if not by_symbol:
+            return {}
+        for symbol, group in by_symbol.items():
+            by_symbol[symbol] = sorted(daily_quote_rows(group), key=lambda r: r["trade_date"])
+
+        factor_rows = {symbol: [] for symbol in by_symbol}
+        valid = {"adj_factor": {"$gt": 0, "$lt": float("inf")}}
+        fields = {"_id": 0, "symbol": 1, "trade_date": 1, "adj_factor": 1}
+        async for row in factors.find({"symbol": {"$in": list(by_symbol)}, **valid, **window}, fields):
+            row["trade_date"] = day(row["trade_date"])
+            if row["trade_date"]:
+                factor_rows[row["symbol"]].append(row)
+
+        need_prior = [
+            symbol for symbol, group in by_symbol.items()
+            if not any(f["trade_date"] <= group[0]["trade_date"] for f in factor_rows[symbol])
+        ]
+        if need_prior:
+            # BSON 跨类型排序不代表时间先后，分别取最近一行，交给同一阶跃对齐函数选取。
+            pipeline = [{"$documents": [{"symbol": symbol} for symbol in need_prior]}]
+            for name, bound in (("iso", start_date), ("date", datetime.fromisoformat(start_date))):
+                pipeline.append({"$lookup": {
+                    "from": factors.name, "localField": "symbol", "foreignField": "symbol", "as": name,
+                    "pipeline": [
+                        {"$match": {"trade_date": {"$lt": bound}, **valid}},
+                        {"$sort": {"trade_date": -1}}, {"$limit": 1}, {"$project": fields},
+                    ],
+                }})
+            async for doc in db.aggregate(pipeline):
+                for row in doc["iso"] + doc["date"]:
+                    row["trade_date"] = day(row["trade_date"])
+                    factor_rows[doc["symbol"]].append(row)
+
+        return {symbol: apply_adj_factors(group, factor_rows[symbol]) for symbol, group in by_symbol.items()}
+
     async def _fetch_latest_financial(
         self, coll, symbols: Optional[List[str]], source: Optional[str],
         as_of: Optional[str] = None,
@@ -595,10 +678,12 @@ class ScreeningQueryService:
         self, symbols: List[str], fields: List[str], market: str = "CN",
         source: Optional[str] = None,
         date: Optional[str] = None,
+        *, universe_docs: Optional[Dict[str, Dict]] = None,
     ) -> Dict[str, Dict[str, Any]]:
         """批量取指定字段的合并值（传统路径复用；不应用排除规则）。
 
         传入 date 时按该日收盘时点取可见数据，不读取实时快照或未来记录。
+        universe_docs 可复用同次筛选中 fetch_universe 已按同一时点投影的结果。
         """
         if not symbols or not fields:
             return {}
@@ -611,20 +696,24 @@ class ScreeningQueryService:
         )]
         financial_coll = db[get_collection_name("financial_data", market)]
         factor_coll = db[get_collection_name("factor_scores", market)]
-        basic_map = await self.fetch_universe({"symbols": symbols}, market=market, as_of=as_of)
+        basic_map = universe_docs
+        if basic_map is None:
+            basic_map = await self.fetch_universe({"symbols": symbols}, market=market, as_of=as_of)
+        field_set = set(fields)
+        # 历史财务字段只认已公告的财报，不回退指标与因子副本。
+        fallback_fields = field_set - _FINANCIAL_FIELDS if historical else field_set
         indicators_map = await self._fetch_latest_indicators(
             indicator_coll, symbols, source, as_of=as_of, market=market
-        )
-        quotes_map = await self._fetch_quotes(quotes_coll, symbols, as_of=as_of)
+        ) if fallback_fields & _INDICATOR_FIELDS else {}
+        quotes_map = await self._fetch_quotes(
+            quotes_coll, symbols, as_of=as_of
+        ) if field_set & (_QUOTE_FIELDS | {"trade_date"}) else {}
         financial_map = await self._fetch_latest_financial(
             financial_coll, symbols, source, as_of=as_of
-        )
-        field_set = set(fields)
-        factor_map: Dict[str, Dict] = {}
-        if fields and any(f in _FACTOR_FIELDS for f in field_set):
-            factor_map = await self._fetch_latest_factors(
-                factor_coll, symbols, as_of=as_of
-            )
+        ) if field_set & _FINANCIAL_FIELDS else {}
+        factor_map = await self._fetch_latest_factors(
+            factor_coll, symbols, as_of=as_of
+        ) if fallback_fields & _FACTOR_FIELDS else {}
         out: Dict[str, Dict[str, Any]] = {}
         for sym in symbols:
             if historical and sym not in basic_map:
@@ -776,42 +865,33 @@ class ScreeningQueryService:
         """最新交易日（daily_quotes 中最大 trade_date；无数据返回 None）。"""
         db = get_motor_db()
         quotes = db[get_collection_name("daily_quotes", market)]
-        doc = await quotes.find_one(
-            {"period": {"$in": [None, "daily"]}},
-            {"trade_date": 1},
-            sort=[("trade_date", -1)],
-        )
-        return dsl.normalize_date(doc.get("trade_date")) if doc else None
+        # BSON 按类型排序，直接取最大值会让旧日期排在较新的 ISO 字符串之前。
+        days = []
+        for kind in ("string", "date"):
+            doc = await quotes.find_one(
+                {"period": {"$in": [None, "daily"]}, "trade_date": {"$type": kind}},
+                {"trade_date": 1},
+                sort=[("trade_date", -1)],
+            )
+            if doc and (day := normalize_day(doc.get("trade_date"))):
+                days.append(day)
+        return max(days, default=None)
 
     async def get_trade_dates(self, market: str = "CN",
                               start: Optional[str] = None,
                               end: Optional[str] = None) -> List[str]:
         """交易日列表（优先 trade_calendar，空时回退 daily_quotes 的 distinct trade_date）。"""
         db = get_motor_db()
-        cal = db[get_collection_name("trade_calendar", market)]
-        q: Dict[str, Any] = {"is_open": True}
-        if start or end:
-            rng: Dict[str, str] = {}
-            if start:
-                rng["$gte"] = start
-            if end:
-                rng["$lte"] = end
-            q["cal_date"] = rng
-        raw = await cal.distinct("cal_date", q)
-        dates = sorted({str(d) for d in raw if d})
-        if dates:
-            return dates
-        quotes = db[get_collection_name("daily_quotes", market)]
-        q2: Dict[str, Any] = {"period": {"$in": [None, "daily"]}}
-        if start or end:
-            rng = {}
-            if start:
-                rng["$gte"] = start
-            if end:
-                rng["$lte"] = end
-            q2["trade_date"] = rng
-        raw = await quotes.distinct("trade_date", q2)
-        return sorted({str(d) for d in raw if d})
+        for domain, field, query in (
+            ("trade_calendar", "cal_date", {"is_open": True}),
+            ("daily_quotes", "trade_date", {"period": {"$in": [None, "daily"]}}),
+        ):
+            coll = db[get_collection_name(domain, market)]
+            raw = await coll.distinct(field, {**query, **_day_window(field, start, end)})
+            days = {day for value in raw if (day := normalize_day(value))}
+            if days:
+                return sorted(days)
+        return []
 
     # ── MongoDB 条件树翻译与下推 ─────────────────────────
 
