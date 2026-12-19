@@ -9,7 +9,6 @@ PR3 认证细节测试
 
 import hashlib
 import logging
-from typing import Optional
 from uuid import uuid4
 
 import pytest
@@ -343,118 +342,138 @@ class TestRefreshTokenRotation:
 
 
 class TestWebSocketAuthCodes:
-    """S4：/api/analysis/ws/task/{task_id} 端点的鉴权错误码。"""
+    """S4：/api/analysis/ws/task/{task_id} 端点的鉴权错误码（真实路由 + 真实测试库）。"""
 
     @pytest.fixture
-    def fake_ws(self):
-        """构造一个最小可用的 WebSocket 双工对象。"""
-        from starlette.websockets import WebSocketDisconnect
+    def ws_client(self, mongodb_available, redis_available):
+        """真实 FastAPI 路由 + TestClient lifespan 内连接真实测试库 Mongo/Redis。
 
-        class FakeWebSocket:
-            """最小化 WebSocket：记录所有 close() 调用。"""
-
-            def __init__(self, query_params: Optional[dict] = None):
-                self.query_params = query_params or {}
-                self.closed_code = None
-                self.closed_reason = None
-                self.accepted = False
-
-            async def accept(self):
-                self.accepted = True
-
-            async def close(self, code: int = 1000, reason: Optional[str] = None):
-                self.closed_code = code
-                self.closed_reason = reason
-
-            async def send_text(self, text: str):
-                pass
-
-            async def receive_text(self) -> str:
-                raise WebSocketDisconnect()
-
-        return FakeWebSocket
-
-    @pytest.mark.asyncio
-    async def test_missing_token_returns_4404(self, fake_ws):
-        """无 token 参数必须返回 4404 task authentication required。"""
-        from app.routers.analysis import websocket_task_progress
-
-        ws = fake_ws(query_params={})  # 没有 token
-        # task_id 任一即可
-        await websocket_task_progress(ws, "any-task")
-
-        assert ws.closed_code == 4404
-        assert ws.closed_reason is not None
-        assert "authentication" in ws.closed_reason.lower() or "required" in ws.closed_reason.lower()
-        # 关键：在 accept 之前就关闭
-        assert ws.accepted is False
-
-    @pytest.mark.asyncio
-    async def test_invalid_token_returns_4401(self, fake_ws):
-        """无效/过期 token 必须返回 4401 authentication failed。"""
-        from app.routers.analysis import websocket_task_progress
-
-        # 用一个明显无效的 token
-        ws = fake_ws(query_params={"token": "garbage.invalid.token"})
-        await websocket_task_progress(ws, "any-task")
-
-        assert ws.closed_code == 4401
-        assert "authentication" in ws.closed_reason.lower() or "failed" in ws.closed_reason.lower()
-        assert ws.accepted is False
-
-    @pytest.mark.asyncio
-    async def test_task_not_found_returns_4404(self, fake_ws, inject_sim_db):
-        """任务不存在必须返回 4404 task not found，且不再继续连接。
-
-        真实 DB 路径：通过 inject_sim_db 注入空集合，让 analysis_service 真实查询
-        返回 None（不使用 monkey 替换 service 方法，符合 CLAUDE.md 测试铁律）。
+        测试用户用 uuid 仅在专用测试库临时创建并清理；退出时恢复
+        user_service/analysis 全局状态并 reset_client，避免跨用例污染。
         """
-        from app.routers.analysis import websocket_task_progress
-        from app.services.auth_service import AuthService
+        from contextlib import asynccontextmanager
+
+        from bson import ObjectId
+        from fastapi import FastAPI
+        from starlette.testclient import TestClient
+
+        import app.services.analysis.service as analysis_service_module
+        from app.core.database import close_database, get_mongo_db, init_database
+        from app.data.storage.mongo.client import reset_client
+        from app.routers.analysis import router as analysis_router
         from app.services.user_service import user_service
         from app.utils.passwords import hash_password
-        from bson import ObjectId
 
-        # user_service 切到 sim_db，让 get_user_by_username 走真实查询
-        original_db = user_service.db
-        user_service.set_database(inject_sim_db)
+        username = f"ws_test_{uuid4().hex}"
+        original_user_db = user_service.db
+        original_service = analysis_service_module.analysis_service
 
-        # 预置真实用户文档（让 WS 鉴权通过 user_id 校验）
-        await inject_sim_db.users.insert_one({
-            "_id": ObjectId(),
-            "username": "ws_test_user",
-            "email": "ws@test.com",
-            "hashed_password": hash_password("irrelevant"),
-            "is_active": True,
-            "is_admin": False,
-        })
+        @asynccontextmanager
+        async def lifespan(_app):
+            reset_client()
+            inserted = None
+            try:
+                await init_database()
+                db = get_mongo_db()
+                if not db.name.startswith("tradingagents_test"):
+                    raise RuntimeError("WebSocket 测试须使用隔离测试库")
+                user_service.set_database(db)
+                inserted = await db.users.insert_one({
+                    "_id": ObjectId(),
+                    "username": username,
+                    "email": f"{username}@test.local",
+                    "hashed_password": hash_password(uuid4().hex),
+                    "is_active": True,
+                    "is_admin": False,
+                })
+                yield
+            finally:
+                try:
+                    if inserted is not None:
+                        await db.users.delete_one({"_id": inserted.inserted_id})
+                finally:
+                    user_service.set_database(original_user_db)
+                    try:
+                        await close_database()
+                    finally:
+                        reset_client()
 
-        token = AuthService.create_access_token(sub="ws_test_user")
-
+        app = FastAPI(lifespan=lifespan)
+        app.include_router(analysis_router)
+        analysis_service_module.analysis_service = None
         try:
-            # sim_db 中 analysis_tasks 为空集合，真实查询会返回 None
-            ws = fake_ws(query_params={"token": token})
-            await websocket_task_progress(ws, "nonexistent-task")
-
-            assert ws.closed_code == 4404
-            assert ws.closed_reason is not None
-            assert "task" in ws.closed_reason.lower() and "not found" in ws.closed_reason.lower()
-            # M6 改造后 close 前先 accept，所以 accepted=True 是预期行为
-            assert ws.accepted is True
+            with TestClient(app) as client:
+                yield client, username
         finally:
-            await inject_sim_db.users.delete_many({"username": "ws_test_user"})
-            user_service.set_database(original_db)
+            created_service = analysis_service_module.analysis_service
+            analysis_service_module.analysis_service = original_service
+            if created_service is not None and created_service is not original_service:
+                created_service._shutdown_pool()
+            user_service.set_database(original_user_db)
+            reset_client()
 
-    @pytest.mark.asyncio
-    async def test_token_log_uses_fingerprint(self, fake_ws, caplog):
+    def test_missing_token_returns_4404(self, ws_client):
+        """无 token 参数必须返回 4404 task authentication required。"""
+        from starlette.websockets import WebSocketDisconnect
+
+        client, _ = ws_client
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect("/api/analysis/ws/task/any-task"):
+                pass
+
+        exc = exc_info.value
+        assert exc.code == 4404
+        assert exc.reason
+        assert "authentication" in exc.reason.lower() or "required" in exc.reason.lower()
+
+    def test_invalid_token_returns_4401(self, ws_client):
+        """无效/过期 token 必须返回 4401 authentication failed。"""
+        from starlette.websockets import WebSocketDisconnect
+
+        client, _ = ws_client
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(
+                "/api/analysis/ws/task/any-task?token=garbage.invalid.token"
+            ):
+                pass
+
+        exc = exc_info.value
+        assert exc.code == 4401
+        assert "authentication" in exc.reason.lower() or "failed" in exc.reason.lower()
+
+    def test_task_not_found_returns_4404(self, ws_client):
+        """任务不存在必须返回 4404 task not found：先握手成功，再以 4404 关闭。"""
+        from app.services.auth_service import AuthService
+        from starlette.websockets import WebSocketDisconnect
+
+        client, username = ws_client
+        token = AuthService.create_access_token(sub=username)
+        task_id = f"nonexistent-task-{uuid4().hex}"
+        with client.websocket_connect(
+            f"/api/analysis/ws/task/{task_id}", subprotocols=["bearer", token],
+        ) as ws:
+            with pytest.raises(WebSocketDisconnect) as exc_info:
+                ws.receive_text()
+
+        exc = exc_info.value
+        assert exc.code == 4404
+        assert exc.reason
+        assert "task" in exc.reason.lower() and "not found" in exc.reason.lower()
+
+    def test_token_log_uses_fingerprint(self, ws_client, caplog):
         """连接日志中必须使用 token_fingerprint 而非 hash(token) % 1000000。"""
-        from app.routers.analysis import websocket_task_progress
+        from starlette.websockets import WebSocketDisconnect
 
-        caplog.set_level(logging.DEBUG, logger="analysis")
+        client, _ = ws_client
+        caplog.set_level(logging.DEBUG, logger="app.routers.analysis")
 
-        ws = fake_ws(query_params={"token": "garbage.invalid"})
-        await websocket_task_progress(ws, "any-task")
+        with pytest.raises(WebSocketDisconnect) as exc_info:
+            with client.websocket_connect(
+                "/api/analysis/ws/task/any-task?token=garbage.invalid"
+            ):
+                pass
 
+        assert exc_info.value.code == 4401
         # 即使 token 无效，DEBUG 级别也会在 verify_token 之前打印 token_fp
         assert any("token_fp=" in r.getMessage() for r in caplog.records), (
             "WebSocket 连接日志必须使用 token_fp= 字段，而不是 hash(token) % 1000000"

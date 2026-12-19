@@ -1,18 +1,15 @@
 """分析任务生命周期：基于 MongoDB 单文档条件更新的原子状态流转。
 
-所有写操作都通过 analysis_tasks 上的条件 update_one 完成，以单文档更新的
-原子性保证多进程互斥；不引入跨集合事务。本模块不校验用户权限，调用方需先
-完成归属校验。存储异常不吞，由调用方处理。
+状态流转经 DataInterface 暴露的无状态 analysis_tasks 仓储执行，以单文档
+条件更新的原子性保证多进程互斥；不引入跨集合事务。本模块负责用户提示、
+失败分类、恢复决策与记录值，不校验用户权限（调用方需先完成归属校验）。
+存储异常不吞，由调用方处理。
 """
 
 from datetime import datetime, timezone
 
-from app.core.database import get_mongo_db
+from app.data.core.interface import DataInterface
 from app.utils.timezone import now_utc
-
-_CLAIMABLE_STATUSES = ("pending", "queued")
-_CANCELLABLE_STATUSES = ("pending", "queued", "processing", "running")
-_SAVING_STEP = "saving"
 
 _MESSAGE_PROCESSING = "任务分析中…"
 _MESSAGE_SAVING = "正在保存分析报告…"
@@ -22,6 +19,10 @@ _MESSAGE_CANCELLED = "任务已取消"
 
 # 失败场景只落固定安全短句，避免底层异常、路径或凭据进入任务文档。
 _FAILURE_DETAIL = "分析任务执行失败，请稍后重试"
+
+
+def _repo():
+    return DataInterface.get_instance().analysis_tasks
 
 
 def safe_failure_reason(error: str | None) -> str:
@@ -38,49 +39,23 @@ async def claim(task_id: str, run_id: str) -> bool:
     progress=5 与提示。任务不存在、已被认领或非可认领状态返回 False；重复
     领取与旧执行者均不成功。存储异常不吞。
     """
-    now = now_utc()
-    result = await get_mongo_db().analysis_tasks.update_one(
-        {
-            "task_id": task_id,
-            "status": {"$in": list(_CLAIMABLE_STATUSES)},
-            "$or": [{"queue_lease_id": {"$exists": False}}, {"queue_lease_id": run_id}],
-        },
-        {
-            "$set": {
-                "status": "processing",
-                "run_id": run_id,
-                "started_at": now,
-                "updated_at": now,
-                "current_step": "initialization",
-                "progress": 5,
-                "message": _MESSAGE_PROCESSING,
-            }
-        },
+    return await _repo().claim(
+        task_id,
+        run_id,
+        progress=5,
+        message=_MESSAGE_PROCESSING,
+        now=now_utc(),
     )
-    return result.modified_count > 0
 
 
 async def fail_active(task_id: str) -> bool:
     """人工终止可取消的任务，重复请求和正在保存的任务均拒绝。"""
-    now = now_utc()
-    result = await get_mongo_db().analysis_tasks.update_one(
-        {
-            "task_id": task_id,
-            "status": {"$in": list(_CANCELLABLE_STATUSES)},
-            "current_step": {"$ne": _SAVING_STEP},
-        },
-        {
-            "$set": {
-                "status": "failed",
-                "current_step": "failed",
-                "message": _MESSAGE_FAILED,
-                "last_error": "用户手动标记为失败",
-                "completed_at": now,
-                "updated_at": now,
-            }
-        },
+    return await _repo().end_active(
+        task_id,
+        message=_MESSAGE_FAILED,
+        last_error="用户手动标记为失败",
+        now=now_utc(),
     )
-    return result.modified_count > 0
 
 
 async def begin_save(task_id: str, run_id: str) -> bool:
@@ -90,24 +65,13 @@ async def begin_save(task_id: str, run_id: str) -> bool:
     processing，写入 saving、progress=95、updated_at 与提示。任务不存在、
     非当前执行者、已进入 saving 或已终止返回 False；存储异常不吞。
     """
-    now = now_utc()
-    result = await get_mongo_db().analysis_tasks.update_one(
-        {
-            "task_id": task_id,
-            "status": "processing",
-            "run_id": run_id,
-            "current_step": {"$ne": _SAVING_STEP},
-        },
-        {
-            "$set": {
-                "current_step": _SAVING_STEP,
-                "progress": 95,
-                "updated_at": now,
-                "message": _MESSAGE_SAVING,
-            }
-        },
+    return await _repo().begin_save(
+        task_id,
+        run_id,
+        progress=95,
+        message=_MESSAGE_SAVING,
+        now=now_utc(),
     )
-    return result.modified_count > 0
 
 
 async def recover_interrupted_save(task: dict, grace_seconds: int) -> str | None:
@@ -126,51 +90,31 @@ async def recover_interrupted_save(task: dict, grace_seconds: int) -> str | None
         if (now_utc() - timestamp).total_seconds() < grace_seconds:
             return None
 
-    db = get_mongo_db()
+    repo = _repo()
     owner = task.get("user_id")
-    report = None
-    if owner:
-        report = await db.analysis_reports.find_one(
-            {
-                "task_id": task_id,
-                "user_id": {"$in": [owner, str(owner)]},
-                "status": "completed",
-                "analysis_id": {"$type": "string", "$ne": ""},
-            },
-            {"state": 0, "reports": 0},
-        )
-    guard = {
-        "task_id": task_id,
-        "status": "processing",
-        "run_id": run_id,
-        "current_step": _SAVING_STEP,
-        "updated_at": updated,
-        "result.analysis_id": {"$in": [None, ""]},
-    }
+    report = await repo.completed_report(task_id, owner) if owner else None
     if report:
-        linked = await db.analysis_tasks.update_one(guard, {"$set": {"result": report}})
-        if linked.matched_count and await finish(task_id, run_id, success=True):
+        linked = await repo.resolve_save(
+            task_id, run_id, updated_at=updated, report=report
+        )
+        if linked == "linked" and await finish(task_id, run_id, success=True):
             return "completed"
-    else:
-        result = await db.analysis_tasks.update_one(guard, _failure_update("分析报告保存失败"))
-        if result.modified_count:
-            return "failed"
-    return None
+        return None
 
-
-def _failure_update(error: str | None) -> dict:
     now = now_utc()
-    return {
-        "$set": {
-            "status": "failed",
-            "progress": 0,
-            "message": _MESSAGE_FAILED,
-            "current_step": "failed",
-            "completed_at": now,
-            "updated_at": now,
-            "last_error": safe_failure_reason(error),
-        }
+    failure = {
+        "status": "failed",
+        "progress": 0,
+        "message": _MESSAGE_FAILED,
+        "current_step": "failed",
+        "completed_at": now,
+        "updated_at": now,
+        "last_error": safe_failure_reason("分析报告保存失败"),
     }
+    outcome = await repo.resolve_save(
+        task_id, run_id, updated_at=updated, report=None, failure=failure
+    )
+    return "failed" if outcome == "failed" else None
 
 
 async def finish(
@@ -186,25 +130,15 @@ async def finish(
     前后发生。失败说明固定为安全短句，error 参数中的底层异常原文不会落库。
     任务不存在、非当前执行者、状态或阶段不匹配返回 False；存储异常不吞。
     """
-    now = now_utc()
-    query = {"task_id": task_id, "status": "processing", "run_id": run_id}
-    if success:
-        query["current_step"] = _SAVING_STEP
-        update = {
-            "$set": {
-                "status": "completed",
-                "progress": 100,
-                "message": _MESSAGE_COMPLETED,
-                "current_step": "completed",
-                "completed_at": now,
-                "updated_at": now,
-            }
-        }
-    else:
-        update = _failure_update(error)
-
-    result = await get_mongo_db().analysis_tasks.update_one(query, update)
-    return result.modified_count > 0
+    return await _repo().finish(
+        task_id,
+        run_id,
+        success=success,
+        progress=100 if success else 0,
+        message=_MESSAGE_COMPLETED if success else _MESSAGE_FAILED,
+        last_error=None if success else safe_failure_reason(error),
+        now=now_utc(),
+    )
 
 
 async def cancel(task_id: str) -> bool:
@@ -216,21 +150,9 @@ async def cancel(task_id: str) -> bool:
     False；存储异常不吞。权限由调用方先校验。
     """
     now = now_utc()
-    result = await get_mongo_db().analysis_tasks.update_one(
-        {
-            "task_id": task_id,
-            "status": {"$in": list(_CANCELLABLE_STATUSES)},
-            "current_step": {"$ne": _SAVING_STEP},
-        },
-        {
-            "$set": {
-                "status": "cancelled",
-                "cancel_requested_at": int(now.timestamp()),
-                "completed_at": now,
-                "updated_at": now,
-                "message": _MESSAGE_CANCELLED,
-                "current_step": "cancelled",
-            }
-        },
+    return await _repo().end_active(
+        task_id,
+        message=_MESSAGE_CANCELLED,
+        cancel_requested_at=int(now.timestamp()),
+        now=now,
     )
-    return result.modified_count > 0

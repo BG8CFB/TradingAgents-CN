@@ -88,6 +88,9 @@ class DataInterface:
         self.refresh_service = DataRefreshService(self._registry, self._priority)
         self._sync_trigger_callback = sync_trigger_callback
 
+        from app.data.storage.mongo.repositories.analysis_tasks_repo import (
+            AnalysisTasksRepo,
+        )
         from app.data.storage.mongo.repositories.metadata_repo import MetadataRepo
         from app.data.storage.mongo.repositories.screening_insights_repo import (
             ScreeningInsightsRepo,
@@ -105,6 +108,7 @@ class DataInterface:
         self._metadata_repo = MetadataRepo()
         # 应用记录领域仓储：均无连接状态，操作经数据库管理器取当前连接
         self.chat = ChatRepo()
+        self.analysis_tasks = AnalysisTasksRepo()
         self.screening_runs = ScreeningRunsRepo()
         self.screening_insights = ScreeningInsightsRepo()
         self.screening_recommendations = ScreeningRecommendationsRepo()

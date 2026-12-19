@@ -85,3 +85,16 @@ lint-imports
 第二批第一项 UTC 06:40:34.922 创建，06:40:34.926 领取，间隔 4ms。对照前一版等待到预取整体超时，本轮在前批取消后约 15 秒再次提交时名额已经可用。此观察不能推断释放精确耗时。任务中心四条记录分别由两条执行中和两条等待中转为取消，数据库逐条确认无结果、模型事件、报告或结算，等待者无 started_at。另行在已发出推理请求后取消的任务 689f8e17… 保留既有模型事件，未生成报告与结算。
 
 前端目录实跑 `node --test tests/*.test.ts`（69 passed）、`npm run type-check`、`npx --no-install eslint . --ext .vue,.js,.jsx,.cjs,.mjs,.ts,.tsx,.cts,.mts`、`npm run build`（built in 17.70s）。四组浏览器动作均无页面异常。
+
+## v1.7 任务存储边界与连接关闭码
+
+全仓回归发现 `app/services/analysis/lifecycle.py` 自行获取 MongoDB 句柄，违反 `tests/lint/test_data_access_conventions.py`。沿用已有 chat 和 screening_runs 的无连接状态仓储。由 `app/data/core/interface.py` 暴露 analysis_tasks，`app/data/storage/mongo/repositories/analysis_tasks_repo.py` 封装 claim、end_active、begin_save、finish、completed_report 和 resolve_save 等条件更新与持久化查询。状态和值由服务给出，仓储拥有租约、run_id、阶段、更新时间和报告归属条件。不新增数据库白名单，不引入先读再写竞争。旧服务入口和返回值、命令、队列重试、取消及恢复流程不变。无需数据迁移，回退可恢复原服务和入口。
+
+另一个旧用例只注入了模拟行情库，实际任务查询仍走未初始化的应用数据库，返回 1011。验证采用应用本身的 WebSocket 路由和真实测试库，在同一事件循环建立连接，用测试账户核对不存在的任务先同意握手再以 4404 关闭，不吞掉服务不可用时的 1011。不得通过改状态码预期或扩大可见范围使测试通过。
+
+| v1.7 契约 | 代码入口 | 主控复测 |
+|---|---|---|
+| 原子流转和保存恢复 | `app/services/analysis/lifecycle.py` 负责提示、时间和恢复决策，`app/data/core/interface.py` 装配，`app/data/storage/mongo/repositories/analysis_tasks_repo.py` 的 AnalysisTasksRepo 持有原子条件，并从操作类型确定目标状态与步骤，避免重复传入互相冲突的状态 | `test_analysis_lifecycle.py`、`test_analysis_queue_transitions.py`、`test_queue_save_recovery.py`、`test_queue_service.py` |
+| 真实进度握手 | `app/routers/analysis.py` 的 websocket_task_progress，`tests/security/test_pr3_auth_details.py` 的 TestWebSocketAuthCodes 使用应用路由、测试库和临时用户，同一 TestClient 生命周期内运行并清理 | 缺少或无效认证在握手前关闭，正常用户请求不存在的任务在握手后返回 4404，日志使用指纹。4 项通过 |
+
+`python -m pytest tests/lint/test_data_access_conventions.py tests/security/test_pr3_auth_details.py tests/services/test_analysis_lifecycle.py tests/services/test_queue_save_recovery.py tests/services/test_analysis_queue_transitions.py tests/services/test_queue_service.py tests/features/test_analysis_tasks.py tests/services/test_verification_isolation.py -q` 两轮各 56 项通过，最后一次 27 条警告、93.14 秒。Ruff 通过，lint-imports 四份契约通过。未修改测试白名单。
