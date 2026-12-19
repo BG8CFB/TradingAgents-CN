@@ -400,6 +400,7 @@ class VerificationService:
         params["return_band_pct"] = req.parameters.return_band_pct
         # 验证任务为历史时点隔离分析：禁止预拉取写入标准库（防未来数据混入）
         params["prefetch_data"] = False
+        params["historical_mode"] = True
         return params
 
     @staticmethod
@@ -443,6 +444,7 @@ class VerificationService:
             "stage_overrides": params.get("stage_overrides") or None,
             "horizon": horizon,
             "prefetch_data": False,
+            "historical_mode": True,
         }
         for key in (
             "phase2_enabled",

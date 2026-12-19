@@ -5,9 +5,25 @@ YYYY-MM-DD，这里统一归一后再交给 DataInterface。
 """
 
 from datetime import datetime, timedelta
-from typing import Optional, Tuple
+from typing import Mapping, Optional, Tuple
+from zoneinfo import ZoneInfo
 
 from app.utils.time_utils import now_config_tz
+
+_SHANGHAI_TZ = ZoneInfo("Asia/Shanghai")
+
+
+def shanghai_today() -> str:
+    """当前上海日期（YYYY-MM-DD），历史分析判定统一基准。"""
+    return datetime.now(_SHANGHAI_TZ).strftime("%Y-%m-%d")
+
+
+def is_historical_analysis(trade_date: Optional[str], config: Optional[Mapping] = None) -> bool:
+    """过往日期与显式验证任务限制主动工具。是否预取数据是独立选项。"""
+    if config and config.get("historical_mode"):
+        return True
+    day = normalize_day(trade_date)
+    return bool(day and day < shanghai_today())
 
 
 def normalize_day(value: Optional[str]) -> Optional[str]:

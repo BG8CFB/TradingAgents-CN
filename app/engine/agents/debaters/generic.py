@@ -58,13 +58,16 @@ _TRIGGER_DEBATE_FMT = (
 )
 
 
-def _extra_tools_for(slug: str, tools_enabled, toolkit, mcp_tools) -> list:
-    """tools_enabled=True 时按 agent_specs 装配可调用工具；否则空表。"""
+def _extra_tools_for(slug: str, tools_enabled, toolkit, mcp_tools, state=None) -> list:
+    """tools_enabled=True 时按 agent_specs 装配可调用工具；否则空表。
+
+    state 透传给 build_tools_for_agent，历史/回放按节点自身 state 判定。
+    """
     if not tools_enabled:
         return []
     from app.engine.agents.generic_node import build_tools_for_agent
 
-    return build_tools_for_agent(slug, toolkit, mcp_tools)
+    return build_tools_for_agent(slug, toolkit, mcp_tools, state=state)
 
 
 def create_generic_debater(
@@ -172,7 +175,7 @@ def create_generic_debater(
                 trigger_msg = _TRIGGER_DEBATE_FMT.format(round=current_round_index)
 
             # ── 6. 执行推理（submit_report 提交协议；提交落 rounds[side]）──
-            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools)
+            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools, state=state)
             submission = await run_node_turn(
                 llm,
                 messages,
@@ -335,7 +338,7 @@ def create_generic_judge(
             logger.info(f"⚖️ [{display}] 开始生成最终裁决报告...")
 
             # ── 5. 执行推理（judge/terminal 提交协议；即时写黑板）─────
-            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools)
+            extra_tools = _extra_tools_for(node.slug, tools_enabled, toolkit, mcp_tools, state=state)
             submission = await run_node_turn(
                 llm,
                 messages,

@@ -139,3 +139,16 @@
 | 交易员时钟只展示历史分析日 | `app/engine/agents/stage_2/trader.py::build_trader_system_context` | 同一测试模块覆盖当日与历史提示 |
 
 主控运行 `python -m pytest tests/data/test_basic_info_point_in_time.py tests/data/test_as_of_read.py tests/engine/test_basic_info_asof.py tests/engine/test_tool_asof_isolation.py tests/lint tests/engine/test_company_resolve_bridge.py tests/engine/test_engine_generic_agent.py tests/engine/workflow -m "not ai" -q`，341 项通过。此保护只裁剪可见字段，历史名称能否恢复取决于是否保存了当时的版本。消费层已移除查询公司名称时直连外部行情源的路径。
+
+### 历史任务的工具范围
+
+日期裁剪只能约束经数据层读取的内容。允许代理调用实时网页、脚本或外部服务时，任务仍可能取得日后的信息。因此业务日期早于上海当天，或任务显式标为历史验证时，应在工具装配和执行之前限制外部入口。当日普通分析沿用用户的工具设置。模型已训练到的内容无法由工具范围控制，评审时仍需逐条对照数据证据。
+
+| 约束 | 代码位置 | 验收依据 |
+|---|---|---|
+| 验证任务单独标记，即使截止日为今天也生效。关闭预取本身不改变权限 | `app/models/analysis.py::AnalysisParameters.historical_mode`、`app/services/verification_service.py::_build_parameters_snapshot` 和 `_build_analysis_request`、`app/engine/tools/common/date_window.py::is_historical_analysis` | 任务参数与实际执行请求均保留标记 |
+| 任务开始前停用 MCP 管理器、发现和分派 | `app/services/analysis/executor.py::_run_analysis_sync`、`app/engine/orchestrator/pipeline.py::run_pipeline` | 标记保存在本次运行状态内，批量节点由 `workflow/executor.py` 透传 |
+| 分析师仍能获得按基准日预取的数据和知识 | `app/engine/orchestrator/agents.py::build_analyst_specs`、`filter_historical_tools` | 本地计算同时匹配名称和函数，提交工具由框架另行创建，同名外部函数不能进入 |
+| 辩论、决策与单个分析师复用任务标记 | `app/engine/agents/generic_node.py::build_tools_for_agent`、`create_analyst_single_node`、`debaters/generic.py::_extra_tools_for` | 不装配外部工具、技能和子代理，保留原有关闭工具选项与结构化提交 |
+
+主控执行 `python -m pytest tests/engine/test_historical_stage_tools.py tests/engine/test_historical_tools.py tests/engine/test_historical_clock.py tests/engine/test_knowledge_injection.py tests/engine/test_tool_asof_isolation.py tests/engine/workflow tests/services/test_verification_service.py tests/routers/test_verification_api.py -m "not ai" -q`，355 项通过。另执行 `ruff check app tests scripts` 和 `lint-imports`，3 条依赖契约均通过。

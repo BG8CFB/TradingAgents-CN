@@ -348,6 +348,7 @@ async def run_compiled(
             max_tool_calls=int(config.get("max_tool_calls", 12)),
             mcp_tools=mcp_tools,
             enable_subagent=bool(config.get("enable_subagent", False)),
+            historical=bool(state.get("_historical_mode")),
             horizon=config.get("horizon"),
         )
         concurrency = max(1, int(stage.concurrency or 1))

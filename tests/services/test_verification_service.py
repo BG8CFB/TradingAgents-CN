@@ -373,6 +373,7 @@ class TestCreateAndLifecycle:
         assert ad_str == "2026-01-15"
         assert analysis_doc["parameters"]["horizon"] == "short"
         assert analysis_doc["parameters"]["prefetch_data"] is False
+        assert analysis_doc["parameters"]["historical_mode"] is True
         assert analysis_doc["user_id"] == "user-v1"
 
         # 执行中状态：验证任务=running、关联分析任务=processing
@@ -399,6 +400,7 @@ class TestCreateAndLifecycle:
         assert captured.parameters.analysis_date.strftime("%Y-%m-%d") == "2026-01-15"
         assert captured.parameters.horizon == "short"
         assert captured.parameters.prefetch_data is False
+        assert captured.parameters.historical_mode is True
         assert captured.parameters.market_type == "A股"
         assert captured.parameters.stage_overrides == {"stage2": {"rounds": 1}}
         assert captured.parameters.selected_nodes == task["parameters"]["selected_nodes"]

@@ -26,7 +26,7 @@ from .state import create_initial_state, export_legacy_state
 # 旧四张模块级映射表已收敛（等价证明见 tests/engine/test_registry.py），
 # agent_key 保持英文稳定标识（历史事件兼容与用户消息门禁稳定）。
 
-logger = logging.getLogger("orchestrator.pipeline")
+logger = logging.getLogger(__name__)
 
 # 辩论轮次安全上限（与旧 ConditionalLogic.MAX_ROUNDS 一致）
 MAX_ROUNDS = 10
@@ -206,11 +206,18 @@ async def run_pipeline(
     → executor 按 plan 遍历阶段。阶段拓扑不再写死在本函数。
     """
     config = deps.config or {}
+    from app.engine.tools.common.date_window import is_historical_analysis
+
+    historical = is_historical_analysis(trade_date, config)
+    if historical:
+        logger.info("历史分析仅允许有时点约束的数据及本地计算，基准日为 %s", trade_date)
 
     # ── MCP 工具（任务级统一发现；新层 MCPManager，pipeline 结束统一关闭）──
     mcp_manager = None
     mcp_tools: List = []
     enable_mcp = bool(getattr(deps.toolkit, "enable_mcp", False))
+    if historical:
+        enable_mcp = False
     if enable_mcp:
         try:
             from app.llm.mcp.client import MCPManager
@@ -247,6 +254,7 @@ async def run_pipeline(
         event_sink = EventSink(task_id=task_id or "", on_progress=progress_callback)
 
     state = create_initial_state(company_name, trade_date, task_id=task_id, user_id=user_id)
+    state["_historical_mode"] = historical
     # 事件汇聚点经 state 下发（业务节点经 invoker 透传给 run_conversation，Stage 2-4 过程可观测）
     state["_event_sink"] = event_sink
 
@@ -292,6 +300,7 @@ async def run_pipeline(
             state.pop("_phase", None)
             state.pop("_event_sink", None)
             state.pop("_stage_inputs", None)
+            state.pop("_historical_mode", None)
             state["node_timings"] = dict(node_timings)
             # 出口重建旧键形状（外部契约不变；内部 rounds 单一数据源）
             return export_legacy_state(state)
@@ -300,6 +309,7 @@ async def run_pipeline(
             state.pop("_phase", None)
             state.pop("_event_sink", None)
             state.pop("_stage_inputs", None)
+            state.pop("_historical_mode", None)
             state["node_timings"] = dict(node_timings)
             e.partial_state = export_legacy_state(state)  # type: ignore[attr-defined]
             raise

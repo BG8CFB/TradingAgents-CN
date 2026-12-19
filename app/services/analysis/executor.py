@@ -359,9 +359,14 @@ class ExecutorMixin:
                 remove_task_mcp_manager,
             )
 
-            # 创建任务级 MCP 管理器
-            task_mcp_manager = get_task_mcp_manager(task_id)
-            logger.info(f"🔧 [任务管理器] 创建任务级 MCP 管理器: {task_id}")
+            from app.engine.tools.common.date_window import is_historical_analysis
+
+            historical = bool(getattr(request.parameters, "historical_mode", False)) or is_historical_analysis(
+                _resolve_prefetch_as_of(request)
+            )
+            if not historical:
+                task_mcp_manager = get_task_mcp_manager(task_id)
+                logger.info("创建任务级 MCP 管理器 %s", task_id)
 
             # 进度更新回调
             def update_progress_sync(progress: int, message: str, step: str):
@@ -501,14 +506,19 @@ class ExecutorMixin:
                     or []
                 )
 
-            if selected_mcp_tools:
+            config["historical_mode"] = historical
+            if historical:
+                config["enable_mcp"] = False
+                config["mcp_tool_ids"] = []
+            elif selected_mcp_tools:
                 # 新层 MCPManager：启用 MCP，工具发现与按 id 过滤由 orchestrator pipeline 执行
                 config["enable_mcp"] = True
                 config["mcp_tool_ids"] = selected_mcp_tools
                 logger.info(f"启用MCP工具（按选择过滤）: {len(selected_mcp_tools)}个")
 
             # 若未显式选择但外部 MCP 工具已配置，则自动启用
-            self._auto_enable_mcp(config, selected_mcp_tools)
+            if not historical:
+                self._auto_enable_mcp(config, selected_mcp_tools)
 
             if request.parameters:
                 config["phase2_enabled"] = getattr(request.parameters, "phase2_enabled", False)

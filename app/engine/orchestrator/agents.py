@@ -37,7 +37,25 @@ class AnalystSpec:
     callable_tools: List[ToolDef] = field(default_factory=list)  # LLM 可调用工具
     enable_skill_listing: bool = False
     enable_subagent: bool = False  # 装配 dispatch_agent 子代理工具（默认关闭）
+    historical: bool = False  # 历史/回放模式：阻断无时点契约的主动工具
     max_tool_calls: int = 12
+
+
+def filter_historical_tools(tools: Optional[List[ToolDef]]) -> List[ToolDef]:
+    """仅保留本地计算函数。提交工具由框架单独构造，不信任同名的外部工具。"""
+    from app.engine.tools.builtin.calc import calc_tool_defs
+
+    registered = {tool.name: tool.handler for tool in tools or []}
+    return [tool for tool in calc_tool_defs() if registered.get(tool.name) is tool.handler]
+
+
+def _resolve_historical_mode(state: Dict[str, Any], trade_date: str, spec_historical: bool = False) -> bool:
+    """运行期统一判定：pipeline 标记、spec 标记或按 trade_date 早于上海今天。"""
+    if spec_historical or state.get("_historical_mode"):
+        return True
+    from app.engine.tools.common.date_window import is_historical_analysis
+
+    return is_historical_analysis(trade_date, None)
 
 
 # ── 预注入参数解析（与旧 simple_agent_template 完全一致） ───────────────────
@@ -285,6 +303,7 @@ async def run_analyst(
     try:
         ticker = state.get("company_of_interest", "")
         trade_date = state.get("trade_date", "")
+        historical = _resolve_historical_mode(state, trade_date, getattr(spec, "historical", False))
 
         company_name = await _resolve_company(ticker, trade_date)
         context_prefix = _build_context_prefix(ticker, company_name, trade_date)
@@ -332,8 +351,12 @@ async def run_analyst(
 
         # 子代理即工具（默认关闭）：dispatch_agent 复用分析师的父工具注册表，
         # 子代理可按 tools 参数取子集（递归派发在 dispatch 内部剔除）
-        effective_tools = spec.callable_tools or None
-        if spec.enable_subagent and spec.callable_tools:
+        if historical:
+            effective_tools = filter_historical_tools(spec.callable_tools) or None
+            logger.debug("[%s] 历史任务仅启用本地计算与报告提交", spec.name)
+        else:
+            effective_tools = spec.callable_tools or None
+        if spec.enable_subagent and spec.callable_tools and not historical:
             from app.llm.orchestration.subagent import make_dispatch_agent_tool
             from app.llm.tools.registry import ToolRegistry
 
@@ -393,7 +416,7 @@ async def run_analyst(
             user_id=state.get("user_id") or "",
             event_sink=event_sink,
             inbox=AgentMessageInbox(task_id, agent_key),
-            enable_skill_listing=spec.enable_skill_listing,
+            enable_skill_listing=bool(spec.enable_skill_listing and not historical),
         )
 
         # 提交取值优先级：submit_report 结构化提交 > final_text 降级（§4.6b）
@@ -530,15 +553,17 @@ async def build_analyst_specs(
     mcp_tools: Optional[List[ToolDef]] = None,
     enable_subagent: bool = False,
     horizon: Optional[str] = None,
+    historical: bool = False,
 ) -> Dict[str, AnalystSpec]:
     """根据前端选择 + 配置文件装配分析师规格（串行执行；结构预留并行）
 
     Args:
         selected_analysts: 分析师 slug/name 列表
-        toolkit: Toolkit 实例（enable_mcp 等开关）
+        toolkit: Toolkit 实例（enable_mcp 开关）
         max_tool_calls: 工具调用循环上限（防循环兜底）
         mcp_tools: 已发现的新层 MCP 工具（pipeline 统一发现后传入）
         horizon: 投资期限档位（short/mid/long；None/short 不注入期限锚点）
+        historical: 本次任务是否为历史分析或回放
     """
     from app.engine.agents.analysts.dynamic_analyst import DynamicAnalystFactory
     from app.engine.prompts.horizon import build_horizon_anchor
@@ -556,15 +581,21 @@ async def build_analyst_specs(
     enable_mcp = bool(getattr(toolkit, "enable_mcp", False))
     if isinstance(toolkit, dict):
         enable_mcp = bool(toolkit.get("enable_mcp", False))
+    if historical:
+        enable_mcp = False
+        enable_subagent = False
 
-    # skill 渐进式披露：有可用 skill 时注入清单 + skill 工具
-    skill_store = SkillStore()
-    enable_skill_listing = bool(skill_store.listing_text())
+    # skill 渐进式披露：有可用 skill 时注入清单 + skill 工具；历史模式不运行清单
+    skill_store = None
+    enable_skill_listing = False
     skill_listing_tool: Optional[ToolDef] = None
-    if enable_skill_listing:
-        from app.llm.skills.skill_tool import make_skill_tool
+    if not historical:
+        skill_store = SkillStore()
+        enable_skill_listing = bool(skill_store.listing_text())
+        if enable_skill_listing:
+            from app.llm.skills.skill_tool import make_skill_tool
 
-        skill_listing_tool = make_skill_tool(skill_store)
+            skill_listing_tool = make_skill_tool(skill_store)
 
     for input_key in selected_analysts:
         agent_config = DynamicAnalystFactory.get_agent_config(input_key)
@@ -586,14 +617,16 @@ async def build_analyst_specs(
         inject_specs = get_specs_by_ids(agent_config.get("data_tools") or [])
 
         configured_skills = agent_config.get("skills") or []
-        if configured_skills:
+        if historical:
+            skill_entry_specs = []
+        elif configured_skills:
             skill_entry_specs = get_skill_entry_specs(configured_skills)
         else:
             skill_entry_specs = get_all_callable_specs()
 
         configured_mcp = agent_config.get("mcp_tools") or []
         agent_mcp_tools: List[ToolDef] = []
-        if enable_mcp and mcp_tools:
+        if enable_mcp and mcp_tools and not historical:
             if configured_mcp:
                 allowed = set(configured_mcp)
                 agent_mcp_tools = [t for t in mcp_tools if getattr(t, "name", "") in allowed]
@@ -611,9 +644,10 @@ async def build_analyst_specs(
         )
 
         callable_tools.extend(calc_tool_defs())
-        if skill_listing_tool is not None:
+        if not historical and skill_listing_tool is not None:
             callable_tools.append(skill_listing_tool)
-        callable_tools.extend(agent_mcp_tools)
+        if not historical:
+            callable_tools.extend(agent_mcp_tools)
 
         # 缓存不可用标记（仅用于预注入说明，不阻止注入）
         from app.engine.tools.datasources.domain_checker import AvailabilityCache
@@ -632,6 +666,7 @@ async def build_analyst_specs(
             callable_tools=callable_tools,
             enable_skill_listing=enable_skill_listing,
             enable_subagent=enable_subagent,
+            historical=historical,
             max_tool_calls=max_tool_calls,
         )
         logger.info(

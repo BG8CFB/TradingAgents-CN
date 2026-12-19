@@ -114,17 +114,43 @@ def _horizon_anchor(horizon: Optional[str], node_type: str) -> str:
     return build_horizon_anchor(horizon, role=role)  # type: ignore[arg-type]
 
 
-def build_tools_for_agent(slug: str, toolkit: Any = None, mcp_tools: Optional[List[Any]] = None) -> List[Any]:
+def is_historical_node_state(state: Any) -> bool:
+    """按节点自身 state 判定历史分析：显式 ``_historical_mode`` 或基准日早于上海今天。
+
+    标记只对当前任务生效，避免不同日期的分析共享工具配置。
+    """
+    if not isinstance(state, dict):
+        return False
+    if state.get("_historical_mode"):
+        return True
+    from app.engine.tools.common.date_window import is_historical_analysis
+
+    return is_historical_analysis(state.get("trade_date"), None)
+
+
+def build_tools_for_agent(
+    slug: str,
+    toolkit: Any = None,
+    mcp_tools: Optional[List[Any]] = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> List[Any]:
     """按 agent_specs 条目的 skills/mcp_tools 声明装配可调用工具（失败降级为空表）。
 
-    与 build_analyst_specs 的工具集口径一致：skills 入口 + 确定性计算工具 +
+    普通模式与 build_analyst_specs 的工具集口径一致：skills 入口 + 确定性计算工具 +
     （启用 MCP 时）过滤后的 MCP 工具。数据预注入工具仅分析师批量路径装配。
+    历史模式（由节点 state 判定）仅装配本地 calc_tool_defs；框架的 submit_report
+    由 run_node_turn 另行挂载，外部 skill 入口、MCP 与其他脚本入口一律不装配。
     """
     agent_spec = _load_agent_spec(slug)
     if not agent_spec:
         return []
     try:
         from app.engine.tools.builtin.calc import calc_tool_defs
+
+        if is_historical_node_state(state):
+            logger.info(f"🕰️ [historical] 节点 {slug} 历史模式：仅装配本地计算工具")
+            return list(calc_tool_defs())
+
         from app.engine.tools.builtin.registry import get_all_callable_specs, get_skill_entry_specs
         from app.llm.tools.wrappers import func_to_tooldef
 
@@ -215,7 +241,9 @@ def create_generic_node(
                 task_message += f"\n分析日期：{trade_date}"
 
             enable_tools = node.tools_enabled if node.tools_enabled is not None else False
-            extra_tools = build_tools_for_agent(node.slug, toolkit, mcp_tools) if enable_tools else []
+            extra_tools = (
+                build_tools_for_agent(node.slug, toolkit, mcp_tools, state=state) if enable_tools else []
+            )
             eff_sink = state.get("_event_sink")
             if eff_sink is None:
                 eff_sink = event_sink
@@ -266,7 +294,9 @@ def create_generic_node(
     return generic_node
 
 
-async def _build_analyst_spec(slug: str, toolkit: Any, mcp_tools, max_tool_calls: int, horizon: Optional[str]):
+async def _build_analyst_spec(
+    slug: str, toolkit: Any, mcp_tools, max_tool_calls: int, horizon: Optional[str], *, historical: bool = False
+):
     """单节点分析师的 AnalystSpec：优先复用 build_analyst_specs 完整装配。"""
     from app.engine.orchestrator.agents import AnalystSpec, build_analyst_specs
 
@@ -278,6 +308,7 @@ async def _build_analyst_spec(slug: str, toolkit: Any, mcp_tools, max_tool_calls
             mcp_tools=mcp_tools,
             enable_subagent=False,
             horizon=horizon,
+            historical=historical,
         )
         return next(iter(specs.values()))
     except Exception as e:  # noqa: BLE001 - phase1 索引未命中时按 agent_specs 条目最小装配
@@ -316,7 +347,9 @@ def create_analyst_single_node(
         try:
             from app.engine.orchestrator.agents import run_analyst
 
-            spec = await _build_analyst_spec(node.slug, toolkit, mcp_tools, max_tool_calls, horizon)
+            spec = await _build_analyst_spec(
+                node.slug, toolkit, mcp_tools, max_tool_calls, horizon, historical=is_historical_node_state(state)
+            )
             if node.tools_enabled is False:
                 spec = replace(
                     spec,
