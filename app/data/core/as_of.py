@@ -29,6 +29,9 @@ logger = logging.getLogger(__name__)
 
 _SHANGHAI = ZoneInfo("Asia/Shanghai")
 
+# 历史回看限制为自然日跨度，闭区间的日期个数比跨度多一。
+HISTORY_DAYS_MAX_DAYS = 3650
+
 # 各域的"可见性日期字段"（首次对外公开/产生的业务日期或时间）
 _VISIBILITY_FIELD: Dict[str, str] = {
     "trade_calendar": "cal_date",

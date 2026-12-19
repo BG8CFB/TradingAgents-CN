@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, List, Optional, Tuple
 from zoneinfo import ZoneInfo
 
 from app.data.core.as_of import (
+    HISTORY_DAYS_MAX_DAYS,
     as_of_day,
     as_of_timestamp,
     is_record_visible,
@@ -21,6 +22,7 @@ from app.data.schema.base.enums import RefreshStatus
 from app.data.storage.mongo.repositories.adj_factors_repo import AdjFactorsRepo
 from app.data.storage.redis.locks import DistributedLock
 from app.data.storage.cache.memory_cache import TTLCache
+from app.core.lru_cache import BoundedLRUCache
 
 if TYPE_CHECKING:
     from app.data.processor.fallback_router import FallbackRouter
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _cooldown_cache = TTLCache(default_ttl=300)  # 5 分钟冷却
+_dragon_tiger_empty_windows = BoundedLRUCache(maxsize=2048, ttl=120)
 _SUPPORTED_ON_DEMAND_DOMAINS = {
     "basic_info",
     "trade_calendar",
@@ -88,9 +91,6 @@ _INCREMENTAL_DOMAINS = {
 # 当时可用的那一个来源。history_days 对这些域没有意义
 _WHOLE_REPLACE_DOMAINS = {"adj_factors"}
 
-# history_days 的上限（自然日，约 10 年）：刷新服务夹取用，路由层的入参校验
-# 引用的是同一个值（经 app.data.core.interface 导出），两处不会各写一份而漂移
-HISTORY_DAYS_MAX_DAYS = 3650
 # 按域的更严上限：分钟线单股单日数百根、拉数千天既不可行也无意义；新闻回看
 # 1 年足够。不在表里的域用 HISTORY_DAYS_MAX_DAYS。超过上限的请求按上限执行并记日志
 _HISTORY_DAYS_DOMAIN_CAPS = {
@@ -136,6 +136,37 @@ def _index_bars_in_range(
         if parsed.date().isoformat() == day:
             bars.append({**record, "symbol": symbol})
     return bars
+
+
+def _validate_dragon_tiger_rows(
+    records: list, symbol: str, start_date: str, end_date: str
+) -> None:
+    """核对单股龙虎榜整批记录；任一行标的、市场或日期不符即抛 ValueError。"""
+
+    def is_day(value) -> bool:
+        if not isinstance(value, str) or len(value) != 10:
+            return False
+        try:
+            return datetime.strptime(value, "%Y-%m-%d").date().isoformat() == value
+        except ValueError:
+            return False
+
+    if not records:
+        raise ValueError("龙虎榜记录为空")
+    if not isinstance(symbol, str) or len(symbol) != 6 or not symbol.isascii() or not symbol.isdigit():
+        raise ValueError("龙虎榜要求 6 位股票代码")
+    if not is_day(start_date) or not is_day(end_date) or start_date > end_date:
+        raise ValueError(f"龙虎榜日期区间无效: {start_date!r}..{end_date!r}")
+    for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("龙虎榜记录格式无效")
+        if record.get("symbol") != symbol:
+            raise ValueError("龙虎榜记录标的不匹配")
+        if "market" in record and record["market"] != "CN":
+            raise ValueError("龙虎榜记录市场无效")
+        day = record.get("trade_date")
+        if not is_day(day) or not start_date <= day <= end_date:
+            raise ValueError("龙虎榜记录日期无效或越界")
 
 
 def _history_backfill_required(start_date: str, latest_db_date: Optional[str]) -> bool:
@@ -606,6 +637,7 @@ class DataRefreshService:
             dr.status = "fresh"
             return dr
 
+        dragon_tiger = market == "CN" and domain == "dragon_tiger"
         # 获取分布式锁
         lock = DistributedLock(f"lock:{market}:{domain}:{symbol}", ttl=timeout)
         acquired = await lock.acquire_with_wait(max_wait=5)
@@ -618,6 +650,9 @@ class DataRefreshService:
             return dr
 
         try:
+            if dragon_tiger and force:
+                _cooldown_cache.invalidate(cooldown_key)
+                _dragon_tiger_empty_windows.invalidate(cooldown_key)
             router = self._get_router()
 
             # 增量域：只拉取最新记录之后的数据
@@ -634,6 +669,15 @@ class DataRefreshService:
                 )
                 fetch_kwargs["start_date"] = start_date
                 fetch_kwargs["end_date"] = end_date
+                if (
+                    dragon_tiger
+                    and not force
+                    and _dragon_tiger_empty_windows.get(cooldown_key)
+                    == (start_date, end_date)
+                ):
+                    dr.status = "no_data"
+                    dr.latency_ms = int((time.time() - start) * 1000)
+                    return dr
                 # 历史时点下库内已覆盖到 as_of 上界：无需再拉源（避免写入/覆盖）。
                 # history_days 要求补齐更早历史时不能走此捷径。
                 if (
@@ -642,6 +686,7 @@ class DataRefreshService:
                     and end_date
                     and latest_db_date >= end_date
                     and not history_backfill
+                    and not (dragon_tiger and force)
                 ):
                     dr.status = "fresh"
                     dr.latency_ms = int((time.time() - start) * 1000)
@@ -661,6 +706,7 @@ class DataRefreshService:
                     and end_date
                     and latest_db_date >= end_date
                     and not history_backfill
+                    and not (dragon_tiger and force)
                 ):
                     dr.status = "fresh"
                     dr.source = fetch_result.source
@@ -670,6 +716,10 @@ class DataRefreshService:
                     # 所有源都正常但无记录（稀疏域常态，如该标的从无两融数据）：
                     # 不是失败，不写库、不记 checkpoint；下游（预拉取/前端）按
                     # 「无数据」呈现而非报错
+                    if dragon_tiger:
+                        _dragon_tiger_empty_windows.set(
+                            cooldown_key, (start_date, end_date)
+                        )
                     dr.status = "no_data"
                     dr.source = fetch_result.source
                     dr.latency_ms = int((time.time() - start) * 1000)
@@ -680,13 +730,15 @@ class DataRefreshService:
                 dr.latency_ms = int((time.time() - start) * 1000)
                 return dr
 
-            if not fetch_result.records:
+            records = fetch_result.records
+            if dragon_tiger:
+                _validate_dragon_tiger_rows(records, symbol, start_date, end_date)
+            if not records:
                 dr.status = "fresh"
                 dr.source = fetch_result.source
                 dr.latency_ms = int((time.time() - start) * 1000)
                 return dr
 
-            records = fetch_result.records
             if domain in _INDEX_ONLY_DOMAINS:
                 records = _index_bars_in_range(records, symbol, start_date, end_date)
                 if not records:

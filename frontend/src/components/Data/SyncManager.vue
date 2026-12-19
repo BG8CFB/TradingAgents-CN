@@ -85,14 +85,19 @@
                 <div class="cp-dot" :class="cp.status === 'success' ? 'success' : 'error'"></div>
                 <div class="cp-info">
                   <div class="cp-domain">{{ domainLabel(cp.domain) }}</div>
-                  <div class="cp-source">{{ cp.data_source?.toUpperCase() || '--' }}</div>
+                  <div class="cp-source">
+                    <template v-if="cp.scope === 'single'">单股 · {{ cp.symbol || '--' }} · </template>
+                    {{ cp.data_source?.toUpperCase() || '--' }}
+                  </div>
                 </div>
               </div>
               <div class="cp-right">
                 <div class="cp-meta">
                   <span class="cp-date">{{ cp.last_sync_date || '--' }}</span>
                   <span v-if="cp.record_count" class="cp-records">{{ cp.record_count.toLocaleString() }} 条</span>
-                  <span v-if="cp.duration_ms" class="cp-duration">{{ cp.duration_ms }}ms</span>
+                  <span v-if="cp.duration_ms" class="cp-duration">
+                    {{ cp.duration_ms >= 1000 ? (cp.duration_ms / 1000).toFixed(1) + ' 秒' : cp.duration_ms + ' 毫秒' }}
+                  </span>
                 </div>
                 <el-tag :type="cp.status === 'success' ? 'success' : 'danger'" size="small" round effect="light">
                   {{ cp.status === 'success' ? '成功' : '失败' }}
@@ -547,6 +552,7 @@ onUnmounted(stopPolling)
 
 /* ── 同步记录列表 ── */
 .checkpoint-list {
+  container-type: inline-size;
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -585,7 +591,7 @@ onUnmounted(stopPolling)
 
     .cp-info {
       .cp-domain { font-weight: 600; font-size: 13px; color: var(--el-text-color-primary); }
-      .cp-source { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 1px; }
+      .cp-source { font-size: 12px; color: var(--el-text-color-secondary); margin-top: 1px; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
     }
   }
 
@@ -600,6 +606,29 @@ onUnmounted(stopPolling)
       font-size: 12px;
       color: var(--el-text-color-secondary);
       text-align: right;
+    }
+  }
+}
+
+@container (max-width: 460px) {
+  .checkpoint-item {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 6px 10px;
+
+    .cp-right {
+      display: contents;
+
+      .cp-meta {
+        grid-column: 1 / -1;
+        grid-row: 2;
+        flex-wrap: wrap;
+        gap: 4px 12px;
+        padding-left: 18px;
+        font-variant-numeric: tabular-nums;
+
+        span { white-space: nowrap; }
+      }
     }
   }
 }

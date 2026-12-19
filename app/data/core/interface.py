@@ -142,16 +142,10 @@ class DataInterface:
         await ensure_all_market_indexes(get_motor_db())
 
     def reset_connections(self) -> None:
-        """失效数据侧桥接缓存（应用层 shutdown 时在 close_db 前调用）。
-
-        storage 层对 core 连接有懒缓存——core 关闭后不重置会让缓存指向
-        已关闭的客户端（重连场景下读写旧实例）。
-        """
+        """应用关闭前清除 MongoDB 桥接缓存，Redis 每次直接读取应用当前连接。"""
         from app.data.storage.mongo import client as mongo_bridge
-        from app.data.storage.redis import client as redis_bridge
 
         mongo_bridge.reset_client()
-        redis_bridge.reset_client()
         logger.info("数据侧连接桥接缓存已重置")
 
     # ── 数据读取 ──
@@ -689,11 +683,17 @@ class DataInterface:
 
         判定逻辑在 app/data/core/health.py（纯逻辑可单测），本方法只做信号聚合：
         - 记录数 / 最新 updated_at：get_domain_stats
-        - 最近同步时间 / 是否成功同步过：sync_checkpoints
+        - 最近同步时间 / 是否成功同步过：sync_checkpoints（忽略 scope=single；
+          只有单股检查点时不用其时间或域统计时间代表整域）
         - 源运行状态：source_health（stale 快照过滤：>2h 且无内存热数据 → 无信号）
         - 覆盖率：domain 内 distinct symbol 数 / basic_info 股票总数（豁免域为 None）
         """
-        from app.data.core.health import DomainHealthCalculator, HEALTH_SNAPSHOT_MAX_AGE_HOURS
+        from app.data.core.health import (
+            DomainHealthCalculator,
+            HEALTH_SNAPSHOT_MAX_AGE_HOURS,
+            apply_single_only_scope,
+            resolve_domain_sync_signal,
+        )
 
         calculator = DomainHealthCalculator()
         domains = self._registry.get_domains(market)
@@ -732,10 +732,10 @@ class DataInterface:
         for item in fresh_health:
             sources_by_domain.setdefault(item.get("domain", ""), []).append(item)
 
-        # checkpoint 按 domain 取最新一条
-        latest_cp: Dict[str, Dict] = {}
-        for cp in checkpoints:  # 已按 last_sync_time 降序
-            latest_cp.setdefault(cp.get("domain", ""), cp)
+        # checkpoint 按 domain 分组（保持 last_sync_time 降序）
+        checkpoints_by_domain: Dict[str, List[Dict]] = {}
+        for cp in checkpoints:
+            checkpoints_by_domain.setdefault(cp.get("domain", ""), []).append(cp)
 
         # 覆盖率：豁免域为 None，其余 = distinct symbols / basic_info 总数
         basic_info_total: Optional[int] = None
@@ -761,20 +761,25 @@ class DataInterface:
         domain_health = []
         for domain in domains:
             stats = domain_stats.get(domain, {})
-            cp = latest_cp.get(domain)
+            last_sync_time, checkpoint_success, single_only = resolve_domain_sync_signal(
+                checkpoints_by_domain.get(domain, []), stats
+            )
             coverage = None
             if basic_info_total and symbol_counts.get(domain) is not None:
                 coverage = round(symbol_counts[domain] / basic_info_total, 4)
-            domain_health.append(calculator.evaluate(
+            health = calculator.evaluate(
                 market=market,
                 domain=domain,
                 record_count=stats.get("records", 0),
-                last_sync_time=(cp or {}).get("last_sync_time") or stats.get("last_updated"),
-                checkpoint_success=bool(cp and cp.get("status") == "success"),
+                last_sync_time=last_sync_time,
+                checkpoint_success=checkpoint_success,
                 sources=sources_by_domain.get(domain),
                 coverage=coverage,
                 monitoring_available=bool(fresh_health) or bool(sources_by_domain),
-            ))
+            )
+            if single_only:
+                health = apply_single_only_scope(health)
+            domain_health.append(health)
 
         summary = DomainHealthCalculator.summarize(domain_health)
         summary["degraded_fields"] = degraded_fields

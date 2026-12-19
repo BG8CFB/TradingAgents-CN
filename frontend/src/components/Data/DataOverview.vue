@@ -450,7 +450,7 @@ const domainCards = computed<DomainCard[]>(() => {
     const stat = domainStats.value[domain]
     const health = domainHealth.value.find(h => h.domain === domain)
     const quality = (qualityData.value as Record<string, any>)?.[domain]
-    const lastUpdated = health?.last_sync_time ?? stat?.last_updated ?? null
+    const lastUpdated = health ? health.last_sync_time ?? null : stat?.last_updated ?? null
     const freshness = getRelativeTime(lastUpdated)
     const meta = HEALTH_META[health?.status ?? 'unknown'] ?? HEALTH_META.unknown
 

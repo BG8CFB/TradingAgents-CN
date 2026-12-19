@@ -109,6 +109,10 @@ export interface SyncCheckpoint {
   status: string
   record_count: number
   duration_ms: number
+  /** 同步范围：single 表示单股刷新；旧记录可能缺省 */
+  scope?: string | null
+  symbol?: string | null
+  trigger?: string | null
 }
 
 export interface SyncEvent {

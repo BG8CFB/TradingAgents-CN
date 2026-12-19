@@ -206,9 +206,10 @@ class TushareCNProvider(BaseProvider):
 
         参数契约：全市场按日同步必须走 trade_date（或 start/end_date）且
         symbol=None —— top_list 官方语义就是「按交易日拉当日全市场榜单」，
-        单日全市场一次取回。symbol 只用于单标的查询（api 层会扫描最近
-        30 个交易日逐日匹配），传入 "__all__" 之类的哨兵会拼出无效
-        ts_code，_to_ts_code 对非数字输入直接抛 ValueError。
+        单日全市场一次取回。symbol 单标的查询时，trade_date 单日优先；
+        指定起止日期时由 api 层按闭区间逐日扫描并复核返回身份与日期；
+        无任何日期参数才走旧的 30 天兼容入口。传入 "__all__" 之类的哨兵
+        会拼出无效 ts_code，_to_ts_code 对非数字输入直接抛 ValueError。
         """
         from .api.dragon_tiger import fetch_dragon_tiger
 

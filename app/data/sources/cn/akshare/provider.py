@@ -209,13 +209,13 @@ class AKShareCNProvider(BaseProvider):
         )
 
     async def get_dragon_tiger(
-        self, symbol: str, start_date: str, end_date: str, **kwargs
+        self, symbol: str | None, start_date: str | None, end_date: str | None, **kwargs
     ) -> pd.DataFrame:
         from .api.dragon_tiger import fetch_dragon_tiger
 
-        sd = start_date.replace("-", "")
-        ed = end_date.replace("-", "")
-        return await fetch_dragon_tiger(sd, ed)
+        return await fetch_dragon_tiger(
+            start_date or "", end_date or "", symbol=symbol
+        )
 
     async def get_block_trade(
         self, symbol: str, start_date: str, end_date: str, **kwargs

@@ -17,7 +17,7 @@
 """
 
 import logging
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 logger = logging.getLogger(__name__)
@@ -27,6 +27,43 @@ logger = logging.getLogger(__name__)
 # 没有刷新的 Mongo 快照里的 success_rate_1h / avg_latency_1h 已过期，不能
 # 再用来判定当前域健康。
 HEALTH_SNAPSHOT_MAX_AGE_HOURS = 1.0
+
+# 检查点范围标记：只有明确 scope=single 的记录不算整域检查点。
+SINGLE_SCOPE = "single"
+SINGLE_ONLY_UNKNOWN_REASON = "仅有单股刷新检查点，缺少全域同步时间，无法判定整域健康"
+
+
+def resolve_domain_sync_signal(
+    checkpoints: List[Dict], stats: Dict
+) -> Tuple[Optional[str], bool, bool]:
+    """解析单域同步信号，返回 (last_sync_time, checkpoint_success, single_only)。
+
+    checkpoints 为该域按 last_sync_time 降序的全部检查点（可混有单股记录）。
+    未声明 scope 的旧记录按域级处理；只有 scope=single 的记录时不采用单股时间，
+    也不回退到域统计 updated_at，避免单股刷新被当成整域更新。
+    """
+    domain_cp = next(
+        (cp for cp in checkpoints if cp.get("scope") != SINGLE_SCOPE), None
+    )
+    if domain_cp is not None:
+        return (
+            domain_cp.get("last_sync_time") or stats.get("last_updated"),
+            domain_cp.get("status") == "success",
+            False,
+        )
+    if checkpoints:
+        return None, False, True
+    return stats.get("last_updated"), False, False
+
+
+def apply_single_only_scope(health: Dict[str, Any]) -> Dict[str, Any]:
+    """只有单股检查点时不得判 healthy：降为 unknown 并给出可读理由。
+
+    监控失联、无数据、源故障、降级等已有负面判定优先，原样保留。
+    """
+    if health.get("status") != "healthy":
+        return health
+    return {**health, "status": "unknown", "reason": SINGLE_ONLY_UNKNOWN_REASON}
 
 
 def trading_day_budget_hours(health_cfg: Dict, market: str) -> float:

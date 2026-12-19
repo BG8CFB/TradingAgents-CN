@@ -437,42 +437,36 @@ class Reader:
                 if not _empty_range(start, end):
                     data = await repo.get_by_symbol_and_range(symbol, market, start, end)
 
-        elif domain == "dragon_tiger":
+        elif domain in ("dragon_tiger", "block_trade"):
             if symbol:
                 limit = filters.get("limit", 50)
-                if as_of_norm:
+                start = normalize_day(start_date) if start_date else None
+                end = normalize_day(end_date) if end_date else None
+                if cutoff_day and (end is None or end > cutoff_day):
+                    end = cutoff_day
+                if _empty_range(start, end):
+                    data = None
+                elif start or end:
+                    date_cond: Dict[str, Any] = {}
+                    if start:
+                        date_cond["$gte"] = start
+                    if end:
+                        date_cond["$lte"] = end
                     coll = self._get_coll(market, domain)
                     cursor = coll.find(
-                        {"symbol": symbol, "trade_date": {"$lte": cutoff_day}},
-                        {"_id": 0},
+                        {"symbol": symbol, "trade_date": date_cond}, {"_id": 0},
                     ).sort("trade_date", -1).limit(limit)
                     data = await cursor.to_list(length=limit)
                 else:
                     data = await repo.get_by_symbol(symbol, market, limit=limit)
-            elif start_date:
+            elif domain == "dragon_tiger" and start_date:
                 limit = filters.get("limit", 100)
                 sd = normalize_day(start_date) or str(start_date)
                 if cutoff_day and sd > cutoff_day:
                     data = None
                 else:
                     data = await repo.get_by_date(sd, market, limit=limit)
-
-        elif domain == "block_trade":
-            if symbol:
-                limit = filters.get("limit", 50)
-                if as_of_norm:
-                    query: Dict[str, Any] = {
-                        "symbol": symbol,
-                        "trade_date": {"$lte": cutoff_day},
-                    }
-                    if start_date:
-                        query["trade_date"]["$gte"] = normalize_day(start_date) or str(start_date)
-                    coll = self._get_coll(market, domain)
-                    cursor = coll.find(query, {"_id": 0}).sort("trade_date", -1).limit(limit)
-                    data = await cursor.to_list(length=limit)
-                else:
-                    data = await repo.get_by_symbol(symbol, market, limit=limit)
-            else:
+            elif domain == "block_trade":
                 limit = filters.get("limit", 100)
                 start = normalize_day(start_date) or "1970-01-01"
                 end = _capped_day(end_date, "2099-12-31")
