@@ -282,10 +282,9 @@ class Reader:
         elif domain in ("daily_quotes", "index_quotes", "daily_indicators", "adj_factors",
                         "corporate_actions", "factor_scores"):
             if symbol:
-                period_filter = filters.get("period") if filters else None
                 extra_kwargs = {}
-                if period_filter and domain == "daily_quotes":
-                    extra_kwargs["period"] = period_filter
+                if domain == "daily_quotes":
+                    extra_kwargs["period"] = filters.get("period") or "daily"
                 start = normalize_day(start_date) or "1970-01-01"
                 end = _capped_day(end_date, "2099-12-31")
                 if not _empty_range(start, end):

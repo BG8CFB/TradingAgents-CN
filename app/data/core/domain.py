@@ -1,5 +1,6 @@
 """数据域枚举与语义类型。"""
 
+from collections.abc import Iterable
 from enum import Enum
 
 
@@ -96,3 +97,16 @@ MARKET_DATA_DOMAINS = {
     DataDomain.FACTOR_SCORES,
     DataDomain.SECTOR_QUOTES,
 }
+
+
+def daily_quote_rows(rows: Iterable[dict]) -> list[dict]:
+    """按输入的证券与日期顺序保留每日一行，显式日线整行优先于无周期的旧记录。"""
+    selected = {}
+    for row in rows:
+        period = row.get("period")
+        if period not in (None, "daily") or not row.get("trade_date"):
+            continue
+        key = (row.get("symbol"), row["trade_date"])
+        if period == "daily" or key not in selected:
+            selected[key] = row
+    return list(selected.values())

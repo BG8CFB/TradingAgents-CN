@@ -478,3 +478,30 @@ async def test_screening_pct_chg_and_indicators_adjusted(real_mongo_db):
     assert items[0]["close"] == 10.5
     # ma5 前复权口径 10.1（不复权 18.1）
     assert items[0]["ma20"] is not None  # 指标列已计算
+
+
+async def test_daily_quote_reader_counts_each_day_once_and_keeps_explicit_weekly(isolated_mongo_db):
+    """周线和同日旧版不能改变原价及复权对照的日期、价格和缺失字段。"""
+    from app.data.core.interface import DataInterface, database_reads_only
+
+    stock = "601118"
+    await isolated_mongo_db[Q_COLL].insert_many([
+        {"symbol": stock, "trade_date": "2026-01-05", "close": 10},
+        {"symbol": stock, "trade_date": "2026-01-06", "period": "daily", "close": 11},
+        {"symbol": stock, "trade_date": "2026-01-06", "close": 78, "volume": 600},
+        {"symbol": stock, "trade_date": "2026-01-06", "period": "weekly", "close": 88},
+        {"symbol": stock, "trade_date": "2026-01-07", "period": "monthly", "close": 89},
+        {"symbol": stock, "trade_date": "2026-01-08", "period": "", "close": 90},
+        {"symbol": stock, "trade_date": "2026-01-09", "period": None, "close": 12},
+    ])
+    with database_reads_only():
+        di = DataInterface.get_instance()
+        adjusted = await read_daily_quotes_adjusted("CN", stock)
+        assert [r["close"] for r in adjusted] == [10, 11, 12]
+        assert adjusted[1].get("volume") is None
+        for filters in (None, {"period": "daily"}):
+            response = await di.read("CN", "daily_quotes", stock, filters=filters, as_of="2026-01-08")
+            assert sorted(r["close"] for r in response["data"]) == [10, 11]
+            assert response["data_cutoff"] == "2026-01-06"
+        weekly = await di.read("CN", "daily_quotes", stock, filters={"period": "weekly"})
+        assert [r["close"] for r in weekly["data"]] == [88]

@@ -4,6 +4,7 @@ from typing import Dict, List, Optional
 
 from pymongo import UpdateOne
 
+from app.data.core.domain import daily_quote_rows
 from app.data.storage.mongo.bulk_utils import batched_bulk_write
 from app.data.storage.mongo.repositories.base import MongoBaseRepo
 from app.data.storage.mongo.repositories.key_spec import build_filter
@@ -43,7 +44,10 @@ class DailyQuotesRepo(MongoBaseRepo):
         self, symbol: str, market: str, start_date: str, end_date: str,
         period: Optional[str] = None,
     ) -> List[Dict]:
-        extra_query = {"period": period} if period else None
-        return await super().get_by_symbol_and_range(
-            symbol, market, start_date, end_date, extra_query=extra_query,
+        """按周期读取。指定日线时兼容旧记录，底层仓储未传周期时保留全部原始行。"""
+        period_filter = {"$in": [None, "daily"]} if period == "daily" else period
+        rows = await super().get_by_symbol_and_range(
+            symbol, market, start_date, end_date,
+            extra_query={"period": period_filter} if period_filter else None,
         )
+        return daily_quote_rows(rows) if period == "daily" else rows

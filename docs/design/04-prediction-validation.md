@@ -185,3 +185,9 @@
 按提交回退可恢复旧计数，无数据迁移。
 
 主控通过浏览器发起平安银行 000001，截止 2026-11-11，短线 7 个交易日，验证编号 `56d01aa1-8411-4cfe-8f1c-b52adcbf5ee8`，关联分析 `e718417b-0b7b-4094-af78-f66b4dd2cf65`。仅启用市场技术分析师，跳过交易员与总结。实际模型完成分析，验证状态 analyzed，方向、自动评分排队时间、对照均为空。抽屉说明原因和重试方式，评分按钮禁用。[375 详情](../research/screenshots/verify-ns-mobile.png) 与 [1440 统计](../research/screenshots/verify-ns-desktop-stats.png) 由同一任务验收，双端无控制台错误及页面横向溢出。隔离库统计已结算 5、待评分 10、无信号 1、待执行 0，其他状态另计。旧接口缺少 `no_signal_count` 时沿用原标签。主控运行验证任务、生命周期、行情、隔离、基准、知识截止日期与 HTTP 套件，非模型 160 项通过，另 1 项进入模型套件。全前端 160 项、类型、ESLint、构建通过。
+
+### 日线观察的唯一性
+
+一、三、四、七共享日线。实库同股同日可能有显式日线、未标周期旧记录及周月线。观察日数、收益区间、因子和技术筛选均以交易日计数。消费入口 `app/data/core/reader.py::get_data` 默认指定 period=daily。底层仓储调用没有指定周期时仍可检查多周期原始行。指定日线的 `app/data/storage/mongo/repositories/daily_quotes_repo.py::get_by_symbol_and_range` 先在数据库限定候选，后经 `app/data/core/domain.py::daily_quote_rows` 每股每天仅保留一行，明确日线整行优先，不能从旧版本填补缺列。周月线只能显式请求其周期。未标周期包括缺字段和 null，不含空字串。既有同键资料不删，不写库。回退相应提交会恢复旧混读。用 `python -m pytest tests/data/test_adjusted_quotes.py tests/services/test_verification_prices.py tests/services/test_settlement_benchmark.py` 对照原价、复权、历史截止与周期选择。
+
+对照数据中三个交易日价格为 10、11、12，同日旧版 78、周线 88、另一日月线 89 和无效周期 90 不能混入。修前在复权入口实得七行。第一次改动在底层未指定周期时一并过滤，`test_range_filters_and_extra_query` 发现运维读原始行的契约受损，已将默认日线规则收回到消费入口，原测试不变。重跑 `python -m pytest tests/data/test_adjusted_quotes.py tests/data/test_repo_base.py tests/data/test_database_reads_only.py tests/data/test_indicator_calendar_consumers.py tests/services/test_verification_prices.py tests/services/test_settlement_benchmark.py tests/services/test_verification_service.py tests/data/test_screening_as_of.py -m "not ai"`，180 项通过，Ruff 与四条导入约束通过。同一轮完整的本机 `-m ai` 25 项另跑通过（1184.08 秒，含历史验证 HTTP），该轮开始早于日线修改，不能充当此修复的模型复验。
