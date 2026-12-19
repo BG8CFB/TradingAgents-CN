@@ -1,12 +1,13 @@
 """真实设置 API、运行缓存、Worker 和批量任务的配置契约。"""
 
+import asyncio
 from uuid import uuid4
 
 import pytest
 from bson import ObjectId
 
-from app.models.analysis import AnalysisParameters, BatchAnalysisRequest
-from app.models.config import SystemConfig
+from app.models.analysis import AnalysisParameters, BatchAnalysisRequest, SingleAnalysisRequest
+from app.models.config import LLMConfig, SystemConfig
 from app.services.analysis import AnalysisService
 from app.services.chat.chat_service import ChatService
 from app.services.config_provider import provider
@@ -46,7 +47,15 @@ async def configured_db(threaded_mongo_db):
     try:
         with env_vars(env):
             assert await config_service.save_system_config(
-                SystemConfig(config_name="runtime", config_type="system", system_settings=settings)
+                SystemConfig(
+                    config_name="runtime", config_type="system", system_settings=settings,
+                    llm_configs=[
+                        LLMConfig(model_name="qwen-plus", suitable_roles=["analyst"]),
+                        LLMConfig(model_name="deepseek-reasoner", suitable_roles=["debate"]),
+                        LLMConfig(model_name="qwen-turbo", suitable_roles=["analyst"], priority=10),
+                        LLMConfig(model_name="qwen-max", suitable_roles=["debate"], priority=10),
+                    ],
+                )
             )
             yield threaded_mongo_db
     finally:
@@ -147,11 +156,141 @@ async def test_assistant_switches_follow_environment_and_read_fresh_database_set
         assert (await insight.get_settings())["daily_enabled"] is False
 
 
+@pytest.mark.parametrize("explicit", [None, "qwen-max"])
+async def test_single_freezes_role_models_without_mutating_request(configured_db, real_app_redis, explicit):
+    service = AnalysisService()
+    params = AnalysisParameters(debate_model=explicit) if explicit else None
+    request = SingleAnalysisRequest(symbol="000001", parameters=params)
+    original = request.model_copy(deep=True)
+    task_id = None
+    try:
+        task_id = (await service.create_analysis_task(uuid4().hex, request))["task_id"]
+        stored = await configured_db.analysis_tasks.find_one({"task_id": task_id})
+        assert stored["parameters"]["analyst_model"] == "qwen-plus"
+        assert stored["parameters"]["debate_model"] == (explicit or "deepseek-reasoner")
+        assert (await service.memory_manager.get_task(task_id)).parameters == stored["parameters"]
+        assert request == original
+    finally:
+        if task_id:
+            await service.memory_manager.remove_task(task_id)
+        service._shutdown_pool(wait=True)
+
+
+async def test_chat_role_options_filter_inactive_and_legacy_rows(configured_db):
+    """角色、厂家、模型用途和优先级必须同时生效，旧条目没有角色时支持两侧。"""
+    from app.llm.core.errors import MissingModelKeyError
+    from app.llm.providers import (
+        UnavailableAnalysisModel, analysis_model_catalog, get_engine_clients, resolve_provider,
+    )
+    from app.services.model_capability_service import get_model_capability_service, resolve_analysis_models, resolve_role_bundle
+
+    await configured_db.llm_providers.insert_one({"name": "local", "is_active": False})
+    rows = [
+        {"model_name": "qwen-plus", "provider": "local", "priority": 80},
+        {"model_name": "deepseek-reasoner", "model_type": "embedding", "priority": 70},
+        {"model_name": "qwen-max", "enabled": False, "priority": 60},
+        {"model_name": "qwen-turbo", "api_key": "***", "priority": 50},
+        {"model_name": "default", "priority": 40},
+        {"model_name": "gpt-4o-mini"},
+        {
+            "model_name": "deepseek-chat", "suitable_roles": ["analyst"], "priority": 20, "provider": "deepseek",
+            "model_display_name": "分析专用", "capability_level": 4, "api_base": "http://localhost:8100",
+        },
+        {"model_name": "o4-mini", "suitable_roles": ["debate"], "priority": 30},
+    ]
+    await configured_db.system_configs.update_one({"is_active": True}, {"$set": {"llm_configs": rows}})
+    options, labels = await analysis_model_catalog()
+    assert options == {"analyst": ["deepseek-chat", "gpt-4o-mini"], "debate": ["o4-mini", "gpt-4o-mini"]}
+    assert set(labels) == {"deepseek-chat", "gpt-4o-mini", "o4-mini"}
+    assert labels["deepseek-chat"] == {"model_display_name": "分析专用", "capability_level": 4, "provider": "deepseek"}
+    assert all(set(label) == {"model_display_name", "capability_level", "provider"} for label in labels.values())
+    service = get_model_capability_service()
+    info = await asyncio.to_thread(service.get_model_config, "deepseek-chat")
+    assert info["capability_level"] == 4 and info["suitable_roles"] == ["analyst"]
+    assert set(info) == {"model_name", "capability_level", "suitable_roles", "features", "performance_metrics"}
+    mapped = await asyncio.to_thread(service.get_model_config, "openai/gpt-4")
+    assert mapped["model_name"] == "openai/gpt-4" and mapped["_mapped_from"] == "gpt-4"
+    assert await resolve_analysis_models(options=options) == ("deepseek-chat", "o4-mini")
+    assert await resolve_analysis_models("  gpt-4o-mini  ", " ") == ("gpt-4o-mini", "o4-mini")
+    assert await resolve_analysis_models(options={}) == (None, None)
+    for role in ("analyst", "debate"):
+        assert resolve_provider([rows[5]], role).model == "gpt-4o-mini"
+        assert resolve_provider(rows, role, {"local": {"is_active": False}}).model == options[role][0]
+    with env_vars({"ARK_API_KEY": " "}):
+        for name in ("qwen-plus", "deepseek-reasoner", "qwen-max", "qwen-turbo"):
+            with pytest.raises(UnavailableAnalysisModel):
+                await resolve_role_bundle("analyst", name)
+            with pytest.raises(UnavailableAnalysisModel):
+                await get_engine_clients(task_config={"analyst_llm": name})
+        with pytest.raises(MissingModelKeyError):
+            await get_engine_clients(task_config={"analyst_llm": "deepseek-chat"})
+
+
+async def test_analysis_models_frozen_while_waiting_and_legacy_blanks_filled(configured_db, real_app_redis):
+    """任务排队期间更改默认设置，已保存模型保持不变，旧档只补缺失角色。"""
+    from app.services.analysis import lifecycle
+    from app.services.model_capability_service import resolve_analysis_models
+
+    service = AnalysisService()
+    owner, run_id = uuid4().hex, uuid4().hex
+    req = SingleAnalysisRequest(symbol="000001", parameters=AnalysisParameters(selected_nodes=["market-analyst"]))
+    task_id = None
+    try:
+        task_id = (await service.create_analysis_task(owner, req))["task_id"]
+        await configured_db.system_configs.update_one(
+            {"is_active": True},
+            {"$set": {"system_settings": {"analyst_model": "qwen-turbo", "debate_model": "qwen-max"}}},
+        )
+        provider.invalidate()
+        assert await resolve_analysis_models() == ("qwen-turbo", "qwen-max")
+        assert await lifecycle.claim(task_id, run_id)
+        frozen = await service._execution_parameters(task_id, run_id, req)
+        assert (frozen.analyst_model, frozen.debate_model) == ("qwen-plus", "deepseek-reasoner")
+        await configured_db.analysis_tasks.update_one(
+            {"task_id": task_id}, {"$set": {"parameters.analyst_model": "default"}},
+        )
+        assert await service._execution_parameters(task_id, "old-run", req) is None
+        recovered = await service._execution_parameters(task_id, run_id, req)
+        assert (recovered.analyst_model, recovered.debate_model) == ("qwen-turbo", "deepseek-reasoner")
+        saved = await configured_db.analysis_tasks.find_one({"task_id": task_id})
+        assert saved["parameters"]["analyst_model"] == "qwen-turbo"
+        assert saved["parameters"]["debate_model"] == "deepseek-reasoner"
+        assert saved["parameters"]["selected_nodes"] == ["market-analyst"]
+        assert req.parameters.analyst_model is None and req.parameters.debate_model is None
+    finally:
+        if task_id:
+            await service.memory_manager.remove_task(task_id)
+        service._shutdown_pool(wait=True)
+
+
+async def test_provider_read_failure_never_reenables_a_disabled_provider(isolated_mongo_db, user_client):
+    """厂家表查询失败期间不能将未知启停状态当作启用。"""
+    db = isolated_mongo_db
+    await db.system_configs.insert_one({
+        "is_active": True, "version": 1, "llm_configs": [{"model_name": "qwen-plus", "provider": "local"}],
+    })
+    await db.imports.insert_one({"name": "local", "is_active": False, "date": "invalid-date"})
+    await db.create_collection(
+        "llm_providers", viewOn="imports",
+        pipeline=[{"$match": {"$expr": {"$ne": [{"$toDate": "$date"}, None]}}}],
+    )
+    provider.invalidate()
+    try:
+        with env_vars({"ARK_API_KEY": " "}):
+            assert (await user_client.get("/api/model-capabilities/options")).status_code == 503
+            await db.imports.update_one({"name": "local"}, {"$set": {"date": "2025-01-01"}})
+            recovered = (await user_client.get("/api/model-capabilities/options")).json()["data"]
+            assert recovered["analyst"] == recovered["debate"] == []
+            assert recovered["labels"] == {}
+    finally:
+        provider.invalidate()
+
+
 @pytest.mark.parametrize("explicit", [None, "qwen-turbo"])
 async def test_direct_batch_keeps_explicit_model_and_resolves_omitted_defaults(
     configured_db, real_app_redis, explicit,
 ):
-    """显式传入与模型类默认恰好相同的值时，仍以请求为准。"""
+    """显式传入与旧模型默认恰好相同的值时，仍以请求为准。"""
     service = AnalysisService()
     params = AnalysisParameters(analyst_model=explicit) if explicit else None
     request = BatchAnalysisRequest(title="验证批次默认模型", symbols=["000001", "600000"], parameters=params)

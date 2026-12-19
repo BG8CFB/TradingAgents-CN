@@ -43,9 +43,9 @@ class AnalysisParameters(BaseModel):
     include_sentiment: bool = True
     include_risk: bool = True
     language: str = "zh-CN"
-    # 模型配置
-    analyst_model: Optional[str] = "qwen-turbo"
-    debate_model: Optional[str] = "qwen-max"
+    # 缺项在创建任务时按角色解析，旧快照中的显式模型名保持不变。
+    analyst_model: Optional[str] = None
+    debate_model: Optional[str] = None
 
     # 阶段配置
     phase2_enabled: bool = False

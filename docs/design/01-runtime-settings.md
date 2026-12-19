@@ -77,3 +77,16 @@
 旧模块无条件返回空值，未连接到实际获取逻辑。移除 Finnhub 空实现、导出符号、美股手动任务、来源能力与默认优先级，保留 `DataInterface.read`、`PrePostMarketRepo`、集合、索引和时点过滤。数据域由本地能力决定，不推断供应商产品范围。缺配置测试使用独立 MongoDB 和进程内临时空白配置，执行真正的参数检查。没有调用港美上游。
 
 `tests/data/test_manual_sync_domains.py` 在两天的记录上验证截止日与同步禁用。修前读数正确但手动列表仍列出未实现域。修后主控运行 `python -m pytest tests/data/test_manual_sync_domains.py tests/data/test_pr5_hk_us_sources.py tests/data/test_capability_registry.py tests/data/test_disabled_market_jobs.py tests/data/test_core_utils.py tests/data/test_repo_base.py tests/routers/test_sync_market_routes.py tests/data/test_scheduler_engine.py -m "not ai"` 共 391 项通过，没有原占位跳过。Ruff 和导入契约通过。回退若恢复按钮会再次出现无效任务，恢复采集须另有可验证的适配器。
+
+### 模型选择与执行快照
+
+单股页此前在显示一个模型的同时报空，批量页首屏重复获取推荐，两页还请求了已从表单移除的 MCP 选项。验证任务指定单个角色时另一角色留空。新用户在 403 的管理员配置接口上无法得到模型清单。
+
+| 验证边界 | 实现与结果 |
+| --- | --- |
+| 普通用户只读 | `app/routers/model_capabilities.py` 的 `GET /api/model-capabilities/options` 只返回两组名称、展示名、厂家、能力等级和有效默认。管理员列表仍然 403。空配置返回两组空列表与 null，兼容推荐接口返回 400，厂家查询故障 503，带斜杠的聚合模型名可查询。选项是启用配置，外部认证和联网状态须在真实执行时判断。 |
+| 决策与执行 | `app/services/model_capability_service.py`、`app/llm/providers.py`、`app/services/analysis/{tasks,executor,providers,lifecycle}.py` 和 `app/services/verification_service.py` 按角色保留显式选择，其余依次按有效设置、适用对话模型优先级、合格环境配置补齐。创建时固化实际名称。无可用配置及缺少凭据在预取前单独报错。已指定的模型退役不能改用另一厂家，远端认证错误也不按本地缺配跳过。问答和筛选研判只取所需分析师。 |
+| 页面 | `frontend/src/components/{ModelConfig,RoleModelSelect}.vue` 共用目录与选择器。[单股改前](../research/screenshots/process-role-before-desktop-single.png) → [改后](../research/screenshots/process-role-after-desktop-single.png)，[批量改前](../research/screenshots/process-role-before-mobile-batch.png) → [改后](../research/screenshots/process-role-after-mobile-batch.png)。两种视口各页首次只请求一次选项，8 次指定后恢复自动均未改变另一角色。临时库停用唯一模型时[两项禁用并提示重试](../research/screenshots/process-role-empty-mobile-single.png)，两端各页重试均返回真实空列表。 |
+| 设置 | `SystemConfigTab.vue` 在自动与指定之间切换，每次只写对应角色一项，刷新回读一致。独立试改租约 300 → 301 和心跳 30 → 31 都没有提交模型名，验证结束清理专用配置。 |
+
+主控在隔离库运行 `python -m pytest tests/services/test_runtime_settings.py tests/services/test_system_config_save.py tests/services/test_config_service.py tests/services/test_analysis_execution_ownership.py tests/services/test_analysis_batch_manifest.py tests/services/test_insight_service.py tests/services/chat/test_chat_service.py tests/routers/test_chat_api.py tests/services/test_verification_default_models.py tests/lint/test_env_access_conventions.py tests/security/test_review_fixes_v3.py tests/models/test_models_analysis.py tests/services/test_analysis_lifecycle.py tests/llm/test_provider_protocol.py tests/llm/test_limits.py tests/integration/test_task_parameters_persist.py tests/engine/test_engine_default_config.py tests/engine/test_orchestrator_pipeline.py tests/engine/test_engine_signal_processing.py tests/analysis/test_analysis_service.py tests/lint/test_data_access_conventions.py tests/services/test_verification_workflow_selection.py tests/lint/test_router_conventions.py tests/routers/test_workflows_api.py -m "not ai"`，346 通过、2 项真实模型用例另验。前端 Node 160 通过，类型检查、ESLint、生产构建、Ruff 和 4 条导入契约通过。涉及共享客户端工厂，退回本提交需前后端一起退回。未改历史任务、供应商凭据和生产环境。

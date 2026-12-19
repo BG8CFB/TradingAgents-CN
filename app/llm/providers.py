@@ -12,14 +12,15 @@
 """
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import logging
 
-from app.utils.api_key_utils import is_placeholder_api_key
+from app.utils.api_key_utils import is_placeholder_api_key, is_valid_api_key
 
 from .config import load_config
 from .core.base import BaseLLMClient
+from .core.errors import MissingModelKeyError
 from .core.factory import create_client
 
 logger = logging.getLogger("app.llm.providers")
@@ -49,8 +50,8 @@ DEFAULT_PROTOCOL = "openai"
 class ResolvedProvider:
     protocol: str
     model: str
-    api_key: str
-    base_url: Optional[str]
+    api_key: str = field(repr=False)
+    base_url: Optional[str] = field(repr=False)
     source: str  # "db" | "env"
     # 厂家名（数据库 provider 字段）：烙入客户端实例，思考档位方言判定用
     provider: Optional[str] = None
@@ -103,21 +104,41 @@ def infer_protocol(provider: str, protocol: Optional[str] = None) -> str:
     return _PROVIDER_PROTOCOL.get((provider or "").strip().lower(), DEFAULT_PROTOCOL)
 
 
-def _pick_candidates(configs: List[Dict[str, Any]], role: str = "both") -> List[Dict[str, Any]]:
+def model_name_or_none(value: Any) -> str | None:
+    """去除空白和旧的默认占位名称，保留用户明确指定的模型。"""
+    name = value.strip() if isinstance(value, str) else ""
+    return name if name and name.lower() not in {"default", "placeholder", "***"} else None
+
+
+def _enabled(value: Any) -> bool:
+    """旧库也可能以字符串保存开关，不能把 'false' 判为启用。"""
+    return value is True or value == 1 or (isinstance(value, str) and value.strip().lower() in {"true", "1", "yes", "on"})
+
+
+def chat_candidates(
+    configs: List[Dict[str, Any]], role: str | None = "both", provider_defaults: dict | None = None,
+) -> List[Dict[str, Any]]:
     """角色匹配的启用配置，按 priority 降序（首位为 primary，次位为 fallback）。
 
     model_type=embedding 的条目是向量模型（知识库/记忆用），不参与对话角色解析；
     与 suitable_roles 分开承载，避免给角色字段加值导致前端「全选折叠为 both」
     与 analyst/debate 过滤器掉进折叠分支。
     """
-    candidates = [
-        c
-        for c in configs
-        if c.get("enabled", True) and (c.get("model_type") or "chat") == "chat"
-        and (c.get("suitable_roles") or ["both"])
-        and (role in (c.get("suitable_roles") or ["both"]) or "both" in (c.get("suitable_roles") or []))
-    ]
-    return sorted(candidates, key=lambda c: c.get("priority", 0), reverse=True)
+    candidates = []
+    for cfg in configs:
+        if not _enabled(cfg.get("enabled", True)) or (cfg.get("model_type") or "chat") != "chat":
+            continue
+        roles = cfg.get("suitable_roles") or ["both"]
+        if isinstance(roles, str):
+            roles = [roles]
+        if role and role not in roles and "both" not in roles:
+            continue
+        defaults = (provider_defaults or {}).get((cfg.get("provider") or "openai").strip().lower()) or {}
+        if not _enabled(defaults.get("is_active", True)) or not model_name_or_none(cfg.get("model_name")):
+            continue
+        if _configured_key(cfg.get("api_key"), defaults.get("api_key")) is not None:
+            candidates.append(cfg)
+    return sorted(candidates, key=lambda c: c.get("priority") or 0, reverse=True)
 
 
 def _configured_key(*values: Optional[str]) -> Optional[str]:
@@ -135,7 +156,7 @@ def _configured_key(*values: Optional[str]) -> Optional[str]:
 
 def resolve_provider(
     configs: List[Dict[str, Any]],
-    role: str = "both",
+    role: str | None = "both",
     provider_defaults: Optional[Dict[str, Dict[str, Any]]] = None,
     *,
     fallback_for: Optional[str] = None,
@@ -147,10 +168,10 @@ def resolve_provider(
     provider_defaults：{provider_name: {"api_key":…, "default_base_url":…, "protocol":…}}（厂家配置），
     模型配置缺 key/base_url 时按 provider 回退，协议取厂家级 protocol（与 llm_service.test_llm_config 同语义）。
     """
-    for cfg in _pick_candidates(configs, role):
+    for cfg in chat_candidates(configs, role, provider_defaults):
         if fallback_for is not None and cfg.get("model_name") == fallback_for:
             continue
-        defaults = (provider_defaults or {}).get((cfg.get("provider") or "").strip().lower()) or {}
+        defaults = (provider_defaults or {}).get((cfg.get("provider") or "openai").strip().lower()) or {}
         api_key = _configured_key(cfg.get("api_key"), defaults.get("api_key"))
         if api_key is not None and (api_key or fallback_for is None):
             break
@@ -175,7 +196,6 @@ def resolve_provider(
     )
 
 
-
 def resolve_from_env(protocol_hint: str = "anthropic") -> ResolvedProvider:
     """.env 回退（ARK_*）"""
     env_cfg = load_config()
@@ -187,7 +207,20 @@ def resolve_from_env(protocol_hint: str = "anthropic") -> ResolvedProvider:
             env_cfg.anthropic_base_url if protocol_hint == "anthropic" else env_cfg.openai_base_url
         ),
         source="env",
+        provider="ark",
     )
+
+
+def _environment_model(defaults: dict, model: str | None = None) -> ResolvedProvider | None:
+    """仅使用启用厂家下的完整环境配置，指定名称时不能换成其它模型。"""
+    env = resolve_from_env()
+    name = model_name_or_none(env.model)
+    if not name or (model and name != model) or not is_valid_api_key(env.api_key):
+        return None
+    if not _enabled(defaults.get(env.provider, {}).get("is_active", True)):
+        return None
+    env.model = name
+    return env
 
 
 def build_client(resolved: ResolvedProvider) -> BaseLLMClient:
@@ -215,7 +248,7 @@ def build_client(resolved: ResolvedProvider) -> BaseLLMClient:
 # "attached to a different loop"，因此提供 pymongo 同步回退。
 
 _CONFIG_FIELDS = (
-    "provider", "model_name", "api_key", "api_base", "custom_endpoint",
+    "provider", "model_name", "model_display_name", "capability_level", "api_key", "api_base", "custom_endpoint",
     "enabled", "suitable_roles", "priority",
     # 每模型参数（表单采集，此前未消费）
     "max_tokens", "temperature", "timeout", "retry_times", "context_window",
@@ -229,24 +262,30 @@ def _normalize_llm_configs(raw_configs: Any) -> List[Dict[str, Any]]:
     """llm_configs 原始数据 → 可序列化白名单字段列表"""
     configs: List[Dict[str, Any]] = []
     for c in raw_configs or []:
-        if not isinstance(c, dict) or not c.get("model_name"):
+        if not isinstance(c, dict) or not (name := model_name_or_none(c.get("model_name"))):
             continue
         item = {k: c.get(k) for k in _CONFIG_FIELDS}
+        item["model_name"] = name
+        item["provider"] = (c.get("provider") or "openai").strip()
         item["api_base"] = c.get("api_base") or c.get("custom_endpoint")
         item["enabled"] = c.get("enabled", True)
         item["suitable_roles"] = c.get("suitable_roles") or ["both"]
-        item["priority"] = c.get("priority", 0)
+        try:
+            item["priority"] = int(c.get("priority") or 0)
+        except (TypeError, ValueError):
+            item["priority"] = 0
         configs.append(item)
     return configs
 
 
 def _normalize_provider_defaults(provider_docs: Any) -> Dict[str, Dict[str, Any]]:
-    """llm_providers 文档 → {provider_name(lower): {api_key, default_base_url, protocol}}"""
+    """按厂家标识归并启用状态、协议及其模型可继承的连接参数。"""
     defaults: Dict[str, Dict[str, Any]] = {}
     for p in provider_docs or []:
         if not isinstance(p, dict) or not p.get("name"):
             continue
         defaults[str(p["name"]).strip().lower()] = {
+            "is_active": _enabled(p.get("is_active", True)),
             "api_key": p.get("api_key") or "",
             "default_base_url": p.get("default_base_url") or None,
             "protocol": p.get("protocol") or None,
@@ -291,19 +330,105 @@ async def _load_catalog_index_async() -> Dict[str, Dict[str, Optional[int]]]:
         return {}
 
 
-async def _load_provider_defaults_async() -> Dict[str, Dict[str, Any]]:
-    """motor 读取 llm_providers（主循环内调用）"""
-    try:
-        from app.core.database import get_mongo_db
+_PROVIDER_FIELDS = {"name": 1, "api_key": 1, "default_base_url": 1, "protocol": 1, "is_active": 1}
 
-        db = get_mongo_db()
-        docs = await db.llm_providers.find(
-            {}, {"name": 1, "api_key": 1, "default_base_url": 1, "protocol": 1}
-        ).to_list(200)
-        return _normalize_provider_defaults(docs)
-    except Exception as e:  # noqa: BLE001
-        logger.warning(f"[providers] 异步读取厂家配置失败: {e}")
-        return {}
+
+async def _load_provider_defaults_async() -> Dict[str, Dict[str, Any]]:
+    """读取厂家设置，失败时必须上抛，避免把未知启停状态当作启用。"""
+    from app.core.database import get_mongo_db
+
+    docs = await get_mongo_db().llm_providers.find({}, _PROVIDER_FIELDS).to_list(200)
+    return _normalize_provider_defaults(docs)
+
+
+async def _analysis_configs() -> tuple[list[dict], dict]:
+    from app.core.database import get_mongo_db
+
+    doc = await get_mongo_db().system_configs.find_one(
+        {"is_active": True}, {"llm_configs": 1}, sort=[("version", -1)]
+    )
+    configs = _normalize_llm_configs((doc or {}).get("llm_configs"))
+    defaults = await _load_provider_defaults_async()
+    return configs, defaults
+
+
+async def analysis_model_catalog() -> tuple[dict[str, list[str]], dict[str, dict]]:
+    """一次读取可选角色和公开标签，不能返回凭据、路由地址或管理配置。"""
+    configs, defaults = await _analysis_configs()
+    options, labels = {}, {}
+    for role in ("analyst", "debate"):
+        options[role] = []
+        for cfg in chat_candidates(configs, role, defaults):
+            name = cfg["model_name"]
+            if name not in options[role]:
+                options[role].append(name)
+                labels.setdefault(name, {
+                    "model_display_name": cfg.get("model_display_name") or name,
+                    "capability_level": cfg.get("capability_level") or 2,
+                    "provider": cfg.get("provider") or "openai",
+                })
+    if not all(options.values()) and (env := _environment_model(defaults)):
+        if not any(c["model_name"] == env.model for c in configs):
+            for names in options.values():
+                if not names:
+                    names.append(env.model)
+    return options, labels
+
+
+async def analysis_model_options() -> dict[str, list[str]]:
+    """仅返回按角色排序的聊天模型名称，供未传模型的分析请求使用。"""
+    options, _ = await analysis_model_catalog()
+    return options
+
+
+class UnavailableAnalysisModel(ValueError):
+    """指定模型不存在或不能用于聊天，不应改用其他名称的模型。"""
+
+
+def _named_provider(
+    model: str, configs: list[dict], defaults: dict, *, provider: str | None = None,
+    api_key: str | None = None, base_url: str | None = None,
+) -> ResolvedProvider | None:
+    """只解析指定的模型。任务级参数可覆盖同厂家配置，不能从另一个厂家借用凭据。"""
+    name = model_name_or_none(model)
+    if not name:
+        return None
+    matches = [c for c in configs if c["model_name"] == name]
+    if provider and matches:
+        matches = [c for c in matches if (c.get("provider") or "openai").lower() == provider.lower()]
+        if not matches and not (is_valid_api_key(api_key) and base_url):
+            return None
+    if not matches and (is_valid_api_key(api_key) or (provider and defaults.get(provider.lower()))):
+        matches = [{"model_name": name, "provider": provider or "openai"}]
+    resolved = None
+    if matches:
+        if is_valid_api_key(api_key):
+            matches = [dict(c, api_key=api_key) for c in matches]
+        resolved = resolve_provider(matches, None, defaults)
+        if resolved is None:
+            return None
+        if base_url:
+            resolved.base_url = base_url
+        if resolved.api_key:
+            return resolved
+    # 环境客户端与其端点成对使用，不能把环境凭据发往未配置的其他模型或地址。
+    return resolved if base_url else _environment_model(defaults, name) or resolved
+
+
+async def analysis_model_providers(analyst_model: str | None, debate_model: str | None) -> dict[str, str]:
+    """执行前核验两个模型的可用性，只向分析服务提供厂家名，不构建客户端。"""
+    if not analyst_model or not debate_model:
+        raise UnavailableAnalysisModel("未配置可用的分析或辩论聊天模型")
+    configs, defaults = await _analysis_configs()
+    resolved = {
+        role: _named_provider(model, configs, defaults)
+        for role, model in (("analyst", analyst_model), ("debate", debate_model))
+    }
+    if not all(resolved.values()):
+        raise UnavailableAnalysisModel("未配置可用的分析或辩论聊天模型")
+    if any(not item.api_key for item in resolved.values()):
+        raise MissingModelKeyError("分析模型缺少可用的凭据")
+    return {role: item.provider or "openai" for role, item in resolved.items()}
 
 
 def _load_all_sync() -> tuple:
@@ -314,11 +439,7 @@ def _load_all_sync() -> tuple:
         db = get_mongo_db_sync()
         doc = db.system_configs.find_one({"is_active": True}, sort=[("version", -1)])
         configs = _normalize_llm_configs((doc or {}).get("llm_configs"))
-        provider_docs = list(
-            db.llm_providers.find(
-                {}, {"name": 1, "api_key": 1, "default_base_url": 1, "protocol": 1}
-            ).limit(200)
-        )
+        provider_docs = list(db.llm_providers.find({}, _PROVIDER_FIELDS).limit(200))
         catalog_docs = list(db.model_catalog.find({}, {"provider": 1, "models": 1}).limit(200))
         return configs, _normalize_provider_defaults(provider_docs), _build_catalog_index(catalog_docs)
     except Exception as e:  # noqa: BLE001 - 数据库不可用（独立测试场景）
@@ -331,6 +452,8 @@ async def _resolve_role_bundle(
     configs: List[Dict[str, Any]],
     provider_defaults: Dict[str, Dict[str, Any]],
     catalog_index: Dict[str, Dict[str, Optional[int]]],
+    *,
+    override: ResolvedProvider | None = None,
 ) -> EngineClientBundle:
     """单角色解析：primary + fallback + 参数；DB 无配置时 .env 回退。
 
@@ -343,10 +466,14 @@ async def _resolve_role_bundle(
     if catalog_index:
         set_catalog_index(catalog_index)
 
-    resolved = resolve_provider(configs, role, provider_defaults)
-    if resolved is None:
-        resolved = resolve_from_env()
-        logger.info(f"[providers] role={role} 无数据库配置，使用 .env 回退 ({resolved.model})")
+    resolved = override or resolve_provider(configs, role, provider_defaults)
+    if not resolved or not is_valid_api_key(resolved.api_key):
+        env = None if override else _environment_model(provider_defaults, resolved.model if resolved else None)
+        if not env:
+            raise MissingModelKeyError("分析模型缺少可用的凭据")
+        if resolved is None and any(c["model_name"] == env.model for c in configs):
+            raise UnavailableAnalysisModel("当前模型不适用于该聊天角色")
+        resolved = env
 
     provider = (resolved.provider or "").strip().lower()
     limits_ = resolve_output_limits(
@@ -364,7 +491,13 @@ async def _resolve_role_bundle(
         f"context_window={bundle_context_window or '未知'})"
     )
 
-    fallback_resolved = resolve_provider(configs, role, provider_defaults, fallback_for=resolved.model)
+    # 显式选定的模型不能悄悄切换到另一家；未指定模型的角色沿用独立备选。
+    fallback_resolved = None if override else resolve_provider(
+        configs, role, provider_defaults, fallback_for=resolved.model
+    )
+    if override:
+        resolved.max_tokens = bundle_max_tokens
+        resolved.context_window = bundle_context_window
     fallback_client = None
     if fallback_resolved is not None:
         try:
@@ -386,91 +519,6 @@ async def _resolve_role_bundle(
         max_concurrency=resolved.max_concurrency,
         _meta={"limit_key": f"{provider}|{resolved.model}".strip('|').lower(), "model": resolved.model},
     )
-
-
-async def resolve_task_override_bundle(
-    model: str,
-    *,
-    provider: Optional[str] = None,
-    api_key: Optional[str] = None,
-    base_url: Optional[str] = None,
-) -> Optional[EngineClientBundle]:
-    """任务级模型覆盖 → bundle；从数据库同 model_name 配置继承每模型参数。
-
-    背景：覆盖路径此前只传 model/api_key/base_url，导致 DB 配置的
-    max_tokens（如 128000）丢失、回落 .env 默认 4096——推理模型输出
-    全部耗在思考阶段即截断，正文为空（2026-08-19 000001 分析事故）。
-    """
-    configs: List[Dict[str, Any]] = []
-    provider_defaults: Dict[str, Dict[str, Any]] = {}
-    catalog_index: Dict[str, Dict[str, Optional[int]]] = {}
-    try:
-        if _system_config_loader is not None:
-            system_config = await _system_config_loader()
-            configs = _normalize_llm_configs(
-                [c.model_dump() for c in (system_config.llm_configs or [])]
-            )
-            if configs:
-                provider_defaults = await _load_provider_defaults_async()
-                catalog_index = await _load_catalog_index_async()
-    except Exception as e:  # noqa: BLE001 - 数据库不可用时仅用入参
-        logger.warning(f"[providers] 任务覆盖读取数据库配置失败: {e}")
-    if not configs:
-        configs, provider_defaults, catalog_index = _load_all_sync()
-
-    # 同名模型配置继承每模型参数（覆盖路径不应丢失 DB 参数）
-    inherit = next((c for c in configs if c.get("model_name") == model), None) or {}
-    prov = provider or inherit.get("provider") or "openai"
-    defaults = provider_defaults.get(prov.strip().lower()) or {}
-
-    from .limits import resolve_output_limits, set_catalog_index
-
-    if catalog_index:
-        set_catalog_index(catalog_index)
-    limits_ = resolve_output_limits(
-        model,
-        prov,
-        db_max_tokens=inherit.get("max_tokens"),
-        db_context_window=inherit.get("context_window"),
-    )
-    db_max = inherit.get("max_tokens")
-    db_window = inherit.get("context_window")
-
-    resolved = ResolvedProvider(
-        protocol=infer_protocol(prov, defaults.get("protocol")),
-        model=model,
-        api_key=_configured_key(api_key, inherit.get("api_key"), defaults.get("api_key")) or "",
-        base_url=base_url or inherit.get("api_base") or defaults.get("default_base_url") or None,
-        source="engine-config",
-        provider=prov,
-        max_tokens=db_max or limits_.max_tokens,
-        temperature=inherit.get("temperature"),
-        timeout=inherit.get("timeout"),
-        retry_times=inherit.get("retry_times"),
-        context_window=db_window or limits_.context_window,
-        thinking_budget=inherit.get("thinking_budget"),
-        thinking_effort=inherit.get("thinking_effort"),
-        max_concurrency=inherit.get("max_concurrency"),
-    )
-    if not resolved.api_key:
-        return None
-    bundle = EngineClientBundle(
-        primary=build_client(resolved),
-        fallback=None,
-        retry_times=resolved.retry_times,
-        max_tokens=resolved.max_tokens,
-        temperature=resolved.temperature,
-        context_window=resolved.context_window,
-        upper_limit=limits_.upper_limit,
-        max_concurrency=resolved.max_concurrency,
-        _meta={"limit_key": f"{prov}|{model}".strip('|').lower(), "model": model},
-    )
-    logger.info(
-        f"[providers] 任务覆盖 → {resolved.protocol}:{model} "
-        f"(max_tokens={resolved.max_tokens}, upper_limit={limits_.upper_limit}, "
-        f"context_window={resolved.context_window or '未知'})"
-    )
-    return bundle
 
 
 # ── 向量模型配置解析（知识库 / 记忆 embedding 用） ──────────────────────────
@@ -530,32 +578,43 @@ def resolve_embedding_config() -> Optional[EmbeddingResolved]:
     )
 
 
-async def get_engine_clients() -> Dict[str, EngineClientBundle]:
-    """引擎入口：数据库配置优先，.env 回退。返回 {"analyst": bundle, "debate": bundle}。
-
-    数据库不可用（如独立测试场景）不抛异常，静默回退 env。
-    """
-    configs: List[Dict[str, Any]] = []
-    provider_defaults: Dict[str, Dict[str, Any]] = {}
-    catalog_index: Dict[str, Dict[str, Optional[int]]] = {}
+async def _load_runtime_configs() -> tuple[list[dict], dict, dict]:
+    """同一轮解析共用模型、厂家和上限配置，工作线程跨事件循环时使用同步客户端。"""
     try:
-        if _system_config_loader is not None:
-            system_config = await _system_config_loader()
-            configs = _normalize_llm_configs(
-                [c.model_dump() for c in (system_config.llm_configs or [])]
-            )
-    except Exception as e:  # noqa: BLE001 - 独立使用 app/llm 时无数据库
-        logger.info(f"[providers] 数据库配置不可用: {e}")
-    if configs:
-        provider_defaults = await _load_provider_defaults_async()
-        catalog_index = await _load_catalog_index_async()
-    else:
-        # motor 读取失败（常见于分析工作线程跨事件循环）→ pymongo 同步回退
-        configs, provider_defaults, catalog_index = _load_all_sync()
-        if configs:
-            logger.info("[providers] motor 不可用，已通过 pymongo 同步读取数据库配置")
+        if _system_config_loader is None:
+            configs, defaults = await _analysis_configs()
+        else:
+            system = await _system_config_loader()
+            if system is None:
+                return _load_all_sync()
+            configs = _normalize_llm_configs([c.model_dump() for c in (system.llm_configs or [])])
+            defaults = await _load_provider_defaults_async()
+    except RuntimeError as exc:
+        # 分析线程有独立事件循环，Motor 跨循环或独立脚本未初始化时改用同步连接。
+        logger.info("异步模型配置连接不可用，使用同步连接 (%s)", type(exc).__name__)
+        return _load_all_sync()
+    return configs, defaults, await _load_catalog_index_async()
 
+
+async def get_engine_clients(
+    *,
+    task_config: dict | None = None,
+    roles: tuple[Literal["analyst", "debate"], ...] = ("analyst", "debate"),
+) -> Dict[str, EngineClientBundle]:
+    """只为实际参与的角色构建客户端。指定模型不可用时抛错，禁止静默替换。"""
+    configs, provider_defaults, catalog_index = await _load_runtime_configs()
+    task = task_config or {}
     bundles: Dict[str, EngineClientBundle] = {}
-    for role in ("analyst", "debate"):
-        bundles[role] = await _resolve_role_bundle(role, configs, provider_defaults, catalog_index)
+    for role in roles:
+        override = None
+        if model := model_name_or_none(task.get(f"{role}_llm")):
+            override = _named_provider(
+                model, configs, provider_defaults,
+                provider=task.get(f"{role}_provider") or task.get("llm_provider"),
+                api_key=task.get(f"{role}_api_key") or task.get("api_key"),
+                base_url=task.get(f"{role}_backend_url") or task.get("backend_url"),
+            )
+            if not override:
+                raise UnavailableAnalysisModel("指定模型不可用于聊天")
+        bundles[role] = await _resolve_role_bundle(role, configs, provider_defaults, catalog_index, override=override)
     return bundles

@@ -19,7 +19,9 @@ from app.models.analysis import AnalysisParameters, BatchAnalysisRequest, Single
 from app.services.analysis import AnalysisService, lifecycle
 from app.services.analysis.executor import _OwnershipLostError
 from app.services.analysis.tasks import ActiveTaskError
+from app.services.config_provider import provider
 from app.services.queue import BATCH_TASKS_PREFIX, READY_LIST, SET_PROCESSING, VISIBILITY_TIMEOUT_PREFIX
+from tests.utils.environment import env_vars
 
 pytestmark = [pytest.mark.requires_db]
 
@@ -38,6 +40,42 @@ def _request(symbol="000001"):
             prefetch_data=False,
         ),
     )
+
+
+@pytest.mark.parametrize(
+    ("configs", "models", "reason"),
+    [
+        ([], (None, None), "未配置可用的分析或辩论聊天模型"),
+        ([{"model_name": "qwen-plus", "suitable_roles": ["analyst"]}], ("qwen-plus", None), "未配置可用的分析或辩论聊天模型"),
+        ([{"model_name": "qwen-plus"}], ("qwen-plus", "qwen-plus"), "分析模型缺少可用的凭据"),
+    ],
+)
+async def test_execution_requires_configured_models_before_prefetch(
+    threaded_mongo_db, real_app_redis, configs, models, reason,
+):
+    """无模型与无凭据是两种失败。独立库无行情时仍须优先报告模型问题。"""
+    db = threaded_mongo_db
+    await db.system_configs.insert_one({"is_active": True, "version": 1, "llm_configs": configs})
+    owner, req = uuid.uuid4().hex, _request()
+    service = AnalysisService()
+    task_id = None
+    provider.invalidate()
+    try:
+        # 显式留空，不允许测试进程读取开发机的模型回退设置。
+        with env_vars({"ARK_API_KEY": " ", "ANALYST_MODEL": " ", "DEBATE_MODEL": " "}):
+            task_id = (await service.create_analysis_task(owner, req))["task_id"]
+            stored = await db.analysis_tasks.find_one({"task_id": task_id})
+            assert tuple(stored["parameters"][key] for key in ("analyst_model", "debate_model")) == models
+            assert not await service.execute_analysis_background(task_id, owner, req)
+            result = await db.analysis_tasks.find_one({"task_id": task_id})
+            assert result["status"] == "failed" and result["last_error"] == reason
+            assert await db.analysis_events.count_documents({"task_id": task_id}) == 0
+            assert await db.sync_events.count_documents({}) == 0
+    finally:
+        provider.invalidate()
+        if task_id:
+            await service.memory_manager.remove_task(task_id)
+        service._shutdown_pool(wait=True)
 
 
 async def test_stale_memory_pending_cannot_override_cancelled_task_or_leak_lease(queue_env):

@@ -76,25 +76,10 @@ class TestDefaultConfigValues:
         from app.engine.default_config import DEFAULT_CONFIG
         return DEFAULT_CONFIG
 
-    def test_llm_provider_is_string(self, config):
-        """llm_provider 应为非空字符串"""
-        assert isinstance(config["llm_provider"], str)
-        assert len(config["llm_provider"]) > 0
-
-    def test_debate_llm_is_string(self, config):
-        """debate_llm 应为非空字符串"""
-        assert isinstance(config["debate_llm"], str)
-        assert len(config["debate_llm"]) > 0
-
-    def test_analyst_llm_is_string(self, config):
-        """analyst_llm 应为非空字符串"""
-        assert isinstance(config["analyst_llm"], str)
-        assert len(config["analyst_llm"]) > 0
-
-    def test_backend_url_is_valid_url(self, config):
-        """backend_url 应为有效 URL"""
-        assert isinstance(config["backend_url"], str)
-        assert config["backend_url"].startswith("http")
+    @pytest.mark.parametrize("key", ["llm_provider", "analyst_llm", "debate_llm", "backend_url"])
+    def test_llm_settings_defer_to_runtime(self, config, key):
+        """保留字符串形状供旧调用方使用，缺省值不能构成任务级客户端覆盖。"""
+        assert config[key] == ""
 
     def test_max_debate_rounds_positive(self, config):
         """max_debate_rounds 应为正整数"""

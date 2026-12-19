@@ -364,12 +364,6 @@ export const configApi = {
     return ApiClient.get('/api/config/settings').then(readRuntimeSettings)
   },
 
-  // 获取默认模型配置
-  async getDefaultModels(): Promise<{ analyst_model: string; debate_model: string }> {
-    const { analyst_model, debate_model } = await configApi.getSystemSettings()
-    return { analyst_model, debate_model }
-  },
-
   // 更新系统设置
   updateSystemSettings(settings: Partial<RuntimeSettings>): Promise<ApiResponse<{ message: string }>> {
     return ApiClient.put('/api/config/settings', settings)

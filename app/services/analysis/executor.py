@@ -17,16 +17,13 @@ from typing import Any, Dict, List, Optional
 from app.data.core.interface import database_reads_only
 from app.engine.report_integrity import has_analysis_output
 from app.engine.runtime import AnalysisRuntime
+from app.llm.core.errors import MissingModelKeyError
 from app.llm.mcp import service as mcp_service
+from app.llm.providers import UnavailableAnalysisModel, analysis_model_providers
 from app.models.analysis import SingleAnalysisRequest
 from app.models.notification import NotificationCreate
 from app.services.analysis import lifecycle
-from app.services.analysis.providers import (
-    _DEPRECATED_MODELS,
-    _get_default_provider_by_model,
-    create_analysis_config,
-    get_provider_and_url_by_model_sync,
-)
+from app.services.analysis.providers import create_analysis_config
 from app.services.memory_state_manager import TaskStatus
 from app.services.progress.tracker import RedisProgressTracker
 from app.services.websocket_manager import get_websocket_manager
@@ -196,6 +193,16 @@ class ExecutorMixin:
                 return False
             return await self._execute_claimed_analysis(task_id, user_id, request, run_id)
 
+    async def _prepare_execution_models(
+        self, task_id: str, run_id: str, request: SingleAnalysisRequest,
+    ) -> tuple[SingleAnalysisRequest, dict[str, str]]:
+        """普通任务和历史验证共用模型快照及执行前检查，失败不得启动行情预取。"""
+        params = await self._execution_parameters(task_id, run_id, request)
+        if params is None:
+            raise _OwnershipLostError(task_id)
+        providers = await analysis_model_providers(params.analyst_model, params.debate_model)
+        return request.model_copy(update={"parameters": params}), providers
+
     async def _execute_claimed_analysis(
         self,
         task_id: str,
@@ -209,6 +216,7 @@ class ExecutorMixin:
         halt_event = threading.Event()
         try:
             logger.info(f"🚀 开始后台执行分析任务: {task_id}")
+            request, providers = await self._prepare_execution_models(task_id, run_id, request)
 
             # 验证股票代码
             from app.utils.stock_validator import prepare_stock_data_async
@@ -291,9 +299,7 @@ class ExecutorMixin:
                     task_id=task_id,
                     analysts=selected_analysts,
                     phase_config=phase_config,
-                    llm_provider=_get_default_provider_by_model(
-                        getattr(request.parameters, "analyst_model", "qwen-turbo")
-                    ),
+                    llm_provider=providers["analyst"],
                     on_update=progress_callback,
                 )
 
@@ -334,6 +340,7 @@ class ExecutorMixin:
                 mcp_tool_ids=selected_mcp_tools,
                 run_id=run_id,
                 halt_event=halt_event,
+                model_providers=providers,
             )
 
             if not await lifecycle.begin_save(task_id, run_id):
@@ -352,6 +359,11 @@ class ExecutorMixin:
             halt_event.set()
             await asyncio.shield(self._close_failed_run(task_id, run_id, "分析任务超时或中断", progress_tracker))
             raise
+        except (UnavailableAnalysisModel, MissingModelKeyError) as exc:
+            halt_event.set()
+            reason = lifecycle.MISSING_MODEL_KEY if isinstance(exc, MissingModelKeyError) else lifecycle.NO_ANALYSIS_MODEL
+            await self._close_failed_run(task_id, run_id, reason, progress_tracker)
+            return False
         except _OwnershipLostError:
             halt_event.set()
             # 主动取消/换代时条件更新不会命中。若停止信号来自进度写入异常，
@@ -457,8 +469,11 @@ class ExecutorMixin:
         mcp_tool_ids: Optional[List[str]] = None,
         run_id: str = "",
         halt_event: Optional[threading.Event] = None,
+        model_providers: dict[str, str] | None = None,
     ) -> Dict[str, Any]:
         """同步执行分析（在共享线程池中运行）"""
+        if model_providers is None:
+            request, model_providers = await self._prepare_execution_models(task_id, run_id, request)
         loop = asyncio.get_running_loop()
         halt_event = halt_event or threading.Event()
         try:
@@ -468,6 +483,7 @@ class ExecutorMixin:
                 task_id,
                 user_id,
                 request,
+                model_providers,
                 progress_tracker,
                 mcp_tool_ids or [],
                 loop,
@@ -484,6 +500,7 @@ class ExecutorMixin:
         task_id: str,
         user_id: str,
         request: SingleAnalysisRequest,
+        model_providers: dict[str, str],
         progress_tracker: Optional[RedisProgressTracker] = None,
         mcp_tool_ids: Optional[List[str]] = None,
         server_loop: Optional[asyncio.AbstractEventLoop] = None,
@@ -567,37 +584,6 @@ class ExecutorMixin:
             # 🔍 调试日志：打印最终的分析师列表
             logger.info(f"📋 [分析师选择] 最终分析师列表: {selected_analysts}")
 
-            # 模型选择逻辑
-            from app.services.model_capability_service import (
-                get_model_capability_service,
-            )
-
-            capability_service = get_model_capability_service()
-
-            if (
-                request.parameters
-                and getattr(request.parameters, "analyst_model", None)
-                and getattr(request.parameters, "debate_model", None)
-            ):
-                analyst_model = request.parameters.analyst_model
-                debate_model = request.parameters.debate_model
-            else:
-                analyst_model, debate_model = capability_service.recommend_models()
-
-            # 未添加任何启用模型时给出明确错误，而不是静默使用不存在的默认模型
-            if not analyst_model or not debate_model:
-                raise ValueError("未添加任何启用的模型，请先在 设置 → 模型配置 中添加并启用模型")
-
-            # DeepSeek 旧模型弃用提醒
-            for _mn in [analyst_model, debate_model]:
-                if _mn in _DEPRECATED_MODELS:
-                    _repl, _date = _DEPRECATED_MODELS[_mn]
-                    logger.warning(f"[Deprecation] 模型 '{_mn}' 将于 {_date} 弃用，请迁移至 '{_repl}'")
-
-            analyst_provider_info = get_provider_and_url_by_model_sync(analyst_model)
-            debate_provider_info = get_provider_and_url_by_model_sync(debate_model)
-            analyst_provider = analyst_provider_info["provider"]
-
             # 获取市场类型 - 优先使用 StockUtils 自动识别
             if request.parameters and request.parameters.market_type:
                 market_type = request.parameters.market_type
@@ -620,9 +606,10 @@ class ExecutorMixin:
 
             config = create_analysis_config(
                 selected_analysts=selected_analysts,
-                analyst_model=analyst_model,
-                debate_model=debate_model,
-                llm_provider=analyst_provider,
+                analyst_model=request.parameters.analyst_model,
+                debate_model=request.parameters.debate_model,
+                llm_provider=model_providers["analyst"],
+                role_providers=model_providers,
                 market_type=market_type,
             )
 
@@ -681,13 +668,6 @@ class ExecutorMixin:
             # executor 物化点，不进 state/事件/spec）
             if request.parameters and getattr(request.parameters, "horizon", None):
                 config["horizon"] = request.parameters.horizon
-
-            # 注入模型 provider 路由信息
-            config["analyst_provider"] = analyst_provider
-            config["debate_provider"] = debate_provider_info["provider"]
-            config["analyst_backend_url"] = analyst_provider_info["backend_url"]
-            config["debate_backend_url"] = debate_provider_info["backend_url"]
-            config["backend_url"] = analyst_provider_info["backend_url"]
 
             # 注入任务级 MCP 管理器
             config["task_mcp_manager"] = task_mcp_manager

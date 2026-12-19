@@ -28,11 +28,11 @@ DEFAULT_CONFIG = {
         "TRADINGAGENTS_CACHE_DIR",
         get_cache_dir(_RUNTIME_BASE) / "dataflows",
     ),
-    # LLM settings
-    "llm_provider": "openai",
-    "debate_llm": "o4-mini",
-    "analyst_llm": "gpt-4o-mini",
-    "backend_url": "https://api.openai.com/v1",
+    # 空值交由运行时按角色解析，不能构成任务级覆盖。
+    "llm_provider": "",
+    "debate_llm": "",
+    "analyst_llm": "",
+    "backend_url": "",
     # Debate and discussion settings
     "max_debate_rounds": 1,
     "max_risk_discuss_rounds": 1,

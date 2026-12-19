@@ -66,23 +66,6 @@ def is_running(run_id: str) -> bool:
 # ── 内部 ────────────────────────────────────────────────────
 
 
-async def _resolve_bundle(model_name: str):
-    """设置指定模型 → 任务级覆盖 bundle；解析失败或未指定回落 analyst 默认。"""
-    from app.llm.providers import get_engine_clients, resolve_task_override_bundle
-
-    if model_name:
-        try:
-            bundle = await resolve_task_override_bundle(model_name)
-            if bundle is not None:
-                return bundle
-        except Exception as e:  # noqa: BLE001 - 解析失败回落默认
-            logger.warning("chat 模型 %s 解析失败，回落 analyst 默认: %s", model_name, e)
-    bundle = (await get_engine_clients()).get("analyst")
-    if bundle is None:
-        raise RuntimeError("未配置任何 LLM 模型（请先在设置页配置）")
-    return bundle
-
-
 async def _discover_mcp_tools_cached() -> List[Any]:
     """MCP 工具发现（共享 manager + 服务级 TTL 缓存）；失败返回空列表不阻塞。"""
     if time.monotonic() - _mcp_cache["ts"] < _MCP_CACHE_TTL:
@@ -135,7 +118,9 @@ async def run_chat_turn(
     from app.llm.skills.skill_tool import make_skill_tool
     from app.services.chat.tools import CHAT_TOOLS
 
-    bundle = await _resolve_bundle(settings.get("model") or "")
+    from app.services.model_capability_service import resolve_role_bundle
+
+    bundle = await resolve_role_bundle("analyst", settings.get("model"))
 
     tools: List[Any] = [make_skill_tool(), *CHAT_TOOLS]
     if settings.get("enable_mcp"):

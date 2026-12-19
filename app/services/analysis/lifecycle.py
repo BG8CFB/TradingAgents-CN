@@ -19,6 +19,8 @@ _MESSAGE_CANCELLED = "任务已取消"
 
 # 失败场景只落固定安全短句，避免底层异常、路径或凭据进入任务文档。
 NO_ANALYSIS_OUTPUT = "未生成有效分析内容"
+NO_ANALYSIS_MODEL = "未配置可用的分析或辩论聊天模型"
+MISSING_MODEL_KEY = "分析模型缺少可用的凭据"
 _FAILURE_DETAIL = "分析任务执行失败，请稍后重试"
 
 
@@ -35,6 +37,8 @@ def safe_failure_reason(error: str | None) -> str:
         "分析任务超时或中断",
         "分析报告保存失败",
         NO_ANALYSIS_OUTPUT,
+        NO_ANALYSIS_MODEL,
+        MISSING_MODEL_KEY,
     ):
         return error
     return _FAILURE_DETAIL

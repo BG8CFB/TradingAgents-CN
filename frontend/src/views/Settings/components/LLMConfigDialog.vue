@@ -479,12 +479,9 @@ const getModelInfo = (provider: string, modelName: string): ModelInfo | null => 
 // 自动填充能力数据（从后端 DEFAULT_MODEL_CAPABILITIES）
 const autoFillCapabilities = async (modelName: string) => {
   try {
-    const resp = await getModelCapability(modelName) as any
-    const data = resp?.data || resp
-    if (data) {
-      if (data.description && !formData.value.description) {
-        formData.value.description = data.description
-      }
+    const { data } = await getModelCapability(modelName)
+    if (data?.description && !formData.value.description) {
+      formData.value.description = data.description
     }
   } catch {
     autoFilledFields.value = []

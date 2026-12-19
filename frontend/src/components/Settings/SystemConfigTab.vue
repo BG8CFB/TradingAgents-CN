@@ -1,7 +1,9 @@
 <script setup lang="ts">
 import { computed, ref, shallowRef } from 'vue'
 import { ElMessage } from 'element-plus'
-import { configApi, type LLMConfig, type LLMProvider, type SettingMeta } from '@/api/config'
+import { configApi, type SettingMeta } from '@/api/config'
+import { getAnalysisModelOptions, type AnalysisModelOptions } from '@/api/modelCapabilities'
+import RoleModelSelect from '@/components/RoleModelSelect.vue'
 import {
   canEditSetting, readRuntimeSettings, runtimeSettingsChanges, type RuntimeSettings
 } from '@/utils/runtimeSettings'
@@ -17,43 +19,17 @@ const changes = computed(() => savedSettings.value
   : {})
 const canSave = computed(() => !systemLoading.value && Object.keys(changes.value).length > 0)
 
-// 厂家与大模型配置（模型选择下拉框与默认模型回退依赖）
-const providers = shallowRef<LLMProvider[]>([])
-const llmConfigs = shallowRef<LLMConfig[]>([])
-
-// 计算属性：所有启用的对话模型（跨厂家，用于系统设置中的模型选择；向量模型不参与）
-const allEnabledModels = computed(() => {
-  const activeProviderNames = new Set(providers.value.filter(p => p.is_active).map(p => p.name))
-  return llmConfigs.value.filter(config =>
-    config.enabled && config.model_type !== 'embedding' && activeProviderNames.has(config.provider))
-})
-
-// 加载厂家列表
-const loadProviders = async () => {
+const models = shallowRef<AnalysisModelOptions | null>(null)
+const modelLoading = ref(false)
+async function loadModels() {
+  modelLoading.value = true
   try {
-    const providerListResp = await configApi.getLLMProviders()
-    providers.value = Array.isArray(providerListResp) ? providerListResp : providerListResp.data
-  } catch (error) {
-    console.error('❌ 加载厂家列表失败:', error)
-    ElMessage.error('加载厂家列表失败')
+    models.value = await getAnalysisModelOptions()
+  } catch {
+    models.value = null
+  } finally {
+    modelLoading.value = false
   }
-}
-
-// 加载大模型配置（本 tab 仅用于模型下拉选择，不构建分组）
-const loadLLMConfigs = async () => {
-  try {
-    const configsResp = await configApi.getLLMConfigs()
-    llmConfigs.value = Array.isArray(configsResp) ? configsResp : configsResp.data
-  } catch (error) {
-    console.error('❌ 加载大模型配置失败:', error)
-    ElMessage.error('加载大模型配置失败')
-  }
-}
-
-// 获取厂家显示名称
-const getProviderDisplayName = (providerId: string) => {
-  const provider = providers.value.find(p => p.name === providerId)
-  return provider?.display_name || providerId
 }
 
 // 由配置页切换到本标签时触发。设置与只读信息均成功后才允许编辑。
@@ -61,16 +37,10 @@ const load = async () => {
   systemLoading.value = true
   try {
     const [form, meta] = await Promise.all([
-      configApi.getSystemSettings(), configApi.getSystemSettingsMeta(), loadProviders(), loadLLMConfigs()
+      configApi.getSystemSettings(), configApi.getSystemSettingsMeta(), loadModels()
     ])
     if (!Array.isArray(meta?.items)) throw new Error('设置来源信息缺失')
     metadata.value = Object.fromEntries(meta.items.map(item => [item.key, item]))
-
-    // 默认选中的模型属于加载快照，编辑其他选项时不应将其写为用户偏好。
-    const firstModel = allEnabledModels.value[0]?.model_name || ''
-    for (const key of ['analyst_model', 'debate_model'] as const) {
-      if (!form[key] && isEditable(key)) form[key] = firstModel
-    }
     savedSettings.value = { ...form }
     systemSettings.value = form
   } catch {
@@ -120,48 +90,22 @@ defineExpose({ reload: load })
         <!-- 基础设置 -->
         <el-divider content-position="left">基础设置</el-divider>
 
+        <el-alert v-if="!modelLoading && !models" type="warning" title="模型列表加载失败，其他设置仍可修改" :closable="false">
+          <el-button link type="primary" @click="loadModels">重试</el-button>
+        </el-alert>
+        <el-alert v-else-if="models && (!models.analyst.length || !models.debate.length)"
+          type="warning" title="部分角色没有对话模型，请在模型配置中检查启用状态和适用角色。" :closable="false" />
+
         <el-form-item label="分析师模型">
-          <el-select
-            v-model="systemSettings.analyst_model"
-            :disabled="!isEditable('analyst_model')"
-            :placeholder="allEnabledModels.length ? '选择分析师模型（默认第一个启用模型）' : '未添加模型，请先在「模型配置」中添加'"
-            filterable
-          >
-            <el-option
-              v-for="model in allEnabledModels"
-              :key="`${model.provider}/${model.model_name}`"
-              :label="model.model_display_name || model.model_name"
-              :value="model.model_name"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span>{{ model.model_display_name || model.model_name }}</span>
-                <el-tag size="small" type="info">{{ getProviderDisplayName(model.provider) }}</el-tag>
-              </div>
-            </el-option>
-          </el-select>
-          <div class="setting-description">用于一阶段分析师（市场分析、新闻分析等），低幻觉、数字敏感；未设置时默认使用第一个启用的模型</div>
+          <RoleModelSelect v-model="systemSettings.analyst_model" :options="models" label="分析师模型"
+            role="analyst" :automatic="models?.analyst[0]" :disabled="!isEditable('analyst_model')" />
+          <div class="setting-description">用于各维度分析。自动选择按角色和优先级确定模型。</div>
         </el-form-item>
 
         <el-form-item label="辩论推理模型">
-          <el-select
-            v-model="systemSettings.debate_model"
-            :disabled="!isEditable('debate_model')"
-            :placeholder="allEnabledModels.length ? '选择辩论推理模型（默认第一个启用模型）' : '未添加模型，请先在「模型配置」中添加'"
-            filterable
-          >
-            <el-option
-              v-for="model in allEnabledModels"
-              :key="`${model.provider}/${model.model_name}`"
-              :label="model.model_display_name || model.model_name"
-              :value="model.model_name"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span>{{ model.model_display_name || model.model_name }}</span>
-                <el-tag size="small" type="info">{{ getProviderDisplayName(model.provider) }}</el-tag>
-              </div>
-            </el-option>
-          </el-select>
-          <div class="setting-description">用于二至四阶段（辩论、风控、交易决策），强逻辑推理；未设置时默认使用第一个启用的模型</div>
+          <RoleModelSelect v-model="systemSettings.debate_model" :options="models" label="辩论推理模型"
+            role="debate" :automatic="models?.debate[0]" :disabled="!isEditable('debate_model')" />
+          <div class="setting-description">用于辩论、风控和交易决策。单次任务可单独指定模型。</div>
         </el-form-item>
 
         <el-form-item label="系统时区">
@@ -244,25 +188,9 @@ defineExpose({ reload: load })
         </el-form-item>
 
         <el-form-item label="研判模型">
-          <el-select
-            v-model="systemSettings.screening_insight_model"
-            :disabled="!isEditable('screening_insight_model')"
-            clearable
-            filterable
-            :placeholder="allEnabledModels.length ? '留空则用分析师默认模型' : '未添加模型，请先在「模型配置」中添加'"
-          >
-            <el-option
-              v-for="model in allEnabledModels"
-              :key="`${model.provider}/${model.model_name}`"
-              :label="model.model_display_name || model.model_name"
-              :value="model.model_name"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span>{{ model.model_display_name || model.model_name }}</span>
-                <el-tag size="small" type="info">{{ getProviderDisplayName(model.provider) }}</el-tag>
-              </div>
-            </el-option>
-          </el-select>
+          <RoleModelSelect v-model="systemSettings.screening_insight_model" :options="models" label="研判模型"
+            :disabled="!isEditable('screening_insight_model')" />
+          <div class="setting-description">自动选择使用分析师默认模型。</div>
         </el-form-item>
 
         <el-form-item label="研判系统提示词">
@@ -303,25 +231,9 @@ defineExpose({ reload: load })
         </el-form-item>
 
         <el-form-item label="问答模型">
-          <el-select
-            v-model="systemSettings.chat_model"
-            :disabled="!isEditable('chat_model')"
-            clearable
-            filterable
-            :placeholder="allEnabledModels.length ? '留空则用分析师默认模型' : '未添加模型，请先在「模型配置」中添加'"
-          >
-            <el-option
-              v-for="model in allEnabledModels"
-              :key="`${model.provider}/${model.model_name}`"
-              :label="model.model_display_name || model.model_name"
-              :value="model.model_name"
-            >
-              <div style="display: flex; justify-content: space-between; align-items: center;">
-                <span>{{ model.model_display_name || model.model_name }}</span>
-                <el-tag size="small" type="info">{{ getProviderDisplayName(model.provider) }}</el-tag>
-              </div>
-            </el-option>
-          </el-select>
+          <RoleModelSelect v-model="systemSettings.chat_model" :options="models" label="问答模型"
+            :disabled="!isEditable('chat_model')" />
+          <div class="setting-description">自动选择使用分析师默认模型。</div>
         </el-form-item>
 
         <el-form-item label="启用 MCP 工具">

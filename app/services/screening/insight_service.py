@@ -203,26 +203,11 @@ class ScreeningInsightService:
 
     async def _call_llm(self, prompt: str, settings: Dict[str, Any]):
         """单次 chat 调用：优先设置指定模型，否则 analyst 默认客户端。"""
-        from app.llm.providers import get_engine_clients, resolve_task_override_bundle
         from app.llm.retry import with_retry
+        from app.services.model_capability_service import resolve_role_bundle
 
-        client = None
-        model_name = settings.get("model")
-        if model_name:
-            try:
-                bundle = await resolve_task_override_bundle(model_name)
-                if bundle is not None:
-                    client = bundle.primary
-            except Exception as e:
-                logger.warning("研判模型 %s 解析失败，回落 analyst 默认: %s",
-                               model_name, e)
-        if client is None:
-            clients = await get_engine_clients()
-            bundle = clients.get("analyst")
-            if bundle is None:
-                raise RuntimeError("未配置任何 LLM 模型（请先在设置页配置）")
-            client = bundle.primary
-
+        bundle = await resolve_role_bundle("analyst", settings.get("model"))
+        client = bundle.primary
         resp = await with_retry(
             lambda: client.chat(
                 [Message(role=Role.USER, content=prompt)],

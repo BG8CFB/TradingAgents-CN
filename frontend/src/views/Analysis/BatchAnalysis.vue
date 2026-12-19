@@ -230,11 +230,9 @@
             </template>
 
             <div class="config-content">
-              <!-- AI模型配置组件 -->
               <ModelConfig
                 v-model:analyst-model="modelSettings.analystModel"
                 v-model:debate-model="modelSettings.debateModel"
-                :available-models="availableModels"
               />
 
               <!-- 分析选项 -->
@@ -252,12 +250,6 @@
                   </div>
                 </div>
               </div>
-
-              <!-- MCP工具选择 (已移除，统一在设置中管理) -->
-              <!-- <div class="config-section">
-                <h4 class="config-title">🛠️ MCP工具</h4>
-                ...
-              </div> -->
             </div>
           </el-card>
         </el-col>
@@ -277,9 +269,6 @@ import StageSwitches from '@/components/Workflow/StageSwitches.vue'
 import NodeSelectGrid from '@/components/Workflow/NodeSelectGrid.vue'
 import RunPlanPreview from '@/components/Workflow/RunPlanPreview.vue'
 import { useAnalysisWorkflow, HORIZON_OPTIONS } from '@/composables/useAnalysisWorkflow'
-import { configApi } from '@/api/config'
-import { mcpApi } from '@/api/mcp'
-import type { MCPTool } from '@/types/mcp'
 import { useRouter, useRoute } from 'vue-router'
 import { useAuthStore } from '@/stores/auth'
 import ModelConfig from '@/components/ModelConfig.vue'
@@ -297,25 +286,14 @@ const parsedInput = computed(() => parseStockList(stockInput.value))
 const stockCodes = computed(() => parsedInput.value.symbols)
 const invalidCodes = computed(() => parsedInput.value.invalid)
 
-// 模型设置（初始为空，由后端设置或第一个启用模型填充）
-const modelSettings = ref({
-  analystModel: '',
-  debateModel: ''
-})
-
-// 可用的模型列表（从配置中获取）
-const availableModels = ref<any[]>([])
-
-// MCP工具列表
-const mcpTools = ref<MCPTool[]>([])
-const loadingMcpTools = ref(false)
+// 空串表示随系统选择，只将用户显式指定的模型发给服务端。
+const modelSettings = reactive({ analystModel: '', debateModel: '' })
 
 const batchForm = reactive({
   title: '',
   description: '',
   analysts: [] as string[],  // 将在 onMounted 中加载
   horizon: 'short' as 'short' | 'mid' | 'long',  // 投资期限（short=7/mid=20/long=60 交易日）
-  mcpTools: [] as string[],
   language: 'zh-CN'
 })
 
@@ -350,52 +328,11 @@ const clearStocks = () => {
   stockInput.value = ''
 }
 
-// 初始化模型设置
-const initializeModelSettings = async () => {
-  try {
-    // 获取默认模型
-    const defaultModels = await configApi.getDefaultModels()
-    modelSettings.value.analystModel = defaultModels.analyst_model
-    modelSettings.value.debateModel = defaultModels.debate_model
-
-    // 获取所有可用的模型列表
-    const llmConfigs = await configApi.getLLMConfigs()
-    availableModels.value = (llmConfigs as any).filter((config: any) => config.enabled && config.model_type !== 'embedding')
-
-    // 未设置默认模型时，回退到第一个启用的模型（不写死具体模型 ID）
-    const firstModel = availableModels.value[0]?.model_name || ''
-    if (!modelSettings.value.analystModel) modelSettings.value.analystModel = firstModel
-    if (!modelSettings.value.debateModel) modelSettings.value.debateModel = firstModel
-
-    console.log('✅ 加载模型配置成功:', {
-      quick: modelSettings.value.analystModel,
-      deep: modelSettings.value.debateModel,
-      available: availableModels.value.length
-    })
-  } catch (error) {
-    console.error('加载默认模型配置失败:', error)
-    modelSettings.value.analystModel = ''
-    modelSettings.value.debateModel = ''
-  }
-}
-
 onMounted(async () => {
   const preferred = useAuthStore().user?.preferences?.default_analysts
   if (preferred?.length) applyPreferenceAnalysts(normalizeAnalystIds([...preferred]))
-  await Promise.all([fetchAnalysts(), initializeModelSettings(), loadMcpTools()])
+  await fetchAnalysts()
 })
-
-const loadMcpTools = async () => {
-  loadingMcpTools.value = true
-  try {
-    const res = await mcpApi.listTools()
-    if (res.success && res.data) mcpTools.value = res.data
-  } catch (error) {
-    console.error('加载 MCP 工具失败', error)
-  } finally {
-    loadingMcpTools.value = false
-  }
-}
 
 // 同路由复用时只处理股票参数的变化，异步加载完毕不再覆盖用户输入。
 watch(() => route.query.stocks, (stocks) => {
@@ -473,13 +410,11 @@ const submitBatchAnalysis = async () => {
         // 投资期限（short/mid/long；后端 None/short=旧行为零漂移）
         horizon: batchForm.horizon,
         language: batchForm.language,
-        analyst_model: modelSettings.value.analystModel,
-        debate_model: modelSettings.value.debateModel,
+        analyst_model: modelSettings.analystModel || undefined,
+        debate_model: modelSettings.debateModel || undefined,
 
         // 阶段配置（按顺序依赖，旧契约兼容）
-        ...buildPhasePayload(),
-        // MCP工具
-        mcp_tools: batchForm.mcpTools
+        ...buildPhasePayload()
       }
     }
 

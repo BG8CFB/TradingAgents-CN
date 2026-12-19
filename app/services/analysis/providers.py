@@ -268,8 +268,10 @@ def create_analysis_config(
     market_type: str = "A股",
     analyst_model_config: dict = None,
     debate_model_config: dict = None,
+    *,
+    role_providers: dict[str, str] | None = None,
 ) -> dict:
-    """创建分析配置"""
+    """创建分析配置。已核验的角色只传厂家名，凭据和端点由客户端解析时读取。"""
 
     # 统一复制默认配置
     config = DEFAULT_CONFIG.copy()
@@ -288,27 +290,17 @@ def create_analysis_config(
     config["memory_enabled"] = True
     config["online_tools"] = True
 
-    try:
-        analyst_provider_info = get_provider_and_url_by_model_sync(analyst_model)
-        debate_provider_info = get_provider_and_url_by_model_sync(debate_model)
-
-        config["backend_url"] = analyst_provider_info["backend_url"]
-        config["analyst_api_key"] = analyst_provider_info.get("api_key")
-        config["debate_api_key"] = debate_provider_info.get("api_key")
-
-        # 始终设置 per-model provider，让 create_llm() 精确路由
-        config["analyst_provider"] = analyst_provider_info["provider"]
-        config["debate_provider"] = debate_provider_info["provider"]
-        config["analyst_backend_url"] = analyst_provider_info["backend_url"]
-        config["debate_backend_url"] = debate_provider_info["backend_url"]
-    except Exception as e:
-        logger.warning(f"⚠️  无法从数据库获取 backend_url 和 API Key: {e}")
-        config["backend_url"] = _get_default_backend_url(llm_provider)
-        # 回退：使用传入的 llm_provider 作为两个模型的 provider
-        config["analyst_provider"] = llm_provider
-        config["debate_provider"] = llm_provider
-        config["analyst_backend_url"] = config["backend_url"]
-        config["debate_backend_url"] = config["backend_url"]
+    if role_providers is not None:
+        config["analyst_provider"] = role_providers["analyst"]
+        config["debate_provider"] = role_providers["debate"]
+    else:
+        # 兼容直接调用本函数、依赖每个模型的连接参数的业务入口。
+        for role, model in (("analyst", analyst_model), ("debate", debate_model)):
+            info = get_provider_and_url_by_model_sync(model)
+            config[f"{role}_provider"] = info["provider"]
+            config[f"{role}_backend_url"] = info["backend_url"]
+            config[f"{role}_api_key"] = info.get("api_key")
+        config["backend_url"] = config["analyst_backend_url"]
 
     config["selected_analysts"] = selected_analysts
     config["debug"] = False

@@ -281,75 +281,10 @@
             </template>
 
             <div class="config-content">
-              <!-- AI模型配置 -->
-              <div class="config-section">
-                <h4 class="config-title"><el-icon><Cpu /></el-icon> AI 模型配置</h4>
-                <el-alert
-                  v-if="modelLoadError"
-                  :title="modelLoadError"
-                  type="warning"
-                  show-icon
-                  :closable="false"
-                  class="model-load-alert"
-                >
-                  <template #default>
-                    <el-button size="small" link type="primary" @click="initializeModelSettings">重试</el-button>
-                  </template>
-                </el-alert>
-                <div class="model-config">
-                  <div class="model-item">
-                    <div class="model-label">
-                      <span>分析师模型（一阶段）</span>
-                      <el-tooltip content="用于一阶段分析师（市场分析、新闻分析、基本面分析等），推荐选择低幻觉、数字敏感的模型" placement="top">
-                        <el-icon class="help-icon"><InfoFilled /></el-icon>
-                      </el-tooltip>
-                    </div>
-                    <el-select v-model="modelSettings.analystModel" size="small" style="width: 100%" filterable :loading="modelsLoading" placeholder="请选择分析师模型">
-                      <el-option
-                        v-for="model in availableModels"
-                        :key="`quick-${model.provider}/${model.model_name}`"
-                        :label="model.model_display_name || model.model_name"
-                        :value="model.model_name"
-                      >
-                        <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px;">
-                          <span style="flex: 1;">{{ model.model_display_name || model.model_name }}</span>
-                          <div style="display: flex; align-items: center; gap: 4px;">
-                            <!-- 能力等级徽章 -->
-                            <el-tag
-                              v-if="model.capability_level"
-                              :type="getCapabilityTagType(model.capability_level)"
-                              size="small"
-                              effect="plain"
-                            >
-                              {{ getCapabilityText(model.capability_level) }}
-                            </el-tag>
-                            <!-- 角色标签 -->
-                            <el-tag
-                              v-if="isAnalystRole(model.suitable_roles)"
-                              type="success"
-                              size="small"
-                              effect="plain"
-                            >
-                              ⚡分析师
-                            </el-tag>
-                            <span style="font-size: 12px; color: var(--el-text-color-secondary);">{{ model.provider }}</span>
-                          </div>
-                        </div>
-                      </el-option>
-                    </el-select>
-                  </div>
-
-                  <div class="model-item">
-                    <div class="model-label">
-                      <span>辩论推理模型（二至四阶段）</span>
-                      <el-tooltip content="用于二至四阶段（辩论、风控、交易决策），推荐选择强逻辑推理能力的模型" placement="top">
-                        <el-icon class="help-icon"><InfoFilled /></el-icon>
-                      </el-tooltip>
-                    </div>
-                    <DeepModelSelector v-model="modelSettings.debateModel" :available-models="availableModels" type="debate" size="small" width="100%" :loading="modelsLoading" placeholder="请选择辩论推理模型" />
-                  </div>
-                </div>
-              </div>
+              <ModelConfig
+                v-model:analyst-model="modelSettings.analystModel"
+                v-model:debate-model="modelSettings.debateModel"
+              />
 
               <!-- 分析选项 -->
               <div class="config-section">
@@ -366,13 +301,6 @@
                   </div>
                 </div>
               </div>
-
-              <!-- MCP工具选择 (已移除，统一在设置中管理) -->
-              <!-- <div class="config-section">
-                <h4 class="config-title">🛠️ MCP工具</h4>
-                 ...
-              </div> -->
-
             </div>
           </el-card>
         </el-col>
@@ -397,16 +325,12 @@ import {
   Setting,
   DataAnalysis,
   CircleCheck,
-  Cpu,
 } from '@element-plus/icons-vue'
 import { analysisApi, type SingleAnalysisRequest } from '@/api/analysis'
 import { useWindowSize } from '@vueuse/core'
 import { useAppStore } from '@/stores/app'
 import { useAuthStore } from '@/stores/auth'
-import { configApi } from '@/api/config'
-import { mcpApi } from '@/api/mcp'
-import type { MCPTool } from '@/types/mcp'
-import DeepModelSelector from '@/components/DeepModelSelector.vue'
+import ModelConfig from '@/components/ModelConfig.vue'
 import WorkflowSelector from '@/components/Workflow/WorkflowSelector.vue'
 import NodeSelectGrid from '@/components/Workflow/NodeSelectGrid.vue'
 import StageSwitches from '@/components/Workflow/StageSwitches.vue'
@@ -428,7 +352,6 @@ interface AnalysisForm {
   analysisDate: Date
   selectedAnalysts: string[]
   horizon: 'short' | 'mid' | 'long'
-  mcpTools: string[]
   language: 'zh-CN' | 'en-US'
   prefetchData: boolean
 }
@@ -472,20 +395,8 @@ const goToRunningTask = () => {
   }
 }
 
-// 模型设置（初始为空，由后端设置或第一个启用模型填充）
-const modelsLoading = ref(false)
-const modelLoadError = ref('')
-const modelSettings = ref({
-  analystModel: '',
-  debateModel: ''
-})
-
-// 可用的模型列表（从配置中获取）
-const availableModels = ref<{ model_name: string; model_display_name?: string; capability_level?: number; suitable_roles?: string[]; provider?: string }[]>([])
-
-// MCP工具列表
-const mcpTools = ref<MCPTool[]>([])
-const loadingMcpTools = ref(false)
+// 空串表示随系统选择，只将用户显式指定的模型发给服务端。
+const modelSettings = reactive({ analystModel: '', debateModel: '' })
 
 // 分析表单
 const analysisForm = reactive<AnalysisForm>({
@@ -495,7 +406,6 @@ const analysisForm = reactive<AnalysisForm>({
   analysisDate: new Date(),
   selectedAnalysts: [], // 将在 onMounted 中加载默认值
   horizon: 'short',     // 投资期限（short=7/mid=20/long=60 交易日）
-  mcpTools: [],
   language: 'zh-CN',
   prefetchData: true // 按分析日期刷新标准库
 })
@@ -616,22 +526,6 @@ const applyRouteQuery = () => {
 
 // 页面初始化
 onMounted(async () => {
-  // 挂载请求治理：分析师列表 / 模型配置（默认模型+可用列表）/ MCP 工具三个独立请求
-  // 并行发起（此前 getDefaultModels+getLLMConfigs 被 onMounted 内联块与
-  // initializeModelSettings 重复请求两次），错误处理在各函数内部
-  const loadMcpTools = async () => {
-    loadingMcpTools.value = true
-    try {
-      const res = await mcpApi.listTools()
-      if (res.success && res.data) {
-        mcpTools.value = res.data
-      }
-    } catch (error) {
-      console.error('加载MCP工具失败:', error)
-    } finally {
-      loadingMcpTools.value = false
-    }
-  }
   // 在任何异步等待前应用一次默认值，路由的股票与市场优先，后续手工输入始终保留。
   const prefs = useAuthStore().user?.preferences
   const market = prefs?.default_market || useAppStore().preferences.defaultMarket
@@ -640,7 +534,7 @@ onMounted(async () => {
     applyPreferenceAnalysts(normalizeAnalystIds([...prefs.default_analysts]))
   }
   const hasNewStock = applyRouteQuery()
-  await Promise.all([fetchAnalysts(), initializeModelSettings(), loadMcpTools()])
+  await fetchAnalysts()
 
   // 轻量检查：缓存中有进行中任务时仅显示提示条（不再原地恢复）
   if (!hasNewStock && !analysisForm.stockCode.trim()) {
@@ -706,12 +600,10 @@ const submitAnalysis = async () => {
         // 投资期限（short/mid/long；后端 None/short=旧行为零漂移）
         horizon: analysisForm.horizon,
         language: analysisForm.language,
-        analyst_model: modelSettings.value.analystModel,
-        debate_model: modelSettings.value.debateModel,
+        analyst_model: modelSettings.analystModel || undefined,
+        debate_model: modelSettings.debateModel || undefined,
         // 旧阶段字段兼容映射（内置 stage id → phaseN_*）
         ...buildPhasePayload(),
-        // MCP工具
-        mcp_tools: analysisForm.mcpTools,
         // 数据预拉取
         prefetch_data: analysisForm.prefetchData
       }
@@ -743,40 +635,6 @@ const submitAnalysis = async () => {
     ElMessage.error(error.message || '提交分析失败')
   } finally {
     submitting.value = false
-  }
-}
-
-
-
-
-// 初始化模型设置
-const initializeModelSettings = async () => {
-  modelsLoading.value = true
-  modelLoadError.value = ''
-  try {
-    // 获取默认模型
-    const defaultModels = await configApi.getDefaultModels()
-    modelSettings.value.analystModel = defaultModels.analyst_model
-    modelSettings.value.debateModel = defaultModels.debate_model
-
-    // 获取所有可用的模型列表
-    const llmConfigs = await configApi.getLLMConfigs()
-    availableModels.value = (llmConfigs as any).filter((config: any) => config.enabled && config.model_type !== 'embedding')
-
-    // 未设置默认模型时，回退到第一个启用的模型（不写死具体模型 ID）
-    const firstModel = availableModels.value[0]?.model_name || ''
-    if (!modelSettings.value.analystModel) modelSettings.value.analystModel = firstModel
-    if (!modelSettings.value.debateModel) modelSettings.value.debateModel = firstModel
-    if (availableModels.value.length === 0) {
-      modelLoadError.value = '未获取到可用模型，请先在「系统设置 → 模型配置」中启用模型'
-    }
-  } catch (error) {
-    console.error('加载默认模型配置失败:', (error as any)?.message || error)
-    modelSettings.value.analystModel = ''
-    modelSettings.value.debateModel = ''
-    modelLoadError.value = '模型配置加载失败，请检查后端服务后重试'
-  } finally {
-    modelsLoading.value = false
   }
 }
 
@@ -850,47 +708,6 @@ const checkRunningTaskFromCache = async () => {
     clearTaskCache()
   }
 }
-
-// 🆕 模型能力相关辅助函数
-
-/**
- * 获取能力等级文本
- */
-const getCapabilityText = (level: number): string => {
-  const texts: Record<number, string> = {
-    1: '⚡基础',
-    2: '📊标准',
-    3: '🎯高级',
-    4: '🔥专业',
-    5: '👑旗舰'
-  }
-  return texts[level] || '📊标准'
-}
-
-/**
- * 获取能力等级标签类型
- */
-const getCapabilityTagType = (level: number): 'success' | 'info' | 'warning' | 'danger' => {
-  if (level >= 4) return 'danger'
-  if (level >= 3) return 'warning'
-  if (level >= 2) return 'success'
-  return 'info'
-}
-
-/**
- * 判断是否适合快速分析
- */
-const isAnalystRole = (roles: string[] | undefined): boolean => {
-  if (!roles || !Array.isArray(roles)) return false
-  return roles.includes('analyst') || roles.includes('both')
-}
-
-// 阶段开关已 spec 驱动（StageSwitches）；可选阶段由工作流声明
-
-// 监听模型选择变化
-watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateModel], () => {
-  // checkModelSuitability() // Removed
-})
 </script>
 
 <style lang="scss" scoped>
@@ -1065,30 +882,6 @@ watch([() => modelSettings.value.analystModel, () => modelSettings.value.debateM
             display: flex;
             align-items: center;
             gap: 8px;
-          }
-
-          .model-load-alert {
-            margin-bottom: 12px;
-          }
-
-          .model-config {
-            .model-item {
-              margin-bottom: 16px;
-
-              .model-label {
-                display: flex;
-                align-items: center;
-                justify-content: space-between;
-                margin-bottom: 8px;
-                font-size: 13px;
-                color: var(--el-text-color-regular);
-
-                .help-icon {
-                  color: var(--el-text-color-secondary);
-                  cursor: help;
-                }
-              }
-            }
           }
 
           .option-list {

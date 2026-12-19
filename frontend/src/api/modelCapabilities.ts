@@ -19,22 +19,21 @@ export interface ModelCapabilityInfo {
   description?: string
 }
 
-/**
- * 模型推荐响应
- */
-export interface ModelRecommendationResponse {
-  analyst_model: string
-  debate_model: string
-  analyst_model_info: ModelCapabilityInfo
-  debate_model_info: ModelCapabilityInfo
-  reason: string
+export type AnalysisRole = 'analyst' | 'debate'
+
+/** 当前用户可选的对话模型。缺少对应角色时默认值为 null。 */
+export interface AnalysisModelOptions {
+  analyst: string[]
+  debate: string[]
+  analyst_model: string | null
+  debate_model: string | null
+  labels: Record<string, { model_display_name: string; provider: string; capability_level: number }>
 }
 
-/**
- * 推荐模型
- */
-export function recommendModels() {
-  return ApiClient.post('/api/model-capabilities/recommend')
+/** 获取模型名称、显示标签与实际默认选择，不需要读取厂家管理配置。 */
+export async function getAnalysisModelOptions(): Promise<AnalysisModelOptions> {
+  const { data } = await ApiClient.get<AnalysisModelOptions>('/api/model-capabilities/options')
+  return data
 }
 
 /**
@@ -42,5 +41,5 @@ export function recommendModels() {
  * @param modelName 模型名称
  */
 export function getModelCapability(modelName: string) {
-  return ApiClient.get(`/api/model-capabilities/model/${modelName}`)
+  return ApiClient.get<ModelCapabilityInfo>(`/api/model-capabilities/model/${encodeURIComponent(modelName)}`)
 }

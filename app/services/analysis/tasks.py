@@ -19,6 +19,7 @@ from bson import ObjectId
 
 from app.core.database import get_mongo_db
 from app.data.core.interface import DataInterface
+from app.llm.providers import model_name_or_none
 from app.models.analysis import (
     AnalysisBatch,
     AnalysisParameters,
@@ -29,8 +30,8 @@ from app.models.analysis import (
     SingleAnalysisRequest,
 )
 from app.services.analysis import lifecycle
-from app.services.config_provider import provider as config_provider
 from app.services.memory_state_manager import TaskStatus
+from app.services.model_capability_service import resolve_analysis_models
 from app.services.progress.tracker import get_progress_by_id
 from app.utils.report_scores import report_scores, summary_for_read
 from app.utils.timezone import now_utc
@@ -242,6 +243,13 @@ class ActiveTaskError(RuntimeError):
     """尚未进入终态的任务须先取消或等待执行结束。"""
 
 
+async def _resolve_parameters(parameters: AnalysisParameters | None) -> AnalysisParameters:
+    """为单股或整个批次冻结角色模型，不修改请求对象。"""
+    params = parameters or AnalysisParameters()
+    analyst, debate = await resolve_analysis_models(params.analyst_model, params.debate_model)
+    return params.model_copy(update={"analyst_model": analyst, "debate_model": debate})
+
+
 class TasksMixin:
     """任务 CRUD/查询/统计/搜索与结果回退 mixin。"""
 
@@ -265,7 +273,13 @@ class TasksMixin:
             logger.info(f"📝 创建分析任务: {task_id} - {stock_code}")
 
             # 任务级 workflow_slug 并入 parameters 快照（P5-c：任务创建即可追溯所用工作流）
-            parameters = request.parameters.model_dump() if request.parameters else {}
+            # 直提批次在拆分前统一解析，避免子任务之间的配置更改导致同批不同模型。
+            params = request.parameters if batch_id else None
+            if params is None:
+                params = await _resolve_parameters(request.parameters)
+            parameters = params.model_dump() if request.parameters else params.model_dump(
+                include={"analyst_model", "debate_model"}, exclude_none=True
+            )
             if request.workflow_slug:
                 parameters["workflow_slug"] = request.workflow_slug
 
@@ -319,36 +333,28 @@ class TasksMixin:
             logger.error(f"❌ 创建分析任务失败: {e}", exc_info=True)
             raise
 
-    # -------------------------------------------------------------------------
-    # Compatibility Methods (for API Router)
-    # -------------------------------------------------------------------------
-    async def submit_single_analysis(self, user_id: str, request: SingleAnalysisRequest) -> Dict[str, Any]:
-        """
-        提交单股分析任务 (兼容旧 AnalysisService 接口)
-        注意：这个方法现在只是 create_analysis_task 的别名，
-        实际执行需要在调用处通过 BackgroundTasks 或其他方式触发 execute_analysis_background
-        """
-        return await self.create_analysis_task(user_id, request)
-
-    @staticmethod
-    async def _batch_parameters(request: BatchAnalysisRequest) -> AnalysisParameters:
-        """按显式请求、运行设置、模型推荐的顺序补齐两个角色，保持原始批次参数不变。"""
+    async def _execution_parameters(
+        self, task_id: str, run_id: str, request: SingleAnalysisRequest,
+    ) -> AnalysisParameters | None:
+        """执行时优先采用已认领任务的快照，仅补全旧档缺项。丢失执行权时返回 None。"""
+        tasks = get_mongo_db().analysis_tasks
+        query = self._active_filter(task_id, run_id)
+        fields = ("analyst_model", "debate_model")
+        row = await tasks.find_one(query, {f"parameters.{name}": 1 for name in fields})
+        if row is None:
+            return None
+        stored = row.get("parameters") or {}
         params = request.parameters or AnalysisParameters()
-        roles = ("analyst_model", "debate_model")
-        # 旧版参数模型会自行填入模型名，只有字段集能区分用户显式选择与类默认值。
-        missing = [key for key in roles if key not in params.model_fields_set or not getattr(params, key)]
-        if not missing:
-            return params
-        effective = await config_provider.get_runtime_settings()
-        defaults = {key: effective.get(key) for key in missing}
-        if not all(defaults.values()):
-            from app.services.model_capability_service import get_model_capability_service
-
-            recommended = get_model_capability_service().recommend_models()
-            for key, model in zip(roles, recommended, strict=True):
-                if key in defaults and not defaults[key]:
-                    defaults[key] = model
-        return params.model_copy(update=defaults)
+        frozen = {name: value for name in fields if (value := model_name_or_none(stored.get(name)))}
+        resolved = await _resolve_parameters(params.model_copy(update=frozen))
+        missing = {name: value for name in fields if name not in frozen and (value := getattr(resolved, name))}
+        if missing:
+            updated = await tasks.update_one(
+                query, [{"$set": {"parameters": {"$mergeObjects": ["$parameters", {"$literal": missing}]}}}],
+            )
+            if not updated.matched_count:
+                return None
+        return resolved
 
     async def submit_batch_analysis(self, user_id: str, request: BatchAnalysisRequest) -> Dict[str, Any]:
         """提交批量分析任务 (保留原功能)"""
@@ -356,7 +362,7 @@ class TasksMixin:
             batch_id = str(uuid.uuid4())
             converted_user_id = await self._convert_user_id_async(user_id)
 
-            params = await self._batch_parameters(request)
+            params = await _resolve_parameters(request.parameters)
 
             stock_symbols = request.get_symbols()
 
@@ -430,7 +436,7 @@ class TasksMixin:
             raise ValueError("股票代码列表不能为空")
         if len(symbols) > 10:
             raise ValueError(f"批量分析最多支持 10 个股票，当前提交了 {len(symbols)} 个")
-        params = await self._batch_parameters(request)
+        params = await _resolve_parameters(request.parameters)
         single_requests = request.model_copy(update={"parameters": params}).single_requests()
 
         resolved_batch_id = batch_id or str(uuid.uuid4())

@@ -159,32 +159,10 @@ class AnalysisRuntime:
     # ── 客户端解析 ────────────────────────────────────────────────────
 
     async def _resolve_clients(self) -> Dict[str, Any]:
-        """数据库模型配置优先（providers.get_engine_clients），
-        任务级 config 显式指定 provider/model/api_key 时覆盖。"""
-        from app.llm.providers import get_engine_clients, resolve_task_override_bundle
+        """一次解析任务指定模型和缺省角色，避免先构造未被选用的客户端。"""
+        from app.llm.providers import get_engine_clients
 
-        clients = await get_engine_clients()
-
-        async def _override(role: str):
-            model = self.config.get(f"{role}_llm")
-            if not model or model == "default":
-                return
-            provider = self.config.get(f"{role}_provider") or self.config.get("llm_provider", "openai")
-            api_key = self.config.get(f"{role}_api_key") or self.config.get("api_key")
-            base_url = self.config.get(f"{role}_backend_url") or self.config.get("backend_url")
-            # 经 providers 解析：从数据库同模型配置继承 max_tokens 等每模型参数，
-            # 避免覆盖路径丢失 DB 参数回落 .env 默认 4096（推理模型截断空响应）
-            bundle = await resolve_task_override_bundle(
-                model, provider=provider, api_key=api_key or None, base_url=base_url or None
-            )
-            if bundle is None:
-                return  # 无凭据时沿用数据库配置
-            clients[role] = bundle
-            logger.info(f"[LLM初始化] {role}: {getattr(bundle, 'protocol', 'unknown')}:{model} (任务配置覆盖)")
-
-        await _override("analyst")
-        await _override("debate")
-        return clients
+        return await get_engine_clients(task_config=self.config)
 
     # ── 主入口 ────────────────────────────────────────────────────────
 

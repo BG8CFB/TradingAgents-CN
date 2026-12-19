@@ -103,8 +103,8 @@ class TestAnalysisParameters:
         assert params.include_sentiment is True
         assert params.include_risk is True
         assert params.language == "zh-CN"
-        assert params.analyst_model == "qwen-turbo"
-        assert params.debate_model == "qwen-max"
+        assert params.analyst_model is None
+        assert params.debate_model is None
         assert params.phase2_enabled is False
         assert params.phase2_debate_rounds == 2
         assert params.phase3_enabled is False
@@ -119,12 +119,16 @@ class TestAnalysisParameters:
         """自定义值应正确设置"""
         params = AnalysisParameters(
             market_type="港股",
+            analyst_model="qwen-turbo",
+            debate_model="qwen-max",
             selected_analysts=["market", "news"],
             phase2_enabled=True,
             mcp_enabled=True,
             mcp_tool_ids=["tool_a", "tool_b"],
         )
         assert params.market_type == "港股"
+        assert params.analyst_model == "qwen-turbo"
+        assert params.debate_model == "qwen-max"
         assert len(params.selected_analysts) == 2
         assert params.phase2_enabled is True
         assert params.mcp_enabled is True

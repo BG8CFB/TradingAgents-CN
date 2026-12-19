@@ -1,111 +1,62 @@
-"""
-模型能力管理API路由
-"""
+"""分析模型的角色选项、默认选择和公开能力信息。"""
 
-from fastapi import APIRouter, HTTPException, Depends
-from pydantic import BaseModel
-from typing import Dict, Any, Optional
-
-from app.routers.auth_db import get_current_user
-from app.services.model_capability_service import get_model_capability_service
-from app.core.response import ok, safe_error_message
+import asyncio
 import logging
 
-logger = logging.getLogger(__name__)
+from fastapi import APIRouter, Depends, HTTPException
 
+from app.core.response import ok
+from app.llm.providers import analysis_model_catalog
+from app.routers.auth_db import get_current_user
+from app.services.model_capability_service import get_model_capability_service, resolve_analysis_models
+
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/model-capabilities", tags=["Model Capabilities"])
 
 
-# ==================== 请求/响应模型 ====================
+@router.get("/options")
+async def analysis_model_choices(current_user: dict = Depends(get_current_user)):
+    """返回当前可选角色、显示标签及缺省选择。空角色保留空列表，读取失败返回 503。"""
+    try:
+        options, labels = await analysis_model_catalog()
+        analyst, debate = await resolve_analysis_models(options=options)
+        return ok({**options, "labels": labels, "analyst_model": analyst, "debate_model": debate})
+    except Exception as exc:
+        logger.exception("读取分析模型选项失败")
+        raise HTTPException(status_code=503, detail="模型列表暂不可用，请稍后重试") from exc
 
-class ModelCapabilityInfo(BaseModel):
-    """模型能力信息"""
-    model_name: str
-    capability_level: int
-    suitable_roles: list
-    features: list
-    performance_metrics: Optional[Dict[str, Any]] = None
-    description: Optional[str] = None
-
-
-class ModelRecommendationResponse(BaseModel):
-    """模型推荐响应"""
-    analyst_model: str
-    debate_model: str
-    analyst_model_info: ModelCapabilityInfo
-    debate_model_info: ModelCapabilityInfo
-    reason: str
-
-
-# ==================== API路由 ====================
 
 @router.post("/recommend", response_model=dict)
 async def recommend_models(current_user: dict = Depends(get_current_user)):
-    """
-    推荐模型
-
-    推荐最合适的模型对（分析师模型 + 辩论模型）。
-    """
+    """兼容原模型对推荐接口。两种角色都可选时才返回完整推荐。"""
     try:
-        capability_service = get_model_capability_service()
-
-        analyst_model, debate_model = capability_service.recommend_models()
-
-        if not analyst_model or not debate_model:
-            raise HTTPException(
-                status_code=400,
-                detail="未添加任何启用的模型，请先在 设置 → 模型配置 中添加并启用模型",
-            )
-
-        logger.info(f"🔍 推荐模型: analyst={analyst_model}, debate={debate_model}")
-
-        analyst_info = capability_service.get_model_config(analyst_model)
-        debate_info = capability_service.get_model_config(debate_model)
-
-        capability_desc = {
-            1: "基础级",
-            2: "标准级",
-            3: "高级",
-            4: "专业级",
-            5: "旗舰级"
-        }
-
-        analyst_level_desc = capability_desc.get(analyst_info['capability_level'], "标准级")
-        debate_level_desc = capability_desc.get(debate_info['capability_level'], "标准级")
-
-        reason = (
-            f"• 分析师模型：{analyst_level_desc}，低幻觉、数字敏感，适合一阶段数据收集\n"
-            f"• 辩论模型：{debate_level_desc}，强逻辑推理，适合辩论与决策"
-        )
-
-        response_data = {
-            "analyst_model": analyst_model,
-            "debate_model": debate_model,
+        analyst, debate = await resolve_analysis_models()
+        if not analyst or not debate:
+            raise HTTPException(status_code=400, detail="请先为分析师和辩论两个角色启用对话模型")
+        service = get_model_capability_service()
+        analyst_info = await asyncio.to_thread(service.get_model_config, analyst)
+        debate_info = analyst_info if analyst == debate else await asyncio.to_thread(service.get_model_config, debate)
+        return ok({
+            "analyst_model": analyst,
+            "debate_model": debate,
             "analyst_model_info": analyst_info,
             "debate_model_info": debate_info,
-            "reason": reason
-        }
+            "reason": "优先使用系统设置中适用于该角色的模型，未指定时按模型优先级选择。",
+        }, "模型推荐成功")
+    except HTTPException:
+        raise
+    except Exception as exc:
+        logger.exception("获取模型推荐失败")
+        raise HTTPException(status_code=503, detail="模型推荐暂不可用，请稍后重试") from exc
 
-        return ok(response_data, "模型推荐成功")
-    except Exception as e:
-        logger.error(f"模型推荐失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=safe_error_message(e, "模型推荐失败"))
 
-
-@router.get("/model/{model_name}", response_model=dict)
+@router.get("/model/{model_name:path}", response_model=dict)
 async def get_model_capability(model_name: str, current_user: dict = Depends(get_current_user)):
-    """
-    获取指定模型的能力信息
-
-    Args:
-        model_name: 模型名称
-    """
+    """按模型名称返回能力与适用角色，查询失败返回 500。"""
     try:
-        capability_service = get_model_capability_service()
-        config = capability_service.get_model_config(model_name)
-
+        config = await asyncio.to_thread(get_model_capability_service().get_model_config, model_name)
         return ok(config, f"获取模型 {model_name} 能力信息成功")
-    except Exception as e:
-        logger.error(f"获取模型能力信息失败: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=safe_error_message(e, "获取模型能力信息失败"))
+    except Exception as exc:
+        logger.exception("获取模型能力信息失败")
+        raise HTTPException(status_code=500, detail="获取模型能力信息失败") from exc
 
