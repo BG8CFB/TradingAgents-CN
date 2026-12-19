@@ -126,7 +126,8 @@ class AnthropicLLMClient(BaseLLMClient):
         # 厂家标识（数据库 provider 名，思考方言判定；Anthropic 协议本身不用）
         self.provider = provider or ""
         # 火山 Ark 兼容 x-api-key 与 Authorization Bearer，SDK 默认走 x-api-key
-        self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, timeout=timeout)
+        # 重试由调用方按模型配置控制，避免每次应用重试再触发 SDK 重试。
+        self._client = AsyncAnthropic(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
 
     # ── canonical → Anthropic 请求体 ──────────────────────────────
 

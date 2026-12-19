@@ -6,7 +6,7 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
   标记 stop_on_success 的工具成功执行 → 本轮结果落消息后立即结束（terminal_tool）
 - max_turns 安全兜底；max_output_tokens 截断恢复（升级重发 + 恢复消息，上限 3 次）
 - 每轮发送前分层压缩检查：预测式 / 阈值 / 阻塞兜底（compact/auto_compactor.py）
-- API 调用经 with_retry（10 次指数退避，限流 3 次触发 fallback）
+- 流式请求仅在首个事件前可重试，连续限流 3 次触发 fallback
 - 首轮或工具结果后读取实时分析师的消息队列，加入上下文后发事件。
   成功终止工具的轮次不再读取，未送达消息由节点退出时退回。
 - 同轮多工具按"并发安全分区"执行（orchestration/concurrency.py）
@@ -16,6 +16,7 @@ agent 循环（对齐 claude-code query.ts 的核心模式）
 """
 
 import time
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional
 
@@ -254,7 +255,7 @@ async def run_conversation(
             system = (system + "\n\n" if system else "") + listing
 
     counter = TokenCounter()
-    compactor = AutoCompactor(client, counter, compact_config)
+    compactor = AutoCompactor(client, counter, compact_config, retry_times=retry_times)
 
     result = RunResult(messages=messages)
 
@@ -277,6 +278,41 @@ async def run_conversation(
     reacted_too_long = False  # reactive compact 已触发标记
     active_client = client  # 限流 fallback 时切换（仅一次）
     used_fallback = False
+    max_retries = DEFAULT_MAX_RETRIES if retry_times is None else retry_times
+
+    async def open_stream(request_tools):
+        # SDK 在首次迭代时才真正发出请求。收到首个事件之后禁止重播，
+        # 否则文字、思考过程或调用方的事件回调可能重复产生副作用。
+        async def start():
+            stream = active_client.chat_stream(
+                messages,
+                system=system,
+                tools=request_tools,
+                max_tokens=escalated_max_tokens or max_tokens,
+                temperature=temperature,
+                thinking_budget=thinking_budget,
+                thinking_effort=thinking_effort,
+            )
+            return stream, await anext(stream, None)
+
+        return await with_retry(start, max_retries=max_retries)
+
+    async def read_stream(stream, event, *, emit_thinking: bool = True) -> ChatResponse:
+        response = None
+        async with aclosing(stream):
+            while event is not None:
+                if event.type == "text_delta":
+                    if on_text_delta:
+                        on_text_delta(event.text)
+                    await emit("text_delta", text=event.text)
+                elif event.type == "thinking_delta" and emit_thinking:
+                    await emit("thinking_delta", text=event.text)
+                elif event.type == "message" and event.response:
+                    response = event.response
+                event = await anext(stream, None)
+        if response is None:
+            raise RuntimeError("未收到完整响应（流中断）")
+        return response
 
     # 并发安全查找表：tool 名 → is_concurrency_safe
     safe_map = {t.name: bool(t.is_concurrency_safe) for t in tool_defs}
@@ -320,31 +356,8 @@ async def run_conversation(
             request_payload["messages"] = len(messages)
         await emit("llm_request", **request_payload)
 
-        async def _call() -> ChatResponse:
-            resp_local: Optional[ChatResponse] = None
-            async for event in active_client.chat_stream(
-                messages,
-                system=system,
-                tools=tool_defs or None,
-                max_tokens=escalated_max_tokens or max_tokens,
-                temperature=temperature,
-                thinking_budget=thinking_budget,
-                thinking_effort=thinking_effort,
-            ):
-                if event.type == "text_delta":
-                    if on_text_delta:
-                        on_text_delta(event.text)
-                    await emit("text_delta", text=event.text)
-                elif event.type == "thinking_delta":
-                    await emit("thinking_delta", text=event.text)
-                elif event.type == "message" and event.response:
-                    resp_local = event.response
-            if resp_local is None:
-                raise RuntimeError("未收到完整响应（流中断）")
-            return resp_local
-
         try:
-            resp = await with_retry(_call, max_retries=retry_times if retry_times is not None else DEFAULT_MAX_RETRIES)
+            stream, first = await open_stream(tool_defs or None)
         except FallbackTriggeredError:
             # 限流连续触发（对齐 claude-code query.ts）：本轮响应尚未入历史，
             # 切换备模型直接重放整个请求；无备模型或已切换过则上抛
@@ -369,6 +382,7 @@ async def run_conversation(
             logger.error("❌ [runner] reactive compact 后仍超窗，停止", exc_info=True)
             break
 
+        resp = await read_stream(stream, first)
         messages.append(resp.message)
         _record_usage(result, active_client, resp, **usage_context)
 
@@ -507,30 +521,8 @@ async def run_conversation(
             )
             await emit("llm_request", tools=0, estimated_tokens=counter.count(messages), messages=len(messages))
 
-            async def _salvage_call() -> ChatResponse:
-                resp_local: Optional[ChatResponse] = None
-                async for event in active_client.chat_stream(
-                    messages,
-                    system=system,
-                    tools=None,
-                    max_tokens=escalated_max_tokens or max_tokens,
-                    temperature=temperature,
-                    thinking_budget=thinking_budget,
-                    thinking_effort=thinking_effort,
-                ):
-                    if event.type == "text_delta":
-                        if on_text_delta:
-                            on_text_delta(event.text)
-                        await emit("text_delta", text=event.text)
-                    elif event.type == "message" and event.response:
-                        resp_local = event.response
-                if resp_local is None:
-                    raise RuntimeError("未收到完整响应（流中断）")
-                return resp_local
-
-            resp = await with_retry(
-                _salvage_call, max_retries=retry_times if retry_times is not None else DEFAULT_MAX_RETRIES
-            )
+            stream, first = await open_stream(None)
+            resp = await read_stream(stream, first, emit_thinking=False)
             _record_usage(result, active_client, resp, **usage_context)
             salvage_text = resp.text()
             if has_tool_markup(salvage_text):

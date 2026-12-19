@@ -203,7 +203,7 @@ class ScreeningInsightService:
 
     async def _call_llm(self, prompt: str, settings: Dict[str, Any]):
         """单次 chat 调用：优先设置指定模型，否则 analyst 默认客户端。"""
-        from app.llm.retry import with_retry
+        from app.llm.retry import DEFAULT_DIRECT_CHAT_RETRIES, with_retry
         from app.services.model_capability_service import resolve_role_bundle
 
         bundle = await resolve_role_bundle("analyst", settings.get("model"))
@@ -215,7 +215,7 @@ class ScreeningInsightService:
                 tools=None,
                 max_tokens=4000,
             ),
-            max_retries=2,
+            max_retries=DEFAULT_DIRECT_CHAT_RETRIES if bundle.retry_times is None else bundle.retry_times,
         )
         text = resp.text() or ""
         usage = getattr(resp, "usage", None)

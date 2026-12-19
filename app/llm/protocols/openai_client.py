@@ -103,7 +103,8 @@ class OpenAILLMClient(BaseLLMClient):
         self.thinking_effort = thinking_effort
         # 厂家标识（数据库 provider 名），思考档位方言判定（thinking.py）
         self.provider = provider or ""
-        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout)
+        # 重试由调用方按模型配置控制，避免每次应用重试再触发 SDK 重试。
+        self._client = AsyncOpenAI(api_key=api_key, base_url=base_url, timeout=timeout, max_retries=0)
 
     # ── canonical → OpenAI 消息 ───────────────────────────────────
 

@@ -94,3 +94,14 @@
 #### 省略 parameters 的两种快照
 
 存在默认模型时，旧测试把正常冻结的两个名称当成异常。实配本机模型运行原 `tests/integration/test_task_parameters_persist.py` 得到 1 失败、3 通过。改为使用 `threaded_mongo_db`，空库空环境继续断言严格空字典，分别启用两个角色时只允许这两个实际名称。两种情况下数据库、内存任务和详情响应必须相同，原请求仍未指定 parameters。移除每例重建整套应用连接的重复夹具。主控在设有本机模型的进程重跑 `python -m pytest tests/integration/test_task_parameters_persist.py tests/services/test_verification_default_models.py tests/lint/test_data_access_conventions.py tests/services/test_runtime_settings.py`，30 项通过。Ruff 和 4 条导入约束通过，不改运行代码。
+
+### 模型重试次数与流式中断
+
+[OpenAI 1.109.1](https://github.com/openai/openai-python/blob/v1.109.1/README.md#retries) 与 [Anthropic 0.102.0](https://github.com/anthropics/anthropic-sdk-python/blob/v0.102.0/README.md#retries) 均有 SDK 内置重试。对未监听的本机独占端口计数，旧实现设 0/1/3 次重试会尝试 3/6/12 次建连。两个聊天协议客户端现显式关闭内层重试。一个逻辑请求允许首次发送加配置的重试次数，保留 0。按 `runner.open_stream` 首次迭代的结果确定能否重试，开始输出后的中断或用户取消直接上抛，避免重复文字与工具副作用。工作流节点、备用模型、工具后的下一轮请求与向量服务有各自边界。
+
+| 契约 | 实现与验证 |
+|---|---|
+| 双协议每次请求只发一次 | `app/llm/protocols/{openai,anthropic}_client.py`。按独占回环端口统计实际 TCP 请求，0/1 次重试对应 1/2 次连接。 |
+| 普通流、收尾流、取消 | `app/llm/runner.py`、`app/llm/retry.py`。在真实模型输出到达后向已关闭的写端发送首段内容，确认异常向上返回且没有再次发送。 |
+| 透传配置 | `app/engine/orchestrator/agents.py`、`app/llm/compact/auto_compactor.py`、`app/llm/orchestration/subagent.py`、`app/services/screening/insight_service.py`、`app/services/config/system_service.py`。未指定时保留各调用入口原有默认次数。 |
+| 主控复验 | `python -m pytest tests/llm tests/services/test_config_service.py tests/services/test_insight_service.py tests/services/test_insight_service_ai.py -m 'not ai' -q` 得 240 通过、2 个需模型的压缩测试跳过、18 未选。在隔离库与本地真实模型下另跑 `python -m pytest tests/llm/test_client_retries.py tests/llm/test_compact.py -q`，含上述两项共 25 通过。 |

@@ -18,6 +18,7 @@ from .core.errors import AuthError, ContextWindowExceededError, LLMError, RateLi
 logger = logging.getLogger("app.llm.retry")
 
 DEFAULT_MAX_RETRIES = 10  # 参考 claude-code DEFAULT_MAX_RETRIES
+DEFAULT_DIRECT_CHAT_RETRIES = 2  # 压缩和筛选研判未指定模型重试次数时的单轮预算
 BASE_DELAY_MS = 500  # 指数退避基数
 RATE_LIMIT_FALLBACK_THRESHOLD = 3  # 连续 3 次 429/限流 → 触发 fallback
 MAX_DELAY_MS = 60_000

@@ -577,6 +577,7 @@ async def run_analyst(
             dispatch = make_dispatch_agent_tool(
                 bundle.primary if bundle else client,
                 base_registry,
+                retry_times=bundle.retry_times if bundle else None,
                 task_id=task_id,
                 agent_key=agent_key,
                 phase="analysts",

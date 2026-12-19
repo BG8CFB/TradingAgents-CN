@@ -46,6 +46,7 @@ def make_dispatch_agent_tool(
     registry: ToolRegistry,
     *,
     max_turns: int = 12,
+    retry_times: Optional[int] = None,
     task_id: str = "",
     agent_key: str = "",
     phase: str = "",
@@ -58,6 +59,7 @@ def make_dispatch_agent_tool(
         client: 父对话使用的协议客户端（子代理复用同一客户端/模型）
         registry: 父对话的工具注册表，子代理按 tools 参数从中取子集
         max_turns: 子代理默认轮数上限
+        retry_times: 继承父模型的单次请求重试上限，零表示只发一次
         task_id / agent_key / phase / user_id: token 用量统计上下文（透传给
             run_conversation；agent_key 会带上 .sub.{agent_id} 后缀区分父子）
         event_sink: 事件汇聚点（透传给 run_conversation，子代理过程可观测）
@@ -88,6 +90,7 @@ def make_dispatch_agent_tool(
             registry=sub_registry,
             tools=subset_defs,
             max_turns=max_turns_ or max_turns,
+            retry_times=retry_times,
             task_id=task_id,
             agent_key=sub_agent_key,
             phase=phase,

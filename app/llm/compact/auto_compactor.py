@@ -17,6 +17,7 @@ import logging
 
 from ..core.base import BaseLLMClient
 from ..core.types import Message, Role, TextBlock, ToolResultBlock, ToolUseBlock
+from ..retry import DEFAULT_DIRECT_CHAT_RETRIES, with_retry
 from .prompts import COMPACT_INSTRUCTIONS, COMPACT_SYSTEM_PROMPT, CONTINUATION_HEADER
 from .token_counter import TokenCounter, estimate_messages_tokens
 
@@ -75,10 +76,13 @@ class AutoCompactor:
         client: BaseLLMClient,
         counter: TokenCounter,
         config: Optional[CompactConfig] = None,
+        *,
+        retry_times: Optional[int] = None,
     ):
         self.client = client
         self.counter = counter
         self.config = config or CompactConfig()
+        self.retry_times = DEFAULT_DIRECT_CHAT_RETRIES if retry_times is None else retry_times
         self.consecutive_failures = 0  # 熔断计数
         self.reactive_attempted = False  # reactive 单次兜底标记（防死循环）
 
@@ -205,11 +209,14 @@ class AutoCompactor:
         """压缩请求本身就是一次普通 chat：全部历史 + 摘要指令，无工具、单轮"""
         request_messages = list(messages)
         request_messages.append(Message(role=Role.USER, content=TextBlock(text=COMPACT_INSTRUCTIONS)))
-        resp = await self.client.chat(
-            request_messages,
-            system=system or COMPACT_SYSTEM_PROMPT,
-            tools=None,
-            max_tokens=self.config.max_output_tokens,
+        resp = await with_retry(
+            lambda: self.client.chat(
+                request_messages,
+                system=system or COMPACT_SYSTEM_PROMPT,
+                tools=None,
+                max_tokens=self.config.max_output_tokens,
+            ),
+            max_retries=self.retry_times,
         )
         summary = resp.text()
         if not summary:

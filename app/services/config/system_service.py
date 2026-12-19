@@ -424,9 +424,11 @@ class SystemService:
             if config:
                 def _llm_sanitize(x: LLMConfig):
                     d = self._sanitize_dict(x.model_dump(), ["api_key"])
-                    for fld in ("max_tokens", "timeout", "retry_times"):
+                    for fld in ("max_tokens", "timeout"):
                         if not d.get(fld) or d.get(fld) == "":
                             d[fld] = DEFAULT_LLM_FIELD_FALLBACKS[fld]
+                    if d.get("retry_times") in (None, ""):
+                        d["retry_times"] = DEFAULT_LLM_FIELD_FALLBACKS["retry_times"]
                     if not d.get("temperature") and d.get("temperature") != 0:
                         d["temperature"] = DEFAULT_TEMPERATURE
                     return d
