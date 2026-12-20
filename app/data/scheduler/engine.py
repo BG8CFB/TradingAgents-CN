@@ -5,11 +5,14 @@ import logging
 import os
 import threading
 import time
+from datetime import datetime
 from typing import TYPE_CHECKING, Dict, Optional
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
+from apscheduler.triggers.interval import IntervalTrigger
 
-from app.data.core.market import is_market_sync_enabled
+from app.data.core.market import get_market_timezone, is_market_sync_enabled
+from app.data.schema.base.markets import MARKET_META, MarketType
 from app.data.scheduler.cron import cron_trigger
 from app.data.scheduler.job_registry import JobRegistry
 from app.data.scheduler.checkpoint import CheckpointManager
@@ -62,6 +65,39 @@ class SchedulerEngine:
                 "调度引擎已启动，共加载 %d 个定时同步任务", len(self._job_configs)
             )
 
+    async def bootstrap_cn_basics(self) -> str:
+        """仅在 A 股股票池为空时提前运行正式域任务，已有资料的更新交给时间表与巡检。"""
+        if not self._can_run_job("CN", "basic_info", force=False):
+            return "disabled"
+        if await self._cn_reference_exists("basic_info"):
+            return "populated"
+        await self._run_job_with_dependencies("CN", "basic_info", set(), force=False)
+        return "dispatched"
+
+    @staticmethod
+    async def _cn_reference_exists(domain: str) -> bool:
+        """检查股票池或当天的日历行。已确认休市也算日历完备。"""
+        from app.data.core.interface import DataInterface
+
+        if domain == "trade_calendar":
+            filters = {"exchange": "SSE", "cal_date": datetime.now(get_market_timezone("CN")).date().isoformat(),
+                       "is_open": {"$in": [True, False]}}
+        else:
+            filters = {"symbol": {"$type": "string", "$ne": ""}}
+        rows = await DataInterface.get_instance().screen(
+            "CN", domain, filters=filters, projection={"_id": 1}, limit=1, include_total=False
+        )
+        return bool(rows["items"])
+
+    async def _cn_dependency_ready(self, domain: str) -> bool:
+        """只复用当天成功且仍能回读的基础域，主动刷新目标始终重新执行。"""
+        checkpoint = await self._checkpoint.get_checkpoint_doc("CN", domain, "scheduled")
+        today = datetime.now(get_market_timezone("CN")).date().isoformat()
+        if (not checkpoint or checkpoint.get("last_sync_date") != today
+                or checkpoint.get("status") != "success" or not checkpoint.get("record_count")):
+            return False
+        return await self._cn_reference_exists(domain)
+
     def shutdown(self, wait: bool = True) -> None:
         if self._scheduler.running:
             self._scheduler.shutdown(wait=wait)
@@ -85,6 +121,42 @@ class SchedulerEngine:
             yaml_path = os.path.join(base, "jobs", folder, "schedule.yaml")
             self.load_schedule(market_code, yaml_path, config=config)
 
+        if config is None:
+            from app.core.config import settings as config
+
+        job_id = "cn_market_quotes_intraday"
+        if config.QUOTES_INGEST_ENABLED and config.QUOTES_INGEST_INTERVAL_SECONDS > 0:
+            self._scheduler.add_job(
+                self._run_intraday_quotes,
+                trigger=IntervalTrigger(seconds=config.QUOTES_INGEST_INTERVAL_SECONDS, timezone=get_market_timezone("CN")),
+                id=job_id, name="A股盘中市场快照", replace_existing=True, max_instances=1,
+                coalesce=True, misfire_grace_time=60,
+            )
+        elif self._scheduler.get_job(job_id) is not None:
+            self._scheduler.remove_job(job_id)
+
+    async def _run_intraday_quotes(self, now: Optional[datetime] = None) -> None:
+        """仅在交易日的报价窗口运行，复用盘后快照的任务、限流、事件与分布式锁。"""
+        from app.data.storage.mongo.repositories.trade_calendar_repo import TradeCalendarRepo
+
+        interval = self._scheduler.get_job("cn_market_quotes_intraday")
+        if getattr(interval, "next_run_time", None) is None:
+            return
+        zone = get_market_timezone("CN")
+        local = now.astimezone(zone) if now else datetime.now(zone)
+        clock = local.strftime("%H:%M")
+        meta = MARKET_META[MarketType.CN]
+        hours = (meta.trading_hours_morning, meta.trading_hours_afternoon)
+        if not any(start <= clock < end for start, end in (window.split("-") for window in hours if window)):
+            return
+        day = local.date().isoformat()
+        calendar = await TradeCalendarRepo().get_range(meta.exchanges[0], "CN", day, day)
+        if not calendar or not calendar[0].get("is_open"):
+            return
+        if calendar[0].get("is_half_day") and clock >= meta.trading_hours_afternoon.split("-")[0]:
+            return
+        await self._run_job_with_dependencies("CN", "market_quotes", set())
+
     def load_schedule(
         self, market: str, yaml_path: str, *, config: Optional["Settings"] = None
     ) -> None:
@@ -94,7 +166,7 @@ class SchedulerEngine:
         market = market.strip().upper()
         if not is_market_sync_enabled(market, config=config):
             return
-        if market in ("HK", "US") and config is None:
+        if config is None:
             from app.core.config import settings as config
 
         if not os.path.exists(yaml_path):
@@ -120,6 +192,21 @@ class SchedulerEngine:
                         "cron": getattr(config, f"{prefix}_CRON"),
                         "timezone": config.TIMEZONE,
                     }
+            elif market == "CN" and domain == "basic_info":
+                enabled = config.SYNC_STOCK_BASICS_ENABLED
+                # 只继承显式配置的旧时间，避免 06:30 的历史默认值覆盖正式时间表。
+                expression = config.SYNC_STOCK_BASICS_CRON.strip()
+                try:
+                    if not expression and "SYNC_STOCK_BASICS_TIME" in config.model_fields_set:
+                        configured = config.SYNC_STOCK_BASICS_TIME.strip()
+                        if configured:
+                            parsed = datetime.strptime(configured, "%H:%M")
+                            expression = f"{parsed.minute} {parsed.hour} * * *"
+                    if expression:
+                        cron_trigger(expression, config.TIMEZONE)
+                        job_conf = {**job_conf, "cron": expression, "timezone": config.TIMEZONE}
+                except (ValueError, LookupError):
+                    logger.warning("基础资料同步时间无效，改用市场时间表 %s", job_conf.get("cron"))
             cron_expr = job_conf.get("cron")
             if not cron_expr:
                 continue
@@ -164,13 +251,15 @@ class SchedulerEngine:
     def _can_run_job(
         self, market: str, domain: str, *, force: bool, config: Optional["Settings"] = None,
     ) -> bool:
-        """市场关闭时总是拒绝。港美定时任务及递归依赖必须仍在调度表中且未暂停。"""
+        """市场关闭时总是拒绝。受开关控制的自动任务和递归依赖须在表中且未暂停。"""
         if not is_market_sync_enabled(market, config=config):
             return False
-        if force or market not in ("HK", "US"):
+        if force:
             return True
         # 依赖不经 APScheduler 派发，按当前状态判断才能响应管理员的暂停和恢复。
         scheduled = self._scheduler.get_job(f"{market.lower()}_{domain}")
+        if scheduled is None:
+            return market == "CN" and domain != "basic_info"
         return getattr(scheduled, "next_run_time", None) is not None
 
     async def _run_job_with_dependencies(
@@ -202,7 +291,11 @@ class SchedulerEngine:
                 if any(r["task_id"] == dep_task_id for r in running):
                     logger.info("依赖域 %s 已在执行中，跳过递归执行", dep_task_id)
                     continue
-            # M13 修复：force 只应用于目标域，递归依赖用 force=False，
+            if (market == "CN" and dep in ("basic_info", "trade_calendar")
+                    and self._job_configs.get((market, dep), {}).get("mode") == "full"
+                    and await self._cn_dependency_ready(dep)):
+                continue
+            # force 只应用于目标域，递归依赖用 force=False，
             # 避免手动触发时依赖域跳过非交易日检查。
             # mode/source 同理：依赖域回落 schedule.yaml 默认，不被手动触发覆盖。
             await self._run_job_with_dependencies(market, dep, visited, force=False)
@@ -293,13 +386,17 @@ class SchedulerEngine:
         domain: str,
         mode: Optional[str] = None,
         source: Optional[str] = None,
+        *,
+        automatic: bool = False,
     ) -> str:
-        """阻塞触发，返回任务 ID、未启用标记 market_disabled 或触发失败时的空串。"""
+        """阻塞重刷。自动补偿遵守暂停状态，返回任务 ID、market_disabled、paused 或失败空串。"""
         market = market.strip().upper()
         if not is_market_sync_enabled(market):
             return "market_disabled"
         job_id = f"{market.lower()}_{domain}"
         if self._registry.get_job(domain, market):
+            if automatic and not self._can_run_job(market, domain, force=False):
+                return "paused"
             try:
                 await self._run_job_with_dependencies(
                     market, domain, set(), force=True, mode=mode, source=source

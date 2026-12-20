@@ -5,7 +5,6 @@
 使用新架构 SchedulerEngine 管理三市场域级同步。
 """
 
-import asyncio
 import logging
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -31,95 +30,9 @@ def add_resilient_job(sched: AsyncIOScheduler, func, trigger, **kwargs):
     sched.add_job(func, trigger, **defaults)
 
 
-async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_basics_sync_func):
-    """
-    注册所有定时任务。
-
-    使用 SchedulerEngine 管理三市场域级同步，同时在主调度器上
-    注册基础信息同步和实时行情入库等非域级任务。
-
-    Args:
-        scheduler: APScheduler AsyncIOScheduler 实例
-        basics_sync_service: MultiSourceBasicsSyncService 实例
-        run_basics_sync_func: 模块级基础信息同步函数
-    """
+async def register_jobs(scheduler: AsyncIOScheduler):
+    """在已启动的调度器注册应用级任务，域同步及时间表只由 SchedulerEngine 管理。"""
     tz = settings.TIMEZONE
-
-    # ── 启动新架构 SchedulerEngine（三市场域级同步）──
-    _start_scheduler_engine(scheduler)
-
-    # ── Basics sync（多数据源基础信息同步）──
-    preferred_sources = None
-    # 检查 Tushare 是否可用（DB 优先，.env 兜底；A 股优先 TUSHARE_CN_TOKEN，回退 TUSHARE_TOKEN）
-    try:
-        from app.utils.ds_key_utils import get_datasource_api_key
-        tushare_available = bool(get_datasource_api_key("tushare"))
-    except Exception:
-        tushare_available = bool(
-            settings.TUSHARE_ENABLED
-            and (settings.TUSHARE_CN_TOKEN or settings.TUSHARE_TOKEN)
-        )
-
-    if tushare_available:
-        preferred_sources = ["tushare", "akshare", "baostock"]
-        logger.info("股票基础信息同步优先数据源: Tushare > AKShare > BaoStock")
-    else:
-        preferred_sources = ["akshare", "baostock"]
-        logger.info("股票基础信息同步优先数据源: AKShare > BaoStock")
-
-    _startup_sync_lock = asyncio.Lock()
-
-    async def _run_startup_sync():
-        if _startup_sync_lock.locked():
-            logger.info("启动期同步已被锁定（可能正在执行），跳过")
-            return
-        async with _startup_sync_lock:
-            await run_basics_sync_func(force=False, preferred_sources=preferred_sources)
-
-    # 启动期同步任务走 task_registry（critical=False：shutdown 时统一 cancel，
-    # 与 task_registry 文档注释的 _startup_sync 设计一致），完成后回调记录结果
-    from app.core.task_registry import task_registry
-
-    _sync_task = task_registry.register(
-        _run_startup_sync(), name="basics_startup_sync", critical=False
-    )
-    _sync_task.add_done_callback(_handle_basics_sync_task_result)
-
-    if settings.SYNC_STOCK_BASICS_ENABLED:
-        sync_kwargs = {"force": False, "preferred_sources": preferred_sources}
-        if settings.SYNC_STOCK_BASICS_CRON:
-            add_resilient_job(
-                scheduler, run_basics_sync_func,
-                cron_trigger(settings.SYNC_STOCK_BASICS_CRON, timezone=tz),
-                id="basics_sync_service",
-                name="股票基础信息同步（多数据源）",
-                kwargs=sync_kwargs,
-            )
-            logger.info(f"Stock basics sync scheduled by CRON: {settings.SYNC_STOCK_BASICS_CRON} ({tz})")
-        else:
-            hh, mm = (settings.SYNC_STOCK_BASICS_TIME or "06:30").split(":")
-            add_resilient_job(
-                scheduler, run_basics_sync_func,
-                CronTrigger(hour=int(hh), minute=int(mm), timezone=tz),
-                id="basics_sync_service",
-                name="股票基础信息同步（多数据源）",
-                kwargs=sync_kwargs,
-            )
-            logger.info(f"Stock basics sync scheduled daily at {settings.SYNC_STOCK_BASICS_TIME} ({tz})")
-
-    # ── Quotes ingestion（实时行情入库）──
-    if settings.QUOTES_INGEST_ENABLED:
-        from app.data.sync.quotes_ingestion_service import QuotesIngestionService
-
-        quotes_ingestion = QuotesIngestionService()
-        await quotes_ingestion.ensure_indexes()
-        add_resilient_job(
-            scheduler, quotes_ingestion.run_once,
-            IntervalTrigger(seconds=settings.QUOTES_INGEST_INTERVAL_SECONDS, timezone=tz),
-            id="quotes_ingestion_service",
-            name="实时行情入库服务",
-        )
-        logger.info(f"实时行情入库任务已启动: 每 {settings.QUOTES_INGEST_INTERVAL_SECONDS}s")
 
     # ── A 股数据完整性检查 ──
     add_resilient_job(
@@ -160,35 +73,6 @@ async def register_jobs(scheduler: AsyncIOScheduler, basics_sync_service, run_ba
         logger.info("验证到期自动评分已配置: 每日 21:00")
 
     _register_market_status_checks(scheduler)
-
-
-def _start_scheduler_engine(scheduler: AsyncIOScheduler):
-    """启动新架构 SchedulerEngine，将域级同步任务注册到主调度器上。
-
-    engine.start() 幂等：内部有 scheduler.running 与 _jobs_registered 双重
-    防重（main._init_scheduler 已先行 start 过时此处为 no-op），避免重复
-    注册与重复加载 schedule.yaml。
-    """
-    try:
-        from app.data.scheduler.engine import SchedulerEngine
-
-        engine = SchedulerEngine(scheduler=scheduler)
-        engine.start()
-
-        SchedulerEngine._instance = engine
-        logger.info("SchedulerEngine 已集成到主调度器")
-    except Exception as e:
-        logger.error(f"SchedulerEngine 启动失败: {e}", exc_info=True)
-
-
-def _handle_basics_sync_task_result(task: asyncio.Task) -> None:
-    if task.cancelled():
-        logger.warning("启动期基础信息同步任务已取消")
-        return
-    try:
-        task.result()
-    except Exception as exc:
-        logger.error(f"启动期基础信息同步任务失败: {exc}", exc_info=True)
 
 
 def _register_market_status_checks(sched: AsyncIOScheduler, *, config: Settings = settings):

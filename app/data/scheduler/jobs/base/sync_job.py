@@ -192,8 +192,7 @@ class BaseSyncJob(ABC):
                 logger.warning(f"同步失败 {self.market}/{self.domain}/{symbol}: {message}")
                 failed_items.append((symbol, message))
 
-            # 使用进程级单例：与 refresh_service / multi_source_basics_sync
-            # 共享 circuit_breaker + rate_limiter 状态
+            # 与按需刷新共用请求配额和熔断状态。
             from app.data.processor.fallback_router import FallbackRouter
 
             router = FallbackRouter.get_instance()

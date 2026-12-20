@@ -309,8 +309,8 @@ async def run_patrol(trigger: str = "interval") -> Dict:
 
         for market, domain in pending:
             try:
-                job_id = await engine.trigger_job(market, domain)
-                if job_id == "market_disabled":
+                job_id = await engine.trigger_job(market, domain, automatic=True)
+                if job_id in ("market_disabled", "paused"):
                     continue
             except Exception as e:
                 logger.warning("巡检补数触发失败 %s/%s: %s", market, domain, e)

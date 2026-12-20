@@ -23,7 +23,7 @@
 | 复权因子 | `adj_factors` | `symbol+trade_date` | adj_factor/fore_adj_factor/back_adj_factor | Tushare/AKShare/BaoStock | 交易日 17:00 增量 | 因子为正；不混存多源口径（按来源+口径判定） |
 | 公司行动 | `corporate_actions` | `symbol+ex_date+action_type` | record_date/pay_date/amount/currency/ratio_from/ratio_to/rights_price/announce_date | Tushare/AKShare | 每日 20:00 增量 | action_type 枚举、日期先后 |
 | 财务数据 | `financial_data` | `symbol+report_period+statement_type` | report_period/statement_type/fiscal_year/announce_date/filing_url/revenue/net_profit/total_assets/total_equity/roe/roa/eps… | Tushare/AKShare | 每日 20:00 最近 5 期全市场 | announce_date 用于 as_of；缺失不进 as_of 结果 |
-| 实时行情 | `market_quotes` | `symbol` | last_price/open/high/low/close/pre_close/pct_chg/volume/amount/bid/ask/pre_market/post_market | Tushare/AKShare | 交易日 15:05 全量 + 分析前刷新 | 延迟/实时标记 `quote_source_type` |
+| 实时行情 | `market_quotes` | `symbol` | last_price/open/high/low/close/pre_close/pct_chg/volume/amount/bid/ask/pre_market/post_market | Tushare/AKShare | 交易日 15:35 全量 + 分析前刷新 | 延迟/实时标记 `quote_source_type` |
 | 新闻/公告语料 | `news` | `content_hash` | title/content/source/publish_time/url/category/type/summary/keywords | AKShare/东财等 | 每 2 小时增量 | content_hash 去重、publish_time 必填 |
 | 资金流向 | `money_flow` | `symbol+trade_date` | main_net_inflow/huge/large/medium/small_net_inflow | Tushare/AKShare 东财 | 交易日 16:30 增量 | 单位元；缺键丢行 |
 | 融资融券 | `margin_trading` | `symbol+trade_date` | margin_balance/short_balance/margin_buy_amount/total_balance… | Tushare 明细 | 交易日 09:10 同步上一交易日 | 单位元/股 |

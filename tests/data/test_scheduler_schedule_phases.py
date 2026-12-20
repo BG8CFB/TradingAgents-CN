@@ -83,3 +83,12 @@ def test_cn_job_get_cron_still_matches_schedule(scheduler_engine):
             assert job.get_cron() == entry["cron"], domain
         else:
             assert isinstance(job, ComputeJob), domain
+
+
+def test_market_quotes_snapshot_waits_for_after_hours_session():
+    """2026 交易新规的盘后固定价格交易 15:30 才结束，快照不得提前到 15:05。"""
+    snapshot = _load_schedule()["market_quotes"]
+    assert snapshot["cron"] == "35 15 * * 1-5"
+    assert snapshot["timezone"] == "Asia/Shanghai"
+    assert snapshot["trading_day_only"] is True
+    assert "15:35" in snapshot["description"]

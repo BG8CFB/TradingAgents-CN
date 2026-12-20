@@ -30,7 +30,7 @@ CN:
     rule_type: time_window
     threshold_hours: 2
   market_quotes:
-    # 每交易日收盘后 15:05 全量收盘快照（schedule.yaml）：健康预算走交易日自然日预算（72h），
+    # 每交易日收盘后 15:35 全量收盘快照（schedule.yaml）：健康预算走交易日自然日预算（72h），
     # 原 30 分钟 time_window 会让快照在当天即长期 stale
     rule_type: trading_day_after_close
     threshold_minutes: 30

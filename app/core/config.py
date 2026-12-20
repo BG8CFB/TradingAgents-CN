@@ -265,29 +265,10 @@ class Settings(BaseSettings):
     # 时区（默认值，实际运行时会从运行时配置获取）
     TIMEZONE: str = Field(default="Asia/Shanghai")
 
-    # 实时行情入库任务
+    # 盘中行情和 15:35 收盘快照使用同一域任务，此开关只控制盘中轮询。
     QUOTES_INGEST_ENABLED: bool = Field(default=True)
-    QUOTES_INGEST_INTERVAL_SECONDS: int = Field(
-        default=360,
-        description="实时行情采集间隔（秒）。默认360秒（6分钟），免费用户建议>=300秒，付费用户可设置5-60秒"
-    )
-    # 休市期/启动兜底补数（填充上一笔快照）
-    QUOTES_BACKFILL_ON_STARTUP: bool = Field(default=True)
-    QUOTES_BACKFILL_ON_OFFHOURS: bool = Field(default=True)
-
-    # 实时行情接口轮换配置
-    QUOTES_ROTATION_ENABLED: bool = Field(
-        default=True,
-        description="启用接口轮换机制（Tushare → AKShare东方财富 → AKShare新浪财经）"
-    )
-    QUOTES_TUSHARE_HOURLY_LIMIT: int = Field(
-        default=2,
-        description="Tushare rt_k接口每小时调用次数限制（免费用户2次，付费用户可设置更高）"
-    )
-    QUOTES_AUTO_DETECT_TUSHARE_PERMISSION: bool = Field(
-        default=True,
-        description="自动检测Tushare rt_k接口权限，付费用户自动切换到高频模式（5秒）"
-    )
+    QUOTES_INGEST_INTERVAL_SECONDS: int = Field(default=360, ge=1, description="交易时段的市场快照轮询间隔（秒）")
+    QUOTES_TUSHARE_HOURLY_LIMIT: int = Field(default=2, ge=0, description="Tushare 实时日线每小时请求上限")
 
     # Tushare基础配置
     # 旧字段保留作为兜底：若三市场专属 Token 未配置，回退到 TUSHARE_TOKEN
@@ -300,67 +281,11 @@ class Settings(BaseSettings):
     TUSHARE_TIER: str = Field(default="standard", description="Tushare积分等级 (free/basic/standard/premium/vip)")
     TUSHARE_RATE_LIMIT_SAFETY_MARGIN: float = Field(default=0.8, ge=0.1, le=1.0, description="速率限制安全边际")
 
-    # Tushare统一数据同步配置
-    TUSHARE_UNIFIED_ENABLED: bool = Field(default=True)
-    TUSHARE_BASIC_INFO_SYNC_ENABLED: bool = Field(default=True)
-    TUSHARE_BASIC_INFO_SYNC_CRON: str = Field(default="0 2 * * *")  # 每日凌晨2点
-    TUSHARE_QUOTES_SYNC_ENABLED: bool = Field(default=True)
-    TUSHARE_QUOTES_SYNC_CRON: str = Field(default="*/5 9-15 * * 1-5")  # 交易时间每5分钟
-    TUSHARE_HISTORICAL_SYNC_ENABLED: bool = Field(default=True)
-    TUSHARE_HISTORICAL_SYNC_CRON: str = Field(default="0 16 * * 1-5")  # 工作日16点
-    TUSHARE_FINANCIAL_SYNC_ENABLED: bool = Field(default=True)
-    TUSHARE_FINANCIAL_SYNC_CRON: str = Field(default="0 3 * * 0")  # 周日凌晨3点
-    TUSHARE_STATUS_CHECK_ENABLED: bool = Field(default=True)
-    TUSHARE_STATUS_CHECK_CRON: str = Field(default="0 * * * *")  # 每小时
-
-    # Tushare数据初始化配置
-    TUSHARE_INIT_HISTORICAL_DAYS: int = Field(default=365, ge=1, le=3650, description="初始化历史数据天数")
-    TUSHARE_INIT_BATCH_SIZE: int = Field(default=100, ge=10, le=1000, description="初始化批处理大小")
-    TUSHARE_INIT_AUTO_START: bool = Field(default=False, description="应用启动时自动检查并初始化数据")
-
-    # AKShare统一数据同步配置
-    AKSHARE_UNIFIED_ENABLED: bool = Field(default=True, description="启用AKShare统一数据同步")
-    AKSHARE_BASIC_INFO_SYNC_ENABLED: bool = Field(default=True, description="启用基础信息同步")
-    AKSHARE_BASIC_INFO_SYNC_CRON: str = Field(default="0 3 * * *", description="基础信息同步CRON表达式")  # 每日凌晨3点
-    AKSHARE_QUOTES_SYNC_ENABLED: bool = Field(default=True, description="启用行情同步")
-    AKSHARE_QUOTES_SYNC_CRON: str = Field(default="*/30 9-15 * * 1-5", description="行情同步CRON表达式")  # 交易时间每30分钟（避免频率限制）
-    AKSHARE_HISTORICAL_SYNC_ENABLED: bool = Field(default=True, description="启用历史数据同步")
-    AKSHARE_HISTORICAL_SYNC_CRON: str = Field(default="0 17 * * 1-5", description="历史数据同步CRON表达式")  # 工作日17点
-    AKSHARE_FINANCIAL_SYNC_ENABLED: bool = Field(default=True, description="启用财务数据同步")
-    AKSHARE_FINANCIAL_SYNC_CRON: str = Field(default="0 4 * * 0", description="财务数据同步CRON表达式")  # 周日凌晨4点
-    AKSHARE_STATUS_CHECK_ENABLED: bool = Field(default=True, description="启用状态检查")
-    AKSHARE_STATUS_CHECK_CRON: str = Field(default="30 * * * *", description="状态检查CRON表达式")  # 每小时30分
-
-    # AKShare数据初始化配置
-    AKSHARE_INIT_HISTORICAL_DAYS: int = Field(default=365, ge=1, le=3650, description="初始化历史数据天数")
-    AKSHARE_INIT_BATCH_SIZE: int = Field(default=100, ge=10, le=1000, description="初始化批处理大小")
-    AKSHARE_INIT_AUTO_START: bool = Field(default=False, description="应用启动时自动检查并初始化数据")
-
     # ==================== 分析师数据获取配置 ====================
 
     # 市场分析师数据范围配置
     # 默认60天：可覆盖MA60等所有常用技术指标（MA5/10/20/60, MACD, RSI, BOLL）
     MARKET_ANALYST_LOOKBACK_DAYS: int = Field(default=60, ge=5, le=365, description="市场分析回溯天数（用于技术分析）")
-
-    # ==================== BaoStock统一数据同步配置 ====================
-
-    # BaoStock统一数据同步总开关
-    BAOSTOCK_UNIFIED_ENABLED: bool = Field(default=True, description="启用BaoStock统一数据同步")
-
-    # BaoStock数据同步任务配置
-    BAOSTOCK_BASIC_INFO_SYNC_ENABLED: bool = Field(default=True, description="启用基础信息同步")
-    BAOSTOCK_BASIC_INFO_SYNC_CRON: str = Field(default="0 4 * * *", description="基础信息同步CRON表达式")  # 每日凌晨4点
-    BAOSTOCK_DAILY_QUOTES_SYNC_ENABLED: bool = Field(default=True, description="启用日K线同步（注意：BaoStock不支持实时行情）")
-    BAOSTOCK_DAILY_QUOTES_SYNC_CRON: str = Field(default="0 16 * * 1-5", description="日K线同步CRON表达式")  # 工作日收盘后16:00
-    BAOSTOCK_HISTORICAL_SYNC_ENABLED: bool = Field(default=True, description="启用历史数据同步")
-    BAOSTOCK_HISTORICAL_SYNC_CRON: str = Field(default="0 18 * * 1-5", description="历史数据同步CRON表达式")  # 工作日18点
-    BAOSTOCK_STATUS_CHECK_ENABLED: bool = Field(default=True, description="启用状态检查")
-    BAOSTOCK_STATUS_CHECK_CRON: str = Field(default="45 * * * *", description="状态检查CRON表达式")  # 每小时45分
-
-    # BaoStock数据初始化配置
-    BAOSTOCK_INIT_HISTORICAL_DAYS: int = Field(default=365, ge=1, le=3650, description="初始化历史数据天数")
-    BAOSTOCK_INIT_BATCH_SIZE: int = Field(default=50, ge=10, le=500, description="初始化批处理大小")
-    BAOSTOCK_INIT_AUTO_START: bool = Field(default=False, description="应用启动时自动检查并初始化数据")
 
     # ==================== 数据同步并发控制 ====================
     # BaseSyncJob 串行 for 循环改为 asyncio.Semaphore + gather 时的并发上限

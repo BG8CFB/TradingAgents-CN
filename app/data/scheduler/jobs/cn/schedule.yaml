@@ -96,12 +96,12 @@ factor_scores:
     - adj_factors
 
 market_quotes:
-  cron: "5 15 * * 1-5"
+  cron: "35 15 * * 1-5"
   timezone: "Asia/Shanghai"
   mode: full
   phase: post_market
   trading_day_only: true
-  description: "每交易日 15:05 全量市场快照"
+  description: "每交易日 15:35 全量市场收盘快照（盘后固定价格交易结束后）"
 
 news:
   cron: "0 */2 * * *"

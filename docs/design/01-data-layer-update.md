@@ -126,7 +126,9 @@ di.refresh(market, symbol=None, domains=None, force=False, timeout=.., *, as_of=
 | 分析前预拉取 as_of 透传 | `app/services/analysis/prefetch.py::_prefetch_stock_data`、`app/services/analysis/executor.py::_resolve_prefetch_as_of`、`tests/services/test_analysis_prefetch_status.py` | 已落地 |
 | MCP 数据查询入口 | `app/llm/mcp/data_server.py::{create_server,list_data_domains,query_data}`、`tests/data/test_mcp_data_server.py` | 已落地 |
 | Skill 数据访问边界 | `docs/skill-architecture.md`、`tests/lint/test_skill_data_access_conventions.py` | 已落地 |
+| 盘后全量快照时点 | `app/data/scheduler/jobs/cn/schedule.yaml::market_quotes`、`tests/data/test_scheduler_schedule_phases.py::test_market_quotes_snapshot_waits_for_after_hours_session` | 已落地（2026 交易新规后改为 15:35，等待 15:30 盘后固定价格交易结束；16:15 日线任务不变） |
+| 全量同步界面语义 | `frontend/src/components/Data/SyncManager.vue`、`app/data/scheduler/jobs/base/sync_job.py::_execute_once` | 已落地（界面改为「全量重拉」，说明按唯一键幂等覆盖、不删除已有数据；后端未增加清库行为） |
 
 ## 附录 A：现有 CN 调度（`app/data/scheduler/jobs/cn/schedule.yaml` 摘要）
 
-`trade_calendar 00:00` / `basic_info 09:00` / `daily_quotes 16:15` / `index_quotes 16:25` / `money_flow 16:30` / `daily_indicators 16:45` / `adj_factors 17:00` / `financial_data 20:00` / `factor_scores 20:15` / `market_quotes 15:05`。已含龙虎榜 20:50、大宗交易 21:10、两融次日 09:10、融资融券与板块行情 16:35（`schedule.yaml` 为准）。
+`trade_calendar 00:00` / `basic_info 09:00` / `daily_quotes 16:15` / `index_quotes 16:25` / `money_flow 16:30` / `daily_indicators 16:45` / `adj_factors 17:00` / `financial_data 20:00` / `factor_scores 20:15` / `market_quotes 15:35`（盘后固定价格交易结束后）。已含龙虎榜 20:50、大宗交易 21:10、两融次日 09:10、融资融券与板块行情 16:35（`schedule.yaml` 为准）。
