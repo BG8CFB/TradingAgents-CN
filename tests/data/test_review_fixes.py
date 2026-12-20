@@ -5,7 +5,7 @@ PR4 + PR5 审查修复验证测试
 - BaoStock 3 文件 NetworkError 导入修复（P0）
 - hk_hold.py _DOMAIN 命名修复（P0）
 - Finnhub 3 文件 FinnhubAPIException 捕获修复（P0）
-- multi_source_basics_sync_service.py PriorityConfig 导入修复（P0）
+- A 股基础资料优先级、跨源覆盖和分布式互斥（P0）
 - Tencent HK URLError 捕获修复（P1）
 - locks.py TTL 回调 owner_id 验证修复（P1）
 
@@ -295,43 +295,54 @@ class TestFinnhubApiExceptionCapture:
 
 
 # ---------------------------------------------------------------------------
-# P0-4: multi_source_basics_sync_service.py PriorityConfig 导入
+# P0-4: A 股基础信息同步
 # ---------------------------------------------------------------------------
 
 
-class TestPriorityConfigImport:
-    """multi_source_basics_sync_service.py 必须正确导入 PriorityConfig。
+@pytest.mark.requires_db
+class TestBasicInfoSync:
+    """正式基础信息任务应使用域优先级和按股票代码唯一的标准仓储。"""
 
-    背景：原代码 `priority = PriorityConfig()` 但 PriorityConfig 未导入，
-    触发 NameError。
-    """
-
-    def test_priority_config_imported_in_module(self):
-        from app.data.sync import multi_source_basics_sync_service as m
-
-        src = inspect.getsource(m)
-        # 必须有 PriorityConfig 的导入语句
-        assert (
-            "from app.data.core.registry.priority import PriorityConfig" in src
-        ), "必须从 app.data.core.registry.priority 导入 PriorityConfig"
-
-    def test_priority_config_usage_does_not_raise_name_error(self):
-        """通过实际加载确认 NameError 已修复。"""
-        from app.data.sync.multi_source_basics_sync_service import (
-            MultiSourceBasicsSyncService,
-        )
-        # 触发 import 时不会抛 NameError 即可
-        assert MultiSourceBasicsSyncService is not None
-
-    def test_priority_config_is_real_class(self):
+    async def test_priority_override_and_reset(self, isolated_mongo_db, data_interface):
         from app.data.core.registry.priority import PriorityConfig
 
-        assert callable(PriorityConfig)
-        # 实例化不抛错
-        instance = PriorityConfig()
-        assert instance is not None
-        # get_default_sources 必须可调用
-        assert callable(instance.get_default_sources)
+        priority = PriorityConfig()
+        default = priority.get_default_sources("CN", "basic_info")
+        assert default == ["tushare", "akshare", "baostock"]
+        registry = data_interface.get_capability_registry()
+        try:
+            for saved, expected in [(default[::-1], default[::-1]), ([], default)]:
+                assert await data_interface.update_config("CN", "basic_info", saved)
+                effective = await priority.get_priority("CN", "basic_info")
+                assert registry.get_ordered_sources("CN", "basic_info", effective) == expected
+        finally:
+            priority.invalidate_cache("CN", "basic_info")
+
+    async def test_source_change_updates_one_symbol_with_revision(self, isolated_mongo_db, data_interface):
+        from app.data.processor.normalizer import Normalizer
+        from app.data.scheduler.jobs.cn import CNBasicInfoJob
+        from app.data.sources.cn.akshare.adapter import AKShareCNAdapter
+        from app.data.sources.cn.tushare.adapter import TushareCNAdapter
+        from app.data.storage.mongo.revisions import list_revisions
+
+        job = CNBasicInfoJob()
+        assert not job._needs_symbol_list()
+        for adapter, row in [
+            (TushareCNAdapter(), {"ts_code": "000001.SZ", "name": "深发展A", "list_status": "L"}),
+            (AKShareCNAdapter(), {"代码": "000001", "名称": "平安银行", "行业": "银行"}),
+        ]:
+            records = Normalizer().normalize([row], job.domain, adapter)
+            assert await job._write_records(records) == 1
+
+        assert await isolated_mongo_db.stock_basic_info.count_documents({}) == 1
+        doc = (await data_interface.read("CN", "basic_info", symbol="000001"))["data"]
+        assert doc["name"] == "平安银行" and doc["data_source"] == "akshare"
+        assert doc["full_symbol"] == records[0]["full_symbol"]
+        assert doc["exchange"] == "SZSE" and doc["industry"] == "银行"
+        changes = await list_revisions("basic_info", natural_key={"symbol": "000001"})
+        name = next(change for change in changes if change["field"] == "name")
+        assert (name["old_value"], name["new_value"]) == ("深发展A", "平安银行")
+        assert name["natural_key"] == {"symbol": "000001"}
 
 
 # ---------------------------------------------------------------------------
@@ -526,8 +537,7 @@ class TestAllFixesIntegrated:
             "app.data.sources.us.finnhub.api.basic_info",
             "app.data.sources.us.finnhub.api.market_quotes",
             "app.data.sources.us.finnhub.api.news",
-            # multi_source_basics_sync_service P0
-            "app.data.sync.multi_source_basics_sync_service",
+            "app.data.scheduler.jobs.cn",
             # Tencent HK P1
             "app.data.sources.hk.tencent_hk.api.market_quotes",
             # locks P1
@@ -536,12 +546,22 @@ class TestAllFixesIntegrated:
         for mod_path in modules_to_check:
             __import__(mod_path, fromlist=["x"])
 
-    def test_dependencies_among_fixes_resolve(self):
-        """修复点之间的依赖（如 locks 被 service 调用）能正确解析。"""
+    @pytest.mark.requires_db
+    async def test_locked_basic_sync_skips_before_collection(self, isolated_mongo_db, real_app_redis):
+        """另一实例已持锁时，正式任务只写跳过事件。"""
+        from app.data.scheduler.jobs.cn import CNBasicInfoJob
         from app.data.storage.redis.locks import DistributedLock
-        from app.data.sync.multi_source_basics_sync_service import (
-            MultiSourceBasicsSyncService,
-        )
 
-        assert DistributedLock is not None
-        assert MultiSourceBasicsSyncService is not None
+        holder = DistributedLock("lock:sync:CN:basic_info", ttl=60)
+        assert await holder.acquire()
+        try:
+            assert await real_app_redis.exists(holder.lock_key)
+            assert await CNBasicInfoJob().execute() == {"status": "skipped", "reason": "locked"}
+            assert await real_app_redis.exists(holder.lock_key)
+        finally:
+            await holder.release()
+        events = isolated_mongo_db.sync_events
+        assert await events.count_documents({"event_type": "SYNC_START"}) == 0
+        assert await events.count_documents({
+            "event_type": "SYNC_SKIPPED", "market": "CN", "domain": "basic_info", "reason": "locked",
+        }) == 1

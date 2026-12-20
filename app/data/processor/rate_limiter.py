@@ -50,6 +50,7 @@ class RateLimiter:
 
     def __init__(self):
         self._counters: Dict[str, SlidingWindowCounter] = {}
+        self._hourly = SlidingWindowCounter(window_seconds=3600)
         self._limits: Dict[str, dict] = {}
         # 仅保护内存变量，同一限流器可能由不同事件循环驱动。锁内不等待 I/O。
         self._lock = threading.Lock()
@@ -62,7 +63,9 @@ class RateLimiter:
         self._token_cache: Dict[str, Tuple[Optional[str], float]] = {}
 
     def configure(self, source: str, rate_per_minute: int = 60, **kwargs) -> None:
+        """配置来源的分钟和每日上限，可按数据域额外限制滚动一小时的调用次数。"""
         self._limits[source] = {
+            "hourly_limits": dict(kwargs.get("hourly_limits") or {}),
             "rate_per_minute": rate_per_minute,
             "rate_per_day": kwargs.get("rate_per_day"),
             "last_request_time": 0,
@@ -137,6 +140,10 @@ class RateLimiter:
         if not limits:
             return True, 0.0
 
+        hourly = limits["hourly_limits"].get(domain)
+        if hourly is not None and hourly <= 0:
+            return False, float(self._hourly.window_seconds)
+
         with self._lock:
             now = time.monotonic()
             wait = limits["polite_interval_ms"] / 1000 - (now - limits["last_request_time"])
@@ -147,7 +154,15 @@ class RateLimiter:
         bucket = _bucket_key(source, await self._resolve_token(source, token))
         async def consume(*, local: bool) -> Tuple[bool, float]:
             allowed, retry = await self._counters[source].try_increment(bucket, limits["rate_per_minute"], local=local)
-            if allowed and limits["rate_per_day"]:
+            if not allowed:
+                return False, retry
+            if hourly is not None:
+                allowed, retry = await self._hourly.try_increment(f"{bucket}:{domain}:hour", hourly, local=local)
+                if not allowed:
+                    # 该域的小时上限不能耗尽同一账户下其他域的分钟额度。
+                    await self._counters[source].try_decrement(bucket, local=local)
+                    return False, retry
+            if limits["rate_per_day"]:
                 return await self._daily_quota_check(bucket, int(limits["rate_per_day"]), local=local)
             return allowed, retry
 
@@ -181,12 +196,15 @@ class RateLimiter:
     async def wait_and_acquire(
         self, source: str, domain: str = "", max_wait: float = 30, token: Optional[str] = None
     ) -> bool:
-        start = time.time()
-        while time.time() - start < max_wait:
+        """等待后必须重新竞争额度，超过可等待时间立即向调用方返回拒绝。"""
+        deadline = time.monotonic() + max_wait
+        while time.monotonic() < deadline:
             allowed, wait = await self.acquire(source, domain, token=token)
             if allowed:
                 return True
-            await asyncio.sleep(min(wait, 1.0))
+            if wait >= deadline - time.monotonic():
+                return False
+            await asyncio.sleep(wait)
         return False
 
     async def release(self, source: str, domain: str = "", token: Optional[str] = None) -> bool:
@@ -195,6 +213,8 @@ class RateLimiter:
             return False
         bucket = _bucket_key(source, await self._resolve_token(source, token))
         try:
+            if domain in self._limits[source]["hourly_limits"]:
+                await self._hourly.try_decrement(f"{bucket}:{domain}:hour", local=self._fail_open_mode)
             return await self._counters[source].try_decrement(bucket, local=self._fail_open_mode)
         except Exception as exc:
             logger.debug("归还数据源配额失败 %s/%s，%s", source, domain, type(exc).__name__)

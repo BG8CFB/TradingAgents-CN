@@ -161,11 +161,11 @@ class AKShareCNProvider(BaseProvider):
             return pd.DataFrame(result)
         return None
 
-    async def get_market_quotes(self, symbols=None, **kwargs) -> pd.DataFrame:
+    async def get_market_quotes(self, symbols=None, **kwargs) -> dict[str, dict]:
+        """返回以六位代码为键的原始快照。未指定代码或空列表表示全市场。"""
         from .api.quotes_batch import fetch_batch_quotes
 
-        # 此前硬编码传空列表，导致任何调用都"所有策略链均无数据 (codes=0)"
-        return await fetch_batch_quotes(list(symbols) if symbols else [])
+        return await fetch_batch_quotes(symbols)
 
     async def get_intraday_quotes(
         self, symbol: str, start_date: str, end_date: str, **kwargs

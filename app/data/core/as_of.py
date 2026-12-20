@@ -75,7 +75,7 @@ _VISIBILITY_FIELD: Dict[str, str] = {
 _FALLBACK_FIELDS: Dict[str, List[str]] = {
     "news": ["updated_at"],
     "basic_info": ["updated_at"],
-    "market_quotes": ["last_updated", "updated_at"],
+    "market_quotes": ["last_updated"],
     "connect_status": ["updated_at"],
     "intraday_quotes": ["trade_date", "updated_at"],
     "corporate_actions": ["announce_date", "trade_date", "record_date"],
@@ -320,6 +320,25 @@ def normalize_timestamp(value: Any) -> Optional[str]:
     return dt.strftime("%Y-%m-%d %H:%M:%S")
 
 
+def cn_quote_time(trade_date: Any, trade_time: Any) -> tuple[Optional[str], Optional[str]]:
+    """按上海日期和报价时间返回交易日、UTC 时刻。缺日期或钟点冲突时只保留可证实的精度。"""
+    day = normalize_day(trade_date)
+    stamp = str(trade_time).strip().replace("/", "-") if trade_time is not None else ""
+    if stamp[2:3] == ":" or (len(stamp) == 6 and stamp.isdigit()):
+        if not day:
+            return None, None
+        stamp = f"{day}T{stamp}"
+    elif len(stamp) == 14 and stamp.isdigit():
+        stamp = f"{stamp[:8]}T{stamp[8:]}"
+    elif len(stamp) <= 10:
+        return day or normalize_day(stamp), None
+    local = normalize_timestamp(stamp)
+    if not local or (day and day != local[:10]):
+        return day, None
+    observed = datetime.fromisoformat(local).replace(tzinfo=_SHANGHAI)
+    return local[:10], observed.astimezone(timezone.utc).isoformat()
+
+
 def _epoch_to_timestamp(value: Any) -> Optional[str]:
     """数值型 publish_ts（epoch 秒）→ 北京时间钟面字符串（UTC 语义换算）。"""
     try:
@@ -460,6 +479,15 @@ def is_record_visible(
     day = as_of_day(as_of)
     cutoff_ts = as_of_timestamp(as_of)
 
+    if domain == "market_quotes":
+        # 只有交易日的报价在当日盘中不可证明已经产生，采集时间也不能充当报价时刻。
+        observed = _cutoff_value(domain, record)
+        if not observed:
+            return False
+        if len(observed) == 10:
+            return observed < day or (observed == day and cutoff_ts.endswith("23:59:59"))
+        return observed <= cutoff_ts
+
     if domain == "shareholder":
         announced = _strict_iso_day(record.get("announce_date"))
         return announced is not None and announced <= day
@@ -530,10 +558,6 @@ def is_record_visible(
         ts = normalize_timestamp(raw)
         return ts is not None and ts <= cutoff_ts
 
-    if domain == "market_quotes" and record.get("trade_date") in (None, ""):
-        ts = normalize_timestamp(raw)
-        return ts is not None and ts[:10] <= day
-
     rec_day = normalize_day(raw)
     return rec_day is not None and rec_day <= day
 
@@ -583,8 +607,9 @@ def _cutoff_value(domain: str, doc: Dict) -> Optional[str]:
         "market_quotes",
     )):
         return normalize_timestamp(raw)
-    if domain == "market_quotes" and doc.get("trade_date") in (None, ""):
-        return normalize_timestamp(raw)
+    if domain == "market_quotes":
+        day, observed = cn_quote_time(doc.get("trade_date"), doc.get("last_updated"))
+        return normalize_timestamp(observed) if observed else day
     return normalize_day(raw)
 
 

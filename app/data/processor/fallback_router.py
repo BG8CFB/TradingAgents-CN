@@ -33,6 +33,10 @@ _SYMBOL_INDEPENDENT_DOMAINS = frozenset({
 })
 
 
+class _SourceDeferred(Exception):
+    """本次请求未获调用额度或已熔断，直接交给后续来源。"""
+
+
 def _is_batch_symbol(symbol) -> bool:
     """请求是否为全市场批量口径：symbol 为 None，或是「__」开头的伪代码（含 ``__all__``）。
 
@@ -60,8 +64,7 @@ _instance_lock = threading.Lock()
 def _ensure_singleton() -> "FallbackRouter":
     """获取进程级 FallbackRouter 单例。
 
-    所有调用方（refresh_service / sync_job / multi_source_basics_sync）
-    共享同一份 circuit_breaker + rate_limiter 状态。
+    刷新与调度入口共用熔断和限流状态。
     """
     global _instance
     if _instance is None:
@@ -152,8 +155,7 @@ class FallbackRouter:
     def get_instance(cls) -> "FallbackRouter":
         """获取进程级单例（首次调用时构造，后续复用）。
 
-        保证 sync_job、refresh_service、multi_source_basics_sync
-        等所有调用方共享同一份熔断器 + 限流器状态。
+        同一个进程内的刷新与定时任务共用请求配额。
         """
         return _ensure_singleton()
 
@@ -182,6 +184,7 @@ class FallbackRouter:
         limiter = RateLimiter()
 
         try:
+            from app.core.config import settings
             from app.data.core.registry.source_metadata import SOURCE_METADATA
 
             for source, meta in SOURCE_METADATA.items():
@@ -190,6 +193,7 @@ class FallbackRouter:
                     rate_per_minute=meta.rate_per_minute,
                     polite_interval_ms=meta.polite_interval_ms,
                     rate_per_day=meta.rate_per_day,
+                    hourly_limits={"market_quotes": settings.QUOTES_TUSHARE_HOURLY_LIMIT} if source == "tushare" else None,
                 )
         except Exception as e:
             logger.warning(f"加载限流配置失败: {e}")
@@ -343,26 +347,14 @@ class FallbackRouter:
             return "skip", [], None
 
         try:
-            allowed, wait = await self._rate_limiter.acquire(source_name, domain)
-            if not allowed:
-                await asyncio.sleep(wait)
-                # 等待期间熔断可能已被其他调用方触发；此时不应消耗已扣配额，归还之。
-                # 探测链跳过复查：半开探测的许可不因别的调用链触发跳闸而失效
-                if probe_token == 0 and self._circuit.is_open(
-                    source_name, domain=domain, market=market
-                ):
+            async def request(func, *args, **kwargs):
+                # 每次实际重试都要重新申请。等待期间其他协程可能已拿走本轮额度。
+                if not await self._rate_limiter.wait_and_acquire(source_name, domain):
+                    raise _SourceDeferred
+                if probe_token == 0 and self._circuit.is_open(source_name, domain=domain, market=market):
                     await self._rate_limiter.release(source_name, domain)
-                    return "skip", [], None
-
-            # M6 修复：acquire 成功后再检查一次熔断状态。
-            # acquire 和 provider 调用之间有 await 切换点，其他协程可能在此期间
-            # 触发熔断。虽然 Python 单线程 async 中该窗口很短，但若不检查会浪费
-            # rate_limiter 配额（已扣配额但请求必然被熔断拒绝）。
-            if probe_token == 0 and self._circuit.is_open(
-                source_name, domain=domain, market=market
-            ):
-                await self._rate_limiter.release(source_name, domain)
-                return "skip", [], None
+                    raise _SourceDeferred
+                return await func(*args, **kwargs)
 
             provider, adapter = await self._get_provider_adapter(market, source_name)
             if not provider or not adapter:
@@ -379,9 +371,12 @@ class FallbackRouter:
             )
             if _is_cn_corporate_actions(market, domain) and symbol == "__all__":
                 # 逐次重试，防止后一个代码的瞬时错误触发全市场重抓。
-                raw_data = await raw_fetch(provider, request_runner=retry_policy.execute_with_retry)
+                async def run_request(func, *args, **kwargs):
+                    return await retry_policy.execute_with_retry(request, func, *args, **kwargs)
+
+                raw_data = await raw_fetch(provider, request_runner=run_request)
             else:
-                raw_data = await retry_policy.execute_with_retry(raw_fetch, provider)
+                raw_data = await retry_policy.execute_with_retry(request, raw_fetch, provider)
 
             # 批量模式不支持 → 静默跳过，不记录失败
             if raw_data is self._BATCH_NOT_SUPPORTED:
@@ -467,6 +462,9 @@ class FallbackRouter:
                 }
             return "success", valid, validation_errors
 
+        except _SourceDeferred:
+            logger.debug("等待预算内未获调用许可，跳过 %s/%s", source_name, domain)
+            return "skip", [], None
         except EmptyResultError as e:
             # 数据源明确表示「请求成功、上游无记录」：与路由内部拿到空 DataFrame
             # 同口径，逐标的和 CN 公司行动空窗口豁免熔断。

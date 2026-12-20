@@ -534,19 +534,77 @@ async def get_basic_info(
         )
 
 
+def _quotes_interval_seconds() -> float | None:
+    """只报告本进程实际运行的盘中间隔，收盘 cron 和已暂停任务没有采集间隔。"""
+    from apscheduler.schedulers.base import STATE_RUNNING
+    from apscheduler.triggers.interval import IntervalTrigger
+
+    from app.data.scheduler.engine import SchedulerEngine
+
+    engine = SchedulerEngine.get_instance()
+    scheduler = engine.get_scheduler() if engine else None
+    if scheduler is None or scheduler.state != STATE_RUNNING:
+        return None
+    job = scheduler.get_job("cn_market_quotes_intraday")
+    if job and job.next_run_time and isinstance(job.trigger, IntervalTrigger):
+        return job.trigger.interval.total_seconds()
+    return None
+
+
 @router.get("/sync-status/quotes", response_model=dict)
-async def get_quotes_sync_status(
-    current_user: dict = Depends(get_current_user)
-):
-    """获取实时行情同步状态（替代原 /api/stock-data/sync-status/quotes）"""
+async def get_quotes_sync_status(current_user: dict = Depends(get_current_user)):
+    """获取 A 股全市场行情任务的状态，来源和写入量只描述该任务，不代表单股行情。"""
+    from datetime import datetime
+
+    from app.data.core.interface import DataInterface
+    from app.utils.time_utils import format_datetime, format_iso, to_config_tz
+
     try:
-        from app.data.sync.quotes_ingestion_service import QuotesIngestionService
-        service = QuotesIngestionService()
-        status_data = await service.get_sync_status()
-        return ok(data=status_data)
-    except Exception as e:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=safe_error_message(e, "获取同步状态失败")
-        )
+        di = DataInterface.get_instance()
+        tasks = await di.get_running_sync_tasks("CN")
+        running = any(task["domain"] == "market_quotes" for task in tasks)
+        event = {}
+        if running:
+            state = "running"
+        else:
+            # 事件投影统一兼容旧来源名、BSON/ISO 时间，仅返回分类后的失败原因。
+            page = await di.get_sync_events_page("CN", "market_quotes", page_size=1)
+            event = page["items"][0] if page["items"] else {}
+            state = {
+                "SYNC_SUCCESS": "success",
+                "SYNC_FAILED": "failed",
+                "SYNC_PARTIAL": "partial",
+                "SYNC_SKIPPED": "skipped",
+            }.get(event.get("event_type"), "unknown" if event else "never")
+
+        # 孤立的开始或重试事件不能证明仍在执行，单股检查点也不能证明全市场已完成。
+        completed = state in {"success", "failed", "partial"}
+        timestamp = event.get("created_at") if completed else None
+        local_time = to_config_tz(datetime.fromisoformat(timestamp)) if timestamp else None
+        source = event.get("data_source") if completed else None
+        interval = _quotes_interval_seconds()
+        return ok({
+            "market": "CN",
+            "domain": "market_quotes",
+            "scope": "market",
+            "status": state,
+            "running": running,
+            "success": {"success": True, "failed": False}.get(state),
+            "last_sync_time": format_datetime(local_time),
+            "last_sync_time_iso": format_iso(local_time),
+            "interval_seconds": interval,
+            "interval_minutes": interval / 60 if interval is not None else None,
+            "data_source": None if source in {"scheduled", "manual"} else source,
+            "records_count": event.get("record_count") if completed else None,
+            "error_message": {
+                "never": "暂无全市场行情同步记录",
+                "unknown": "暂未收到行情同步结果",
+                "failed": event.get("error_message") or "行情同步失败",
+                "skipped": event.get("reason") or "已跳过行情同步",
+                "partial": event.get("error_message") or "行情仅部分同步",
+            }.get(state),
+        })
+    except Exception as exc:
+        logger.error("获取 A 股行情同步状态失败", exc_info=True)
+        raise HTTPException(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, detail="获取同步状态失败") from exc
 

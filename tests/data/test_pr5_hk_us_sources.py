@@ -4,7 +4,7 @@ PR5 测试 — HK/US 数据源异常分类 + FallbackRouter 单例
 覆盖：
 - C1 HK/US 异常映射正确性（通过源码静态分析 + ImportError 触发验证）
 - C4 FallbackRouter 单例（get_instance 返回同一实例、状态共享）
-- C4 单例化不破坏现有调用方（refresh_service / sync_job / multi_source_basics_sync）
+- C4 按需刷新与定时同步共享进程级路由和来源能力
 """
 
 import importlib
@@ -298,42 +298,44 @@ class TestFallbackRouterSingleton:
         state = r2._circuit._get_state("test_source", "test_domain")
         assert len(state["failures"]) == 1
 
+    def test_refresh_service_uses_get_instance(self, data_interface):
+        from app.data.core.interface import DataInterface
+        from app.data.processor.fallback_router import FallbackRouter
 
-class TestFallbackRouterCallersUseSingleton:
-    """C4：所有调用方都改为使用 get_instance()。"""
+        router = FallbackRouter.get_instance()
+        assert data_interface.refresh_service._get_router() is router
+        assert DataInterface().refresh_service._get_router() is router
 
-    def test_refresh_service_uses_get_instance(self):
-        """refresh_service._get_router 应调用 get_instance()。"""
-        from app.data.core import refresh_service
-        src = inspect.getsource(refresh_service)
-        assert "FallbackRouter.get_instance()" in src, "refresh_service 应使用 get_instance()"
-        # 不再直接 FallbackRouter(...) 构造
-        assert "FallbackRouter(self._registry" not in src, "refresh_service 不应再用构造器"
+    @pytest.mark.requires_db
+    async def test_sync_respects_unavailable_refresh_sources(
+        self, data_interface, isolated_mongo_db, real_app_redis,
+    ):
+        """按需侧移除全部来源时，定时任务也应拒绝采集，保留原记录和检查点。"""
+        from app.data.scheduler.jobs.cn import CNBasicInfoJob
+        from app.data.storage.redis.locks import DistributedLock
 
-    def test_sync_job_uses_get_instance(self):
-        from app.data.scheduler.jobs.base import sync_job
-        src = inspect.getsource(sync_job)
-        assert "FallbackRouter.get_instance()" in src, "sync_job 应使用 get_instance()"
-        # 不再 CapabilityRegistry() + PriorityConfig() + FallbackRouter(...)
-        assert "FallbackRouter(registry, priority)" not in src, "sync_job 不应再用构造器"
-
-    def test_multi_source_basics_sync_uses_get_instance(self):
-        from app.data.sync import multi_source_basics_sync_service
-        src = inspect.getsource(multi_source_basics_sync_service)
-        assert "FallbackRouter.get_instance()" in src, "multi_source_basics_sync 应使用 get_instance()"
-
-    def test_no_caller_creates_router_with_capability_registry_arg(self):
-        """任何调用方都不应再传 CapabilityRegistry() 给 FallbackRouter。"""
-        from app.data.core import refresh_service
-        from app.data.scheduler.jobs.base import sync_job
-        from app.data.sync import multi_source_basics_sync_service
-
-        for mod in [refresh_service, sync_job, multi_source_basics_sync_service]:
-            src = inspect.getsource(mod)
-            # 出现这种模式说明还在用旧构造器
-            assert "FallbackRouter(CapabilityRegistry()" not in src, (
-                f"{mod.__name__} 仍在用 FallbackRouter(CapabilityRegistry(), PriorityConfig())"
-            )
+        registry = data_interface.refresh_service._get_router()._registry
+        sources = registry.get_ordered_sources("CN", "basic_info")
+        assert sources
+        for source in sources:
+            registry.remove_source("CN", "basic_info", source)
+        assert not registry.get_ordered_sources("CN", "basic_info")
+        db = isolated_mongo_db
+        await db.stock_basic_info.insert_one({"symbol": "000001", "industry": "银行"})
+        lock = DistributedLock("lock:sync:CN:basic_info", ttl=60)
+        assert await lock.acquire()
+        try:
+            assert await real_app_redis.exists(lock.lock_key)
+            # 在真实锁内仅运行一次，失败重试策略由调度测试覆盖。
+            result = await CNBasicInfoJob()._execute_once()
+        finally:
+            await lock.release()
+        assert result["status"] == "failed"
+        assert "无可用数据源: CN/basic_info" in result["error"]
+        assert result["failed_count"] == 1
+        assert await db.sync_events.count_documents({"event_type": "SYNC_FAILED"}) == 1
+        assert await db.sync_checkpoints.count_documents({}) == 0
+        assert await db.stock_basic_info.find_one({}, {"_id": 0}) == {"symbol": "000001", "industry": "银行"}
 
 
 # ---------------------------------------------------------------------------

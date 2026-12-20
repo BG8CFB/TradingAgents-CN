@@ -24,6 +24,7 @@ from app.data.sources.base.adapter import BaseAdapter
 from app.data.sources.base.exceptions import DataFormatError
 from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
 from app.data.schema.base.markets import get_full_symbol
+from app.data.core.as_of import cn_quote_time
 from app.data.schema.base.types import _safe_float, _safe_int, _parse_date
 from app.data.schema.domains.basic_info import StockBasicInfoSchema
 from app.data.schema.domains.trade_calendar import TradeCalendarSchema
@@ -964,10 +965,19 @@ class AKShareCNAdapter(BaseAdapter):
                 _AMOUNT_UNIT_FACTORS,
                 "元",
             )
+            # 仅使用显式日期。含空值的 YYYYMMDD 整数列可能被 pandas 转为浮点数。
+            trade_date = _first_not_none(row, "trade_date", "交易日期", "日期", "date")
+            if isinstance(trade_date, (float, np.floating)) and trade_date.is_integer():
+                trade_date = int(trade_date)
+            trade_date, last_updated = cn_quote_time(
+                _parse_valid_date(trade_date), _first_not_none(row, "trade_time", "时间戳", "更新时间")
+            )
             results.append(MarketQuotesSchema(
                 symbol=symbol,
                 market="CN",
                 data_source="akshare",
+                trade_date=trade_date,
+                last_updated=last_updated,
                 open=_safe_float(_first_not_none(row, "open", "开盘", "今开")),
                 high=_safe_float(_first_not_none(row, "high", "最高")),
                 low=_safe_float(_first_not_none(row, "low", "最低")),

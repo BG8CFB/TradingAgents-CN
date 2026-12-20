@@ -14,7 +14,7 @@ from typing import Any, List
 
 import pandas as pd
 
-from app.data.core.as_of import financial_day
+from app.data.core.as_of import cn_quote_time, financial_day
 from app.data.sources.base.adapter import BaseAdapter
 from app.data.sources.base.exceptions import DataFormatError
 from app.data.sources.cn.corporate_actions import ActionComponent, combine_cn_actions
@@ -559,45 +559,49 @@ class TushareCNAdapter(BaseAdapter):
     # ── market_quotes ──
 
     def adapt_market_quotes(self, raw: Any) -> List[MarketQuotesSchema]:
+        """rt_k 成交量、金额已是股和元。旧字段仅在正式字段缺失时补入。"""
         df = raw if isinstance(raw, pd.DataFrame) else pd.DataFrame(raw)
         if df.empty:
             return []
         results = []
-        for _, row in df.iterrows():
-            get = row.get
-            symbol = _parse_symbol_from_ts_code(str(get("ts_code", get("symbol", ""))))
-            close = _safe_float(get("price") or get("close"))
-            pre_close = _safe_float(get("pre_close") or get("close"))
-            pct_chg = _safe_float(get("pct_chg") or get("change_percent"))
-
-            # 成交量单位转换: 手 → 股（×100）
-            volume = _safe_float(get("volume") or get("vol"))
-            if volume is not None:
-                volume = volume * 100
-
-            # 成交额单位转换: 千元 → 元（×1000）
-            amount = _safe_float(get("amount") or get("turnover"))
-            if amount is not None:
-                amount = amount * 1000
+        for row in df.to_dict("records"):
+            code = _financial_value(row, "ts_code", "symbol")
+            if code is None:
+                continue
+            close = _safe_float(_financial_value(row, "close", "price"))
+            pre_close = _safe_float(_financial_value(row, "pre_close"))
+            pct_chg = _safe_float(_financial_value(row, "pct_chg", "change_percent"))
+            # 停牌等情况下的零价照实保留，但不能据此推导出跌幅 100%。
+            if (
+                pct_chg is None
+                and close is not None and close > 0
+                and pre_close is not None and pre_close > 0
+            ):
+                pct_chg = round((close - pre_close) / pre_close * 100, 4)
+            volume = _safe_float(_financial_value(row, "vol", "volume"))
+            amount = _safe_float(_financial_value(row, "amount", "turnover"))
+            trade_date, last_updated = cn_quote_time(
+                _financial_value(row, "trade_date"), _financial_value(row, "trade_time", "update_time")
+            )
 
             results.append(
                 MarketQuotesSchema(
-                    symbol=symbol,
+                    symbol=_parse_symbol_from_ts_code(str(code)),
                     market="CN",
                     data_source="tushare",
-                    open=_safe_float(get("open")),
-                    high=_safe_float(get("high")),
-                    low=_safe_float(get("low")),
+                    open=_safe_float(_financial_value(row, "open")),
+                    high=_safe_float(_financial_value(row, "high")),
+                    low=_safe_float(_financial_value(row, "low")),
                     close=close,
                     pre_close=pre_close,
                     pct_chg=pct_chg,
                     volume=volume,
                     amount=amount,
-                    turnover_rate=_safe_float(get("turn") or get("turnover_rate")),
+                    turnover_rate=_safe_float(_financial_value(row, "turnover_rate", "turn")),
                     last_price=close,
                     last_volume=volume,
-                    last_updated=get("update_time"),
-                    trade_date=get("trade_date"),
+                    last_updated=last_updated,
+                    trade_date=trade_date,
                 )
             )
         return results

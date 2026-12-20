@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import AsyncExitStack
+from functools import partial
 from uuid import uuid4
 
 import pytest
@@ -145,3 +146,44 @@ class TestRateLimiterAtomicRedisPath:
             assert await real_app_redis.zcard(key) == 1
         finally:
             await real_app_redis.delete(key)
+
+
+async def test_hourly_snapshot_quota_is_shared_without_starving_history(real_app_redis):
+    """同一来源的两个实例共用快照上限。拒绝的快照不能占用日线的分钟额度。"""
+    source = f"quota_{uuid4().hex}"
+    instances = [RateLimiter(), RateLimiter()]
+    for limiter in instances:
+        limiter.configure(source, rate_per_minute=12, polite_interval_ms=0, hourly_limits={"market_quotes": 2})
+    try:
+        attempts = await asyncio.gather(*(
+            instances[i % 2].acquire(source, "market_quotes", token="") for i in range(10)
+        ))
+        assert sum(granted for granted, _ in attempts) == 2
+        assert all(delay > 3500 for granted, delay in attempts if not granted)
+        for _ in range(10):
+            assert await instances[1].acquire(source, "daily_quotes", token="") == (True, 0.0)
+        assert not (await instances[0].acquire(source, "daily_quotes", token=""))[0]
+    finally:
+        await real_app_redis.delete(f"ratelimit:{source}", f"ratelimit:{source}:market_quotes:hour")
+
+
+async def test_router_skips_exhausted_source_within_budget(fallback_router, isolated_mongo_db):
+    """已注册的真实源在分钟窗口耗尽时跳过，不能靠源缺席或网络失败通过。"""
+    source = "akshare"
+    provider, adapter = await fallback_router._get_provider_adapter("CN", source)
+    assert provider is not None and adapter is not None
+    limiter = fallback_router._rate_limiter
+    limiter.configure(source, rate_per_minute=0, polite_interval_ms=0)
+    fetch = partial(fallback_router._fetch_raw, domain="market_quotes", symbol="__all__",
+                    start="2026-12-18", end="2026-12-18", market="CN")
+    async with asyncio.timeout(2):
+        outcome = await fallback_router.fetch_source("CN", "market_quotes", source, fetch, symbol="__all__")
+    assert outcome == ("skip", [], None)
+    assert limiter._limits[source]["last_request_time"] > 0
+
+
+async def test_zero_hourly_quota_skips_only_affected_domain(memory_source):
+    limiter = RateLimiter()
+    limiter.configure(memory_source, rate_per_minute=1, polite_interval_ms=0, hourly_limits={"market_quotes": 0})
+    assert not await limiter.wait_and_acquire(memory_source, "market_quotes", token="", max_wait=0.2)
+    assert await limiter.acquire(memory_source, "daily_quotes", token="") == (True, 0)

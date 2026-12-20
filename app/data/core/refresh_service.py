@@ -240,7 +240,7 @@ class DataRefreshService:
     def _get_router(self):
         """获取或创建缓存的 FallbackRouter 实例（断路器和限流器状态跨调用保持）。
 
-        使用进程级单例，与 sync_job / multi_source_basics_sync 共享状态。
+        与定时同步任务共用进程级限流和熔断状态。
         """
         if self._router is None:
             from app.data.processor.fallback_router import FallbackRouter

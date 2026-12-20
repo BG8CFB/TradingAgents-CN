@@ -52,10 +52,114 @@ class TestAdaptDailyQuotes:
         r = results[0]
         assert r.symbol == "000001"
         assert r.close == pytest.approx(10.2)
+        assert r.volume == 1_000_000
+        assert r.amount == 50_000_000
 
     def test_empty_input(self, adapter):
         results = adapter.adapt_daily_quotes(pd.DataFrame())
         assert results == []
+
+
+class TestAdaptMarketQuotes:
+    """rt_k 快照的股、元和交易时间不能套用 daily 的单位与日期。"""
+
+    def test_realtime_batch_fields(self):
+        from app.data.sources.cn.tushare.api.daily_quotes import _RT_K_FIELDS
+
+        fields = set(_RT_K_FIELDS.split(","))
+        assert {
+            "ts_code", "name", "pre_close", "open", "high", "low", "close",
+            "vol", "amount", "num", "trade_time",
+        } <= fields
+
+    def test_rt_k_official_example(self, adapter):
+        # Tushare rt_k 官方首条示例（doc_id=372），默认响应不含交易时间。
+        (r,) = adapter.adapt_market_quotes([{
+            "ts_code": "601866.SH", "name": "中远海发", "pre_close": 2.28,
+            "high": 2.28, "open": 2.28, "low": 2.23, "close": 2.24,
+            "vol": 55_845_293, "amount": 125_364_882, "num": 19_904,
+        }])
+        assert r.symbol == "601866"
+        assert r.close == r.last_price == 2.24
+        assert r.pre_close == 2.28
+        assert r.volume == r.last_volume == 55_845_293
+        assert r.amount == 125_364_882
+        assert r.pct_chg == pytest.approx(-1.7544)
+        assert r.trade_date is r.last_updated is None
+
+    @pytest.mark.parametrize("pre_close", [None, 0, -1, float("nan"), pd.NA])
+    def test_missing_or_unusable_previous_close(self, adapter, pre_close):
+        (r,) = adapter.adapt_market_quotes([{
+            "ts_code": "000001.SZ", "close": 12.0, "pre_close": pre_close,
+        }])
+        assert r.pre_close == (None if pd.isna(pre_close) else pre_close)
+        assert r.pct_chg is None
+        assert r.amount is r.volume is r.last_volume is None
+
+    def test_zero_and_nulls_across_aliases(self, adapter):
+        rows = [
+            {"ts_code": "000001.SZ", "close": 0, "price": 12, "pre_close": 10,
+             "pct_chg": 0, "change_percent": 5, "vol": 0, "volume": 123, "amount": 0,
+             "turnover": 456, "turnover_rate": 0, "turn": 5},
+            {"symbol": "600000", "price": 12, "change_percent": 0, "volume": 123,
+             "turnover": 456, "turn": 5, "update_time": "2026-05-15 14:30:00"},
+        ]
+        first, second = adapter.adapt_market_quotes(rows)
+        assert first.close == first.last_price == first.pct_chg == 0
+        assert first.volume == first.last_volume == first.amount == first.turnover_rate == 0
+        assert (second.symbol, second.close, second.pct_chg) == ("600000", 12, 0)
+        assert (second.volume, second.amount, second.turnover_rate) == (123, 456, 5)
+        assert second.last_updated == "2026-05-15T06:30:00+00:00"
+
+    def test_no_change_inferred_from_zero_or_missing_price(self, adapter):
+        rows = [
+            {"ts_code": "000001.SZ", "pre_close": 10, "close": 0},
+            {"ts_code": "600000.SH", "pre_close": 10, "close": pd.NA},
+        ]
+        zero, missing = adapter.adapt_market_quotes(rows)
+        assert zero.close == 0 and missing.close is None
+        assert zero.pct_chg is missing.pct_chg is None
+
+    @pytest.mark.parametrize(("day", "stamp", "expected_day", "expected_utc"), [
+        (None, "2026-05-15 14:30:00", "2026-05-15", "2026-05-15T06:30:00+00:00"),
+        (None, "2026-05-14T17:30:00Z", "2026-05-15", "2026-05-14T17:30:00+00:00"),
+        (None, "20260515143000", "2026-05-15", "2026-05-15T06:30:00+00:00"),
+        (20260515, "14:30:00", "2026-05-15", "2026-05-15T06:30:00+00:00"),
+        ("20260515", "143000", "2026-05-15", "2026-05-15T06:30:00+00:00"),
+        (20260515, None, "2026-05-15", None),
+        (None, "2026-05-15", "2026-05-15", None),
+        (pd.NaT, pd.NaT, None, None),
+        (None, "14:30:00", None, None),
+        (None, "2026-02-30 14:30:00", None, None),
+    ])
+    def test_trade_time_needs_an_observed_date(self, adapter, day, stamp, expected_day, expected_utc):
+        (r,) = adapter.adapt_market_quotes([{
+            "ts_code": "000001.SZ", "trade_date": day, "trade_time": stamp,
+        }])
+        assert (r.trade_date, r.last_updated) == (expected_day, expected_utc)
+        assert r.close is r.pre_close is r.pct_chg is None
+
+    @pytest.mark.requires_db
+    async def test_rt_k_trading_day_controls_visibility(self, adapter, isolated_mongo_db, data_interface):
+        """用源时间确定交易日，前一日查询不能看到当前快照。"""
+        from app.data.processor.normalizer import Normalizer
+        from app.data.storage.mongo.repositories import MarketQuotesRepo
+
+        rows = Normalizer().normalize([{
+            "ts_code": "601866.SH", "trade_time": "2026-05-15 14:30:00",
+            "close": 2.24, "pre_close": 2.28, "vol": 55_845_293, "amount": 125_364_882,
+        }], "market_quotes", adapter)
+        assert await MarketQuotesRepo().upsert_many(rows, "CN") == 1
+        before = await data_interface.read("CN", "market_quotes", "601866", as_of="2026-05-14")
+        assert before["data"] == [] and before["data_cutoff"] is None
+        early = await data_interface.read("CN", "market_quotes", "601866", as_of="2026-05-15 14:29:59")
+        assert early["data"] == [] and early["data_cutoff"] is None
+        exact = await data_interface.read("CN", "market_quotes", "601866", as_of="2026-05-15 14:30:00")
+        assert exact["data"]["close"] == 2.24 and exact["data_cutoff"] == "2026-05-15 14:30:00"
+        same_day = await data_interface.read("CN", "market_quotes", "601866", as_of="2026-05-15")
+        quote = same_day["data"]
+        assert (quote["trade_date"], quote["last_updated"]) == ("2026-05-15", "2026-05-15T06:30:00+00:00")
+        assert (quote["volume"], quote["amount"]) == (55_845_293, 125_364_882)
 
 
 class TestAdaptDailyIndicators:

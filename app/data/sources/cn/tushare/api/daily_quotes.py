@@ -101,6 +101,10 @@ async def fetch_daily_quotes(
     return df
 
 
+# rt_k 的 trade_time 非默认字段，显式指定时同时保留原默认列。
+_RT_K_FIELDS = "ts_code,name,pre_close,high,open,low,close,vol,amount,num,trade_time"
+
+
 async def fetch_realtime_batch(conn: TushareConnection) -> Optional[pd.DataFrame]:
     """批量获取全市场实时行情（rt_k 接口）"""
     return await call_tushare(
@@ -109,6 +113,7 @@ async def fetch_realtime_batch(conn: TushareConnection) -> Optional[pd.DataFrame
         _SOURCE,
         "realtime_quotes",
         ts_code="3*.SZ,6*.SH,0*.SZ,9*.BJ",
+        fields=_RT_K_FIELDS,
     )
 
 
