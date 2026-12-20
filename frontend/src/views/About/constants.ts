@@ -117,7 +117,7 @@ export const TECH_STACK: TechCategory[] = [
       { name: 'Python 3.12', desc: '现代Python开发' },
       { name: 'Redis', desc: '高性能缓存和队列' },
       { name: 'MongoDB', desc: '文档数据库' },
-      { name: 'LangGraph', desc: '多智能体编排' }
+      { name: 'Spec 编排引擎', desc: '自研无 LangGraph 工作流引擎' }
     ]
   },
   {

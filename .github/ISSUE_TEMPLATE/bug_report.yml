@@ -1,0 +1,57 @@
+name: 🐛 Bug 反馈 / Bug Report
+description: 报告程序异常、分析失败、数据同步错误或界面问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈问题！请先查阅 [部署指南](https://github.com/BG8CFB/TradingAgents-CN/blob/main/docs/deployment.md) 和已有 Issues，确认问题未被重复提交。**请务必脱敏，不要粘贴 API Key、Token 或数据库密码。**
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 清晰描述你遇到了什么问题，以及预期行为是什么。
+      placeholder: 例如：在执行 000001 单股分析时，第 2 阶段报 ...
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 进入 ...
+        2. 配置 ...
+        3. 点击 ...
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: 部署方式 / Deployment Mode
+      options:
+        - docker-compose.yml（预构建镜像）
+        - docker-compose.build.yml（本地构建）
+        - docker-compose.dev.yml（开发模式）
+        - 宿主机源码运行
+        - 在线演示站
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: 版本或 Commit / Version
+      placeholder: 例如 v1.4.0 或 commit hash
+    validations:
+      required: false
+  - type: input
+    id: llm-source
+    attributes:
+      label: 使用的大模型与数据源（可选）
+      placeholder: 例如 DeepSeek (openai 协议) / Tushare + AKShare
+  - type: textarea
+    id: logs
+    attributes:
+      label: 错误日志或截图（请脱敏） / Logs & Screenshots
+      description: 可通过 `docker compose logs --tail=100 backend` 获取后端日志。
+      render: shell
