@@ -4,18 +4,17 @@
     <div class="header">
       <div class="title">
         <div class="code">{{ symbol }}</div>
-        <div class="name">{{ stockName || '-' }}</div>
-        <el-tag size="small">{{ market || '-' }}</el-tag>
+        <div class="name">{{ stockName || '--' }}</div>
+        <el-tag size="small">{{ market || '--' }}</el-tag>
       </div>
       <div class="actions">
         <el-button @click="onToggleFavorite">
           <el-icon><Star /></el-icon> {{ isFav ? '已自选' : '加自选' }}
         </el-button>
-        <!-- 🔥 港股和美股不显示"同步数据"按钮 -->
         <el-button
-          v-if="market !== 'HK' && market !== 'US'"
+          v-if="isMainland"
           type="primary"
-          @click="showSyncDialog"
+          @click="syncDialogVisible = true"
           :loading="syncLoading"
         >
           <el-icon><Refresh /></el-icon> 同步数据
@@ -26,86 +25,49 @@
       </div>
     </div>
 
-    <!-- 报价条 -->
     <el-card class="quote-card" shadow="hover">
       <div class="quote">
         <div class="price-row">
-          <div class="price" :class="changeClass">{{ fmtPrice(quote.price) }}</div>
-          <div class="change" :class="changeClass">
-            <span>{{ fmtPercent(quote.changePercent) }}</span>
-          </div>
-          <el-tag type="info" size="small">{{ refreshText }}</el-tag>
-          <el-button text size="small" @click="refreshQuote" :icon="Refresh">刷新</el-button>
+          <strong class="price" :class="changeClass">{{ pricing.price }}</strong>
+          <span class="change" :class="changeClass">{{ stockValue(quote?.change_percent, '%', true) }}</span>
+          <span class="quote-day">交易日 {{ pricing.tradeDate }}</span>
+          <el-button text size="small" :loading="quoteLoading" @click="refreshStock" :icon="Refresh">刷新</el-button>
         </div>
+        <el-alert v-if="quoteFailed" type="warning" title="行情加载失败，请刷新重试" :closable="false" show-icon />
         <div class="stats">
-          <div class="item"><span>今开</span><b>{{ fmtPrice(quote.open) }}</b></div>
-          <div class="item"><span>最高</span><b>{{ fmtPrice(quote.high) }}</b></div>
-          <div class="item"><span>最低</span><b>{{ fmtPrice(quote.low) }}</b></div>
-          <div class="item"><span>昨收</span><b>{{ fmtPrice(quote.prevClose) }}</b></div>
-          <div class="item">
-            <span>成交量</span>
-            <b>
-              {{ fmtVolume(quote.volume) }}
-              <el-tooltip v-if="quote.tradeDate && !isToday(quote.tradeDate)" :content="`数据日期: ${quote.tradeDate}`" placement="top">
-                <el-tag size="small" type="warning" style="margin-left: 4px;">{{ formatDateTag(quote.tradeDate) }}</el-tag>
-              </el-tooltip>
-            </b>
-          </div>
-          <div class="item">
-            <span>成交额</span>
-            <b>
-              {{ fmtAmount(quote.amount) }}
-              <el-tooltip v-if="quote.tradeDate && !isToday(quote.tradeDate)" :content="`数据日期: ${quote.tradeDate}`" placement="top">
-                <el-tag size="small" type="warning" style="margin-left: 4px;">{{ formatDateTag(quote.tradeDate) }}</el-tag>
-              </el-tooltip>
-            </b>
-          </div>
-          <div class="item">
-            <span>换手率</span>
-            <b>
-              {{ fmtPercent(quote.turnover) }}
-              <el-tooltip v-if="quote.turnoverDate && !isToday(quote.turnoverDate)" :content="`数据日期: ${quote.turnoverDate}`" placement="top">
-                <el-tag size="small" type="warning" style="margin-left: 4px;">{{ formatDateTag(quote.turnoverDate) }}</el-tag>
-              </el-tooltip>
-            </b>
-          </div>
-          <div class="item">
-            <span>振幅</span>
-            <b>
-              {{ Number.isFinite(quote.amplitude) ? quote.amplitude.toFixed(2) + '%' : '-' }}
-              <el-tooltip v-if="quote.amplitudeDate && !isToday(quote.amplitudeDate)" :content="`数据日期: ${quote.amplitudeDate}`" placement="top">
-                <el-tag size="small" type="warning" style="margin-left: 4px;">{{ formatDateTag(quote.amplitudeDate) }}</el-tag>
-              </el-tooltip>
-            </b>
+          <div v-for="item in quoteStats" :key="item.label" class="item">
+            <span>{{ item.label }}</span><b>{{ item.value }}</b>
           </div>
         </div>
-        <!-- 同步状态提示 -->
-        <div class="sync-status" v-if="quote.updatedAt || syncStatus">
-          <el-icon><Clock /></el-icon>
-          <span class="sync-info">
-            <!-- 🔥 优先显示股票自己的更新时间 -->
-            <template v-if="quote.updatedAt">
-              数据更新: {{ formatQuoteUpdateTime(quote.updatedAt) }}
+        <div class="source-line">
+          <span>价格来源 <b>{{ pricing.priceSource }}</b></span>
+          <span>换手率来源 <b>{{ pricing.turnoverSource }}</b></span>
+          <span v-if="pricing.quoteTime">行情时刻 {{ displayTime(pricing.quoteTime) }}</span>
+          <span v-if="pricing.storedAt">入库更新时间 {{ displayTime(pricing.storedAt) }}</span>
+        </div>
+        <div v-if="isMainland" class="sync-status" role="status">
+          <strong>A股全市场行情同步</strong>
+          <template v-if="syncFailed">
+            <span>状态加载失败</span>
+            <el-button link type="primary" :loading="statusLoading" @click="fetchSyncStatus">重试</el-button>
+          </template>
+          <span v-else-if="!syncStatus && statusLoading">加载中…</span>
+          <template v-else>
+            <el-tag :type="marketSync.tone" size="small">{{ marketSync.label }}</el-tag>
+            <template v-if="marketSync.completed">
+              <span>任务时间 {{ displayTime(marketSync.time) }}</span>
+              <span>任务来源 {{ marketSync.source }}</span>
+              <span>写入 {{ marketSync.count }}</span>
             </template>
-            <template v-else-if="syncStatus">
-              后端同步: {{ formatSyncTime(syncStatus.last_sync_time) }}
-              <span v-if="syncStatus.interval_seconds">{{ formatSyncInterval(syncStatus.interval_seconds) }}</span>
-            </template>
-            <el-tag
-              v-if="syncStatus?.data_source"
-              size="small"
-              type="success"
-              style="margin-left: 4px"
-            >
-              {{ syncStatus.data_source }}
-            </el-tag>
-          </span>
+            <span v-if="marketSync.interval">盘中间隔 {{ marketSync.interval }}</span>
+            <span v-if="marketSync.reason">{{ marketSync.reason }}</span>
+          </template>
         </div>
       </div>
     </el-card>
 
-    <el-row :gutter="16" class="body">
-      <el-col :span="18">
+    <div class="body">
+      <div class="stock-content">
         <!-- K线蜡烛图 -->
         <el-card shadow="hover">
           <template #header>
@@ -117,12 +79,18 @@
             </div>
           </template>
           <div class="kline-container">
-            <v-chart v-if="klineDataLoaded" class="k-chart" :option="kOption" autoresize />
-            <div v-else class="k-chart k-chart-skeleton">
+            <el-alert v-if="klineError" type="warning" title="K线加载失败" :closable="false" show-icon>
+              <el-button link type="primary" @click="fetchKline">重试</el-button>
+            </el-alert>
+            <div v-else-if="!klineDataLoaded" class="k-chart k-chart-skeleton">
               <el-icon class="is-loading" :size="24"><Loading /></el-icon>
               <span>加载K线数据...</span>
             </div>
-            <div class="legend">当前周期：{{ period }} · 数据源：{{ klineSource || '-' }} · 最近：{{ lastKTime || '-' }} · 收：{{ fmtPrice(lastKClose) }}</div>
+            <el-empty v-else-if="!lastKTime" description="该周期暂无K线数据" />
+            <template v-else>
+              <v-chart class="k-chart" :option="kOption" autoresize />
+              <div class="legend">{{ period }} · {{ klineOrigin }} · 最近 {{ lastKTime }} · 收 {{ stockValue(lastKClose) }}</div>
+            </template>
           </div>
         </el-card>
 
@@ -241,41 +209,35 @@
             </div>
           </div>
         </el-card>
+      </div>
 
-
-
-
-      </el-col>
-
-      <el-col :span="6">
-        <!-- 基本面快照 -->
-        <el-card shadow="hover">
+      <aside class="stock-sidebar">
+        <el-card shadow="hover" class="fundamentals-card">
           <template #header><div class="card-hd">基本面快照</div></template>
-          <div class="facts">
-            <div class="fact"><span>行业</span><b>{{ basics.industry }}</b></div>
-            <div class="fact"><span>板块</span><b>{{ basics.sector }}</b></div>
-            <div class="fact"><span>总市值</span><b>{{ fmtAmount(basics.marketCap) }}</b></div>
-            <div class="fact">
-              <span>PE(TTM)</span>
-              <b>
-                {{ Number.isFinite(basics.pe) ? basics.pe.toFixed(2) : '-' }}
-                <el-tag v-if="basics.peIsRealtime" type="success" size="small" style="margin-left: 4px">实时</el-tag>
-              </b>
+          <el-alert v-if="basicsFailed" type="warning" title="基本面加载失败" :closable="false" show-icon>
+            <el-button link type="primary" :loading="basicsLoading" @click="fetchFundamentals">重试</el-button>
+          </el-alert>
+          <template v-else>
+            <div class="facts">
+              <div class="item"><span>行业</span><b>{{ basics?.industry || '--' }}</b></div>
+              <div class="item"><span>板块</span><b>{{ basics?.sector || '--' }}</b></div>
+              <div class="item"><span>ROE</span><b>{{ stockValue(basics?.roe, '%') }}</b></div>
+              <div class="item"><span>负债率</span><b>{{ stockValue(basics?.debt_ratio, '%') }}</b></div>
             </div>
-            <div class="fact">
-              <span>PB(市净率)</span>
-              <b>
-                {{ Number.isFinite(basics.pb) ? basics.pb.toFixed(2) : '-' }}
-                <el-tag v-if="basics.peIsRealtime" type="success" size="small" style="margin-left: 4px">实时</el-tag>
-              </b>
+            <div class="valuation-heading">
+              <strong>估值与市值</strong>
+              <span>指标交易日 {{ valuation.tradeDate }}</span>
             </div>
-            <div class="fact"><span>PS(TTM)</span><b>{{ Number.isFinite(basics.ps) ? basics.ps.toFixed(2) : '-' }}</b></div>
-            <div class="fact"><span>ROE</span><b>{{ fmtPercent(basics.roe) }}</b></div>
-            <div class="fact"><span>负债率</span><b>{{ fmtPercent(basics.debtRatio) }}</b></div>
-          </div>
+            <div class="facts">
+              <div class="item"><span>总市值</span><b>{{ valuation.total }}</b></div>
+              <div class="item"><span>流通市值</span><b>{{ valuation.circulating }}</b></div>
+              <div class="item"><span>{{ valuation.peLabel }}</span><b>{{ valuation.pe }}</b></div>
+              <div class="item"><span>PB</span><b>{{ stockValue(basics?.pb) }}</b></div>
+              <div class="item"><span>{{ valuation.psLabel }}</span><b>{{ valuation.ps }}</b></div>
+            </div>
+            <div class="source-line">估值来源 <b>{{ valuation.source }}</b></div>
+          </template>
         </el-card>
-
-
 
         <!-- 快捷操作 -->
         <el-card shadow="hover" class="actions-card">
@@ -285,8 +247,8 @@
             <el-button @click="onToggleFavorite" :icon="Star">{{ isFav ? '移出自选' : '加入自选' }}</el-button>
           </div>
         </el-card>
-      </el-col>
-    </el-row>
+      </aside>
+    </div>
 
     <!-- 详细报告对话框 -->
     <el-dialog
@@ -325,10 +287,10 @@
     >
       <el-form :model="syncForm" label-width="120px">
         <el-form-item label="股票代码">
-          <el-input v-model="code" disabled />
+          <el-input :model-value="code" disabled />
         </el-form-item>
         <el-form-item label="股票名称">
-          <el-input v-model="stockName" disabled />
+          <el-input :model-value="stockName" disabled />
         </el-form-item>
         <el-form-item label="同步内容">
           <el-checkbox-group v-model="syncForm.syncTypes">
@@ -357,12 +319,16 @@
 </template>
 
 <script setup lang="ts">
-import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, shallowRef, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { TrendCharts, Star, Refresh, Link, Document, Clock, Reading, Delete, Loading } from '@element-plus/icons-vue'
 import { renderMarkdown } from '@/utils/markdown'
 import { stocksApi, type NewsItem } from '@/api/stocks'
+import type { ApiResponse } from '@/api/request'
+import { normalizeMarketCode } from '@/constants/market'
+import { formatDateTimeWithRelative, formatDateTime } from '@/utils/datetime'
+import { compactTradeValue, marketSyncDetails, quoteDetails, stockValue, valuationDetails } from '@/utils/stockDetail'
 import { analysisApi, type AnalysisTask } from '@/api/analysis'
 import { analysisPoints, confidenceLabel } from '@/utils/analysisScores'
 import { analysisIntegrity } from '@/utils/analysisIntegrity'
@@ -407,8 +373,77 @@ watch(code, (v) => {
   }
 }, { immediate: true })
 const symbol = computed(() => code.value.replace(/\.\w+$/, ''))  // 去掉后缀（如 .SZ）
-const stockName = ref('')
-const market = ref('')
+// 独立替换整份响应。不能用上个交易日或上个标的的值补本次快照里的空字段。
+function useStockSnapshot<T>(load: (id: string) => Promise<ApiResponse<T>>, enabled = () => true) {
+  const data = shallowRef<T>()
+  const loading = shallowRef(false)
+  const failed = shallowRef(false)
+  let sequence = 0
+
+  async function refresh() {
+    const id = symbol.value
+    if (!id || !enabled()) return
+    const current = ++sequence
+    loading.value = true
+    try {
+      const response = await load(id)
+      if (current !== sequence) return
+      failed.value = !response.success || !response.data
+      data.value = failed.value ? undefined : response.data
+    } catch {
+      if (current !== sequence) return
+      failed.value = true
+      data.value = undefined
+    } finally {
+      if (current === sequence) loading.value = false
+    }
+  }
+
+  watch(() => enabled() ? symbol.value : '', (id) => {
+    sequence++
+    data.value = undefined
+    failed.value = loading.value = false
+    if (id) void refresh()
+  }, { immediate: true })
+  return { data, failed, loading, refresh }
+}
+
+const { data: quote, failed: quoteFailed, loading: quoteLoading, refresh: fetchQuote } = useStockSnapshot(stocksApi.getQuote)
+const { data: basics, failed: basicsFailed, loading: basicsLoading, refresh: fetchFundamentals } = useStockSnapshot(stocksApi.getFundamentals)
+const stockName = computed(() => quote.value?.name || basics.value?.name || '')
+const market = computed(() => quote.value?.market || basics.value?.market || '')
+const isMainland = computed(() => {
+  const marketCode = normalizeMarketCode(market.value)
+  return /^\d{6}(?:\.(?:SH|SZ|BJ))?$/.test(code.value) && (!marketCode || marketCode === 'CN')
+})
+const { data: syncStatus, failed: syncFailed, loading: statusLoading, refresh: fetchSyncStatus } =
+  useStockSnapshot(stocksApi.getSyncStatus, () => isMainland.value)
+
+const pricing = computed(() => quoteDetails(quote.value))
+const valuation = computed(() => valuationDetails(basics.value))
+const marketSync = computed(() => marketSyncDetails(syncStatus.value))
+const changeClass = computed(() => {
+  const value = quote.value?.change_percent ?? 0
+  return value > 0 ? 'up' : value < 0 ? 'down' : ''
+})
+const quoteStats = computed(() => {
+  const value = quote.value
+  return [
+    { label: '开盘', value: stockValue(value?.open) },
+    { label: '最高', value: stockValue(value?.high) },
+    { label: '最低', value: stockValue(value?.low) },
+    { label: '昨收', value: stockValue(value?.prev_close) },
+    { label: '成交量', value: compactTradeValue(value?.volume, '股') },
+    { label: '成交额', value: compactTradeValue(value?.amount, '元') },
+    { label: '换手率', value: stockValue(value?.turnover_rate, '%') },
+    { label: '振幅', value: stockValue(value?.amplitude, '%') }
+  ]
+})
+
+function refreshStock() {
+  return Promise.all([fetchQuote(), fetchFundamentals(), fetchSyncStatus()])
+}
+
 const isFav = ref(false)
 
 // ECharts K线配置
@@ -450,46 +485,6 @@ const lastKTime = ref<string | null>(null)
 const lastKClose = ref<number | null>(null)
 const klineDataLoaded = ref(false)
 
-// 报价（初始化）
-const quote = reactive({
-  price: NaN,
-  changePercent: NaN,
-  open: NaN,
-  high: NaN,
-  low: NaN,
-  prevClose: NaN,
-  volume: NaN,
-  amount: NaN,
-  turnover: NaN,
-  amplitude: NaN,  // 振幅（替代量比）
-  tradeDate: null as string | null,  // 交易日期（用于成交量、成交额）
-  turnoverDate: null as string | null,  // 换手率数据日期
-  amplitudeDate: null as string | null,  // 振幅数据日期
-  updatedAt: null as string | null  // 🔥 数据更新时间
-})
-
-const lastRefreshAt = ref<Date | null>(null)
-const refreshText = computed(() => lastRefreshAt.value ? `已刷新 ${lastRefreshAt.value.toLocaleTimeString()}` : '未刷新')
-const changeClass = computed(() => quote.changePercent > 0 ? 'up' : quote.changePercent < 0 ? 'down' : '')
-
-// 🔥 日期判断和格式化函数
-function isToday(dateStr: string | null): boolean {
-  if (!dateStr) return false
-  const today = new Date().toISOString().split('T')[0].replace(/-/g, '')
-  const targetDate = dateStr.replace(/-/g, '')
-  return today === targetDate
-}
-
-function formatDateTag(dateStr: string | null): string {
-  if (!dateStr) return ''
-  // 将 YYYYMMDD 或 YYYY-MM-DD 格式转换为 MM-DD
-  const cleaned = dateStr.replace(/-/g, '')
-  if (cleaned.length === 8) {
-    return `${cleaned.substring(4, 6)}-${cleaned.substring(6, 8)}`
-  }
-  return dateStr
-}
-
 // 分析师名称映射
 const analystNameMap = ref<Record<string, string>>({})
 
@@ -503,9 +498,6 @@ const loadAnalystNameMap = async () => {
   }
 }
 
-// 同步状态
-const syncStatus = ref<any>(null)
-
 // 数据同步对话框
 const syncDialogVisible = ref(false)
 const syncLoading = ref(false)
@@ -516,11 +508,6 @@ const syncForm = reactive({
 
 // 清除缓存
 const clearCacheLoading = ref(false)
-
-// 显示同步对话框
-function showSyncDialog() {
-  syncDialogVisible.value = true
-}
 
 // 执行同步
 async function handleSync() {
@@ -591,9 +578,7 @@ async function handleSync() {
       ElMessage.success(message)
       syncDialogVisible.value = false
 
-      // 刷新页面数据
-      await fetchQuote()
-      await fetchFundamentals()
+      await refreshStock()
     } else {
       ElMessage.error(res.message || '同步失败')
     }
@@ -603,10 +588,6 @@ async function handleSync() {
   } finally {
     syncLoading.value = false
   }
-}
-
-async function refreshQuote() {
-  await fetchQuote()
 }
 
 // 清除缓存
@@ -628,8 +609,7 @@ async function clearCache() {
 
     // 刷新当前页面数据
     await Promise.all([
-      fetchQuote(),
-      fetchFundamentals(),
+      refreshStock(),
       fetchKline(),
       fetchNews()
     ])
@@ -645,93 +625,7 @@ async function clearCache() {
   }
 }
 
-let quoteSeq = 0
-async function fetchQuote() {
-  // 🔥 参数验证：确保股票代码不为空
-  if (!symbol.value) {
-    console.warn('股票代码为空，跳过获取报价')
-    return
-  }
-
-  const seq = ++quoteSeq
-  try {
-    const res = await stocksApi.getQuote(symbol.value)
-    if (seq !== quoteSeq) return  // 已被新请求覆盖，丢弃旧响应
-    const d: any = (res as any)?.data || {}
-    // 后端为 snake_case，前端状态为 camelCase，这里进行映射
-    quote.price = Number(d.price ?? d.close ?? quote.price)
-    quote.changePercent = Number(d.change_percent ?? quote.changePercent)
-    quote.open = Number(d.open ?? quote.open)
-    quote.high = Number(d.high ?? quote.high)
-    quote.low = Number(d.low ?? quote.low)
-    quote.prevClose = Number(d.prev_close ?? quote.prevClose)
-    quote.volume = Number.isFinite(d.volume) ? Number(d.volume) : quote.volume
-    quote.amount = Number.isFinite(d.amount) ? Number(d.amount) : quote.amount
-    quote.turnover = Number.isFinite(d.turnover_rate) ? Number(d.turnover_rate) : quote.turnover
-    quote.amplitude = Number.isFinite(d.amplitude) ? Number(d.amplitude) : quote.amplitude
-
-    // 🔥 获取数据日期（用于标注非当天数据）
-    quote.tradeDate = d.trade_date || null  // 交易日期（用于成交量、成交额）
-    quote.turnoverDate = d.turnover_rate_date || d.trade_date || null
-    quote.amplitudeDate = d.amplitude_date || d.trade_date || null
-    quote.updatedAt = d.updated_at || null  // 🔥 数据更新时间
-
-    if (d.name) stockName.value = d.name
-    if (d.market) market.value = d.market
-    lastRefreshAt.value = new Date()
-  } catch (e) {
-    if (seq !== quoteSeq) return
-    console.error('获取报价失败', e)
-  }
-}
-
-let fundamentalsSeq = 0
-async function fetchFundamentals() {
-  if (!symbol.value) return
-  const seq = ++fundamentalsSeq
-  try {
-    const res = await stocksApi.getFundamentals(symbol.value)
-    if (seq !== fundamentalsSeq) return
-    const f: any = (res as any)?.data || {}
-    // 基本面快照映射（以后台为准）
-    if (f.name) stockName.value = f.name
-    if (f.market) market.value = f.market
-    basics.industry = f.industry || basics.industry
-    basics.sector = f.sector || basics.sector || '—'
-    // 后端 total_mv 单位：亿元，这里转为元以便与金额格式化函数配合
-    basics.marketCap = Number.isFinite(f.total_mv) ? Number(f.total_mv) * 1e8 : basics.marketCap
-    // 优先使用 pe_ttm，其次 pe
-    basics.pe = Number.isFinite(f.pe_ttm) ? Number(f.pe_ttm) : (Number.isFinite(f.pe) ? Number(f.pe) : basics.pe)
-    // 🔥 新增：PB（市净率）
-    basics.pb = Number.isFinite(f.pb) ? Number(f.pb) : basics.pb
-    // 🔥 新增：PS（市销率）- 优先使用 ps_ttm，其次 ps
-    basics.ps = Number.isFinite(f.ps_ttm) ? Number(f.ps_ttm) : (Number.isFinite(f.ps) ? Number(f.ps) : basics.ps)
-    // ROE 和负债率
-    basics.roe = Number.isFinite(f.roe) ? Number(f.roe) : basics.roe
-    const ff: any = f
-    basics.debtRatio = Number.isFinite(ff.debt_ratio) ? Number(ff.debt_ratio) : basics.debtRatio
-
-    // 获取PE/PB的实时标识
-    basics.peIsRealtime = ff.pe_is_realtime || false
-    basics.peSource = ff.pe_source || ''
-    basics.peUpdatedAt = ff.pe_updated_at || null
-  } catch (e) {
-    if (seq !== fundamentalsSeq) return
-    console.error('获取基本面失败', e)
-  }
-}
-
-async function fetchSyncStatus() {
-  try {
-    const res = await stocksApi.getSyncStatus()
-    const d: any = (res as any)?.data || {}
-    syncStatus.value = d
-  } catch (e) {
-    console.warn('获取同步状态失败', e)
-  }
-}
-
-let timer: any = null
+let timer: ReturnType<typeof setInterval> | undefined
 async function checkFavorite() {
   try {
     const res: any = await favoritesApi.check(symbol.value)
@@ -741,41 +635,24 @@ async function checkFavorite() {
     console.warn('检查自选失败', e)
   }
 }
-onMounted(async () => {
-  // 加载分析师配置
-  loadAnalystNameMap()
-
-  // 首次加载：打通后端（并行）
-  await Promise.all([
-    fetchQuote(),
-    fetchFundamentals(),
-    fetchKline(),
-    fetchNews(),
-    checkFavorite(),
-    fetchSyncStatus()  // 获取同步状态
-  ])
-  // 每30秒刷新一次报价
-  timer = setInterval(fetchQuote, 30000)
+onMounted(() => {
+  void loadAnalystNameMap()
+  void fetchKline()
+  void fetchNews()
+  void checkFavorite()
+  // 页面轮询只读现有数据，与后端实际采集间隔分开。
+  timer = setInterval(() => {
+    if (!quoteLoading.value) void fetchQuote()
+    if (!statusLoading.value) void fetchSyncStatus()
+  }, 30000)
 })
-onUnmounted(() => { if (timer) clearInterval(timer) })
+onUnmounted(() => clearInterval(timer))
 
-
-
-// K线占位相关
-const periodOptions = ['日K','周K','月K']
-const period = ref('日K')
-
-const klineSource = ref<string | undefined>(undefined)
-
-function periodLabelToParam(p: string): string {
-  if (p.includes('5')) return '5m'
-  if (p.includes('15')) return '15m'
-  if (p.includes('60')) return '60m'
-  if (p.includes('日')) return 'day'
-  if (p.includes('周')) return 'week'
-  if (p.includes('月')) return 'month'
-  return '5m'
-}
+const periods = { '日K': 'day', '周K': 'week', '月K': 'month' } as const
+const periodOptions = Object.keys(periods)
+const period = ref<keyof typeof periods>('日K')
+const klineOrigin = shallowRef('')
+const klineError = shallowRef(false)
 
 // 当周期切换时刷新K线
 watch(period, () => { fetchKline() })
@@ -785,19 +662,29 @@ let klineSeq = 0
 
 async function fetchKline() {
   const seq = ++klineSeq
+  klineError.value = false
+  klineDataLoaded.value = false
+  lastKTime.value = null
+  lastKClose.value = null
   try {
-    const param = periodLabelToParam(period.value)
-    const res = await stocksApi.getKline(symbol.value, param as any, 200, 'none')
-    if (seq !== klineSeq) return  // 已被新请求覆盖，丢弃旧响应
-    const d: any = (res as any)?.data || {}
-    klineSource.value = d.freshness ?? d.source  // 兼容旧键 source（历史上是 freshness 的错标）
-    const items: any[] = Array.isArray(d.items) ? d.items : []
+    const { data } = await stocksApi.getKline(symbol.value, periods[period.value], 200, 'none')
+    if (seq !== klineSeq) return
+    // 旧响应也可能把新鲜度写入 source，这类值不能作为行情供应商。
+    const source = data.freshness || data.source || ''
+    const freshness: Record<string, string> = { fresh: '已更新', stale: '已过期', unknown: '未知' }
+    const paths: Record<string, string> = {
+      mongodb: '本地日线', mongodb_aggregated: '本地日线聚合',
+      'mongodb+market_quotes': '本地日线与行情快照'
+    }
+    klineOrigin.value = data.freshness || freshness[source]
+      ? `新鲜度 ${freshness[source] || source}` : `数据来源 ${paths[source] || source || '--'}`
+    const items = data.items || []
 
     const category: string[] = []
     const values: number[][] = [] // [open, close, low, high]
 
     for (const it of items) {
-      const t = String(it.time || it.trade_time || it.trade_date || '')
+      const t = it.time || it.trade_time || it.trade_date || ''
       const o = Number(it.open ?? NaN)
       const h = Number(it.high ?? NaN)
       const l = Number(it.low ?? NaN)
@@ -832,6 +719,7 @@ async function fetchKline() {
     klineDataLoaded.value = true
   } catch (e) {
     if (seq !== klineSeq) return
+    klineError.value = true
     console.error('获取K线失败', e)
   }
 }
@@ -873,21 +761,6 @@ async function fetchNews() {
     newsLoading.value = false
   }
 }
-
-// 基本面数据
-const basics = reactive({
-  industry: '-',
-  sector: '-',
-  marketCap: NaN,
-  pe: NaN,
-  pb: NaN,              // 🔥 新增：市净率
-  ps: NaN,              // 🔥 新增：市销率
-  roe: NaN,
-  debtRatio: NaN,
-  peIsRealtime: false,  // PE是否为实时数据
-  peSource: '',         // PE数据来源
-  peUpdatedAt: null     // PE更新时间
-})
 
 // 操作
 function onAnalyze() {
@@ -936,82 +809,19 @@ watch(symbol, async (current, _, onCleanup) => {
   }
 }, { immediate: true })
 
-// 格式化
-function fmtPrice(v: any) { const n = Number(v); return Number.isFinite(n) ? n.toFixed(2) : '-' }
-function fmtPercent(v: any) { const n = Number(v); return Number.isFinite(n) ? `${n>0?'+':''}${n.toFixed(2)}%` : '-' }
-function fmtVolume(v: any) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '-'
-
-  // 🔥 数据库存储的是"股"，直接显示为"万股"或"亿股"
-  if (n >= 1e8) return (n/1e8).toFixed(2) + '亿股'
-  if (n >= 1e4) return (n/1e4).toFixed(2) + '万股'
-  return n.toFixed(0) + '股'
-}
-function fmtAmount(v: any) {
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '-'
-  if (n >= 1e12) return (n/1e12).toFixed(2) + '万亿'
-  if (n >= 1e8) return (n/1e8).toFixed(2) + '亿'
-  if (n >= 1e4) return (n/1e4).toFixed(2) + '万'
-  return n.toFixed(0)
-}
-// 🔥 新增：格式化同步时间（添加时区标识）
-function formatSyncTime(timeStr: string | null | undefined): string {
-  if (!timeStr) return '未同步'
-  // 后端返回的时间已经是 UTC+8 时区，添加时区标识
-  return `${timeStr} (UTC+8)`
+// 日期或时分秒单独返回时，保留原精度，不能推算出另一半。
+function displayTime(value: string | null): string {
+  if (!value) return '--'
+  if (/^\d{4}-\d{2}-\d{2}$|^\d{2}:\d{2}(:\d{2})?$/.test(value)) return value
+  return formatDateTime(value.replace(' ', 'T'))
 }
 
-// 🔥 新增：格式化股票更新时间
-function formatQuoteUpdateTime(timeStr: string | null | undefined): string {
-  if (!timeStr) return '未更新'
-  try {
-    // 后端返回的时间已经是 UTC+8 时区，但没有时区标识
-    // 需要手动添加 +08:00 时区标识，然后转换为本地时间显示
-    let isoString = timeStr
-    if (!timeStr.includes('+') && !timeStr.includes('Z')) {
-      // 如果没有时区标识，添加 +08:00
-      isoString = timeStr.replace(/(\.\d+)?$/, '+08:00')
-    }
-    const date = new Date(isoString)
-    const year = date.getFullYear()
-    const month = String(date.getMonth() + 1).padStart(2, '0')
-    const day = String(date.getDate()).padStart(2, '0')
-    const hours = String(date.getHours()).padStart(2, '0')
-    const minutes = String(date.getMinutes()).padStart(2, '0')
-    const seconds = String(date.getSeconds()).padStart(2, '0')
-    return `${year}-${month}-${day} ${hours}:${minutes}:${seconds}`
-  } catch (e) {
-    return timeStr
-  }
-}
-
-// 🔥 新增：格式化同步间隔
-function formatSyncInterval(seconds: number): string {
-  if (!seconds || seconds <= 0) return ''
-
-  if (seconds < 60) {
-    // 小于60秒，显示秒数
-    return `(每${seconds}秒)`
-  } else if (seconds < 3600) {
-    // 小于1小时，显示分钟数
-    const minutes = Math.round(seconds / 60)
-    return `(每${minutes}分钟)`
-  } else {
-    // 大于等于1小时，显示小时数
-    const hours = Math.round(seconds / 3600)
-    return `(每${hours}小时)`
-  }
-}
 const confidenceText = computed(() => {
   const data = lastAnalysis.value
   if (!data || analysisIntegrity(data.structured_summary, data.reports, data.summary).fallback) return '暂无'
   const trader = data.decision?.decision_fallback ? null : data.decision?.confidence ?? data.confidence_score
   return confidenceLabel(analysisPoints(data.structured_summary, trader))
 })
-
-import { formatDateTimeWithRelative, formatDateTime } from '@/utils/datetime'
 
 // 格式化分析时间（处理UTC时间转换为中国本地时间）
 function formatAnalysisTime(dateStr: any): string {
@@ -1131,25 +941,65 @@ function exportReport() {
   display: flex; flex-direction: column; gap: 16px;
 }
 
-.header { display: flex; justify-content: space-between; align-items: center; }
-.title { display: flex; align-items: center; gap: 12px; }
+.header,
+.header .title,
+.actions,
+.price-row,
+.card-hd,
+.valuation-heading,
+.source-line,
+.sync-status {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+.header, .card-hd, .valuation-heading { justify-content: space-between; }
+.header .title { min-width: 0; overflow-wrap: anywhere; }
 .code { font-size: 22px; font-weight: 700; }
 .name { font-size: 18px; color: var(--el-text-color-regular); }
-.actions { display: flex; gap: 8px; }
+.actions { gap: 8px; }
+.actions .el-button + .el-button, .quick-actions .el-button + .el-button { margin-left: 0; }
 
 .quote-card { border-radius: 12px; }
-.quote { display: flex; flex-direction: column; gap: 8px; }
-.price-row { display: flex; align-items: center; gap: 12px; }
+.quote { display: flex; flex-direction: column; gap: 12px; }
 .price { font-size: 32px; font-weight: 800; }
 .change { font-size: 16px; font-weight: 700; }
+.quote-day, .valuation-heading span { font-size: 13px; color: var(--el-text-color-regular); }
+.price-row .el-button { margin-left: auto; }
 .up { color: var(--el-color-danger); }
 .down { color: var(--el-color-success); }
-.stats { display: grid; grid-template-columns: repeat(8, 1fr); gap: 10px; margin-top: 6px; }
-.stats .item { display: flex; flex-direction: column; font-size: 12px; color: var(--el-text-color-secondary); }
-.stats .item b { color: var(--el-text-color-primary); font-size: 14px; }
 
-.body { margin-top: 4px; }
-.card-hd { display: flex; align-items: center; justify-content: space-between; }
+.stats, .facts { display: grid; gap: 12px 10px; }
+.stats { grid-template-columns: repeat(8, minmax(0, 1fr)); }
+.facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 13px;
+  color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+}
+.item b { font-size: 14px; color: var(--el-text-color-primary); font-variant-numeric: tabular-nums; }
+.source-line, .sync-status {
+  font-size: 13px;
+  line-height: 1.6;
+  color: var(--el-text-color-regular);
+  overflow-wrap: anywhere;
+}
+.source-line { gap: 4px 18px; }
+.source-line b { font-weight: 500; color: var(--el-text-color-primary); }
+.sync-status { padding: 8px 12px; background: var(--el-fill-color-light); border-radius: 8px; }
+
+.body {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(280px, 26%);
+  gap: 16px;
+}
+.stock-content, .stock-sidebar { display: flex; flex-direction: column; min-width: 0; gap: 16px; }
+.valuation-heading { margin: 14px 0 12px; padding-top: 14px; border-top: 1px solid var(--el-border-color-lighter); }
+.fundamentals-card .source-line { margin-top: 12px; gap: 4px; }
 .k-chart { height: 320px; }
 .k-chart-skeleton {
   display: flex;
@@ -1184,19 +1034,26 @@ function exportReport() {
   .news-item .right { margin-left: 0; }
 }
 
-.sentiment { font-size: 12px; }
-.sentiment.pos { color: var(--el-color-danger); }
-.sentiment.neu { color: var(--el-color-info); }
-.sentiment.neg { color: var(--el-color-success); }
+.quick-actions { display: grid; gap: 8px; }
 
-.facts { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.fact { display: flex; flex-direction: column; font-size: 12px; }
-.fact b { font-size: 14px; color: var(--el-text-color-primary); }
-
-.quick-actions { display: flex; flex-direction: column; gap: 8px; }
-
-@media (max-width: 1024px) {
-  .stats { grid-template-columns: repeat(4, 1fr); }
+@media (max-width: 1150px) {
+  .stats { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+}
+@media (max-width: 960px) {
+  .body { grid-template-columns: minmax(0, 1fr); }
+  .stock-sidebar { order: -1; }
+  .quick-actions { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (max-width: 640px) {
+  .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .price-row { gap: 5px 12px; }
+  .price { font-size: 28px; }
+  .quote-day { order: 1; flex-basis: 100%; }
+  .actions { width: 100%; }
+  .actions .el-button { flex: 1; padding-inline: 8px; }
+  .reports-header { flex-wrap: wrap; gap: 8px; }
+  .sync-status { gap: 6px 12px; }
+  .source-line { align-items: flex-start; flex-direction: column; }
 }
 
 /* 报告相关样式 */
@@ -1446,31 +1303,5 @@ function exportReport() {
   word-wrap: break-word;
   word-break: break-word;
   white-space: pre-wrap;
-}
-
-/* 同步状态提示 */
-.sync-status {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  margin-top: 12px;
-  padding: 8px 12px;
-  background: var(--el-color-info-light-9);
-  border-radius: 6px;
-  border: 1px solid var(--el-color-info-light-7);
-  font-size: 13px;
-  color: var(--el-color-info);
-}
-
-.sync-status .el-icon {
-  font-size: 14px;
-  color: var(--el-color-info);
-}
-
-.sync-info {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
 }
 </style>

@@ -29,9 +29,9 @@
                   <el-icon><Timer /></el-icon> 增量更新
                 </div>
               </el-tooltip>
-              <el-tooltip content="清空当前域的本地存量并重新从远端拉取所有历史数据，耗时较长" placement="top">
+              <el-tooltip content="从上游重新拉取数据并按唯一键幂等覆盖，不删除本地存量，耗时较长" placement="top">
                 <div class="mode-option" :class="{ active: syncMode === 'full' }" @click="syncMode = 'full'">
-                  <el-icon><CopyDocument /></el-icon> 全量覆盖
+                  <el-icon><CopyDocument /></el-icon> 全量重拉
                 </div>
               </el-tooltip>
             </div>
@@ -46,11 +46,11 @@
 
         <!-- 快捷操作 -->
         <div class="quick-ops">
-          <el-button plain round @click="handleSyncAll" :loading="syncingAll" type="danger">
-            <el-icon><Warning /></el-icon>
-            强制全局初始化
+          <el-button plain round @click="handleSyncAll" :loading="syncingAll" type="warning">
+            <el-icon><Refresh /></el-icon>
+            全量重拉所有数据域
           </el-button>
-          <span class="quick-hint">危险操作：将清空当前市场所有数据并重新拉取（通常用于首次部署）</span>
+          <span class="quick-hint">耗时较长：从上游重新拉取并按唯一键幂等覆盖，不删除已有数据</span>
         </div>
       </div>
     </div>
@@ -252,7 +252,7 @@
 <script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { ElMessage } from 'element-plus'
-import { Refresh, Clock, Document, Promotion, Loading, Timer, CopyDocument, VideoPlay, Warning } from '@element-plus/icons-vue'
+import { Refresh, Clock, Document, Promotion, Loading, Timer, CopyDocument, VideoPlay } from '@element-plus/icons-vue'
 import {
   triggerSync, getSyncStatus, getSyncEvents, getSourceConfig,
   type SyncCheckpoint, type SyncEvent,

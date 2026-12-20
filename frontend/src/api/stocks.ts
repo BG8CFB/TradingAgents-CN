@@ -1,21 +1,33 @@
 import { ApiClient } from './request'
 
+/** 报价与换手率按交易日关联，各自保留所属数据域及供应商。 */
 export interface QuoteResponse {
   symbol: string  // 主字段：6位股票代码
   code?: string   // 兼容字段（已废弃）
   full_symbol?: string  // 完整代码（如 000001.SZ）
   name?: string
   market?: string
-  price?: number
-  change_percent?: number
-  amount?: number
-  prev_close?: number
-  turnover_rate?: number
-  amplitude?: number  // 振幅（替代量比）
-  trade_date?: string
-  updated_at?: string
+  price?: number | null
+  close?: number | null
+  change_percent?: number | null
+  open?: number | null
+  high?: number | null
+  low?: number | null
+  amount?: number | null
+  volume?: number | null
+  prev_close?: number | null
+  turnover_rate?: number | null
+  turnover_rate_source?: 'market_quotes' | 'daily_quotes' | 'daily_indicators' | null
+  turnover_rate_data_source?: string | null
+  amplitude?: number | null
+  price_source?: 'market_quotes' | 'daily_quotes' | null
+  data_source?: string | null
+  trade_date?: string | null
+  last_updated?: string | null
+  updated_at?: string | null
 }
 
+/** 市值以亿元返回。指标交易日与基础资料的更新时间分别展示。 */
 export interface FundamentalsResponse {
   symbol: string  // 主字段：6位股票代码
   code?: string   // 兼容字段（已废弃）
@@ -24,26 +36,41 @@ export interface FundamentalsResponse {
   industry?: string
   market?: string
   sector?: string  // 板块
-  pe?: number
-  pb?: number
-  ps?: number      // 🔥 新增：市销率
-  pe_ttm?: number
-  pb_mrq?: number
-  ps_ttm?: number  // 🔥 新增：市销率（TTM）
-  roe?: number
-  debt_ratio?: number  // 🔥 新增：负债率
-  total_mv?: number
-  circ_mv?: number
-  turnover_rate?: number
-  volume_ratio?: number
-  pe_is_realtime?: boolean  // PE是否为实时数据
-  pe_source?: string        // PE数据来源
-  pe_updated_at?: string    // PE更新时间
-  updated_at?: string
+  pe?: number | null
+  pb?: number | null
+  ps?: number | null
+  pe_ttm?: number | null
+  pb_mrq?: number | null
+  ps_ttm?: number | null
+  roe?: number | null
+  debt_ratio?: number | null
+  total_mv?: number | null
+  circ_mv?: number | null
+  turnover_rate?: number | null
+  volume_ratio?: number | null
+  pe_source?: 'daily_indicators' | 'basic_info' | null
+  pe_updated_at?: string | null
+  indicator_trade_date?: string | null
+  indicator_data_source?: string | null
+  data_source?: string | null
+  updated_at?: string | null
+}
+
+/** A 股全市场行情任务的事件投影，不能替代个股的行情或来源。 */
+export interface QuotesSyncStatus {
+  status: 'never' | 'unknown' | 'running' | 'skipped' | 'success' | 'partial' | 'failed'
+  last_sync_time?: string | null
+  last_sync_time_iso?: string | null
+  interval_seconds?: number | null
+  data_source?: string | null
+  records_count?: number | null
+  error_message?: string | null
 }
 
 export interface KlineBar {
   time: string
+  trade_time?: string
+  trade_date?: string
   open?: number
   high?: number
   low?: number
@@ -59,7 +86,7 @@ export interface KlineResponse {
   limit: number
   adj: 'none'|'qfq'|'hfq'
   freshness?: string  // 数据新鲜度（历史版本被错标为 source）
-  source?: string     // 兼容字段（已废弃，含义实为 freshness）
+  source?: string     // A 股为 K 线读取路径，部分旧响应可能传入新鲜度
   items: KlineBar[]
 }
 
@@ -130,8 +157,9 @@ export const stocksApi = {
     return ApiClient.get(`/api/stocks/${symbol}/basic-info`)
   },
 
+  /** 只读取行情调度状态，不发起同步。 */
   async getSyncStatus() {
-    return ApiClient.get('/api/stocks/sync-status/quotes')
+    return ApiClient.get<QuotesSyncStatus>('/api/stocks/sync-status/quotes')
   }
 }
 

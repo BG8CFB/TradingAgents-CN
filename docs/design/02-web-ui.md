@@ -77,3 +77,4 @@ Step 3 确认并启动（配置摘要、运行计划预览、校验结果、预�
 | 自由选择分析师与阶段 | `StageSwitches.vue`（含 trader/summary 在内全部阶段可开关）、`SingleAnalysis.vue`/`BatchAnalysis.vue`（已启用/已跳过阶段摘要、非阻断契约警告、v2 记忆键）、`api/workflows.ts`（warnings） | 已落地（真实浏览器：只选 2 位新闻/情绪分析师 → valid + 警告可继续；关闭交易员/风险辩论/总结 → 计划 2 组 7 单元，提交 payload 含 `stage_overrides` 与 `rounds=2`；批量页同样可用；截图 35–38） |
 | 数据域业务描述与中文名（前端） | `app/data/core/domain_meta.py` 经 dashboard/source-config 下发；`frontend/src/components/Data/DataOverview.vue`、`SourceConfig.vue`、`frontend/src/api/marketData.ts` | 已落地（23 域卡片中文名与描述齐全，`missingDesc=0`；浅/深主题横幅均为「市场数据全部健康 健康 23 · 降级 0 · 异常 0」；截图 31–32） |
 | 学习中心菜单区分 | `frontend/src/components/Layout/{SidebarMenu,MobileTabbar}.vue`、`frontend/src/router/index.ts`、`frontend/src/views/Dashboard/index.vue`（「学习中心（教程）」） | 已落地 |
+| 全量同步文案与实际语义一致 | `frontend/src/components/Data/SyncManager.vue`、`app/data/scheduler/jobs/base/sync_job.py::_execute_once` | 已落地（「全量重拉」按唯一键幂等覆盖、不删除已有数据；移除「危险操作/清空/强制初始化」误导） |
