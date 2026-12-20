@@ -1,0 +1,36 @@
+name: ✨ 功能建议 / Feature Request
+description: 提出新功能、新数据源适配、新工作流模板或 Skill 技能包建议
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: dropdown
+    id: category
+    attributes:
+      label: 建议类型 / Category
+      options:
+        - 多智能体与工作流编排
+        - 数据源与数据域扩展（A股/港股/美股）
+        - 大模型协议与 MCP / Skill 生态
+        - 前端界面与用户体验
+        - 部署、运维与文档
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: 背景与痛点 / Motivation
+      description: 你想解决什么问题？目前遇到什么限制？
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 你期望它如何工作？如果涉及数据源，请附上接口文档链接或字段说明。
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: 其他补充 / Additional Context
+      description: 参考项目、截图、或是否愿意提交 PR 共建。

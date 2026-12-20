@@ -1,0 +1,11 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 🌐 在线演示（Live Demo）
+    url: http://nas.aonas.cn:3000/dashboard
+    about: 无需本地部署，直接在线体验 TradingAgents-CN 界面
+  - name: 💬 讨论区（GitHub Discussions）
+    url: https://github.com/BG8CFB/TradingAgents-CN/discussions
+    about: 使用疑问、模型配置交流、路线图讨论与报告展示
+  - name: 📖 部署指南（Deployment Docs）
+    url: https://github.com/BG8CFB/TradingAgents-CN/blob/main/docs/deployment.md
+    about: Docker Compose 部署、环境变量、备份迁移与排障说明
