@@ -10,7 +10,11 @@ from zoneinfo import ZoneInfo
 import pytest
 
 from app.data.sources.base.exceptions import DataNotFoundError, DataSourceUnavailableError
-from app.data.sources.cn.shared.news_channels import _em_search_payload, _sina_publish_time
+from app.data.sources.cn.shared.news_channels import (
+    _em_notice_publish_time,
+    _em_search_payload,
+    _sina_publish_time,
+)
 
 
 class TestEmSearchPayload:
@@ -46,3 +50,30 @@ class TestSinaPublishTime:
     @pytest.mark.parametrize("bad", ["", None, "abc", 1e30])
     def test_invalid_values_give_empty(self, bad):
         assert _sina_publish_time(bad) == ""
+
+
+
+class TestEmNoticePublishTime:
+    """东财公告的 as-of 时间取实际披露时间，不能取归属交易日的 00:00:00。"""
+
+    def test_prefers_display_time_and_normalizes_milliseconds(self):
+        notice = {
+            "display_time": "2026-12-21 18:53:06:386",
+            "notice_date": "2026-12-22 00:00:00",
+        }
+        assert _em_notice_publish_time(notice) == "2026-12-21 18:53:06"
+        assert _em_notice_publish_time({
+            "display_time": "2026-12-21 18:53:06.386",
+            "notice_date": "2026-12-22 00:00:00",
+        }) == "2026-12-21 18:53:06"
+
+    def test_falls_back_to_notice_date_when_display_time_missing_or_invalid(self):
+        assert _em_notice_publish_time({"notice_date": "2026-12-22 00:00:00"}) == "2026-12-22 00:00:00"
+        assert _em_notice_publish_time({
+            "display_time": "not-a-timestamp",
+            "notice_date": "2026-12-22 00:00:00",
+        }) == "2026-12-22 00:00:00"
+
+    def test_missing_time_returns_empty(self):
+        assert _em_notice_publish_time({}) == ""
+        assert _em_notice_publish_time({"display_time": "", "notice_date": None}) == ""
