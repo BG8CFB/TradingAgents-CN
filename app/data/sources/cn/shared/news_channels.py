@@ -30,6 +30,26 @@ from app.data.sources.base.exceptions import DataSourceError, DataSourceUnavaila
 logger = logging.getLogger(__name__)
 
 
+def _em_notice_publish_time(notice: Dict[str, Any]) -> str:
+    """东方财富公告用于 as-of 过滤的真实披露时间。
+
+    ``notice_date`` 是公告归属交易日（例如盘后披露的公告常被标成次日
+    00:00:00），不能当作实际发布时间；``display_time`` 才是披露时间
+    （如 2026-12-21 18:53:06:386）。优先取 ``display_time`` 并规整到秒，
+    缺失/无法解析时回退 ``notice_date``，保持旧行为。
+    """
+    for key in ("display_time", "notice_date"):
+        raw = str(notice.get(key) or "").strip()
+        if not raw:
+            continue
+        match = re.match(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})", raw)
+        if match:
+            return match.group(1)
+        if key == "notice_date":
+            return raw
+    return ""
+
+
 async def fetch_em_notices(symbol: str, limit: int = 10) -> List[Dict[str, Any]]:
     """东方财富个股公告（精确匹配 symbol，含公告+新闻）。
 
@@ -68,7 +88,7 @@ async def fetch_em_notices(symbol: str, limit: int = 10) -> List[Dict[str, Any]]
                 "summary": title[:200],
                 "url": f"https://data.eastmoney.com/notices/detail/{symbol}/{art_code}.html",
                 "source": "东方财富公告",
-                "publish_time": notice.get("notice_date", ""),
+                "publish_time": _em_notice_publish_time(notice),
                 "data_source": "em_notice",
                 "type": "announcement",
                 "symbol": symbol,
