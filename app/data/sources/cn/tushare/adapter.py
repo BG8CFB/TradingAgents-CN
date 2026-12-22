@@ -624,16 +624,20 @@ class TushareCNAdapter(BaseAdapter):
             if not td:
                 continue
 
-            # 万元 → 元
-            # Tushare moneyflow 返回 buy_xxx_amount / sell_xxx_amount（买入/卖出额），
-            # 净流入 = 买入额 - 卖出额。直接用 buy 字段会导致净流入全部偏大。
-            main_net_inflow = _safe_float(get("net_mf_amount"))
-            if main_net_inflow is not None:
-                main_net_inflow = main_net_inflow * 10000
+            # 万元 → 元；净流入 = 买入额 - 卖出额。直接用 buy 字段会导致净流入全部偏大。
             huge_net_inflow = _net_inflow(get("buy_elg_amount"), get("sell_elg_amount"))
             large_net_inflow = _net_inflow(get("buy_lg_amount"), get("sell_lg_amount"))
             medium_net_inflow = _net_inflow(get("buy_md_amount"), get("sell_md_amount"))
             small_net_inflow = _net_inflow(get("buy_sm_amount"), get("sell_sm_amount"))
+            # MoneyFlowSchema.main_net_inflow 的契约是“主力净流入（元）”。
+            # Tushare moneyflow 没有直接给出主力口径的 main_net_inflow；net_mf_amount
+            # 是另一套净额字段（可与超大单+大单净额方向/金额不一致）。按 A 股通行
+            # 主力口径，以超大单+大单逐档净额求和；分档缺失时留空，不能把
+            # net_mf_amount 直接当作 main_net_inflow。
+            if huge_net_inflow is not None and large_net_inflow is not None:
+                main_net_inflow = huge_net_inflow + large_net_inflow
+            else:
+                main_net_inflow = None
 
             results.append(
                 MoneyFlowSchema(
@@ -642,7 +646,7 @@ class TushareCNAdapter(BaseAdapter):
                     data_source="tushare",
                     trade_date=td,
                     main_net_inflow=main_net_inflow,
-                    main_net_inflow_pct=None,  # Tushare moneyflow 仅提供净流入额/量(net_mf_amount/net_mf_vol)，无占比字段；原错误地用 net_mf_vol 绝对量冒充百分比（R14 DCS-02）
+                    main_net_inflow_pct=None,  # Tushare moneyflow 无主力净流入占比字段
                     huge_net_inflow=huge_net_inflow,
                     large_net_inflow=large_net_inflow,
                     medium_net_inflow=medium_net_inflow,

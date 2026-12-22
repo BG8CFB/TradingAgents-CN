@@ -252,3 +252,46 @@ class TestAdaptFinancialData:
     def test_empty_input(self, adapter):
         results = adapter.adapt_financial_data(pd.DataFrame())
         assert results == []
+
+
+
+class TestAdaptMoneyFlow:
+    """资金流适配：main_net_inflow 必须是主力口径（超大单+大单）。"""
+
+    def test_main_net_inflow_uses_huge_and_large_orders(self, adapter):
+        df = pd.DataFrame([{
+            "ts_code": "000001.SZ",
+            "trade_date": "20261221",
+            "buy_elg_amount": 600,
+            "sell_elg_amount": 500,
+            "buy_lg_amount": 400,
+            "sell_lg_amount": 350,
+            "buy_md_amount": 250,
+            "sell_md_amount": 300,
+            "buy_sm_amount": 200,
+            "sell_sm_amount": 250,
+            "net_mf_amount": 120,
+        }])
+        (r,) = adapter.adapt_money_flow(df)
+        assert r.huge_net_inflow == pytest.approx(1_000_000)
+        assert r.large_net_inflow == pytest.approx(500_000)
+        assert r.medium_net_inflow == pytest.approx(-500_000)
+        assert r.small_net_inflow == pytest.approx(-500_000)
+        assert r.main_net_inflow == pytest.approx(1_500_000)
+        assert r.main_net_inflow != pytest.approx(120 * 10_000)
+
+    def test_main_net_inflow_none_when_order_bucket_missing(self, adapter):
+        df = pd.DataFrame([{
+            "ts_code": "000001.SZ",
+            "trade_date": "20261221",
+            "buy_elg_amount": 600,
+            "sell_elg_amount": 500,
+            # large 档缺失 → 主力口径不完整，不能用 net_mf_amount 顶替
+            "buy_lg_amount": None,
+            "sell_lg_amount": 350,
+            "net_mf_amount": 120,
+        }])
+        (r,) = adapter.adapt_money_flow(df)
+        assert r.huge_net_inflow == pytest.approx(1_000_000)
+        assert r.large_net_inflow is None
+        assert r.main_net_inflow is None
